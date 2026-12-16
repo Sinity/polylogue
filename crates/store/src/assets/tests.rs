@@ -314,7 +314,10 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
             let by_inputs: Vec<(String, i64)> = reader
                 .conn()
                 .unwrap()
-                .all(&ImportChange::OF_SESSION, [&id])
+                .all(
+                    &ImportChange::OF_SESSION,
+                    ImportChange::of_session(&id).unwrap(),
+                )
                 .unwrap()
                 .into_iter()
                 .map(|row| (row.import_id, row.commit_number))

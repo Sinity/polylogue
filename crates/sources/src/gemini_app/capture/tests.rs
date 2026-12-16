@@ -211,3 +211,35 @@ fn the_files_of_a_gemini_capture_name_their_message_by_its_provider_id() {
         ]
     );
 }
+
+#[test]
+fn a_foreign_turn_moves_neither_the_start_nor_the_shown_path() {
+    let mut raw = fixture();
+    let foreign = turn(
+        "r_9",
+        None,
+        json!([["elsewhere"], 2, null, 0]),
+        vec![candidate("rc_9", "foreign reply", Json::Null, None)],
+        "rc_9",
+        1_700_000_000,
+    );
+    let mut foreign = foreign;
+    foreign[0][0] = json!("c_other");
+    raw["turns"].as_array_mut().unwrap().insert(0, foreign);
+    let whole = run_document(&Capture, &capture(fixture())).unwrap();
+    let step = run_document(&Capture, &capture(raw)).unwrap();
+    assert_eq!(
+        step.output.sessions[0].started,
+        whole.output.sessions[0].started
+    );
+    let leaf = step
+        .output
+        .events
+        .iter()
+        .find(|e| e.event.kind == "active_leaf")
+        .unwrap();
+    assert_eq!(
+        leaf.event.after.as_ref().unwrap().to_string(),
+        "gemini-app:rc_2"
+    );
+}

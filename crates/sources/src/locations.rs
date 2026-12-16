@@ -295,7 +295,7 @@ struct Declared {
 }
 
 static DECLARED: std::sync::LazyLock<Declared> = std::sync::LazyLock::new(|| {
-    let tools = TOOLS.iter().flat_map(|tool| {
+    let tools = TOOLS.iter().chain([&OWN_STATE]).flat_map(|tool| {
         tool.locations
             .iter()
             .map(|location| location.pattern)
@@ -416,6 +416,69 @@ const ANTIGRAVITY_IDE_LOCATIONS: &[Location] = &[
     at("knowledge/**", SideKind::Knowledge),
     at("user_settings.pb", SideKind::Settings),
 ];
+
+/// Polylogue's own state directory ([`crate::origin::STATE_DIR`] under
+/// [`Root::STATE`]), walked because the spool origins' locations lie in
+/// it: what Polylogue keeps there beside the spools, and what an earlier
+/// Polylogue left there, named one by one so that a spool whose file name
+/// no location knows is still counted as unrecognized. Its patterns are
+/// relative to the state directory itself.
+pub static OWN_STATE: Tool = Tool {
+    name: "polylogue",
+    profiles: None,
+    other_roots: &[],
+    user_projects: false,
+    parsed_by: None,
+    compressed: None,
+    root: crate::origin::Root::STATE,
+    locations: &[],
+    ignored: &[
+        ("daemon.lock", "the daemon's lock"),
+        (
+            "browser-capture/*/*.lock",
+            "the browser host's capture lock",
+        ),
+        ("drive/token.json", "the Drive collector's credential"),
+        (
+            "drive/ai-studio/.pending/**",
+            "the Drive collector's unpublished revisions",
+        ),
+        (
+            "drive/ai-studio/.revisions.json",
+            "the Drive collector's cursor",
+        ),
+        ("hooks/.writers/**", "an earlier Polylogue's hook writers"),
+        ("index.sqlite", "an earlier Polylogue's index"),
+        ("runs.json", "an earlier Polylogue's run log"),
+        ("state.json", "an earlier Polylogue's state"),
+        ("last-source.json", "an earlier Polylogue's state"),
+        ("token.json", "an earlier Polylogue's Drive credential"),
+        (
+            "drive_token.json",
+            "an earlier Polylogue's Drive credential",
+        ),
+        (
+            "browser-capture-receiver-token",
+            "an earlier Polylogue's browser receiver credential",
+        ),
+        ("agent-events/**", "an earlier Polylogue's agent event log"),
+        (
+            "backup-attestations/**",
+            "an earlier Polylogue's backup keys",
+        ),
+        ("mcp-call-log/**", "an earlier Polylogue's MCP call log"),
+        ("devtools/**", "an earlier Polylogue's diagnostics"),
+        (
+            "raw-session-search/**",
+            "an earlier Polylogue's search cache",
+        ),
+        ("rollback/**", "an earlier Polylogue's rollback copies"),
+        (
+            "verification/**",
+            "an earlier Polylogue's verification runs",
+        ),
+    ],
+};
 
 pub static TOOLS: &[Tool] = &[
     Tool {

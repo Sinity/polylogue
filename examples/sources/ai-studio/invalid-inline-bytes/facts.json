@@ -1,0 +1,6 @@
+{"sessions":[{"id":"ai-studio:inline_bytes","kind":"main","messages":[
+ {"id":null,"role":"user","at":"2025-02-02T09:00:00Z","parent":null,"text":"Two pictures."},
+ {"id":null,"role":"user","at":"2025-02-02T09:00:01Z","parent":1,"text":""},
+ {"id":null,"role":"user","at":"2025-02-02T09:00:02Z","parent":2,"text":""}]}],
+ "attachments":[{"name":null,"media_type":"image/png","stored_size":null,"failure":"invalid_base64"},{"name":null,"media_type":"image/png","stored_size":2,"failure":null}],
+ "counts":{"records":4,"used":{"prompt":1,"user":3},"skipped":{},"unreadable":{}}}

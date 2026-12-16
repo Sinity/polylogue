@@ -235,6 +235,9 @@ impl FileImport {
         let mut queued = Vec::new();
         let mut queued_bytes = 0;
         let mut unstored = Vec::new();
+        // What a dry run would store, so a repeated member reads as already
+        // stored as it would in the real import.
+        let mut planned = HashSet::new();
         for path in paths {
             check()?;
             self.archive.stop().check()?;
@@ -252,13 +255,20 @@ impl FileImport {
                     }
                     package::Walked::Member(member) => {
                         let at = current.expect("the top is walked before its members");
-                        if let Some(item) = Self::import_member(
-                            &mut runs[at],
-                            *member,
-                            options,
-                            &mut report,
-                            &mut unstored,
-                        ) {
+                        let item = self
+                            .import_member(
+                                &mut runs[at],
+                                *member,
+                                options,
+                                &mut report,
+                                &mut unstored,
+                                &mut planned,
+                            )
+                            .map_err(|error| {
+                                failed = Some(error);
+                                std::io::Error::other("the import stopped")
+                            })?;
+                        if let Some(item) = item {
                             queued_bytes += item.staged.prepared.len();
                             queued.push((at, item));
                             if queued.len() >= IMPORT_GROUP_MEMBERS
@@ -532,12 +542,14 @@ impl FileImport {
 
     /// Classifies one member and returns the original to store.
     fn import_member(
+        &self,
         run: &mut ImportRun,
         member: package::Member,
         options: &ImportOptions,
         report: &mut ImportReport,
         unstored: &mut Vec<polylogue_store::UnstoredMember>,
-    ) -> Option<ImportItem> {
+        planned: &mut HashSet<polylogue_model::BlobHash>,
+    ) -> Result<Option<ImportItem>, EngineError> {
         run.members += 1;
         report.scratch_peak = report
             .scratch_peak
@@ -553,7 +565,12 @@ impl FileImport {
             let reason = member
                 .refusal
                 .unwrap_or_else(|| "no declared structure matched".into());
-            recognition::refuse(report, &member.path, reason.clone());
+            let (tried, syntax) = recognition::refused_reading(
+                &member.path,
+                &mut member.bytes.reader()?,
+                options.origin.as_deref(),
+            )?;
+            recognition::refuse(report, &member.path, reason.clone(), tried, syntax);
             // A refused member of a container is not stored, but it stays in
             // the container's listing, with any entries it carries.
             if let Some(place) = member.in_container
@@ -572,7 +589,7 @@ impl FileImport {
                 reason: Some(reason),
                 accepted: None,
             });
-            return None;
+            return Ok(None);
         };
         let classification = report.members.len();
         classify_accepted(
@@ -603,7 +620,16 @@ impl FileImport {
             ));
         }
         if options.dry_run {
-            return None;
+            // An import is named by its bytes: the member is already stored
+            // when the archive or an earlier member of this run holds them.
+            let hash = member.bytes.hash();
+            let known = self.archive.latest_revision(&hash.to_string())?.is_some();
+            if !planned.insert(hash) || known {
+                report.already_stored.push(member.path);
+            } else {
+                report.imported.push(member.path);
+            }
+            return Ok(None);
         }
         if member.in_container.is_none() && member.path == run.path {
             run.original = Some(member.bytes.hash());
@@ -621,13 +647,13 @@ impl FileImport {
             )),
             container: member.in_container,
         };
-        Some(ImportItem {
+        Ok(Some(ImportItem {
             classification: Some(classification),
             path: member.path,
             origin,
             facts: None,
             staged: captured,
-        })
+        }))
     }
 
     /// Stores a bounded group and returns its results to each path's report.

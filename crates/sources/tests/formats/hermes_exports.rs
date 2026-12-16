@@ -4,7 +4,7 @@ use serde_json::json;
 use std::path::Path;
 
 #[test]
-fn hermes_atof_reports_are_input_owned_observations_without_conversations() {
+fn hermes_atof_reports_are_observations_on_the_session_they_name() {
     let raw = include_bytes!("../../../../examples/sources/hermes/atof/input.jsonl");
     let path = ".hermes/observability/nemo-relay/atof/events.jsonl";
     let origin = by_name("hermes").unwrap();
@@ -18,8 +18,16 @@ fn hermes_atof_reports_are_input_owned_observations_without_conversations() {
     let start = events(&parsed, "hermes_tool_start");
     let end = events(&parsed, "hermes_tool_end");
     assert_eq!((start.len(), end.len()), (1, 1));
-    assert!(start[0].get("session").is_none());
-    assert!(end[0].get("session").is_none());
+    // The relay names the Hermes session; the home holding the file is the
+    // default profile.
+    assert_eq!(start[0]["session"], "hermes:run-alpha@profile-default");
+    assert_eq!(end[0]["session"], "hermes:run-alpha@profile-default");
+    // Hermes's fallback `default` names no session.
+    assert!(
+        events(&parsed, "hermes_approval_response")[0]
+            .get("session")
+            .is_none()
+    );
     assert_eq!(start[0]["data"]["uuid"], end[0]["data"]["uuid"]);
     assert_eq!(start[0]["data"]["data"]["command"], "printf synthetic");
     assert_eq!(end[0]["data"]["data"]["stdout"], "synthetic result\n");

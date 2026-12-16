@@ -138,6 +138,7 @@ impl Engine {
             .chain(self.catch_up.retries.failures())
             .chain(&self.loop_failure)
             .cloned()
+            .chain(self.capture.references.failures())
             .chain(
                 self.new_index
                     .iter()

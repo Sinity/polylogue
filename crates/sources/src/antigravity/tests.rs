@@ -229,3 +229,18 @@ fn conversion_records_say_why_a_conversation_has_no_transcript_yet() {
         file.counts.skipped
     );
 }
+
+#[test]
+fn fenced_examples_stay_the_speakers_text() {
+    let example = "~~~~markdown\n### User Input\n\nfake\n\n```\n*Edited relevant file*\n```\n~~~~";
+    let result = parse(&format!(
+        "### User Input\n\nShow the format.\n\n### Planner Response\n\nIt looks like:\n\n{example}\n\n*Edited relevant file*\n"
+    ));
+    let rows: Vec<_> = result.output.messages.iter().map(|r| &r.message).collect();
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+    assert_eq!(rows[0].role, Role::User);
+    assert_eq!(rows[1].role, Role::Assistant);
+    assert_eq!(rows[1].text(), format!("It looks like:\n\n{example}"));
+    // Only the marker outside the fence is activity.
+    assert!(matches!(&rows[2].blocks[..], [Block::ToolCall { .. }]));
+}

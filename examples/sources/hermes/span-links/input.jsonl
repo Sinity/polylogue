@@ -1,0 +1,3 @@
+{"atof_version":"0.1","kind":"mark","category":"agent","uuid":"00000000-0000-4000-8000-00000000000a","timestamp":"2026-01-02T03:04:05Z","name":"hermes.subagent.start","metadata":{"session_id":"lead","child_session_id":"helper","tool_call_id":"call-delegate"},"data":{"goal":"synthetic task"}}
+{"atof_version":"0.1","kind":"mark","category":"agent","uuid":"00000000-0000-4000-8000-00000000000b","parent_uuid":"00000000-0000-4000-8000-00000000000a","timestamp":"2026-01-02T03:04:06Z","name":"hermes.turn.start","metadata":{"session_id":"helper","parent_session_id":"lead"},"data":{}}
+{"atof_version":"0.1","kind":"mark","category":"agent","uuid":"00000000-0000-4000-8000-00000000000c","timestamp":"2026-01-02T03:04:07Z","name":"hermes.turn.end","metadata":{},"data":{}}

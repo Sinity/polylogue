@@ -6,6 +6,7 @@ fn codex_references(engine: &Engine) -> ReferenceCapture {
     ReferenceCapture::of(
         polylogue_sources::origin::by_name("codex").unwrap(),
         &engine.config,
+        &engine.capture.references,
     )
     .unwrap()
 }
@@ -651,4 +652,217 @@ fn a_new_index_serves_before_an_already_prepared_rollout_commits() {
     let summary = looping.join().unwrap().unwrap();
     assert!(summary.work.errors.is_empty(), "{:?}", summary.work.errors);
     fault::clear();
+}
+
+/// Every manifest record stored so far, in no particular order.
+fn manifest_records(engine: &Engine) -> Vec<Json> {
+    let r = engine.reads.reader().unwrap();
+    let rows = r
+        .query(
+            "SELECT DISTINCT o.input FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin='tool-context' AND CAST(o.path_bytes AS TEXT) LIKE 'codex-local-references/%'",
+            &[],
+        )
+        .unwrap();
+    let mut records = Vec::new();
+    for row in rows {
+        let id = row["input"].as_str().unwrap();
+        let p = r.latest_chain(id).unwrap().unwrap();
+        let bytes = r
+            .stored_range(id, p.chain, 0, p.stored, &engine.blobs)
+            .unwrap();
+        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            records.push(serde_json::from_slice::<Json>(line).unwrap());
+        }
+    }
+    records
+}
+
+/// Scans one line naming `path`, as a capture of transcript `t` does.
+fn scan_line(engine: &Engine, path: &Path) {
+    let line = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"m","local_images":[path]}});
+    scan_bytes(engine, format!("{line}\n").as_bytes());
+}
+
+fn scan_bytes(engine: &Engine, bytes: &[u8]) {
+    Collector::new(&codex_references(engine), &engine.worker_context())
+        .scan(
+            std::io::BufReader::new(bytes),
+            0,
+            &mut || Ok(None),
+            "t",
+            &mut ReferenceCounts::default(),
+        )
+        .unwrap();
+}
+
+fn statuses(engine: &Engine) -> Vec<(String, Option<u64>)> {
+    let mut statuses: Vec<_> = manifest_records(engine)
+        .into_iter()
+        .map(|r| {
+            (
+                r["status"].as_str().unwrap().to_owned(),
+                r["attempt"].as_u64(),
+            )
+        })
+        .collect();
+    statuses.sort();
+    statuses
+}
+
+/// A file its owner may not read, or `None` where this process reads it
+/// anyway (as root).
+fn unreadable_file(dir: &Path, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::File::open(&path).is_err().then_some(path)
+}
+
+fn make_readable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn an_unreadable_local_file_is_collected_when_the_same_file_becomes_readable() {
+    let w = ClaudeHome::new();
+    let (engine, _lock) = engine(&w, 64);
+    let Some(path) = unreadable_file(w.dir.path(), "late.png", b"late image") else {
+        return;
+    };
+    scan_line(&engine, &path);
+    let first = manifest_records(&engine);
+    assert_eq!(first[0]["status"], "unreadable");
+    // The reason depends on the kind of failure only.
+    assert_eq!(first[0]["reason"], "I/O error: permission denied");
+    assert_eq!(engine.capture.references.len(), 1);
+    assert_eq!(engine.capture.references.failures().len(), 1);
+    // Not yet due: nothing is read again.
+    make_readable(&path);
+    scan_bytes(&engine, b"");
+    assert_eq!(statuses(&engine), [("unreadable".to_owned(), None)]);
+    engine.capture.references.due_now();
+    scan_bytes(&engine, b"");
+    assert_eq!(
+        statuses(&engine),
+        [
+            ("collected".to_owned(), Some(1)),
+            ("unreadable".to_owned(), None)
+        ]
+    );
+    let id = blake3::hash(b"late image").to_hex().to_string();
+    assert!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .latest_chain(&id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(engine.capture.references.len(), 0);
+}
+
+#[test]
+fn another_file_at_the_path_or_none_is_never_taken_for_the_unreadable_one() {
+    let w = ClaudeHome::new();
+    let (engine, _lock) = engine(&w, 64);
+    let Some(reused) = unreadable_file(w.dir.path(), "reused.png", b"first object") else {
+        return;
+    };
+    let gone = unreadable_file(w.dir.path(), "gone.png", b"gone object").unwrap();
+    scan_line(&engine, &reused);
+    scan_line(&engine, &gone);
+    // A different file is renamed over the first; the second is removed.
+    let other = w.dir.path().join("other.png");
+    std::fs::write(&other, b"another object").unwrap();
+    std::fs::rename(&other, &reused).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    engine.capture.references.due_now();
+    scan_bytes(&engine, b"");
+    assert_eq!(
+        statuses(&engine),
+        [
+            ("missing".to_owned(), Some(1)),
+            ("replaced".to_owned(), Some(1)),
+            ("unreadable".to_owned(), None),
+            ("unreadable".to_owned(), None),
+        ]
+    );
+    let id = blake3::hash(b"another object").to_hex().to_string();
+    assert!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .latest_chain(&id)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(engine.capture.references.len(), 0);
+}
+
+#[test]
+fn a_file_that_stays_unreadable_is_given_up_after_its_attempts() {
+    let w = ClaudeHome::new();
+    let (engine, _lock) = engine(&w, 64);
+    let Some(path) = unreadable_file(w.dir.path(), "locked.png", b"locked") else {
+        return;
+    };
+    scan_line(&engine, &path);
+    for _ in 0..ATTEMPTS {
+        assert_eq!(engine.capture.references.len(), 1);
+        engine.capture.references.due_now();
+        scan_bytes(&engine, b"");
+    }
+    assert_eq!(engine.capture.references.len(), 0);
+    let given_up = engine.capture.references.take_given_up();
+    assert_eq!(given_up.len(), 1);
+    assert!(
+        given_up[0].message.contains("permission denied"),
+        "{given_up:?}"
+    );
+    // Only the first record: an attempt that fails again states nothing new.
+    assert_eq!(statuses(&engine), [("unreadable".to_owned(), None)]);
+}
+
+#[test]
+fn an_absent_file_is_missing_and_not_looked_for_again_even_across_a_restart() {
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("absent.png");
+    {
+        let (engine, _lock) = engine(&w, 64);
+        scan_line(&engine, &path);
+        assert_eq!(engine.capture.references.len(), 0);
+    }
+    // A file appearing later at the path is another one.
+    std::fs::write(&path, b"later object").unwrap();
+    let (engine, _lock) = engine(&w, 64);
+    engine.capture.references.due_now();
+    scan_bytes(&engine, b"");
+    assert_eq!(statuses(&engine), [("missing".to_owned(), None)]);
+    let id = blake3::hash(b"later object").to_hex().to_string();
+    assert!(
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .latest_chain(&id)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn an_unreadable_reason_does_not_carry_the_systems_message() {
+    let one = EngineError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Permission denied (os error 13)",
+    ));
+    let other = EngineError::Store(polylogue_store::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "EACCES while opening",
+    )));
+    assert_eq!(unreadable_reason(&one), unreadable_reason(&other));
 }

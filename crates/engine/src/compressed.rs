@@ -527,7 +527,11 @@ impl Capture {
             facts,
             context,
             observation: self.config.observation(path, Some(facts)),
-            references: crate::local_files::ReferenceCapture::of(origin, &self.config),
+            references: crate::local_files::ReferenceCapture::of(
+                origin,
+                &self.config,
+                &self.references,
+            ),
         })))
     }
 

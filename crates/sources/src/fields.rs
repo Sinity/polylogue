@@ -161,7 +161,7 @@ const fn names_many(path: &[u8]) -> bool {
     false
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Accounting {
     pub unused: Vec<String>,
     pub shapes: BTreeMap<String, polylogue_model::WireShape>,

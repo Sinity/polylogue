@@ -12,26 +12,33 @@ fn turns(keys: &[&str]) -> Vec<Turn> {
         .collect()
 }
 
+fn refs(turns: &[Turn]) -> Vec<&Turn> {
+    turns.iter().collect()
+}
+
 #[test]
 fn a_prompt_repeated_in_either_route_is_never_paired() {
     let captured = turns(&["plan it", "continue", "continue", "thanks"]);
     let exported = turns(&["plan it", "continue", "thanks"]);
-    assert_eq!(paired(&captured, &exported), [(0, 0), (3, 2)]);
+    assert_eq!(paired(&refs(&captured), &refs(&exported)), [(0, 0), (3, 2)]);
     let captured = turns(&["plan it", "continue", "thanks"]);
     let exported = turns(&["plan it", "continue", "continue", "thanks"]);
-    assert_eq!(paired(&captured, &exported), [(0, 0), (2, 3)]);
+    assert_eq!(paired(&refs(&captured), &refs(&exported)), [(0, 0), (2, 3)]);
 }
 
 #[test]
 fn pairs_keep_one_order_in_both_routes() {
     let captured = turns(&["a", "b", "c", "d"]);
     let exported = turns(&["b", "a", "c", "", "d"]);
-    assert_eq!(paired(&captured, &exported), [(1, 0), (2, 2), (3, 4)]);
+    assert_eq!(
+        paired(&refs(&captured), &refs(&exported)),
+        [(1, 0), (2, 2), (3, 4)]
+    );
 }
 
 #[test]
 fn empty_prompts_are_never_paired() {
-    assert!(paired(&turns(&[""]), &turns(&[""])).is_empty());
+    assert!(paired(&refs(&turns(&[""])), &refs(&turns(&[""]))).is_empty());
 }
 
 #[test]
@@ -176,4 +183,165 @@ fn unmarked_sessions_do_not_read_all_message_rows_and_marks_without_capture_clea
         remaining, 256,
         "clearing one session preserves the other's marks"
     );
+}
+
+mod routes {
+    use crate::fixture::writer::{WriterArchive, message_in};
+    use polylogue_model::{Block, MessageRow, Output, Role, Session, SessionId, SessionKind};
+
+    const SESSION: &str = "gemini:routes";
+
+    fn session() -> Session {
+        Session::new(SessionId::parse(SESSION).unwrap(), SessionKind::Main)
+    }
+
+    /// One turn under message IDs that start with `prefix`.
+    fn turn(prefix: &str) -> Vec<polylogue_model::Message> {
+        let text = |t: &str| vec![Block::Text { text: t.into() }];
+        vec![
+            message_in(
+                SESSION,
+                &format!("{SESSION}-{prefix}-prompt"),
+                Role::User,
+                1,
+                text("How do tides form?"),
+            ),
+            message_in(
+                SESSION,
+                &format!("{SESSION}-{prefix}-reply"),
+                Role::Assistant,
+                2,
+                text("The moon's gravity pulls the oceans."),
+            ),
+        ]
+    }
+
+    fn capture(f: &mut WriterArchive, input: &str, prefix: &str, page_text: bool) {
+        f.write_output(
+            input,
+            "browser-capture",
+            &format!("/p/{input}"),
+            Output {
+                sessions: vec![session()],
+                messages: turn(prefix)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, message)| MessageRow {
+                        response: None,
+                        page_text,
+                        id_kind: polylogue_model::IdKind::Native,
+                        offset: n as u64,
+                        end: n as u64 + 1,
+                        message,
+                        attributes: Default::default(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            2,
+        );
+    }
+
+    fn marks(f: &WriterArchive) -> Vec<(String, String)> {
+        f.rows("SELECT id, duplicate_of FROM message WHERE duplicate_of IS NOT NULL ORDER BY id")
+            .into_iter()
+            .map(|r| {
+                (
+                    r["id"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("gemini:routes-")
+                        .unwrap()
+                        .to_owned(),
+                    r["duplicate_of"]
+                        .as_str()
+                        .unwrap()
+                        .strip_prefix("gemini:routes-")
+                        .unwrap()
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect()
+    }
+
+    #[test]
+    fn a_data_call_capture_is_shown_over_its_takeout_copy() {
+        for capture_first in [false, true] {
+            let mut f = WriterArchive::new();
+            if capture_first {
+                capture(&mut f, "capture", "data", false);
+            }
+            f.write_export_from("export", "gemini-app", session(), turn("takeout"));
+            if !capture_first {
+                capture(&mut f, "capture", "data", false);
+            }
+            assert_eq!(
+                marks(&f),
+                pairs(&[
+                    ("takeout-prompt", "data-prompt"),
+                    ("takeout-reply", "data-reply")
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn page_text_turns_name_their_data_call_counterparts() {
+        let mut f = WriterArchive::new();
+        capture(&mut f, "page", "page", true);
+        capture(&mut f, "data", "data", false);
+        assert_eq!(
+            marks(&f),
+            pairs(&[("page-prompt", "data-prompt"), ("page-reply", "data-reply")])
+        );
+    }
+
+    #[test]
+    fn a_page_text_capture_still_yields_to_the_takeout_copy() {
+        let mut f = WriterArchive::new();
+        f.write_export_from("export", "gemini-app", session(), turn("takeout"));
+        capture(&mut f, "page", "page", true);
+        assert_eq!(
+            marks(&f),
+            pairs(&[
+                ("page-prompt", "takeout-prompt"),
+                ("page-reply", "takeout-reply")
+            ])
+        );
+    }
+
+    #[test]
+    fn the_sources_own_record_stays_shown_over_a_data_call_capture() {
+        let mut f = WriterArchive::new();
+        f.write_from("live", session(), turn("record"));
+        capture(&mut f, "capture", "data", false);
+        assert_eq!(
+            marks(&f),
+            pairs(&[
+                ("data-prompt", "record-prompt"),
+                ("data-reply", "record-reply")
+            ])
+        );
+    }
+
+    #[test]
+    fn all_three_routes_show_the_data_call_turn() {
+        let mut f = WriterArchive::new();
+        f.write_export_from("export", "gemini-app", session(), turn("takeout"));
+        capture(&mut f, "page", "page", true);
+        capture(&mut f, "data", "data", false);
+        assert_eq!(
+            marks(&f),
+            pairs(&[
+                ("page-prompt", "data-prompt"),
+                ("page-reply", "data-reply"),
+                ("takeout-prompt", "data-prompt"),
+                ("takeout-reply", "data-reply"),
+            ])
+        );
+    }
 }

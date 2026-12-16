@@ -595,3 +595,96 @@ fn row_dump_keeps_sessions_on_both_sides_of_a_malformed_line() {
         assert_eq!(parsed.counts.unreadable.values().sum::<u64>(), unreadable);
     }
 }
+
+fn atof(path: &str, records: &[Json]) -> ParseStep {
+    let input: String = records.iter().map(|r| format!("{r}\n")).collect();
+    crate::export::fixture::parse(&mut open(Path::new(path)).unwrap(), input.as_bytes()).unwrap()
+}
+
+fn span(uuid: &str, parent: Option<&str>, name: &str, metadata: Json) -> Json {
+    json!({"atof_version":"0.1","kind":"mark","category":"agent","uuid":uuid,
+           "parent_uuid":parent,"timestamp":"2026-01-02T03:04:05Z","name":name,
+           "metadata":metadata,"data":{}})
+}
+
+/// The relay writes the Hermes session a record belongs to; with the
+/// profile of the home holding the file it is the session `state.db` names.
+/// A record that names none stays session-less, as does a file outside a
+/// Hermes home.
+#[test]
+fn spans_attach_to_the_session_their_record_names() {
+    let records = [
+        span("u1", None, "hermes.turn.start", json!({"session_id":"s"})),
+        span("u2", None, "hermes.turn.start", json!({})),
+    ];
+    let step = atof(
+        "/synthetic/.hermes/profiles/work/observability/nemo-relay/atof/events.jsonl",
+        &records,
+    );
+    let sessions: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .map(|row| row.event.session.as_ref().map(ToString::to_string))
+        .collect();
+    assert_eq!(sessions, [Some("hermes:s@profile-work".to_owned()), None]);
+    assert_eq!(
+        hermes_session_at_state_db("work", "s"),
+        sessions[0].clone().unwrap()
+    );
+
+    let elsewhere = atof("/synthetic/run.atof.jsonl", &records);
+    assert!(
+        elsewhere
+            .output
+            .events
+            .iter()
+            .all(|row| row.event.session.is_none())
+    );
+}
+
+fn hermes_session_at_state_db(profile: &str, native: &str) -> String {
+    session_at(
+        Path::new(&format!("/synthetic/.hermes/profiles/{profile}/state.db")),
+        native,
+    )
+    .unwrap()
+    .to_string()
+}
+
+/// A subagent's start names its child session, and the child's records
+/// name their parent: one spawn link from the parent to the child, with the
+/// spawning call. Span nesting stays in each event's data.
+#[test]
+fn delegation_and_parent_links_recorded() {
+    let step = atof(
+        "/synthetic/.hermes/observability/nemo-relay/atof/events.jsonl",
+        &[
+            span(
+                "p1",
+                None,
+                "hermes.subagent.start",
+                json!({"session_id":"parent","child_session_id":"child","tool_call_id":"call-1"}),
+            ),
+            span(
+                "c1",
+                Some("p1"),
+                "hermes.turn.start",
+                json!({"session_id":"child","parent_session_id":"parent"}),
+            ),
+            span(
+                "c2",
+                Some("c1"),
+                "hermes.turn.end",
+                json!({"session_id":"child","parent_session_id":"parent"}),
+            ),
+        ],
+    );
+    assert_eq!(step.output.links.len(), 1);
+    let link = &step.output.links[0];
+    assert_eq!(link.kind, LinkKind::Spawn);
+    assert_eq!(link.parent.to_string(), "hermes:parent@profile-default");
+    assert_eq!(link.child.to_string(), "hermes:child@profile-default");
+    assert_eq!(link.call_id.as_deref(), Some("call-1"));
+    assert_eq!(step.output.events[1].event.data["parent_uuid"], "p1");
+}

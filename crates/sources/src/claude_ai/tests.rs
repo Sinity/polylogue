@@ -724,3 +724,32 @@ fn kept_content_block_fields_are_declared() {
     let content = &step.output.messages[0].message.attrs["content"];
     assert_eq!(content[0]["fields"]["cut_off"], json!(true));
 }
+
+#[test]
+fn string_content_is_the_body_ahead_of_the_flat_text() {
+    let mut stale = m(
+        "u1",
+        "human",
+        ROOT_PARENT,
+        "2026-01-01T00:00:00Z",
+        json!("the actual prompt"),
+    );
+    stale["text"] = json!("stale flat text");
+    let step = run(vec![conv(vec![
+        stale,
+        m(
+            "a1",
+            "assistant",
+            "u1",
+            "2026-01-01T00:00:01Z",
+            json!("answer"),
+        ),
+    ])]);
+    let texts: Vec<_> = step
+        .output
+        .messages
+        .iter()
+        .map(|row| row.message.text())
+        .collect();
+    assert_eq!(texts, ["the actual prompt", "answer"]);
+}

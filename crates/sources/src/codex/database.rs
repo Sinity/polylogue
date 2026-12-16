@@ -11,7 +11,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-database", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex-database", 2);
 
 use super::session_id;
 use crate::fields::{ExpectedType as T, Fields, Rule};
@@ -104,8 +104,27 @@ static THREAD_FIELDS: Fields = Fields::new(
         ("source", Rule::Read(T::String)),
         ("created_at_ms", Rule::Read(T::Number)),
         ("created_at", Rule::Read(T::Number)),
+        ("git_sha", Rule::Read(T::String)),
+        // The thread's own record of how it ran, kept as its `thread_facts`
+        // event: a thread known only from this table has them nowhere else.
+        ("model", Rule::Read(T::String)),
+        ("reasoning_effort", Rule::Read(T::String)),
+        ("tokens_used", Rule::Read(T::Number)),
+        ("agent_role", Rule::Read(T::String)),
+        ("rollout_path", Rule::Read(T::String)),
+        ("archived", Rule::Read(T::Number)),
     ],
 );
+
+/// The thread columns kept in its `thread_facts` event.
+const THREAD_FACTS: [&str; 6] = [
+    "model",
+    "reasoning_effort",
+    "tokens_used",
+    "agent_role",
+    "rollout_path",
+    "archived",
+];
 static EDGE_FIELDS: Fields = Fields::new(
     "spawn_edge",
     &[
@@ -186,6 +205,35 @@ impl Parser for Database {
                 }
                 if let Some(v) = row.str("cli_version").filter(|s| !s.is_empty()) {
                     s.tool_version = Some(v.to_owned());
+                }
+                if let Some(sha) = row.str("git_sha").filter(|s| !s.is_empty()) {
+                    s.git_commit = Some(sha.to_owned());
+                }
+                let facts: serde_json::Map<String, Json> = THREAD_FACTS
+                    .iter()
+                    .filter_map(|name| {
+                        let value = row.get(*name).filter(|v| !v.is_null())?;
+                        let value = match (*name, value) {
+                            // SQLite stores the flag as an integer.
+                            ("archived", Json::Number(n)) => Json::Bool(n.as_i64() != Some(0)),
+                            _ => value.clone(),
+                        };
+                        Some(((*name).to_owned(), value))
+                    })
+                    .collect();
+                if !facts.is_empty() {
+                    let (at, time_accuracy) = crate::time::parts(None);
+                    out.push_event(Event {
+                        session: Some(s.id.clone()),
+                        kind: "thread_facts".into(),
+                        at,
+                        at_quality: time_accuracy.quality,
+                        at_precision: time_accuracy.precision,
+                        at_until: time_accuracy.until,
+                        after: None,
+                        range: Some((record.offset, record.offset + record.bytes.len() as u64)),
+                        data: Json::Object(facts),
+                    });
                 }
                 if let Some(at) = row
                     .get("created_at_ms")

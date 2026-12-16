@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 8);
 
 mod files;
 
@@ -952,27 +952,40 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
         else {
             continue;
         };
-        let mut matched = false;
-        for block in &mut row.message.blocks {
-            for x in block.attachments_mut() {
-                let same = match (x.source_id.as_deref(), file_id) {
-                    (Some(s), Some(f)) => s == f || f.ends_with(s) || s.ends_with(f),
-                    _ => name.is_some() && x.name.as_deref() == name,
-                };
-                if same {
-                    matched = true;
-                    if x.blob.is_none() {
-                        match stored {
-                            Ok(Some((hash, size))) => {
-                                x.blob = Some(hash);
-                                x.size = size.or(x.size);
-                                x.failure = None;
-                            }
-                            Err(failure) => x.failure = Some(failure),
-                            Ok(None) => {}
-                        }
-                    }
+        // The receipt names an attachment by its file ID, compared after
+        // the provider's pointer scheme; without one, by its name. Bytes go
+        // only to the one attachment it names.
+        let file_id = file_id.map(provider_file_id);
+        let mut named: Vec<&mut Attachment> = row
+            .message
+            .blocks
+            .iter_mut()
+            .flat_map(|block| block.attachments_mut())
+            .filter(|x| match (x.source_id.as_deref(), file_id) {
+                (Some(s), Some(f)) => provider_file_id(s) == f,
+                _ => name.is_some() && x.name.as_deref() == name,
+            })
+            .collect();
+        let matched = !named.is_empty();
+        if named.len() > 1 {
+            sink.records.record(
+                "attachment",
+                &RecordOutcome::unreadable(format!(
+                    "the receipt names {} attachments of its message",
+                    named.len()
+                )),
+            );
+            continue;
+        }
+        if let Some(x) = named.pop().filter(|x| x.blob.is_none()) {
+            match stored {
+                Ok(Some((hash, size))) => {
+                    x.blob = Some(hash);
+                    x.size = size.or(x.size);
+                    x.failure = None;
                 }
+                Err(failure) => x.failure = Some(failure),
+                Ok(None) => {}
             }
         }
         if !matched {
@@ -984,6 +997,15 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             row.message.blocks.extend(attachment(a, direction, stored));
         }
     }
+}
+
+/// A provider file ID without the pointer scheme a receipt or export may
+/// give it (`file-service://file-1`, `sediment://file-1`).
+fn provider_file_id(id: &str) -> &str {
+    ["file-service://", "sediment://"]
+        .iter()
+        .find_map(|scheme| id.strip_prefix(scheme))
+        .unwrap_or(id)
 }
 
 #[cfg(test)]

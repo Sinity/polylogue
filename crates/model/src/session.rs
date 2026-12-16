@@ -14,6 +14,10 @@ stored_names! {
         /// The model call that compacted another session's history (a Claude
         /// Code `agent-acompact` file): the summarize prompt and the summary.
         Compaction => "compaction",
+        /// The model call that suggests the operator's next prompt (a Claude
+        /// Code `agent-aprompt_suggestion` file, opened by the suggestion-mode
+        /// prompt). It is not part of the operator's work.
+        Suggestion => "suggestion",
     }
 }
 

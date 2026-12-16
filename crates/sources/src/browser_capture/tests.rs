@@ -1,4 +1,5 @@
 use super::*;
+use crate::parse::ParseStep;
 use crate::parse::run_document;
 use serde_json::json;
 
@@ -675,4 +676,121 @@ fn a_refused_turn_is_not_a_parent() {
     let answer = &step.output.messages[1].message;
     assert_eq!(answer.id.native().as_str(), "t3");
     assert_eq!(answer.parent.as_ref().unwrap().native().as_str(), "t1");
+}
+
+fn chatgpt_files_payload(ids: &[&str]) -> Json {
+    let attachments: Vec<Json> = ids
+        .iter()
+        .map(|id| json!({"id": id, "name": format!("{id}.txt"), "mime_type": "text/plain"}))
+        .collect();
+    json!({"id": "c1", "conversation_id": "c1", "title": "T", "create_time": 1.0,
+           "current_node": "n1",
+           "mapping": {"n1": {"id": "n1", "parent": null, "children": [], "message": {
+               "id": "m1", "author": {"role": "user"}, "create_time": 1.0,
+               "content": {"content_type": "text", "parts": ["see"]},
+               "status": "finished_successfully", "recipient": "all",
+               "metadata": {"attachments": attachments}}}}})
+}
+
+fn file_blobs(step: &ParseStep) -> Vec<(Option<String>, Option<BlobHash>)> {
+    step.output.messages[0]
+        .message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::File(a) | Block::Image(a) => Some((a.source_id.clone(), a.blob)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_historical_file_receipt_fills_only_the_attachment_it_names() {
+    let bytes = capture(
+        chatgpt_files_payload(&["file-7", "other-file-7"]),
+        json!({"provider": "chatgpt", "provider_session_id": "c1", "turns": [],
+               "attachments": [
+                   {"provider_attachment_id": "file-7", "message_provider_id": "m1", "content_base64": "aGVsbG8="},
+                   {"provider_attachment_id": "other-file-7", "message_provider_id": "m1", "content_base64": "b3RoZXI="}]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(
+        file_blobs(&step),
+        vec![
+            (Some("file-7".into()), Some(BlobHash::of(b"hello"))),
+            (Some("other-file-7".into()), Some(BlobHash::of(b"other"))),
+        ]
+    );
+}
+
+#[test]
+fn a_file_receipt_names_its_attachment_by_the_providers_pointer() {
+    let bytes = capture(
+        chatgpt_files_payload(&["file-7"]),
+        json!({"provider": "chatgpt", "provider_session_id": "c1", "turns": [],
+               "attachments": [{"provider_attachment_id": "file-service://file-7",
+                                "message_provider_id": "m1", "content_base64": "aGVsbG8="}]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(
+        file_blobs(&step),
+        vec![(Some("file-7".into()), Some(BlobHash::of(b"hello")))]
+    );
+}
+
+#[test]
+fn a_file_receipt_that_names_several_attachments_fills_none() {
+    // Two attachments share a name and the receipt names no file ID.
+    let mut payload = chatgpt_files_payload(&["a", "b"]);
+    for a in payload["mapping"]["n1"]["message"]["metadata"]["attachments"]
+        .as_array_mut()
+        .unwrap()
+    {
+        a["name"] = json!("same.txt");
+    }
+    let bytes = capture(
+        payload,
+        json!({"provider": "chatgpt", "provider_session_id": "c1", "turns": [],
+               "attachments": [{"message_provider_id": "m1", "name": "same.txt",
+                                "content_base64": "aGVsbG8="}]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(
+        file_blobs(&step),
+        vec![(Some("a".into()), None), (Some("b".into()), None)]
+    );
+    assert_eq!(
+        step.counts.unreadable.keys().collect::<Vec<_>>(),
+        ["attachment: the receipt names 2 attachments of its message"]
+    );
+}
+
+#[test]
+fn a_sandbox_link_that_extends_another_has_its_own_slot() {
+    let mut raw = chatgpt_payload();
+    let message = &mut raw["mapping"]["n1"]["message"];
+    message["author"]["role"] = json!("assistant");
+    message["content"] = json!({"content_type": "text", "parts": [
+        "old [backup](sandbox:/mnt/data/a.csv.bak) and [data](sandbox:/mnt/data/a.csv)"]});
+    let bytes = capture(
+        raw,
+        json!({"provider":"chatgpt","provider_session_id":"c1"}),
+    );
+    let mut value: Json = serde_json::from_slice(&bytes).unwrap();
+    value["capture_id"] = json!(
+        "extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001"
+    );
+    value["schema_version"] = json!(2);
+    let listed = files(&serde_json::to_vec(&value).unwrap()).unwrap();
+    let text = "old [backup](sandbox:/mnt/data/a.csv.bak) and [data](sandbox:/mnt/data/a.csv)";
+    let occurrences: Vec<&Json> = (0..2)
+        .map(|i| &listed["files"][i]["slot"]["occurrence"])
+        .collect();
+    assert_eq!(
+        occurrences,
+        [
+            &json!(text.find("sandbox:/mnt/data/a.csv.bak").unwrap()),
+            &json!(text.rfind("sandbox:/mnt/data/a.csv").unwrap())
+        ]
+    );
 }

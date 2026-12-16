@@ -270,3 +270,24 @@ fn absent_library_fields_are_unknown_and_empty_ids_are_rejected() {
         );
     }
 }
+
+#[test]
+fn a_names_sidecar_after_a_byte_order_mark_reads_as_without_one() {
+    let names = "conversation_asset_file_names.json";
+    let plain = br#"{"file-A":"a.png"}"#.to_vec();
+    let marked = [b"\xEF\xBB\xBF".as_slice(), &plain].concat();
+    let read = |bytes: &[u8]| {
+        let mut entries = Vec::new();
+        metadata(names, bytes, |entry| {
+            entries.push((entry.source_id, entry.name));
+            Ok(())
+        })
+        .unwrap();
+        entries
+    };
+    assert_eq!(read(&marked), read(&plain));
+    assert_eq!(
+        read(&plain),
+        [("file-A".to_owned(), Some("a.png".to_owned()))]
+    );
+}

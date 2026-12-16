@@ -644,7 +644,21 @@ pub struct ImportRefusal {
     pub path: PathBuf,
     pub code: polylogue_model::Code,
     pub reason: String,
+    /// The structures recognition actually tried, in order.
     pub structures_tried: Vec<String>,
+    /// Where a text that begins as JSON first fails to parse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub syntax: Option<SyntaxPosition>,
+}
+
+/// The first syntax failure of a refused JSON text. `byte` is the offset
+/// in the member's bytes; `line` and `column` count from 1 as editors do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct SyntaxPosition {
+    pub byte: u64,
+    pub line: u64,
+    pub column: u64,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]

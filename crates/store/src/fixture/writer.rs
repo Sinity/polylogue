@@ -517,6 +517,30 @@ impl WriterArchive {
         self.writer.summarize().expect("summarize");
     }
 
+    /// As [`WriterArchive::write_from`], the input an export of `format`
+    /// read by the export route, named by its bytes (`input` names only its
+    /// path).
+    pub fn write_export_from(
+        &mut self,
+        input: &str,
+        format: &str,
+        s: Session,
+        messages: Vec<Message>,
+    ) {
+        // An import is named by its complete bytes: those the commit stores
+        // for `records` records.
+        let records = messages.len() as u64;
+        let mut bytes = vec![b'r'; usize::try_from(records).unwrap()];
+        bytes.push(b'\n');
+        let id = polylogue_model::BlobHash::of(&bytes).to_string();
+        let path = format!("/p/{input}");
+        let output = session_output(s, messages, 0);
+        let mut batch = step(&id, format, &path, output, 0, records);
+        batch.input.route = polylogue_model::Route::Export;
+        self.write_step(batch, None, true);
+        self.writer.summarize().expect("summarize");
+    }
+
     /// As [`WriterArchive::write`], leaving the session behind: the derive
     /// step is the caller's.
     pub fn write_underived(&mut self, session: &str, messages: Vec<Message>) {

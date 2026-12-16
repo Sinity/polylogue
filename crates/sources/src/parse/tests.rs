@@ -53,7 +53,7 @@ impl Parser for ClassifiedLines {
         }
     }
 
-    fn flush(&self, _: &mut Self::ParserState, _: &mut Output) {}
+    fn flush(&self, _: &mut Self::ParserState, _: &mut Output, _: bool) {}
 }
 
 #[test]
@@ -329,4 +329,90 @@ fn a_finished_incomplete_capture_is_one_unreadable_record() {
         let (waiting, _) = parser.steps(None, bytes, 0, false).unwrap();
         assert_eq!(waiting[0].consumed, 0, "{bytes:?}");
     }
+}
+
+/// What a capture-log read yields, as the engine reads it: ranges in order,
+/// each continuing from where the last one stopped with its parser state,
+/// the last finished. Records, their outcomes and the event ranges.
+fn capture_reading(
+    parser: &Parse,
+    bytes: &[u8],
+    cuts: &[usize],
+) -> (RecordCounts, Vec<Option<(u64, u64)>>) {
+    let mut counts = RecordCounts::default();
+    let mut ranges = Vec::new();
+    let mut state: Option<Json> = None;
+    let mut from = 0usize;
+    for end in cuts.iter().copied().chain([bytes.len()]) {
+        if end < from {
+            continue;
+        }
+        let at_end = end == bytes.len();
+        let (steps, carried) = parser
+            .steps(state.as_ref(), &bytes[from..end], from as u64, at_end)
+            .unwrap();
+        let mut parsed_to = from;
+        for step in steps {
+            if step.consumed == step.start && !at_end {
+                continue;
+            }
+            counts.merge(&step.counts);
+            ranges.extend(step.output.events.iter().map(|row| row.event.range));
+            parsed_to = from + step.consumed as usize;
+        }
+        state = Some(carried).filter(|state| !state.is_null());
+        from = parsed_to;
+    }
+    (counts, ranges)
+}
+
+/// The same stored bytes give the same reading whether they are read whole
+/// or in two ranges cut anywhere.
+fn assert_any_cut_reads_the_same(parser: &Parse, bytes: &[u8]) {
+    let whole = capture_reading(parser, bytes, &[]);
+    for cut in 0..=bytes.len() {
+        assert_eq!(
+            capture_reading(parser, bytes, &[cut]),
+            whole,
+            "cut at {cut}"
+        );
+    }
+}
+
+#[test]
+fn an_unframed_capture_reads_the_same_across_any_range_cut() {
+    let parser = Parse::CaptureLog(Box::new(DocumentEvent));
+    for bytes in [
+        &b"{\"kept\":true}\n"[..],
+        b"\xEF\xBB\xBF{\"kept\":true}\r\n\n",
+        b"{\"kept\":true}\n trailing",
+    ] {
+        assert_any_cut_reads_the_same(&parser, bytes);
+    }
+    let (counts, ranges) = capture_reading(&parser, b"{\"kept\":true}\n", &[]);
+    assert_eq!((counts.records, ranges), (1, vec![Some((0, 13))]));
+    let (counts, _) = capture_reading(&parser, b"{\"kept\":true}\n trailing", &[]);
+    assert_eq!(counts.records, 2);
+    assert_eq!(counts.unreadable.values().sum::<u64>(), 1);
+}
+
+#[test]
+fn a_damaged_capture_log_reads_the_same_across_any_range_cut() {
+    use polylogue_model::capture_log::{Header, MAGIC};
+    let parser = Parse::CaptureLog(Box::new(DocumentEvent));
+    let frame = |body: &[u8]| {
+        let mut frame = Header::of(body).encode();
+        frame.extend(body);
+        frame
+    };
+    let mut bytes = MAGIC.to_vec();
+    bytes.extend(frame(br#"{"kept":true}"#));
+    let mut broken = frame(br#"{"kept":true}"#);
+    broken[..8].copy_from_slice(b"xxxxxxxx");
+    bytes.extend(&broken[..Header::of(b"").encode().len()]);
+    // A readable frame after the bad header is not read in either way.
+    bytes.extend(frame(br#"{"kept":true}"#));
+    assert_any_cut_reads_the_same(&parser, &bytes);
+    let (counts, ranges) = capture_reading(&parser, &bytes, &[]);
+    assert_eq!((counts.records, ranges.len()), (2, 1));
 }

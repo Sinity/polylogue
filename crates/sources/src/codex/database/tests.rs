@@ -114,3 +114,31 @@ fn read_thread_fields_are_declared_and_new_ones_shown() {
         Some(polylogue_model::Precision::Instant)
     );
 }
+
+#[test]
+fn a_thread_row_keeps_its_model_effort_tokens_commit_role_and_archived_state() {
+    let line = json!({"t": "threads", "k": ["t1"],
+        "r": {"id": "t1", "cwd": "/w", "model": "gpt-6.1-sol", "reasoning_effort": "high",
+              "tokens_used": 4200, "git_sha": "0123abcd", "agent_role": "worker",
+              "rollout_path": "/h/.codex/sessions/rollout-t1.jsonl", "archived": 1}});
+    let mut bytes = serde_json::to_vec(&line).unwrap();
+    bytes.push(b'\n');
+    let step = run(&Database, &mut NoState::default(), &bytes, 0).unwrap();
+    assert!(
+        step.counts.unread_fields.is_empty(),
+        "{:?}",
+        step.counts.unread_fields
+    );
+    assert_eq!(
+        step.output.sessions[0].git_commit.as_deref(),
+        Some("0123abcd")
+    );
+    let facts = &step.output.events[0].event;
+    assert_eq!(facts.kind, "thread_facts");
+    assert_eq!(
+        facts.data,
+        json!({"model": "gpt-6.1-sol", "reasoning_effort": "high", "tokens_used": 4200,
+               "agent_role": "worker", "rollout_path": "/h/.codex/sessions/rollout-t1.jsonl",
+               "archived": true})
+    );
+}

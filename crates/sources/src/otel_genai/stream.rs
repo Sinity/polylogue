@@ -19,32 +19,30 @@ fn document(
     offset: u64,
     sink: &mut dyn ItemSink,
 ) -> Result<ScanStats, ScanError> {
-    let mut invalid = None;
-    let result = crate::export::scan_path(reader, PATH, |range, raw| {
-        let value: Json = match serde_json::from_str(raw.get()) {
-            Ok(value) => value,
-            Err(error) => {
-                invalid = Some(error);
-                return Err("span cannot be decoded".into());
+    crate::export::scan_path(reader, PATH, |range, raw| {
+        // A framed span the value decoder refuses (nesting beyond its limit,
+        // a lone surrogate) keeps its own range; the item reader reports it,
+        // and its siblings stay readable.
+        let (key, newest_at) = match serde_json::from_str::<Json>(raw.get()) {
+            Ok(value) => {
+                let digest = spans::stage(sink, raw.get().as_bytes(), &value)?;
+                (order_key(&value, digest), activity_at(&value))
             }
+            Err(_) => (
+                order_key(&Json::Null, Some(blake3::hash(raw.get().as_bytes()))),
+                None,
+            ),
         };
-        let digest = spans::stage(sink, raw.get().as_bytes(), &value)?;
-        let key = order_key(&value, digest);
         sink.push(
             range.start + offset..range.end + offset,
             ItemOrder {
                 sort: key,
-                newest_at: activity_at(&value),
+                newest_at,
                 replace: None,
             },
             raw.get().as_bytes(),
         )
-    });
-    if let Some(error) = invalid {
-        Err(ScanError::Malformed(error))
-    } else {
-        result
-    }
+    })
 }
 
 fn order_key(span: &Json, digest: Option<blake3::Hash>) -> Vec<u8> {
