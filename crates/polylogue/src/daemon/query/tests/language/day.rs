@@ -182,3 +182,51 @@ fn an_empty_window_through_session_fields_matches_nothing() {
         2
     );
 }
+
+#[test]
+fn a_result_time_has_the_precision_and_quality_its_message_records() {
+    const S: &str = "claude-code:result-times";
+    let mut messages = call_turn(
+        S,
+        "claude-code:answered",
+        at(1, 13),
+        ("Bash", Some("true"), None),
+        Some(0),
+        "ok",
+    );
+    let mut open = msg(S, "claude-code:open", Role::Assistant, "", at(1, 14));
+    open.blocks = vec![call_block("open-c", "Bash", Some("sleep 9"), None)];
+    messages.push(open);
+    let w = written(vec![(session(S), messages)]);
+    let count = |text: &str| q(&w, text)["count"].as_u64().unwrap_or(0);
+    assert_eq!(count("tool_calls where result_at.precision:instant"), 1);
+    assert_eq!(
+        count("tool_calls where result_at.time_quality:intrinsic"),
+        1
+    );
+    // The open call has no result, so no result time to describe.
+    assert_eq!(count("tool_calls where result_at.precision:unknown"), 1);
+    assert_eq!(count("tool_calls where NOT result_at.precision:instant"), 0);
+}
+
+#[test]
+fn an_answered_call_overlaps_a_window_its_result_reaches() {
+    const S: &str = "claude-code:straddle";
+    let t = |s: i64| Some(OCT1 + s * 1000);
+    let mut call = msg(S, "claude-code:call", Role::Assistant, "", t(1));
+    call.blocks = vec![call_block("long-c", "Bash", Some("sleep 7"), None)];
+    let result = results(
+        S,
+        "claude-code:call",
+        t(8),
+        vec![("long-c".into(), outcome(Some(0)), "ok")],
+    );
+    let w = written(vec![(session(S), vec![call, result])]);
+    let count = |text: &str| q(&w, text)["count"].as_u64().unwrap_or(0);
+    // Running from second 1 to 8, it overlaps a window from second 5.
+    assert_eq!(count("tool_calls where since:2026-10-01T12:00:05Z"), 1);
+    assert_eq!(count("tool_calls where NOT since:2026-10-01T12:00:05Z"), 0);
+    // A window starting after its result does not reach it.
+    assert_eq!(count("tool_calls where since:2026-10-01T12:00:09Z"), 0);
+    assert_eq!(count("tool_calls where NOT since:2026-10-01T12:00:09Z"), 1);
+}

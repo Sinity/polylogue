@@ -111,7 +111,7 @@ Each unit binds its default filters once, when its source is bound (a unit, `que
 | `sessions` | Continuations, subagents and forks merge into their logical root. Measures include the whole logical session. A top-level `physical:true`, `kind:`, `id:` or structure field, or a reference, lifts that grouping. A top-level `source:` or a reference can include sessions known only from events. |
 | listings and search over every unit with a session | not `hidden`; measures and population counts include hidden sessions and say how many |
 | `messages`, `blocks`, `tool_calls` | not duplicate copies; on the active path, or path unknown |
-| `tool_calls` | wrapper calls whose children are counted are excluded |
+| `tool_calls` | a code cell whose commands are counted is excluded: its commands are the script-run calls recorded after the cell's call and before its result; a cell without a result counts itself |
 | `annotations` | current and not withdrawn; withdrawal records and read marks stay out unless `kind:` explicitly selects them |
 | `alternates` | current and not withdrawn; `current:`, `root:` or `withdrawn:` selects revision history |
 | `feed` | read marks stay out unless `annotation_kind:` explicitly selects them |

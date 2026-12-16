@@ -427,13 +427,25 @@ fn call_counts_keep_visible_messages_unnamed_tools_and_script_children() {
             ],
             vec![event(branch, "active_leaf", 2000, Some("claude-code:on"))],
         ),
+        // As Codex records a code cell: the cell's call, each command it
+        // ran as its own message, then the cell's result.
         (
             session_of(script),
-            vec![call(
-                script,
-                "claude-code:run",
-                vec![wrapper, child, unnamed],
-            )],
+            vec![
+                call(script, "claude-code:run", vec![wrapper, unnamed]),
+                call(script, "claude-code:ran", vec![child]),
+                message_in(
+                    script,
+                    "claude-code:run-result",
+                    Role::User,
+                    1000,
+                    vec![result_block(
+                        "wrapper",
+                        polylogue_model::ToolOutcome::Ok,
+                        "done",
+                    )],
+                ),
+            ],
             vec![],
         ),
         (
@@ -762,13 +774,16 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
         fixture.rows("SELECT on_active_path FROM message WHERE id='claude-code:script'"),
         [json!({"on_active_path":0})]
     );
+    // The scripted command came after the script's result and is off the
+    // active path: it is no counted command of that script, so the
+    // script's failure still counts.
     assert_groups(
         &fixture,
-        json!([{"tool":"Bash","count":1}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
+        json!([{"tool":"Bash","count":2}, {"tool":"Edit","count":1}, {"tool":null,"count":1}]),
     );
     assert_eq!(
         projected(&fixture),
-        [json!({"error_count":3,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1]]"})]
+        [json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1]]"})]
     );
     assert_eq!(
         rows(&fixture, "tool_calls where outcome:error | limit 2 | count"),
@@ -778,12 +793,12 @@ fn failed_call_counts_follow_late_script_evidence_and_results() {
     fixture.restart();
     fixture.events = vec![active(4, "claude-code:delayed-result")];
     fixture.write("late", vec![result.clone()]);
-    let expected = json!([{"tool":"Bash","count":1},{"tool":"Edit","count":1},{"tool":"Read","count":1},{"tool":null,"count":1}]);
+    let expected = json!([{"tool":"Bash","count":2},{"tool":"Edit","count":1},{"tool":"Read","count":1},{"tool":null,"count":1}]);
     assert_groups(&fixture, expected.clone());
     assert_eq!(
         projected(&fixture),
         [
-            json!({"error_count":4,"tool_error_counts":"[[null,1],[\"Bash\",1],[\"Edit\",1],[\"Read\",1]]"})
+            json!({"error_count":5,"tool_error_counts":"[[null,1],[\"Bash\",2],[\"Edit\",1],[\"Read\",1]]"})
         ]
     );
     let mut fresh = WriterArchive::new();
@@ -1524,4 +1539,84 @@ fn order_relation_over_a_unit_without_stored_time_is_unavailable() {
         }
         other => panic!("expected Unavailable, got {other:?}"),
     }
+}
+
+/// A code cell's failure counts unless a command it ran counts in its
+/// place: one between the cell's call and its result, on the shown path.
+/// Another cell's command never stands in for it.
+#[test]
+fn a_code_cell_is_represented_only_by_its_own_counted_commands() {
+    use polylogue_model::{MessageId, ToolAction, ToolOutcome};
+    let id = "claude-code:cells";
+    let message = |name: &str, role, at, parent: Option<&str>, blocks| {
+        let mut message = message_in(id, name, role, at, blocks);
+        message.parent = parent.map(|id| MessageId::parse(id).unwrap());
+        message
+    };
+    let call = |call_id: &str, action, script| {
+        let mut call = shell_block(call_id, "exit 1");
+        if let Block::ToolCall {
+            action: a,
+            run_by_script,
+            ..
+        } = &mut call
+        {
+            *a = action;
+            *run_by_script = script;
+        }
+        call
+    };
+    let failed = |call_id| result_block(call_id, ToolOutcome::Error { reason: None }, "failed");
+    let mut fixture = WriterArchive::new();
+    fixture.write(
+        "cells",
+        vec![
+            // Cell A fails before it runs anything.
+            message(
+                "claude-code:a",
+                Role::Assistant,
+                1,
+                None,
+                vec![call("a", ToolAction::Code, false)],
+            ),
+            message(
+                "claude-code:a-r",
+                Role::User,
+                2,
+                Some("claude-code:a"),
+                vec![failed("a")],
+            ),
+            // Cell B runs one command, which fails, and then fails itself.
+            message(
+                "claude-code:b",
+                Role::Assistant,
+                3,
+                Some("claude-code:a-r"),
+                vec![call("b", ToolAction::Code, false)],
+            ),
+            message(
+                "claude-code:b-cmd",
+                Role::Assistant,
+                4,
+                Some("claude-code:b"),
+                vec![call("b-cmd", ToolAction::Shell, true), failed("b-cmd")],
+            ),
+            message(
+                "claude-code:b-r",
+                Role::User,
+                5,
+                Some("claude-code:b-cmd"),
+                vec![failed("b")],
+            ),
+        ],
+    );
+    // A counts; B is represented by its command.
+    assert_eq!(
+        rows(&fixture, "tool_calls where outcome:error | count"),
+        [json!({"count":2})]
+    );
+    assert_eq!(
+        fixture.rows("SELECT error_count FROM session"),
+        [json!({"error_count":2})]
+    );
 }
