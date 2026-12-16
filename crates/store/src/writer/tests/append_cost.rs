@@ -69,6 +69,7 @@ fn index_rows_written_per_live_append() {
 /// appended prompt to a session already `length` prompts long, once its
 /// summaries are current.
 fn work_for_one_append(length: u32) -> (u64, u64) {
+    crate::activity::enable_writer_profile();
     let mut w = WriterArchive::new();
     let mut messages = Vec::new();
     for n in 0..length {
@@ -77,16 +78,21 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
     w.write("s", messages);
     w.writer.summarize().unwrap();
     let before = crate::writer::record();
-    *crate::activity::WRITER_STEPS_BY_SQL.lock().unwrap() = Some(Default::default());
+    let initial = crate::activity::writer_profile()
+        .statements
+        .into_iter()
+        .map(|row| (row.sql, row.vm_steps))
+        .collect::<std::collections::HashMap<_, _>>();
     w.write("s", prose("s", length, 900_000, "one more question"));
     w.writer.summarize().unwrap();
     let after = crate::writer::record();
-    let mut by: Vec<_> = crate::activity::WRITER_STEPS_BY_SQL
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap()
+    let mut by: Vec<_> = crate::activity::writer_profile()
+        .statements
         .into_iter()
+        .map(|row| {
+            let steps = row.vm_steps - initial.get(&row.sql).copied().unwrap_or_default();
+            (row.sql, steps)
+        })
         .collect();
     by.sort_by_key(|(_, steps)| std::cmp::Reverse(*steps));
     for (sql, steps) in by.iter().take(8) {

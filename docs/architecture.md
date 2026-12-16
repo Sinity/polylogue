@@ -499,14 +499,10 @@ store's module documentation, not of this page.
   the writer does this: woken after each commit that leaves a mark, it
   finds the marked components on one snapshot and composes them in the
   parse workers lent to the writer, each on its own snapshot, and sends
-  the rows to the writer. Adjacent components share a transaction up to
-  the writer's row budget. The next queued parse keeps its turn. SQLite
-  checks deferred references at commit. Background writes wait for a
-  log copy before applying more rows. A writer lent workers can defer a
-  catch-up batch while building an index. It composes the next batch
-  inline if earlier work is still marked, a reader is waiting or a sender
-  needs the commit to continue. Other writers compose incrementally at
-  once. Documents and events no session states are composed at once. An
+  the rows to the writer, which applies them between its batches. A
+  writer lent workers (an index being built) commits every batch with its
+  composition pending; other writers compose at once, incrementally, and
+  documents and events no session states are always composed at once. An
   index being built is selected only once nothing is marked. At start the
   thread composes what an earlier run left marked; a component whose
   composition fails stays marked and is tried again once its marks move.

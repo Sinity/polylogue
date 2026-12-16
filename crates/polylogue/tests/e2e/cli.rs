@@ -2378,7 +2378,7 @@ fn benchmark_wait_reads_the_running_daemons_detailed_status() {
     let _runtime = daemon::short_runtime(&mut environment).unwrap();
     let path = root.join("writer.json");
     environment.push((
-        "POLYLOGUE_BENCH_LEDGER".into(),
+        "POLYLOGUE_WRITER_PROFILE".into(),
         path.clone().into_os_string(),
     ));
     let mut client = Client {
@@ -2403,14 +2403,14 @@ fn benchmark_wait_reads_the_running_daemons_detailed_status() {
     assert_eq!(status["caught_up"], true);
     assert_eq!(status["store"]["messages"], 1);
     daemon.stop().unwrap();
-    let ledger: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert!(ledger["vm_steps"].as_u64().unwrap() > 0);
+    let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(profile["vm_steps"].as_u64().unwrap() > 0);
     assert!(
-        ledger["statements"]
+        profile["statements"]
             .as_array()
             .unwrap()
             .iter()
             .any(|row| row["plan"].as_array().is_some_and(|plan| !plan.is_empty()))
     );
-    assert!(!ledger.to_string().contains("example body"));
+    assert!(!profile.to_string().contains("example body"));
 }

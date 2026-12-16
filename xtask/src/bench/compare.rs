@@ -90,7 +90,12 @@ fn same(a: &[BenchResults], b: &[BenchResults]) -> Result<(), String> {
         if run.conditions != first.conditions {
             return Err(format!("{} ran under other conditions", run.path.display()));
         }
-        if run.outcome != "completed" {
+        let matched_window = run.outcome == "window"
+            && first.outcome == "window"
+            && first.conditions["window_seconds"]
+                .as_u64()
+                .is_some_and(|n| n > 0);
+        if !matched_window && (run.outcome != "completed" || run.outcome != first.outcome) {
             return Err(format!("{} ended with {}", run.path.display(), run.outcome));
         }
     }
@@ -109,6 +114,11 @@ pub fn compare(a: &[BenchResults], b: &[BenchResults]) -> Result<Value, String> 
     }
     same(a, b)?;
     let paired = a.len() == b.len();
+    if paired && let Some(window) = a[0].conditions["window_seconds"].as_u64() {
+        for (before, after) in a.iter().zip(b) {
+            check_resume(&before.final_status, &after.final_status, window as f64)?;
+        }
+    }
     let all_quiet = a.iter().chain(b).all(|run| run.quiet == Some(true));
     let mut names: Vec<(Kind, String)> = a
         .iter()
@@ -167,4 +177,32 @@ pub fn compare(a: &[BenchResults], b: &[BenchResults]) -> Result<Value, String> 
         "paired": paired,
         "figures": figures,
     }))
+}
+
+/// Each completed slow statement took at least one second. Select a
+/// single expensive statement, since nested SQLite calls overlap.
+pub(super) fn slow_writer(status: &Value) -> Option<(f64, &str)> {
+    status["slow_statements"]
+        .as_array()?
+        .iter()
+        .filter(|row| row["connection"] == "writer")
+        .filter_map(|row| {
+            let count = row["count"].as_u64()?;
+            let lower_bound = count.saturating_sub(1) as f64 + row["longest_seconds"].as_f64()?;
+            Some((lower_bound, row["sql"].as_str()?))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.len().cmp(&a.1.len())))
+}
+
+pub(super) fn check_resume(before: &Value, after: &Value, window: f64) -> Result<(), String> {
+    let deployed = slow_writer(before).map_or(0., |(seconds, _)| seconds);
+    if let Some((seconds, sql)) = slow_writer(after) {
+        eprintln!("writer spent at least {seconds:.2}s in {sql}");
+        if seconds >= window / 3. && seconds > 1.5 * deployed {
+            return Err(format!(
+                "writer spent at least {seconds:.2}s in {sql}, deployed maximum lower bound {deployed:.2}s"
+            ));
+        }
+    }
+    Ok(())
 }

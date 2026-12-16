@@ -877,6 +877,7 @@ fn recorded(cpu: f64, wall: f64) -> results::BenchResults {
     figures.time("wall_seconds", Some(wall));
     figures.work("cpu_seconds", Some(cpu));
     results::BenchResults {
+        final_status: Value::Null,
         path: PathBuf::from(format!("/r/{cpu}")),
         workload: "cold".into(),
         sample: json!({"manifest_hash": "h"}),
@@ -2137,4 +2138,35 @@ fn a_profiler_that_cannot_record_is_refused_before_anything_is_written() {
     assert!(!out.exists(), "a refused profile wrote {}", out.display());
     assert_eq!(profile::unavailable(tool, found, Some("2")), None);
     assert!(profile::unavailable(ProfileTool::Samply, found, Some("2")).is_some());
+}
+
+#[test]
+fn regression_depends_on_measured_writer_cost_and_names_the_statement() {
+    let slow = |sql, count| {
+        json!({"slow_statements":[
+            {"connection":"writer","sql":sql,"count":count,"longest_seconds":1.4},
+            {"connection":"reader","sql":"SELECT unrelated","count":20,"longest_seconds":5.0}
+        ]})
+    };
+    let base = slow("SELECT 1", 1);
+    let scan = slow("PRAGMA foreign_key_check", 8);
+    assert!(compare::check_resume(&scan, &scan, 15.).is_ok());
+    assert!(compare::check_resume(&base, &slow("PRAGMA foreign_key_check", 1), 15.).is_ok());
+    for sql in ["PRAGMA foreign_key_check", "SELECT count(*) FROM events"] {
+        let error = compare::check_resume(&base, &slow(sql, 8), 15.).unwrap_err();
+        assert!(error.contains(sql), "{error}");
+    }
+}
+
+#[test]
+fn compare_requires_equal_measurement_windows() {
+    let mut before = recorded(2., 15.);
+    before.outcome = "window".into();
+    before.conditions["window_seconds"] = json!(15);
+    let mut after = before.clone();
+    let compare_pair = |a, b| compare::compare(&[a], &[b]);
+    assert!(compare_pair(before.clone(), after.clone()).is_ok());
+    after.conditions["window_seconds"] = json!(20);
+    assert!(compare_pair(before.clone(), after).is_err());
+    assert!(compare_pair(before, recorded(2., 15.)).is_err());
 }

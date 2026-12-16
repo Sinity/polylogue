@@ -15,7 +15,6 @@ mod appends;
 mod cold;
 mod compare;
 mod inventory;
-mod lab;
 mod profile;
 mod readers;
 mod reads;
@@ -178,12 +177,6 @@ pub struct Bench {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BenchCommand {
-    /// Compare short reindex windows on the full lab and two existing index sizes.
-    Pulse(lab::Pulse),
-    /// Compare a complete slice and a full-size upgrade window.
-    Lap(lab::Lap),
-    /// Profile a complete lab rebuild, including search and summaries.
-    Full(lab::Full),
     /// List a population (ROOT/home and ROOT/exports): files and bytes by
     /// origin, format era, size band and compression, the largest groups per
     /// origin, and the exports with what they share.
@@ -441,9 +434,6 @@ pub fn execute(options: Bench) -> ExitCode {
         }
     };
     let result = match options.command {
-        BenchCommand::Pulse(args) => return lab::pulse(args),
-        BenchCommand::Lap(args) => return lab::lap(args),
-        BenchCommand::Full(args) => return lab::full(args),
         BenchCommand::Inventory {
             root,
             discover,

@@ -196,9 +196,7 @@ pub(super) fn closure(
         }
         let stated: Vec<(String, i64, i64)> = conn
             .prepare_cached(
-                // The remaining columns of the unique statement key
-                // already distinguish rows within this session.
-                "SELECT message_id,input_pk,chain FROM message_parse WHERE session_id=?1",
+                "SELECT DISTINCT message_id,input_pk,chain FROM message_parse WHERE session_id=?1",
             )?
             .query_map([&name], |r| <(String, i64, i64)>::try_from(r))?
             .collect::<rusqlite::Result<_>>()?;

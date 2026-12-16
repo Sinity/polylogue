@@ -52,6 +52,18 @@ pub struct ColdArgs {
     /// `bench inventory` directory.
     #[arg(long)]
     pub sample: PathBuf,
+    /// Read the stored originals at --sample in place of a sample manifest.
+    #[arg(long, conflicts_with = "population")]
+    pub stored: bool,
+    /// Run the daemon in this already isolated unit and record its resource use.
+    #[arg(long, conflicts_with_all = ["memory_max", "cpus"])]
+    pub within_unit: bool,
+    /// Stop after a measured interval, without claiming convergence.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub window_seconds: Option<u64>,
+    /// Require a complete result with this many visible messages.
+    #[arg(long, conflicts_with = "window_seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    pub expected_messages: Option<u64>,
     /// Read the whole inventoried population where it lies instead of a
     /// sample copy: no draw, caps or copies. Its home, which must be
     /// read-only (a read-only bind mount), is read in place; the daemon's
@@ -1275,22 +1287,20 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    run_monitored(args, stops, start, binary, wrapper, out, None)
-}
-
-/// A window is an explicit measurement boundary, never evidence of convergence.
-pub type Monitor<'a> = dyn FnMut(&Observation, &Path) -> Result<bool, String> + 'a;
-pub fn run_monitored(
-    args: &ColdArgs,
-    stops: &[StopAt],
-    start: Start<'_>,
-    binary: &Path,
-    wrapper: Wrapper,
-    out: Option<&Path>,
-    mut monitor: Option<&mut Monitor<'_>>,
-) -> Result<PathBuf, String> {
+    if args.stored {
+        let archive = match start {
+            Start::StoredRecord(from) => &from.archive,
+            Start::ParsedAgain(from) => &from.archive,
+            Start::Sample => return Err("--stored needs reindex or reparse".into()),
+        };
+        if *archive != args.sample {
+            return Err(
+                "--stored requires --sample and --archive to name the same directory".into(),
+            );
+        }
+    }
     let timeout = Duration::from_secs(args.timeout_seconds);
-    let sample = if monitor.is_some() {
+    let sample = if args.stored {
         Sample::stored(&args.sample)?
     } else if args.population {
         Sample::population(&args.sample)?
@@ -1302,6 +1312,7 @@ pub fn run_monitored(
         .or_else(|| args.out.clone())
         .unwrap_or_else(|| args.sample.join("runs"));
     let limits = Limits {
+        inherited: args.within_unit,
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
@@ -1426,16 +1437,16 @@ pub fn run_monitored(
     let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
     let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
-    if monitor.is_some() {
+    if args.within_unit {
         run.client.environment.push((
-            "POLYLOGUE_BENCH_LEDGER".into(),
+            "POLYLOGUE_WRITER_PROFILE".into(),
             run.dir.join("writer.json").into_os_string(),
         ));
     }
     let mut unit = run.launch(daemon_args)?;
     run.client
         .environment
-        .retain(|(key, _)| key != "POLYLOGUE_BENCH_LEDGER");
+        .retain(|(key, _)| key != "POLYLOGUE_WRITER_PROFILE");
     let (first, first_status_seconds) = run.wait_ready(
         &unit,
         started,
@@ -1557,15 +1568,20 @@ pub fn run_monitored(
             status["store"]["search_pending"],
             status["store"]["summaries_pending"]
         );
-        if let Some(callback) = monitor.as_mut() {
-            match callback(observations.last().expect("just pushed"), &run.dir) {
-                Ok(true) if imported && pending.is_empty() && !caught_up(&status) => break "window",
-                Ok(_) => (),
-                Err(error) => {
-                    failure = Some(error);
-                    break "aborted";
-                }
-            }
+        if args.within_unit
+            && let Err(error) = super::profile::profile_process(&status, &run.dir, seconds)
+        {
+            failure = Some(error);
+            break "aborted";
+        }
+        if args
+            .window_seconds
+            .is_some_and(|limit| seconds >= limit as f64)
+            && imported
+            && pending.is_empty()
+            && !caught_up(&status)
+        {
+            break "window";
         }
         if let Some(back) = &regain
             && back.observe(&mut restarts[back.index], &status, seconds, &unit)
@@ -1639,10 +1655,12 @@ pub fn run_monitored(
     let others = host_after.others(host_before, accounting, accounted_seconds);
     let quiet = daemon::quiet(&others);
     if let Some(worker) = importer {
-        let _ = worker.join();
+        worker
+            .join()
+            .map_err(|panic| format!("import worker panicked: {panic:?}"))?;
     }
     let timings = timings
-        .map_err(|_| "read load panicked")?
+        .map_err(|panic| format!("read load panicked: {panic:?}"))?
         .unwrap_or_default();
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
@@ -1823,11 +1841,48 @@ pub fn run_monitored(
     if let Some(reparse) = reparse {
         conditions["reparse"] = reparse;
     }
+    if let Some(seconds) = args.window_seconds {
+        conditions["window_seconds"] = json!(seconds);
+    }
+    if args.within_unit {
+        conditions["within_unit"] = json!(true);
+        let path = run.dir.join("writer.json");
+        if path.exists() {
+            let contents = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let sql: Value = serde_json::from_slice(&contents).map_err(|e| e.to_string())?;
+            let messages = store_number(&last_status, "messages").filter(|count| *count > 0);
+            for key in [
+                "vm_steps",
+                "full_scan_steps",
+                "busy_wait_us",
+                "busy_retries",
+                "wal_frames",
+            ] {
+                let value = sql[key].as_f64();
+                figures.work(format!("writer.{key}"), value);
+                if settled && matches!(start, Start::StoredRecord(_)) && key != "wal_frames" {
+                    figures.work(
+                        format!("writer.{key}_per_message"),
+                        value.zip(messages).map(|(n, count)| n / count as f64),
+                    );
+                }
+            }
+            if args.expected_messages.is_some() && sql["vm_steps"].as_u64().unwrap_or_default() == 0
+            {
+                return Err("no measured writer statements".into());
+            }
+        } else if args.expected_messages.is_some() {
+            return Err("missing writer profile".into());
+        }
+        if let Some((seconds, sql)) = super::compare::slow_writer(&last_status) {
+            eprintln!("slow writer statement took at least {seconds:.2}s across executions: {sql}");
+        }
+    }
     let results = Results {
         workload,
         run: run.id.clone(),
         binary: binary_json,
-        sample: if monitor.is_some() {
+        sample: if args.stored {
             json!({"archive_metadata_hash":sample.manifest_hash,"stored_bytes":input_bytes,"archive":args.sample})
         } else {
             sample.to_json()
@@ -1869,6 +1924,21 @@ pub fn run_monitored(
         }),
     };
     let path = results.write(&run.out)?;
+    if let Some(expected) = args.expected_messages {
+        let store = &results.detail["final_status"]["store"];
+        if !settled
+            || store["messages"] != expected
+            || ["composition_pending", "summaries_pending", "search_pending"]
+                .iter()
+                .any(|key| store[*key] != 0)
+        {
+            return Err(format!(
+                "expected {expected} settled messages, observed {} (report {})",
+                store["messages"],
+                path.display()
+            ));
+        }
+    }
     if args.keep_archive {
         run.keep_archive(external_index);
     }

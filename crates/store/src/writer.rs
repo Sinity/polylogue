@@ -382,7 +382,7 @@ fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<Connection
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
     crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
-    crate::activity::ledger::busy_timeout(&index, crate::archive::BUSY_TIMEOUT)?;
+    crate::activity::statements::busy_timeout(&index, crate::archive::BUSY_TIMEOUT)?;
     Ok(index)
 }
 
@@ -1412,10 +1412,7 @@ impl IndexWriterThread {
 
     /// Whether this writer commits a batch with its composition pending: a
     /// writer filling an index from empty with lent workers does, unless
-    /// somebody waits to read the batch or earlier work is still pending.
-    /// Compose in the batch while the other workers drain that work, so
-    /// new parses need no second turn in the writer queue.
-    /// A serving index composes at once:
+    /// somebody waits to read the batch. A serving index composes at once:
     /// applying a whole component would summarize its sessions again from
     /// their first row on every append.
     fn defers_composition(&self, waited_for: bool) -> bool {
@@ -1429,7 +1426,6 @@ impl IndexWriterThread {
         }
         !waited_for
             && self.queue_lends_workers()
-            && !self.composition_pending()
             && crate::index::file::IndexStart::recorded(&self.index)
                 .is_ok_and(|start| start.is_some())
     }
@@ -1652,7 +1648,7 @@ impl IndexWriterThread {
         // A message examined while gathering consecutive replacements.
         let mut next_in_queue = None;
         loop {
-            crate::activity::ledger::explain_pending(&self.index);
+            crate::activity::statements::explain_pending(&self.index);
             if self
                 .copying
                 .is_some_and(|since| since.elapsed() > log_copy::COPY_LIMIT)
@@ -1882,10 +1878,7 @@ impl IndexWriterThread {
                     false
                 }
                 IndexWriterMessage::ComposeWrite(component, reply) => {
-                    *rows += component.members.len()
-                        + component.event_names.len()
-                        + component.sessions.len()
-                        + 1;
+                    *rows += component.messages.len() + component.events.len() + 1;
                     self.compositions.push((component, reply));
                     true
                 }
@@ -2044,7 +2037,6 @@ impl IndexWriterThread {
             // every message below either waits for committed rows or
             // writes a transaction of its own.
             let waits = follow_now
-                || !self.compositions.is_empty()
                 || filled
                 || !(replacements.is_empty()
                     && agains.is_empty()

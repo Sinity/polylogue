@@ -118,7 +118,6 @@ impl Snapshot {
         let failed = reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text);
         let side_files = reader.side_files().map_err(text);
         let origins = reader.origin_sessions().map_err(text);
-        let _ = reader.restart();
         Self {
             scope,
             read_at: read_at.into(),
@@ -172,17 +171,14 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// A parsed file can still be waiting for composition to publish its
-/// session. Until then a missing session is not evidence that it ended.
+/// Whether `missing` names stored files still being read
+/// ([`StatusSnapshot::catching_up`]).
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead
-                | MissingKind::FilesReadAgain
-                | MissingKind::IndexBuilding
-                | MissingKind::Composition
+            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
         )
     })
 }
@@ -222,15 +218,11 @@ impl StatusSnapshot {
     pub(crate) fn refresh(
         &self,
         d: &Daemon,
-        reader: polylogue_store::Reader<'_>,
+        reader: &polylogue_store::Reader<'_>,
         commits_read: u64,
     ) {
         let started = std::time::Instant::now();
-        let snapshot = std::sync::Arc::new(Snapshot::read(d, &reader, commits_read));
-        let earlier = reader.stage_runs();
-        // Sending to the bounded writer queue can block behind a checkpoint.
-        // Release the read mark that checkpoint needs before sending anything.
-        drop(reader);
+        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
         let previous = match &*self.latest.locked() {
             LatestSnapshot::Read(previous) => previous.files.clone().ok(),
             LatestSnapshot::NotRead(_) => None,
@@ -244,7 +236,7 @@ impl StatusSnapshot {
         if !runs.is_empty() {
             d.writer().record_stage_runs(runs);
         }
-        if let Ok(runs) = earlier {
+        if let Ok(runs) = reader.stage_runs() {
             polylogue_store::activity::set_earlier_runs(runs);
         }
         {

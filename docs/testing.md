@@ -169,51 +169,39 @@ a structural change that needs it.
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
 
-### Reindex labs
+### Measuring a stored archive
 
-Run the prebuilt driver inside a writable, offline Polylogue lab. The lab
-owns the unit, limits and lifetime. It mounts the archive at
-`/lab/data/polylogue`. The driver makes independent copies for the deployed
-and candidate executables. Supply absolute paths with `--deployed` and
-`--binary`. Use `--out` for private reports. If supplied, `--sample` must
-name the same root as `--archive`. Keep these reports private. They can
-contain statement text, file names and diagnostic output.
+Use `bench pair` and `bench compare` for two builds, including builds on
+a disposable snapshot. With `reindex` or `reparse --upgrade`, use `--stored`
+and point both `--archive` and `--sample` at that one archive root. The two
+runs work on separate copies. In an isolated service use `--within-unit`
+to inherit its resource limits and network isolation. Use absolute paths
+to the executables and keep the reports private.
 
-* `bench pulse` first resumes the existing index for up to 15 seconds to
-  expose costly statements on a populated database. It reads completed
-  slow statements with `status --details --log`, then compares short fresh
-  rebuild windows on the full cut.
-  It also imports the same 500 messages after 1,000 and 10,000 unrelated
-  messages, restarting the daemon between setup and the measured import.
-* `bench lap --slice DIR --initial N` rebuilds a smaller stored archive
-  to completion on both builds. It then opens copies of the full cut with
-  the existing index and reads under load for up to a minute. N is the
-  visible message count before the pending work. Use a cut with pending
-  arrivals so this measures actual progress.
-* `bench full --expected-messages N` samples the deployed executable for
-  30 seconds, then profiles the candidate from empty through settlement.
-  The nightly `bench full` invocation builds before entering the lab and
-  reads a separate, settled copy with the deployed executable to get the
-  reference count. An unsettled reference fails that run.
-  Supply an independent count for this fixed cut. A projection cannot
-  satisfy the one-hour target. The candidate's archive stays in its run
-  directory for the lifetime of the lab. Verify the reported message
-  count, common reads and equivalence before adopting an index.
+For a short comparison run `bench pair --before old=PATH --after new=PATH
+--pairs 1 --out DIR reparse --upgrade --stored --within-unit --sample ROOT
+--archive ROOT --window-seconds 15 --poll-seconds 2`. The interval starts
+at launch. Only windows of the same duration are comparable. A slow
+writer statement is logged after one second. Its longest execution plus
+one second for each other logged execution gives a lower bound. A window
+fails when one statement occupies at least a third of it and that bound
+is more than 1.5 times the largest bound in the earlier build. The error
+names the statement. Nested calls can overlap, so do not sum them.
 
-The driver reports progress from detailed status. Three missed replies,
-a deadline, an exited daemon or incomplete coverage fail the run. After
-warm-up the driver stops a candidate below a third of the deployed rate.
-The final rate must reach half the deployed rate. For instrumented pairs
-compare VM steps, full-scan steps and busy retries per message against
-1.5 times the deployed value. Older binaries expose slow SQL in status
-but lack the ledger. The report identifies unavailable comparisons.
+Compare a smaller cut to completion with the same pair command using
+`reindex` without a window. Use the full cut and a 60-second window for
+reads under load with `reparse --upgrade --reads-per-minute 12`.
+For a complete rebuild run `bench profile --tool perf reindex --stored
+--within-unit --sample ROOT --archive ROOT --binary PATH --out DIR
+--expected-messages N --timeout-seconds 3600 --keep-archive`. Supply the
+independent count for that cut. Check search, summaries, composition and
+common reads before adopting the index. An interval cannot establish
+convergence.
 
-Each measured daemon writes a cumulative `writer.json` from its SQLite
-statement trace, including executions, elapsed time, VM and full-scan
-steps, sorts, automatic indexes, busy waits and the most recent WAL frame
-count. The writer plans new statements on its own connection with unbound
-parameters. Empty plans and planning errors are distinct. Inspect the two
-ledgers alongside `changed-plans.json`. The WAL count describes occupancy
-at a commit, not cumulative writes. `resources.jsonl` samples scheduler time,
-wait channels, memory and I/O. Full also records CPU stacks with perf.
-A window's successful verdict applies only to that window.
+The progress file tracks visible messages and pending work. Three missing
+status replies end a run. In the enclosing service, `resources.jsonl`
+records scheduler time and wait channels by thread, memory, CPU and I/O.
+Instrumented daemons write `writer.json` from the writer's SQLite trace,
+including execution counts, VM and full-scan steps, busy waits, log frames
+and query plans. Earlier builds lack these figures. A complete profiled
+run with an expected count requires writer measurements.

@@ -131,15 +131,6 @@ pub fn execute(options: Development) -> Result<(), String> {
     }
 }
 
-/// Build the shipped executable before the lab drops access to the toolchain.
-pub(crate) fn release_binary(checkout: &Path) -> Result<PathBuf, String> {
-    let output = build_command(checkout)
-        .arg("--release")
-        .output()
-        .map_err(|e| format!("cargo build: {e}"))?;
-    Ok(artifact(output.status, &output.stdout)?.path)
-}
-
 fn build_command(checkout: &Path) -> Command {
     let mut command = devkit::cargo_command();
     command

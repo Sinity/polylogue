@@ -394,6 +394,8 @@ pub fn signal(pid: u32, signal: i32) {
 /// `AllowedCPUs`.
 #[derive(Debug, Clone, Default)]
 pub struct Limits {
+    /// Use the caller's existing isolation and resource limits.
+    pub inherited: bool,
     pub memory_max: Option<String>,
     pub cpus: Option<String>,
     pub priority: Priority,
@@ -563,17 +565,9 @@ impl Unit {
         log: &Path,
         directory: &Path,
     ) -> Result<Unit, String> {
-        if environment
-            .iter()
-            .any(|(key, _)| key == "POLYLOGUE_BENCH_LEDGER")
-        {
-            // labd supplies the transient unit, isolation and cgroup. A nested
-            // user service would run outside its filesystem and network.
-            if !Path::new("/lab/data/polylogue/archive/inputs.db").is_file() {
-                return Err("run this workload in a Polylogue lab".into());
-            }
+        if limits.inherited {
             if limits.memory_max.is_some() || limits.cpus.is_some() {
-                return Err("set resource limits on the lab unit".into());
+                return Err("set resource limits on the enclosing unit".into());
             }
             let output = fs::OpenOptions::new()
                 .create(true)
@@ -715,7 +709,13 @@ impl Unit {
     /// Whether the unit's main process still runs.
     pub fn running(&self) -> bool {
         if let Some(child) = &self.child {
-            return matches!(child.borrow_mut().try_wait(), Ok(None));
+            return match child.borrow_mut().try_wait() {
+                Ok(status) => status.is_none(),
+                Err(error) => {
+                    eprintln!("checking the benchmark daemon: {error}");
+                    false
+                }
+            };
         }
         self.show().get("SubState").is_some_and(|s| s == "running")
     }
@@ -773,7 +773,7 @@ impl Unit {
     fn unload(&mut self) {
         if let Some(child) = self.child.take() {
             if let Err(error) = child.into_inner().wait() {
-                eprintln!("lab daemon: {error}");
+                eprintln!("waiting for the benchmark daemon: {error}");
             }
             self.stopped = true;
         }

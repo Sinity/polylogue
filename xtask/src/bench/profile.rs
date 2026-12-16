@@ -265,3 +265,54 @@ pub fn hottest(stacks: &BTreeMap<String, u64>, top: usize) -> Value {
         })).collect::<Vec<_>>(),
     })
 }
+
+pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Result<f64, String> {
+    let pid = status["pid"]
+        .as_u64()
+        .ok_or("heartbeat without daemon pid")?;
+    let root = PathBuf::from(format!("/proc/{pid}"));
+    let stat = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
+    let mut tasks = Vec::new();
+    for task in fs::read_dir(root.join("task")).map_err(|e| e.to_string())? {
+        let path = task.map_err(|e| e.to_string())?.path();
+        let Ok(sched) = fs::read_to_string(path.join("schedstat")) else {
+            continue;
+        };
+        tasks.push(json!({"tid":path.file_name(),"scheduler":sched.trim(),
+            "wait_channel":fs::read_to_string(path.join("wchan")).ok(),
+            "name":fs::read_to_string(path.join("comm")).ok()}));
+    }
+    if tasks.is_empty() {
+        return Err("no scheduler samples".into());
+    }
+    let memory = stat("status")?;
+    let peak = memory
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("VmHWM:")?
+                .split_whitespace()
+                .next()?
+                .parse::<f64>()
+                .ok()
+        })
+        .ok_or("missing peak RSS")?
+        * 1024.;
+    let group = stat("cgroup")?;
+    let group = group
+        .lines()
+        .find_map(|s| s.strip_prefix("0::/"))
+        .ok_or("missing process cgroup")?;
+    let cg = Path::new("/sys/fs/cgroup").join(group);
+    let read_stat = |key: &str| fs::read_to_string(cg.join(key)).map_err(|e| format!("{key}: {e}"));
+    let sample = json!({"seconds":seconds,"threads":tasks,"peak_rss":peak,
+        "unit_memory":read_stat("memory.stat")?,"unit_peak":read_stat("memory.peak")?,
+        "unit_io":read_stat("io.stat")?,"unit_cpu":read_stat("cpu.stat")?,
+        "memory":stat("smaps_rollup")?,"io":stat("io")?,"cpu":stat("stat")?});
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("resources.jsonl"))
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{sample}").map_err(|e| e.to_string())?;
+    Ok(peak)
+}

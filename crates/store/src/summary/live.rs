@@ -32,18 +32,6 @@ pub(crate) struct LiveSummaryOutput {
     facts: Option<LiveFacts>,
 }
 
-impl LiveSummaryOutput {
-    /// The interval and process streams each follow session order.
-    pub(super) fn first_row(&self) -> Option<&Key> {
-        self.intervals
-            .first()
-            .map(|(_, key)| key)
-            .into_iter()
-            .chain(self.lines.first().map(|(_, _, _, key)| key))
-            .min()
-    }
-}
-
 impl OrderedSummary for Live {
     type State = State;
     const NAME: &'static str = "live";

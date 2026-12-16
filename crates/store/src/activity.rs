@@ -167,7 +167,7 @@ struct State {
     /// Statements this thread finished on a writer connection, and their
     /// virtual machine steps: the index writer's record of its transactions
     /// reads them before and after each one ([`writer_statements`]).
-    writer_statements: WriterStatements,
+    writer_statements: statements::WriterStatements,
     doing: Vec<ActivityEntry>,
     next_entry: u64,
     last_progress: Instant,
@@ -250,13 +250,14 @@ fn register() -> Arc<Record> {
         name,
         state: Mutex::new(State {
             worker: None,
-            writer_statements: WriterStatements::default(),
+            writer_statements: statements::WriterStatements::default(),
             doing: Vec::new(),
             next_entry: 0,
             last_progress: Instant::now(),
             statements: Vec::new(),
         }),
     });
+    statements::observe(&record);
     let mut threads = THREADS.locked();
     threads.retain(|thread| thread.strong_count() > 0);
     threads.push(Arc::downgrade(&record));
@@ -395,20 +396,15 @@ fn single_spaced(sql: &str) -> String {
 /// How many statements the running thread has finished on writer
 /// connections, and their virtual machine steps, since it started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WriterStatements {
+pub(crate) struct WriterTotals {
     pub statements: u64,
     pub vm_steps: u64,
 }
 
-/// While set, each writer statement's VM steps by its SQL (tests).
-#[cfg(test)]
-pub(crate) static WRITER_STEPS_BY_SQL: Mutex<Option<std::collections::HashMap<String, u64>>> =
-    Mutex::new(None);
-
-/// The running thread's [`WriterStatements`] so far.
-pub(crate) fn writer_statements() -> WriterStatements {
+/// The running thread's writer totals so far.
+pub(crate) fn writer_statements() -> WriterTotals {
     RECORD
-        .try_with(|record| record.state.locked().writer_statements)
+        .try_with(|record| record.state.locked().writer_statements.totals)
         .unwrap_or_default()
 }
 
@@ -597,14 +593,9 @@ fn statement_ended(
             if writer {
                 // PROFILE sees the run's final VM steps.
                 let work = StatementCounters::read(stmt).since(running.counters_at_start);
-                ledger::finished(&running.sql, work, running.since);
-                let steps = work.vm_steps;
-                state.writer_statements.statements += 1;
-                state.writer_statements.vm_steps += u64::from(steps);
-                #[cfg(test)]
-                if let Some(by) = WRITER_STEPS_BY_SQL.locked().as_mut() {
-                    *by.entry(running.sql.to_string()).or_default() += u64::from(steps);
-                }
+                state
+                    .writer_statements
+                    .record(&running.sql, work, running.since);
             }
             Some((running.sql, running.counters_at_start))
         })
@@ -653,8 +644,8 @@ fn report_slow_statement(
 }
 
 pub mod follow;
-pub(crate) mod ledger;
-pub use ledger::{WriterLedger, WriterStatement, enable_writer_ledger, writer_ledger};
+pub(crate) mod statements;
+pub use statements::{WriterProfile, WriterStatement, enable_writer_profile, writer_profile};
 mod stages;
 pub use stages::{
     EstimateFrom, STALLED_AFTER, Stage, StageHandle, StageRun, Unit, names, set_earlier_runs,

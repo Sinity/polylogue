@@ -59,7 +59,7 @@ impl StatusWorker {
                         let result = daemon.reads.reader().map(|reader| {
                             daemon
                                 .status_snapshot
-                                .refresh(&daemon, reader, commits_read);
+                                .refresh(&daemon, &reader, commits_read);
                         });
                         if matches!(result, Err(polylogue_store::StoreError::IndexBuilding(_))) {
                             daemon.status_snapshot.clear(&daemon);
