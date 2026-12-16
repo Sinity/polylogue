@@ -523,4 +523,18 @@ fn capture_uses_local_commits_for_activity_and_the_last_side_path_in_the_snapsho
     assert_eq!(kind(), "plan");
     take_in_inputs(&conn, 16, 17, 17).unwrap();
     assert_eq!(kind(), "todo list");
+    conn.execute_batch(
+        "INSERT INTO inputs.observation(id,input,machine,kind,polylogue_version,seen_at,
+                                        commit_number,path_bytes) VALUES
+            ('0000000000000012-1','side','m','back','v',101,18,x'61')",
+    )
+    .unwrap();
+    take_in_inputs(&conn, 17, 18, 18).unwrap();
+    take_in_inputs(&conn, 14, 17, 18).unwrap();
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM side_file", [])
+            .unwrap(),
+        0
+    );
+    assert_eq!(activity("side"), 101);
 }

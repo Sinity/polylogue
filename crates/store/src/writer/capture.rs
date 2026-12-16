@@ -187,25 +187,43 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
     // Group before looking up origins: many revisions and observations can
     // belong to the same input. Use local commit numbers here, since restored
     // hook observations retain their original archive's IDs.
+    let origins: Vec<_> = polylogue_sources::origin::ORIGINS
+        .iter()
+        .filter(|origin| origin.side_file.is_some())
+        .map(|origin| origin.name)
+        .collect();
+    // Finish the order write before changing side_file. A commit can have
+    // many more paths than fit in memory, so let SQLite spill the range.
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS input_activity(input TEXT, at INTEGER, last_id TEXT) STRICT;
+         DELETE FROM temp.input_activity",
+    )?;
     tx.prepare_cached(&format!(
-        "WITH touched AS (
-             SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
+        "INSERT INTO temp.input_activity
+         WITH touched AS (
+             SELECT input, {ACTIVITY_AT} AS at, id FROM inputs.observation
              WHERE commit_number > ?1 AND commit_number <= ?2
              UNION ALL
-             SELECT input, {ACTIVITY_AT} FROM inputs.revision
+             SELECT input, {ACTIVITY_AT}, NULL FROM inputs.revision
              WHERE commit_number > ?1 AND commit_number <= ?2
-         ), activity AS (
-             SELECT input, max(at) AS at FROM touched GROUP BY input
          )
-         INSERT INTO catch_up_order(input, format, chain, observed_at)
+         SELECT input, max(at), max(id) FROM touched GROUP BY input"
+    ))?
+    .execute(params![after, through])?;
+    tx.prepare_cached(&format!(
+        "INSERT INTO catch_up_order(input, format, chain, observed_at, last_observation)
          SELECT t.input, i.origin,
                 coalesce((SELECT r.chain FROM inputs.revision r
-                          WHERE r.input = t.input AND r.commit_number <= ?3
+                          WHERE r.input = t.input AND r.commit_number <= ?1
                           ORDER BY r.number DESC LIMIT 1), 0),
-                coalesce({stated}, t.at)
-         FROM activity t CROSS JOIN inputs.input i ON i.id = t.input
+                coalesce({stated}, t.at),
+                CASE WHEN i.origin IN (SELECT value FROM json_each(?2)) THEN t.last_id END
+         FROM temp.input_activity t CROSS JOIN inputs.input i ON i.id = t.input
          WHERE true
          ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
+             last_observation = CASE WHEN last_observation IS NULL
+                                         OR excluded.last_observation > last_observation
+                                     THEN excluded.last_observation ELSE last_observation END,
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
                                 WHEN observed_at IS NULL THEN excluded.observed_at
@@ -213,42 +231,27 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated = stated_activity("t.input"),
         stated_now = stated_activity("excluded.input"),
     ))?
-    .execute(params![after, through, newest])?;
-    // Side-file origins use local, fixed-width commit prefixes. Seek the
-    // observation table directly and use the order rows just written to
-    // discard other origins before sorting paths or searching for later
-    // observations. SQLite takes path_bytes from the row with the largest ID.
-    let origins: Vec<_> = polylogue_sources::origin::ORIGINS
-        .iter()
-        .filter(|origin| origin.side_file.is_some())
-        .map(|origin| origin.name)
-        .collect();
-    let observed: Vec<(String, String, Vec<u8>)> = tx
-        .prepare_cached(
-            "SELECT o.input, w.format, o.path_bytes, max(o.id) FROM inputs.observation o
-             CROSS JOIN catch_up_order w ON w.input = o.input
-             WHERE o.id >= ?1 AND o.id < ?2
-               AND w.format IN (SELECT value FROM json_each(?4))
-             GROUP BY o.input
-             HAVING ?2 = ?3 OR NOT EXISTS (
-                 SELECT 1 FROM inputs.observation n
-                 WHERE n.input = o.input AND n.id >= ?2 AND n.id < ?3
-             )",
-        )?
-        .query_map(
-            params![
-                format!("{:016x}", after + 1),
-                format!("{:016x}", through + 1),
-                format!("{:016x}", newest + 1),
-                serde_json::to_string(&origins)?,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
+    .execute(params![newest, serde_json::to_string(&origins)?])?;
+    // Only the winning observation can change the side file. Look up its
+    // path by primary key, including moves away from recognized locations.
+    let mut paths = tx.prepare_cached(
+        "SELECT t.input, w.format, o.path_bytes FROM temp.input_activity t
+         CROSS JOIN catch_up_order w ON w.input=t.input AND w.last_observation=t.last_id
+         CROSS JOIN inputs.observation o ON o.id=t.last_id
+         WHERE t.last_id IS NOT NULL",
+    )?;
+    let mut rows = paths.query([])?;
     let mut side_files_changed = false;
-    for (input, origin, path) in observed {
+    while let Some(row) = rows.next()? {
+        let input: String = row.get(0)?;
+        let origin: String = row.get(1)?;
+        let path: Vec<u8> = row.get(2)?;
         let path = String::from_utf8_lossy(&path);
         let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
+            side_files_changed |= tx
+                .prepare_cached("DELETE FROM side_file WHERE input=?1")?
+                .execute([input])?
+                != 0;
             continue;
         };
         let changed = tx
@@ -268,6 +271,8 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
             ])?;
         side_files_changed |= changed != 0;
     }
+    drop(rows);
+    tx.execute("DELETE FROM temp.input_activity", [])?;
     if side_files_changed {
         tx.prepare_cached(
             "INSERT INTO meta(key, value) VALUES (?1, '1')

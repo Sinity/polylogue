@@ -14,7 +14,8 @@ CREATE TABLE catch_up_order (
   input             TEXT PRIMARY KEY,
   format            TEXT NOT NULL,
   chain             INTEGER NOT NULL,
-  observed_at       INTEGER
+  observed_at       INTEGER,
+  last_observation  TEXT  -- largest observation ID for origins with side files
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX catch_up_order_by_format ON catch_up_order(format, observed_at DESC, input, chain);
 -- The sweep's order (layout/ENGINE-LOOP.md): newest activity first, then input.

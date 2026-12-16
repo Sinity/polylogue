@@ -35,7 +35,7 @@ use polylogue_model::read::{
 use polylogue_model::{Message, MessageId, PromptKind, Role, SessionId, Timestamp, Usage};
 use rusqlite::types::{Null, ToSqlOutput};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 #[cfg(test)]
 pub(crate) use tests::computed_entries;
@@ -242,6 +242,7 @@ enum Start {
 
 /// A written message line the run starts from: lines before it stay.
 struct StartPoint {
+    reached: HashMap<i64, EventRow>,
     seq: i64,
     key: Key,
     time_bound: Option<i64>,
@@ -285,24 +286,24 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
         lower(&mut limit, end);
     }
     // Events at or after `from`, placed where they go now.
+    let mut reached = HashMap::new();
     let mut events = conn.prepare_cached(&format!(
-        "SELECT e.id, e.session_order, {EVENT_ANCHOR}, e.at
-         FROM event e INDEXED BY event_session_order
-         WHERE e.session_pk = ?1 AND e.session_order >= ?2"
+        "SELECT {} FROM event e INDEXED BY event_session_order {SOURCE}
+         WHERE e.session_pk = ?1 AND e.session_order >= ?2",
+        event_columns(EVENT_ANCHOR),
     ))?;
     let mut rows = events.query(params![session_pk, order])?;
     // A later time places an event at the same line or a later one, so the
     // earliest time among events placed by time gives the earliest place.
     let mut earliest_timed: Option<i64> = None;
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let event_order: Vec<u8> = row.get(1)?;
-        if Key::event(&event_order, &id) < *from {
+        let event = event_row(row)?;
+        if Key::event(&event.order, &event.id) < *from {
             continue;
         }
-        let message: Option<i64> = row.get(2)?;
-        let at: Option<i64> = row.get(3)?;
-        match (message, at) {
+        let place = (event.anchor, event.at);
+        reached.insert(event.pk, event);
+        match place {
             // After the message it follows, which stays as it was unless it
             // changed itself.
             (Some(message), _) => {
@@ -334,6 +335,7 @@ fn start(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Result<Sta
         )?
         .query_row(params![session_pk, limit], |r| {
             Ok(StartPoint {
+                reached,
                 seq: r.get(0)?,
                 time_bound: r.get(1)?,
                 key: Key::message(&r.get::<_, Vec<u8>>(2)?, &r.get::<_, String>(3)?),
@@ -667,40 +669,37 @@ fn read_data<'e>(
     Ok(())
 }
 
-/// The events that can be placed from `point` on, in stored order: those
-/// following a loaded message, the changed ones, and the rest of those
-/// written from the start point on. The rest are unchanged, so they are
-/// placed after the start point again (nothing before it changed); their
-/// place comes from the event's primary-key row and what the lines store
-/// about it. Only changed events read their content.
+const SOURCE: &str = "JOIN event_parse s ON s.pk = e.statement_pk";
+
+fn event_columns(anchor: &str) -> String {
+    format!(
+        "e.pk, e.id, e.kind, e.at, {anchor}, e.position, s.data_length,
+         CASE WHEN e.kind IN ('compaction','microcompaction') THEN s.content_group END,
+         s.content_start + s.content_length, e.session_order"
+    )
+}
+
+/// Reuse the events read to find the start, then add events anchored to
+/// loaded messages and unchanged events written in the affected suffix.
 fn events_from(
     conn: &Connection,
     session_pk: i64,
-    point: Option<&StartPoint>,
-    extra: &BTreeSet<i64>,
+    point: Option<&mut StartPoint>,
+    from: &Key,
 ) -> Result<Vec<EventRow>> {
-    // Read the data only for the event kinds whose line holds it.
-    let columns = |anchor: &str| {
-        format!(
-            "e.pk, e.id, e.kind, e.at, {anchor}, e.position, s.data_length,
-             CASE WHEN e.kind IN ('compaction','microcompaction') THEN s.content_group END,
-             s.content_start + s.content_length, e.session_order"
-        )
-    };
-    const SOURCE: &str = "JOIN event_parse s ON s.pk = e.statement_pk";
     let Some(point) = point else {
         let mut events: Vec<EventRow> = conn
             .prepare_cached(&format!(
                 "SELECT {} FROM event e INDEXED BY event_session {SOURCE}
                  WHERE e.session_pk = ?1 ORDER BY e.position, e.id",
-                columns(EVENT_ANCHOR),
+                event_columns(EVENT_ANCHOR),
             ))?
             .query_map([session_pk], event_row)?
             .collect::<rusqlite::Result<_>>()?;
         read_data(conn, &mut events)?;
         return Ok(events);
     };
-    let mut found: HashMap<i64, EventRow> = HashMap::new();
+    let mut found = std::mem::take(&mut point.reached);
     // Walk the anchor range on the message index. Only events need to
     // be loaded here: the message body and its layout fields follow in the
     // message scan.
@@ -711,7 +710,7 @@ fn events_from(
          {SOURCE}
          WHERE m.session_pk = ?1 AND m.duplicate_of IS NULL AND e.session_pk = ?1
            AND (m.session_order, m.id) >= (?2, ?3)",
-        columns("m.pk"),
+        event_columns("m.pk"),
     ))?;
     for event in following.query_map(
         params![session_pk, point.key.order(), point.key.message_id()],
@@ -720,99 +719,47 @@ fn events_from(
         let event = event?;
         found.insert(event.pk, event);
     }
-    let mut by_pk = conn.prepare_cached(&format!(
-        "SELECT {} FROM event e {SOURCE} WHERE e.pk = ?1 AND e.session_pk = ?2",
-        columns(EVENT_ANCHOR),
+    // A move marks both old and new keys. At or beyond the mark the
+    // current event was read by start, or it has left this session.
+    // Below the mark a written event must still exist here.
+    let mut kept = conn.prepare_cached(&format!(
+        "SELECT l.event_pk, e.id, e.at, {EVENT_ANCHOR}, e.position, e.session_order,
+                l.source_key, l.body, l.call_id
+         FROM transcript_line l LEFT JOIN event e ON e.pk=l.event_pk AND e.session_pk=l.session_pk
+         WHERE l.session_pk=?1 AND l.position>=?2 AND l.event_pk IS NOT NULL AND l.row_key<?3"
     ))?;
-    for &pk in extra {
+    let mut rows = kept.query(params![session_pk, point.seq, from.0])?;
+    while let Some(row) = rows.next()? {
+        let pk = row.get(0)?;
         if found.contains_key(&pk) {
             continue;
         }
-        if let Some(event) = by_pk
-            .query_row(params![pk, session_pk], event_row)
-            .optional()?
-        {
-            found.insert(pk, event);
-        }
-    }
-    // Each written event's key, with its stored identity, entry and call ID.
-    let written: Vec<(i64, EventBody)> = conn
-        .prepare_cached(
-            "SELECT event_pk, source_key, body, call_id FROM transcript_line
-             WHERE session_pk = ?1 AND position >= ?2 AND event_pk IS NOT NULL",
-        )?
-        .query_map(params![session_pk, point.seq], |row| {
-            Ok((
-                row.get(0)?,
-                EventBody::Kept {
-                    identity: row.get(1)?,
-                    entry: row.get(2)?,
-                    call_id: row.get(3)?,
-                },
+        let id = row.get::<_, Option<String>>(1)?.ok_or_else(|| {
+            StoreError::internal(format!(
+                "written event {pk} left session {session_pk} unmarked"
             ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut placed = conn.prepare_cached(&format!(
-        "SELECT e.id, e.at, {EVENT_ANCHOR}, e.position, e.session_order
-         FROM event e WHERE e.session_pk = ?1 AND e.pk = ?2"
-    ))?;
-    for (pk, body) in written {
-        if found.contains_key(&pk) || extra.contains(&pk) {
-            continue;
-        }
-        // An unchanged written event is still in the session; one that is
-        // not was changed, and its row key reached the due mark.
-        let event = placed
-            .query_row(params![session_pk, pk], |row| {
-                Ok(EventRow {
-                    pk,
-                    id: row.get(0)?,
-                    at: row.get(1)?,
-                    anchor: row.get(2)?,
-                    seq: row.get(3)?,
-                    order: row.get(4)?,
-                    body,
-                })
-            })
-            .optional()?
-            .ok_or_else(|| {
-                StoreError::internal(format!(
-                    "written event {pk} left session {session_pk} unmarked"
-                ))
-            })?;
-        found.insert(pk, event);
+        })?;
+        found.insert(
+            pk,
+            EventRow {
+                pk,
+                id,
+                at: row.get(2)?,
+                anchor: row.get(3)?,
+                seq: row.get(4)?,
+                order: row.get(5)?,
+                body: EventBody::Kept {
+                    identity: row.get(6)?,
+                    entry: row.get(7)?,
+                    call_id: row.get(8)?,
+                },
+            },
+        );
     }
     let mut events: Vec<EventRow> = found.into_values().collect();
     events.sort_by(|a, b| (a.seq, &a.id).cmp(&(b.seq, &b.id)));
     read_data(conn, &mut events)?;
     Ok(events)
-}
-
-/// The events a change at or after `from` reached: those whose row key is
-/// at or after it now, and those written from a row key at or after it.
-fn reached_events(conn: &Connection, session_pk: i64, from: &Key) -> Result<BTreeSet<i64>> {
-    let mut out = BTreeSet::new();
-    let mut now = conn.prepare_cached(
-        "SELECT pk, id, session_order FROM event INDEXED BY event_session_order
-         WHERE session_pk = ?1 AND session_order >= ?2",
-    )?;
-    let mut rows = now.query(params![session_pk, from.order()])?;
-    while let Some(row) = rows.next()? {
-        let order: Vec<u8> = row.get(2)?;
-        if Key::event(&order, &row.get::<_, String>(1)?) >= *from {
-            out.insert(row.get(0)?);
-        }
-    }
-    drop(rows);
-    let written = conn
-        .prepare_cached(
-            "SELECT event_pk FROM transcript_line INDEXED BY transcript_line_row
-             WHERE session_pk = ?1 AND row_key >= ?2 AND event_pk IS NOT NULL",
-        )?
-        .query_map(params![session_pk, from.0], |r| r.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    out.extend(written);
-    Ok(out)
 }
 
 /// A unit already written from the run's start on: where it is and its
@@ -851,17 +798,12 @@ impl Layout {
     fn new(
         conn: &Connection,
         session_pk: i64,
-        point: Option<StartPoint>,
+        mut point: Option<StartPoint>,
         from: &Key,
         reuse: bool,
     ) -> Result<Self> {
         let first_seq = point.as_ref().map_or(0, |point| point.seq);
-        let extra = if point.is_some() {
-            reached_events(conn, session_pk, from)?
-        } else {
-            BTreeSet::new()
-        };
-        let events = events_from(conn, session_pk, point.as_ref(), &extra)?;
+        let events = events_from(conn, session_pk, point.as_mut(), from)?;
         let mut after: HashMap<i64, Vec<Unit>> = HashMap::new();
         let mut timed = Vec::new();
         let mut trailing = Vec::new();

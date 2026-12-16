@@ -602,9 +602,13 @@ inside one transaction.
   commits also take. What follows in the index from archive commits alone
   (alternate text and its search entries, import membership, the inputs'
   activity order) is applied by the index writer from the commits after the
-  positions it keeps.
+  positions it keeps. Each range groups observations and revisions by
+  input once. For origins with side files, the greatest observation ID
+  decides the current path even when ranges arrive newest first. A move
+  away from a recognized path removes the previous association.
 - **The log stays bounded.** After a large commit a passive checkpoint copies
   the committed prefix while leaving the writer free to take requests.
+  Below the log limit, truncation gives way immediately to a reader.
   When a reader pins an older snapshot, the writer retries after another
   interval of log growth or at the log limit. A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
