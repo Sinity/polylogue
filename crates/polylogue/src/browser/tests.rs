@@ -410,6 +410,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     // integration test covers the actual peer classification.
     let decide = |value: &str, author| {
         crate::test_daemon::Call::new("internal chat answer", json!({"id":held_id,"value":value}))
+            .id(&format!("popup-{value}"))
             .authorship(polylogue_model::authorship::Authorship {
                 author,
                 via: polylogue_model::authorship::Channel::Extension,
@@ -421,6 +422,24 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     assert_eq!(refused.code.as_deref(), Some("refused"));
     let approve = crate::test_answers::ok(decide("allow", polylogue_model::Author::Operator));
     assert_eq!(approve["action"]["status"], "queued");
+    let repeated = crate::test_answers::ok(decide("allow", polylogue_model::Author::Operator));
+    assert_eq!(repeated["action"], approve["action"]);
+    let action = w
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .chat_action(&held_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        action
+            .events
+            .iter()
+            .filter(|event| event.kind == "approved")
+            .count(),
+        1
+    );
     let late = crate::test_answers::refusal(decide("deny", polylogue_model::Author::Operator));
     assert_eq!(late.code.as_deref(), Some("conflict"));
     assert!(late.message.starts_with(&format!(

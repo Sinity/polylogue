@@ -1,5 +1,15 @@
 use super::*;
-use polylogue_model::Author;
+use polylogue_model::{
+    Author,
+    authorship::{Authorship, Channel},
+};
+
+fn operator() -> Authorship {
+    Authorship {
+        author: Author::Operator,
+        via: Channel::Cli,
+    }
+}
 
 fn request(conversation: Option<&str>, submit: bool) -> ChatRequest {
     ChatRequest {
@@ -15,30 +25,39 @@ fn request(conversation: Option<&str>, submit: bool) -> ChatRequest {
 
 #[test]
 fn a_request_is_checked_and_shaped_into_an_action_row() {
-    let new = new_action("k1", &request(None, false), vec![], &Author::Operator).unwrap();
+    let new = new_action("k1", &request(None, false), vec![], &operator()).unwrap();
     assert!(new.stage_only && !new.needs_approval);
     assert_eq!(new.request_key, "k1");
-    let held = new_action("k2", &request(Some("c1"), true), vec![], &Author::Operator).unwrap();
+    let held = new_action("k2", &request(Some("c1"), true), vec![], &operator()).unwrap();
     assert!(held.needs_approval && !held.stage_only);
-    let started = new_action("k3", &request(None, true), vec![], &Author::Operator).unwrap();
+    let started = new_action("k3", &request(None, true), vec![], &operator()).unwrap();
     assert!(!started.needs_approval);
-    let agent = new_action("k4", &request(None, true), vec![], &Author::Agent(None)).unwrap();
+    let agent = new_action(
+        "k4",
+        &request(None, true),
+        vec![],
+        &Authorship {
+            author: Author::Agent(None),
+            via: Channel::Cli,
+        },
+    )
+    .unwrap();
     assert!(agent.needs_approval && !agent.stage_only);
 
     let mut other = request(None, false);
     other.provider = "grok".into();
     assert_eq!(
-        new_action("k", &other, vec![], &Author::Operator).unwrap_err(),
+        new_action("k", &other, vec![], &operator()).unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::UnsupportedProvider)
     );
     // The page keeps its selected model, but an effort is chosen in the
     // model's menu.
     let mut unnamed = request(None, false);
     unnamed.model = None;
-    assert!(new_action("k", &unnamed, vec![], &Author::Operator).is_ok());
+    assert!(new_action("k", &unnamed, vec![], &operator()).is_ok());
     unnamed.effort = Some("Standard".into());
     assert_eq!(
-        new_action("k", &unnamed, vec![], &Author::Operator).unwrap_err(),
+        new_action("k", &unnamed, vec![], &operator()).unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::ModelRequired)
     );
 
@@ -53,7 +72,7 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
             "k",
             &request(None, false),
             vec![attachment(&file, blob)],
-            &Author::Operator
+            &operator()
         )
         .unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::AttachmentNameNotABasename)
@@ -66,14 +85,14 @@ fn a_request_is_checked_and_shaped_into_an_action_row() {
         "k",
         &request(None, false),
         vec![attachment(&file, blob)],
-        &Author::Operator,
+        &operator(),
     )
     .unwrap();
     assert_eq!(attached.attachments[0].size, 5);
     // The same request with other files is other content under the same key.
     assert_ne!(
         attached.request_hash,
-        new_action("k", &request(None, false), vec![], &Author::Operator)
+        new_action("k", &request(None, false), vec![], &operator())
             .unwrap()
             .request_hash
     );
@@ -92,7 +111,7 @@ fn files_with_equal_bytes_and_another_name_or_media_type_are_another_request() {
             "same-key",
             &request(None, false),
             vec![attachment(file, blob)],
-            &Author::Operator,
+            &operator(),
         )
         .unwrap()
         .request_hash

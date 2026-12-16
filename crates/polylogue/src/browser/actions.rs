@@ -141,7 +141,7 @@ pub fn new_action(
     request_key: &str,
     req: &ChatRequest,
     files: Vec<ChatAttachment>,
-    author: &polylogue_model::Author,
+    authorship: &polylogue_model::authorship::Authorship,
 ) -> Result<NewChatAction, ChatActionRefusal> {
     check_request(req)?;
     for file in &files {
@@ -172,7 +172,7 @@ pub fn new_action(
         request,
         stage_only: !req.submit,
         needs_approval: req.submit
-            && (req.conversation.is_some() || *author != polylogue_model::Author::Operator),
+            && (req.conversation.is_some() || !authorship.may_approve_chat()),
         attachments: files,
     })
 }

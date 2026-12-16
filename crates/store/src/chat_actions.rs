@@ -673,9 +673,16 @@ pub(crate) fn decide(
         (ChatStatus::AwaitingApproval, true) => (K::Approved, "queued"),
         (ChatStatus::Blocked | ChatStatus::Failed, true) if never_sent => (K::Resumed, "queued"),
         (ChatStatus::AwaitingApproval | ChatStatus::Blocked, false) => (K::Declined, "declined"),
-        _ => return Err(refused("not_awaiting_approval")),
+        _ => {
+            return Err(StoreError::Failed(polylogue_model::Failure::stated(
+                "",
+                polylogue_model::Cause::Request,
+                polylogue_model::Code::Conflict,
+                action.answer_conflict(),
+            )));
+        }
     };
-    if request.authorship.author != polylogue_model::Author::Operator || by != "operator" {
+    if !request.authorship.may_approve_chat() || by != "operator" {
         return Err(refused("operator_required"));
     }
     insert_event(
