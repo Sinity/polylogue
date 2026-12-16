@@ -1577,3 +1577,30 @@ fn agent_drafts_grounded_page_operator_accepts_parts() {
     assert_eq!(history.fact.author.to_string(), original);
     assert_eq!(history.fact.text(), Some("Discard this guess"));
 }
+
+#[test]
+fn proposal_tracked_change() {
+    let pages = Pages::start();
+    pages.build();
+    crate::test_answers::step(test_daemon::Call::new("rows",json!({"selection":"annotation:finding-1.2@finding-1.2","steps":[{"verb":"judge","verdict":"accept"}]})).by_operator().answer(&pages.daemon.daemon));
+    pages.write(
+        "amend",
+        "annotation:finding-1.2@finding-1.2",
+        json!({"verb":"edit","text":"Weekday arithmetic has an alternative explanation."}),
+    );
+    let (view, _) = pages.read("changed", "page:flaky-ci");
+    assert!(
+        view.contains("[-used") && view.contains("{+has an alternative explanation.+}"),
+        "{view}"
+    );
+    let (brief, _) = pages.call(
+        ToolAccess::Read,
+        "bundle",
+        "page:flaky-ci",
+        json!({"verb":"brief"}),
+    );
+    assert!(
+        brief.contains("Weekday arithmetic used") && !brief.contains("alternative explanation"),
+        "{brief}"
+    );
+}

@@ -111,14 +111,21 @@ pub(super) fn entry_for(
                     author,
                     review,
                     citations,
+                    accepted,
                     ..
                 } = content
                 {
-                    if review.is_some_and(|state| state != PageReview::Accepted) {
+                    let approved = if review.is_some_and(|state| state != PageReview::Accepted) {
                         if review != Some(PageReview::Rejected) {
                             proposals += 1;
                         }
+                        accepted.map(|prior| {
+                            (prior.annotation, prior.text, prior.author, prior.citations)
+                        })
                     } else {
+                        Some((annotation, text, author, citations))
+                    };
+                    if let Some((annotation, text, author, citations)) = approved {
                         refs.push(annotation.clone());
                         writeln!(body, "{annotation} by {author} · {text}")
                             .expect("write to String");

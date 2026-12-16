@@ -7,6 +7,46 @@ use polylogue_model::annotation::TargetState;
 use polylogue_model::annotation::values::SlotMode;
 use polylogue_model::read::Citation;
 
+/// Preserve whitespace outside the changed words and bound work linearly even
+/// when an entire passage was replaced.
+pub(crate) fn tracked_change(before: &str, after: &str) -> String {
+    let words = |s: &str| s.split_whitespace().count();
+    let prefix = before
+        .split_whitespace()
+        .zip(after.split_whitespace())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = before
+        .split_whitespace()
+        .rev()
+        .zip(after.split_whitespace().rev())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .min(words(before).min(words(after)) - prefix);
+    fn bounds(s: &str, prefix: usize, suffix: usize) -> (usize, usize) {
+        let start = s
+            .split_whitespace()
+            .nth(prefix)
+            .map_or(s.len(), |word| word.as_ptr() as usize - s.as_ptr() as usize);
+        let end = s.split_whitespace().rev().nth(suffix).map_or(0, |word| {
+            word.as_ptr() as usize - s.as_ptr() as usize + word.len()
+        });
+        (start, end.max(start))
+    }
+    let (i, j) = bounds(before, prefix, suffix);
+    let (a, b) = bounds(after, prefix, suffix);
+    if i == j && a == b {
+        return format!("[-{before}-]{{+{after}+}}");
+    }
+    format!(
+        "{}[-{}-]{{+{}+}}{}",
+        &after[..a],
+        &before[i..j],
+        &after[a..b],
+        &after[b..]
+    )
+}
+
 /// The slot's own line: its annotation, who placed it, and what the linear
 /// layout does not draw (a fixed revision, its place on the board).
 fn slot_line(slot: &SlotItem) -> String {
@@ -239,6 +279,7 @@ impl<W: Write> Encoder<'_, W> {
                 text,
                 citations,
                 review,
+                accepted,
             } => {
                 if let Some(state) = review {
                     self.line(state.label())?;
@@ -251,7 +292,12 @@ impl<W: Write> Encoder<'_, W> {
                         }
                     }
                 }
-                writeln!(self.out, "{}", terminal::escape(text))?;
+                if let Some(prior) = accepted {
+                    self.line(&format!("Accepted text · {}", prior.annotation))?;
+                    self.line(&tracked_change(&prior.text, text))?;
+                } else {
+                    writeln!(self.out, "{}", terminal::escape(text))?;
+                }
                 self.line(&format!("— {annotation_kind} by {author} · {annotation}"))?;
                 for line in citation_lines(citations) {
                     self.line(&line)?;

@@ -11,8 +11,9 @@ use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, AnnotationLink, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
-    AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, PageReview, ReadHeader, ReadItem,
-    ReadOptions, SelectionKey, SlotContent, SlotItem, Source, TimeValue, ValueState, View,
+    AcceptedText, AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, PageReview,
+    ReadHeader, ReadItem, ReadOptions, SelectionKey, SlotContent, SlotItem, Source, TimeValue,
+    ValueState, View,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, WrittenBy};
 use polylogue_reading::operation::Context;
@@ -361,6 +362,7 @@ fn summary(
                     text,
                     citations,
                     review,
+                    ..
                 } => {
                     if let Some(state) = review {
                         figures.push(figure("review", state.label()));
@@ -515,6 +517,66 @@ fn review(
     Ok(Some(state.unwrap_or(PageReview::Proposed)))
 }
 
+fn citations(
+    reader: &Reader<'_>,
+    fact: &polylogue_model::annotation::AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Vec<Citation>, Failure> {
+    fact.links
+        .iter()
+        .filter(|link| link.role == LinkRole::Cites)
+        .map(|link| citation(reader, link, as_of))
+        .collect()
+}
+
+/// A merge with distinct accepted ancestors has no single baseline.
+fn accepted_text(
+    reader: &Reader<'_>,
+    fact: &polylogue_model::annotation::AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Option<Box<AcceptedText>>, Failure> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![fact.clone()];
+    let mut baseline = None;
+    while let Some(current) = pending.pop() {
+        for link in current
+            .links
+            .into_iter()
+            .filter(|link| link.role == LinkRole::Revises)
+        {
+            let Reference::Annotation(base) = link.reference else {
+                continue;
+            };
+            if base.revision.is_none() || base.root != fact.root || !seen.insert(base.to_string()) {
+                continue;
+            }
+            let Some(earlier) = reader.annotation_at(&base, as_of)? else {
+                continue;
+            };
+            let prior = earlier.fact;
+            if matches!(
+                review(reader, &prior, as_of)?,
+                None | Some(PageReview::Accepted)
+            ) {
+                if baseline.is_some() {
+                    return Ok(None);
+                }
+                if let Some(text) = prior.text() {
+                    baseline = Some(Box::new(AcceptedText {
+                        annotation: prior.reference().to_string(),
+                        text: text.into(),
+                        citations: citations(reader, &prior, as_of)?,
+                        author: prior.author,
+                    }));
+                }
+            } else {
+                pending.push(prior);
+            }
+        }
+    }
+    Ok(baseline)
+}
+
 /// An authored annotation's text; a card names its kind and author too.
 pub(crate) fn annotation(
     reader: &Reader<'_>,
@@ -556,18 +618,19 @@ pub(crate) fn annotation(
             }),
         }
     } else {
+        let review = review(reader, &fact, as_of)?;
         SlotContent::Text {
-            review: review(reader, &fact, as_of)?,
+            accepted: if matches!(review, None | Some(PageReview::Accepted)) {
+                None
+            } else {
+                accepted_text(reader, &fact, as_of)?
+            },
+            review,
+            citations: citations(reader, &fact, as_of)?,
             annotation: reference,
             annotation_kind: fact.kind.as_str().into(),
             author: fact.author,
             text,
-            citations: fact
-                .links
-                .iter()
-                .filter(|link| link.role == LinkRole::Cites)
-                .map(|link| citation(reader, link, as_of))
-                .collect::<Result<_, _>>()?,
         }
     })
 }

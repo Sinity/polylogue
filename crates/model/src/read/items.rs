@@ -380,6 +380,15 @@ impl PageReview {
     }
 }
 
+/// The last unambiguous operator-authored or accepted text on this revision's ancestry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AcceptedText {
+    pub annotation: String,
+    pub author: Author,
+    pub text: String,
+    pub citations: Vec<Citation>,
+}
+
 /// What a slot shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -394,6 +403,8 @@ pub enum SlotContent {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review: Option<PageReview>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accepted: Option<Box<AcceptedText>>,
         /// Each place the text cites, with how its source stands now.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         citations: Vec<Citation>,

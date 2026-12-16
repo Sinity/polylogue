@@ -20,12 +20,15 @@ pub(super) fn slot(
                     @let tag = format!("h{}", (*level).clamp(1, 6));
                     (PreEscaped(format!("<{tag}>{}</{tag}>", escape(text))))
                 },
-                SlotContent::Text { annotation, annotation_kind, author, text, citations, review } => {
+                SlotContent::Text { annotation, annotation_kind, author, text, citations, review, accepted } => {
                     @if let Some(state)=review {p class="review" {(state.label())}}
                     @if *review==Some(polylogue_model::read::PageReview::Rejected) {
                         details {summary {"Show " (annotation)} (markdown(text))}
                     } @else {
-                    div class="archived-text" { (markdown(text)) }
+                    @if let Some(prior)=accepted {
+                        p {"Accepted text · " (prior.annotation)}
+                        pre class="archived-text" {(crate::encode::page::tracked_change(&prior.text,text))}
+                    } @else {div class="archived-text" { (markdown(text)) }}
                     p class="source" { "— " (annotation_kind) " by " (author) " · " code { (annotation) } }
                     @if !citations.is_empty() {
                         aside class="citations" { @for line in citation_lines(citations) { p { (line) } } }
