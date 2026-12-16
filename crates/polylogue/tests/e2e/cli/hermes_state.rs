@@ -41,7 +41,7 @@ fn hermes_query_read_export_keep_compression_parents() {
     let archive = dir.path().join("archive");
     let config = dir.path().join("config");
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"].as_u64() == Some(3)
     });

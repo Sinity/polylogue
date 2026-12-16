@@ -684,7 +684,7 @@ fn only_an_executed_ranking_asks_the_provider() {
                 self.0.store(true, Ordering::Release);
             }
         }
-        let _stop = Stop(&stop);
+        let _stop: Stop<'_> = Stop(&stop);
         // Explaining a ranking runs nothing.
         crate::test_answers::ok(crate::test_daemon::call(
             d,
@@ -756,7 +756,7 @@ fn ranking_with_model_calls_off_uses_stored_vectors() {
                 self.0.store(true, Ordering::Release);
             }
         }
-        let _stop = Stop(&stop);
+        let _stop: Stop<'_> = Stop(&stop);
         // With calls on, a new text is asked for once and stored.
         let asked = crate::test_answers::ok(query("messages where similar:\"parser\""));
         assert_eq!(calls.load(Ordering::Acquire), 1);

@@ -3,7 +3,7 @@
 # enables, and every workspace package depends on it. A build of any subset of
 # packages then compiles the same third-party units as the full build, so a
 # focused test run reuses them. `cargo hakari generate` rewrites the crate
-# after a dependency change; `cargo xtask fast` verifies it.
+# after a dependency change; `cargo xtask lint` verifies it.
 hakari-package = "workspace-hack"
 dep-format-version = "4"
 resolver = "2"

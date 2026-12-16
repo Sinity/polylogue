@@ -1,13 +1,12 @@
 schema = 1
-# Which pool an operation queues in, its deadline and unit limits are the
-# host's scheduling: Sinnix declares them (sinnix.services.agentctl.operations).
 [project]
 id = "polylogue"
 display_name = "Polylogue"
 root_markers = ["Cargo.toml", "crates"]
 [environment]
-kind = "direct"
-command = ["env"]
+kind = "nix-develop"
+command = ["nix", "develop", "--command"]
+cache_inputs = ["flake.nix", "flake.lock", "rust-toolchain.toml", "Cargo.toml", "nix"]
 inherit = ["HOME", "USER", "PATH", "LANG", "XDG_RUNTIME_DIR", "SCCACHE_CLIENT", "SCCACHE_DIR", "SCCACHE_SERVER_UDS"]
 unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 
@@ -15,24 +14,24 @@ unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 # profile's incremental setting. Focused runs reuse the verification slot's incremental
 # state. Broad checks use the shared compiler cache.
 
-[operations.fast]
+[operations.lint]
 source = "snapshot"
 description = "Formatting and strict Clippy"
-exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
+exec = ["cargo", "xtask", "lint"]
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 
 [operations.compile]
 source = "snapshot"
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
-exec = ["dev/shell", "cargo", "check", "--locked"]
+exec = ["cargo", "xtask", "compile"]
 arguments = "required"
 result = "exit"
 
 [operations.check]
 source = "snapshot"
-description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
-exec = ["dev/verify", "check"]
+description = "Full local gate including schema history, extension, Nix and Rust checks"
+exec = ["cargo", "xtask", "check"]
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 cache = "none"
@@ -40,22 +39,22 @@ cache = "none"
 [operations.scenarios]
 source = "snapshot"
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
-exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
+exec = ["cargo", "xtask", "scenarios"]
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 cache = "none"
 
 [operations.focused]
 source = "snapshot"
-description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --disk-fixtures (override private tmpfs), then -p, a test target and -E"
-exec = ["dev/verify", "test"]
+description = "Run selected tests incrementally. Select -p, a test target and -E"
+exec = ["cargo", "xtask", "test"]
 arguments = "required"
 environment = { CARGO_INCREMENTAL = "1", DEVKIT_RUN_RESULT = "json" }
 result = "json"
 
 [operations.land_queue]
 description = "The landing queue: test ready pull requests in batches on master's tip and merge green batches (cargo xtask land --queue)"
-exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "land", "--queue"]
+exec = ["cargo", "xtask", "land", "--queue"]
 result = "exit"
 cache = "none"
 # Two queues would test and land the same pull requests twice.
@@ -70,7 +69,7 @@ cache = "none"
 
 [operations.exec]
 description = "Run a command in the Nix development shell"
-exec = ["dev/shell"]
+exec = ["env"]
 arguments = "required"
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
@@ -79,29 +78,16 @@ cache = "none"
 [operations.measure]
 description = "A measurement in the one-at-a-time measure queue: a benchmark (cargo run --locked --release -p xtask -- bench ...), an archive rebuild with a prebuilt binary, or a measurement driver"
 # Paid embedding calls stay off.
-exec = ["dev/shell", "env", "-u", "VOYAGE_API_KEY"]
+exec = ["env", "-u", "VOYAGE_API_KEY"]
 arguments = "required"
 environment = { CARGO_INCREMENTAL = "0" }
-result = "exit"
-cache = "none"
-
-[operations.fmt]
-description = "Format the workspace"
-exec = ["env", "CARGO_TARGET_DIR=target", "nix", "develop", ".#format", "--command", "cargo", "fmt", "--all"]
-result = "exit"
-cache = "none"
-
-[operations.lock]
-description = "Update selected Cargo.lock entries, e.g. -- -p serde"
-exec = ["env", "CARGO_TARGET_DIR=target", "dev/shell", "cargo", "update"]
-arguments = "required"
 result = "exit"
 cache = "none"
 
 [operations.extension]
 environment = { CARGO_TARGET_DIR = "target" }
 description = "Run extension npm commands: ci, test -- <files>, run validate, run build"
-exec = ["dev/shell", "npm", "--prefix", "extension", "--cache", "extension/.npm-cache"]
+exec = ["npm", "--prefix", "extension", "--cache", "extension/.npm-cache"]
 arguments = "required"
 result = "exit"
 cache = "none"
@@ -119,3 +105,80 @@ exec = ["codex-worker"]
 arguments = "required"
 result = "exit"
 cache = "none"
+
+[operations.test]
+source = "snapshot"
+description = "Run the full test suite"
+exec = ["cargo", "xtask", "test"]
+result = "exit"
+
+[operations.build]
+source = "snapshot"
+description = "Build selected targets"
+exec = ["cargo", "xtask", "build"]
+arguments = "required"
+artifact = "rust-binary"
+result = "json"
+
+[operations.doctor]
+source = "snapshot"
+description = "Check the development environment"
+exec = ["cargo", "xtask", "doctor"]
+result = "exit"
+
+[operations.gen]
+description = "Refresh generated files"
+exec = ["cargo", "xtask", "gen"]
+result = "exit"
+
+[operations.lab]
+source = "snapshot"
+description = "Run a prebuilt command on isolated product state"
+exec = ["cargo", "xtask", "lab"]
+arguments = "required"
+result = "exit"
+
+[operations.reproduce]
+description = "Replay the exact commit of a local gate job in a fresh snapshot"
+exec = ["cargo", "xtask", "reproduce"]
+arguments = "required"
+result = "exit"
+
+[operations.fuzz]
+source = "snapshot"
+description = "List, replay or run fuzz targets"
+exec = ["cargo", "xtask", "fuzz"]
+arguments = "required"
+result = "exit"
+
+[operations.vm]
+source = "snapshot"
+description = "Run exported Nix checks"
+exec = ["cargo", "xtask", "vm"]
+arguments = "required"
+result = "exit"
+
+[operations.coverage]
+source = "snapshot"
+description = "Measure test coverage"
+exec = ["cargo", "xtask", "coverage"]
+arguments = "required"
+result = "exit"
+
+[operations.bench]
+description = "Run benchmarks"
+exec = ["cargo", "xtask", "bench"]
+arguments = "required"
+result = "exit"
+
+[operations.gen_check]
+source = "snapshot"
+description = "Check generated files without writing"
+exec = ["cargo", "xtask", "gen", "--check"]
+result = "exit"
+
+[operations.run]
+description = "Run a selected development workload"
+exec = ["cargo", "xtask", "run"]
+arguments = "required"
+result = "exit"

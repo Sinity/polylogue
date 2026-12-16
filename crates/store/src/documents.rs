@@ -315,7 +315,7 @@ fn visit_blocks_selected_from(
         let ordinal = row.position;
         Ok(visit(ordinal, decoded_block(row)?))
     };
-    let _ = match end {
+    let _flow = match end {
         Some(end) => conn.each(&statement, params![pk, from, end], &mut each)?,
         None => conn.each(&statement, params![pk, from], &mut each)?,
     };

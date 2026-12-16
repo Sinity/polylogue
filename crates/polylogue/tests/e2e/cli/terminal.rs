@@ -54,7 +54,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     let config = dir.path().join("config");
     std::fs::create_dir(&home).unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     use polylogue_model::bundle::{self, Record};
     let session = serde_json::from_value(json!({"id":"claude-code:hostile","kind":"main","title":{"text":HOSTILE,"source":"custom"}})).unwrap();
     let message: polylogue_model::Message = serde_json::from_value(json!({"id":"claude-code:hostile/1","session":"claude-code:hostile","role":"user","prompt_kind":"prose","blocks":[{"type":"text","text":HOSTILE}]})).unwrap();
@@ -219,7 +219,7 @@ fn piped_status_keeps_the_whole_archive_path() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let output = cli(&env, &["status"]);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();

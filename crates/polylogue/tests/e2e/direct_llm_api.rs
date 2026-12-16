@@ -64,7 +64,7 @@ fn captured_calls_are_one_session_per_run_and_new_calls_arrive() {
         &home,
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let sessions = caught_up_rows(
         &env,
         "sessions where origin:direct-llm-api physical:true",

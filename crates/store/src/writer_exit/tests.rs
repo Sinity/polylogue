@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 fn the_first_failure_is_kept_and_wakes_once_registered() {
     let exits = WriterExits::default();
     let (woken, wait) = std::sync::mpsc::sync_channel(4);
-    let _wake = exits.on_failure(move || {
-        let _ = woken.try_send(());
+    let _wake: crate::cancellation::CancellationWake = exits.on_failure(move || {
+        woken.try_send(()).unwrap();
     });
     exits.record("one", Failure::bug("", "first"));
     exits.record("two", Failure::bug("", "second"));

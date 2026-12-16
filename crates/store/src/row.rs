@@ -205,7 +205,7 @@ impl Rows for rusqlite::Connection {
         params: impl rusqlite::Params,
     ) -> Result<Vec<R>> {
         let mut out = Vec::new();
-        let _ = self.each(statement, params, |row| {
+        let _flow = self.each(statement, params, |row| {
             out.push(row);
             Ok(ControlFlow::Continue(()))
         })?;
@@ -218,7 +218,7 @@ impl Rows for rusqlite::Connection {
         params: impl rusqlite::Params,
     ) -> Result<Option<R>> {
         let mut first = None;
-        let _ = self.each(statement, params, |row| {
+        let _flow = self.each(statement, params, |row| {
             first = Some(row);
             Ok(ControlFlow::Break(()))
         })?;
@@ -442,9 +442,14 @@ fn stored_id<T: StoredId>(value: ValueRef<'_>) -> FromSqlResult<T> {
 
 fn stored_hash(value: ValueRef<'_>) -> FromSqlResult<[u8; 32]> {
     let bytes = value.as_blob()?;
-    bytes
-        .try_into()
-        .map_err(|_| other(format!("a stored hash has {} bytes, not 32", bytes.len())))
+    // The only conversion failure is a length mismatch. Report both lengths.
+    let Ok(hash) = bytes.try_into() else {
+        return Err(other(format!(
+            "a stored hash has {} bytes, not 32",
+            bytes.len()
+        )));
+    };
+    Ok(hash)
 }
 
 fn stored_time(value: ValueRef<'_>) -> FromSqlResult<Timestamp> {

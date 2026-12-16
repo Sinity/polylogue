@@ -48,9 +48,9 @@ fn unfinished_reads_allow_user_writes_and_their_completed_handoff_has_room() {
 #[test]
 fn cancelled_enqueue_wakes_without_a_deadline() {
     let queue = Arc::new(UserQueue::default());
-    let _reservations = (0..USER_QUEUE)
+    let _reservations: Vec<QueueSlot> = (0..USER_QUEUE)
         .map(|_| queue.reserve(None).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     let cancellation = Cancellation::default();
     let limit = ReadLimit::without_deadline(cancellation.clone());
     let waiting = Arc::clone(&queue);
@@ -66,9 +66,9 @@ fn cancelled_enqueue_wakes_without_a_deadline() {
 #[test]
 fn enqueue_reports_an_expired_deadline() {
     let queue = Arc::new(UserQueue::default());
-    let _reservations = (0..USER_QUEUE)
+    let _reservations: Vec<QueueSlot> = (0..USER_QUEUE)
         .map(|_| queue.reserve(None).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     let limit = ReadLimit::new(Duration::from_millis(1), Cancellation::default());
     assert!(matches!(
         queue.reserve(Some(&limit)),
@@ -82,9 +82,9 @@ fn closing_wakes_enqueue_and_keeps_queued_writes() {
     queue
         .try_push(message())
         .unwrap_or_else(|_| panic!("initial capacity"));
-    let _reservations = (1..USER_QUEUE)
+    let _reservations: Vec<QueueSlot> = (1..USER_QUEUE)
         .map(|_| queue.reserve(None).unwrap())
-        .collect::<Vec<_>>();
+        .collect();
     let waiting = Arc::clone(&queue);
     let thread = std::thread::spawn(move || waiting.reserve(None));
     wait_for_enqueue(&queue);

@@ -422,7 +422,8 @@ impl ReadLimit {
                 CURRENT.with(|current| current.replace(self.0.take()));
             }
         }
-        let _restore = Restore(CURRENT.with(|current| current.replace(Some(self.clone()))));
+        let _restore: Restore =
+            Restore(CURRENT.with(|current| current.replace(Some(self.clone()))));
         work()
     }
 

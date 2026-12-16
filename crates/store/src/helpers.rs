@@ -33,15 +33,18 @@ pub trait ResultExt<T> {
     fn or_internal(self, what: impl ToString) -> Result<T>;
     fn or_stored(self, what: impl ToString) -> Result<T>;
 }
+// The caller supplies the complete refusal for a failed predicate or
+// conversion. The rejected value can itself be the error (IDs, keys, bytes),
+// so only the domain reason may leave this boundary.
 impl<T, E> ResultExt<T> for std::result::Result<T, E> {
     fn or_invalid(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::invalid(what))
+        self.ok().or_invalid(what)
     }
     fn or_internal(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::internal(what))
+        self.ok().or_internal(what)
     }
     fn or_stored(self, what: impl ToString) -> Result<T> {
-        self.map_err(|_| crate::StoreError::stored_data(what))
+        self.ok().or_stored(what)
     }
 }
 pub trait OptionExt<T> {

@@ -58,7 +58,7 @@ fn help_runs_offline_and_the_daemon_serves_the_full_manual() {
     assert!(text.contains("polylogue"));
     assert!(text.contains("read") && text.contains("save"));
     assert!(!archive.exists());
-    let _daemon = start_daemon(&fixture);
+    let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     let full = cli(&fixture, &["help", "--all"]);
     assert!(full.status.success(), "{full:?}");
     let text = String::from_utf8(full.stdout).unwrap();

@@ -1556,6 +1556,23 @@ fn queued_for_resume(d: &test_daemon::TestDaemon, id: &str) {
 }
 
 #[test]
+fn a_failed_resume_is_recorded_when_the_sender_has_disconnected() {
+    let d = test_daemon::start("disconnected resume caller");
+    let dir = tempfile::tempdir().unwrap();
+    queued_for_resume(&d, "failed-launch");
+    let run = ResumeRun {
+        session: s1(),
+        delivery: "failed-launch".into(),
+        argv: vec!["./missing-executable".into()],
+        cwd: dir.path().to_owned(),
+    };
+    let (started, replies) = mpsc::channel();
+    drop(replies);
+    assert!(resume_once(&d.daemon, &run, Some(started)).is_none());
+    assert_eq!(outcome(&d, "failed-launch"), "not_sent");
+}
+
+#[test]
 fn preparing_an_index_leaves_the_queued_resume_for_the_serving_daemon() {
     use crate::daemon::server::{DaemonRun, serve};
     let mut d = test_daemon::start_with_clock("pending", at("2026-03-01T10:05:00Z"));
@@ -2142,7 +2159,7 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
     )
     .unwrap();
     // The fixture app-server's first thread is `t1`.
-    let _fixture = hosted_codex(&d);
+    let _fixture: CodexFixture = hosted_codex(&d);
     let work = tempfile::tempdir().unwrap();
     crate::test_answers::ok(
         crate::test_daemon::Call::new(
@@ -2284,7 +2301,10 @@ fn inbox_fixture(
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut text = String::new();
-            let _ = stream.unwrap().read_to_string(&mut text);
+            stream
+                .unwrap()
+                .read_to_string(&mut text)
+                .expect("fixture request");
             if lines.send(text).is_err() {
                 return;
             }
@@ -3035,7 +3055,7 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     let seen = std::sync::Arc::clone(&methods);
     let socket = d.daemon.acts.codex();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    let _server = FakeCodex::start(&socket, Vec::new(), move |request| {
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
         let method = request["method"].as_str().unwrap_or_default().to_owned();
         seen.lock().unwrap().push(method.clone());
         let text = request["params"]["input"][0]["text"]
@@ -3194,20 +3214,24 @@ fn a_sync_failure_in_a_report_accepted_at_stop_overrides_clean_exit() {
     prepared(&d, "at-stop", "final report");
     let reports = d.daemon.acts.reports.clone();
     let once = std::sync::Once::new();
-    let _notify = d.daemon.archive.stop().on_cancel(move || {
-        once.call_once(|| {
-            fault::arm("write.archive_sync", "", Action::Fail, 0, 1);
-            assert!(reports.send(Report::Sent {
-                delivery: "at-stop".into(),
-                sent: Ok(())
-            }));
-        })
-    });
-    let _ = d.stop();
+    let _notify: polylogue_store::cancellation::CancellationWake =
+        d.daemon.archive.stop().on_cancel(move || {
+            once.call_once(|| {
+                fault::arm("write.archive_sync", "", Action::Fail, 0, 1);
+                assert!(reports.send(Report::Sent {
+                    delivery: "at-stop".into(),
+                    sent: Ok(())
+                }));
+            })
+        });
+    let stopped = d
+        .stop()
+        .map(|()| None)
+        .map_err(crate::daemon::server::ServeFailure::Run);
     fault::clear();
     let failure = polylogue_store::storage_failure::recorded().expect("failed final sync");
     assert!(failure.path.ends_with("archive/authored.db-wal"));
-    let (outcome, phase) = crate::daemon::server::classify(Ok(None), Some(failure));
+    let (outcome, phase) = crate::daemon::server::classify(stopped, Some(failure));
     assert_eq!(outcome.exit, 74);
     assert!(matches!(
         phase,
