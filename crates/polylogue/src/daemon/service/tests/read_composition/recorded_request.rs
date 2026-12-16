@@ -660,6 +660,25 @@ fn recorded_request_cites_the_included_file_after_an_edit_and_streams_its_blob_o
     };
     std::fs::write(&path, "Replaced").unwrap();
     let runtime = captured(&home, 1 << 16);
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let file = reader
+        .known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
+        .unwrap()
+        .unwrap();
+    let head = reader.latest_stored_chain(&file.input_id).unwrap().unwrap();
+    assert_eq!(
+        reader
+            .stored_range(
+                &file.input_id,
+                head.chain,
+                0,
+                head.stored,
+                &reader.blob_reader().unwrap()
+            )
+            .unwrap(),
+        b"Replaced"
+    );
     assert_eq!(citation(&runtime.daemon), before);
     let mut request = context_request(&target);
     request.delivery = ReadDelivery::Stream;
