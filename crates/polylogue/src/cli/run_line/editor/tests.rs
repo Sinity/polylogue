@@ -122,7 +122,13 @@ fn editor_reopens_with_refusals_and_writes_nothing_unchanged() {
             panic!()
         };
         let reader = d.daemon.reads.reader().unwrap();
-        assert!(reader.user_request("stale").unwrap().is_none());
+        // The line records its resolved selection. Its refused edit step
+        // must never commit, even when a subsequent edit succeeds.
+        assert!(matches!(
+            reader.user_request("stale").unwrap().unwrap().write,
+            polylogue_model::user::UserWrite::ResolveLine { .. }
+        ));
+        assert!(reader.user_request("stale-1").unwrap().is_none());
         assert_eq!(
             reader.annotation(&root).unwrap().unwrap().fact.text(),
             Some(if resolve { "resolved" } else { "concurrent" })
