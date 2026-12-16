@@ -112,7 +112,8 @@ fn waiting(
     let (done, result) = std::sync::mpsc::channel();
     let daemon = address(dir, path);
     std::thread::spawn(move || {
-        let _ = done.send(crate::client::wait_for_socket(&daemon, None, None));
+        done.send(crate::client::wait_for_socket(&daemon, None, None))
+            .unwrap();
     });
     assert!(
         matches!(

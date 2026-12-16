@@ -1,4 +1,4 @@
-// Written by `cargo xtask extension-providers` from Polylogue's origin
+// Written by `cargo xtask gen` from Polylogue's origin
 // registry (crates/sources/src/origin.rs); edit the registry, not this file.
 //
 // Each provider the extension captures, by the name the extension gives it:

@@ -129,10 +129,9 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
             let (id, blob, name, media_type, size) = row?;
             Ok(ChatAttachment {
                 id,
-                blob: BlobHash(
-                    blob.try_into()
-                        .map_err(|_| StoreError::stored(1, "invalid attachment blob"))?,
-                ),
+                blob: BlobHash(blob.try_into().map_err(|bytes: Vec<u8>| {
+                    StoreError::stored(1, format!("invalid attachment blob: {} bytes", bytes.len()))
+                })?),
                 name,
                 media_type,
                 size,
@@ -162,10 +161,9 @@ pub(crate) fn read(conn: &Connection, id: &str) -> Result<Option<ChatAction>> {
     Ok(Some(ChatAction {
         id: id.to_owned(),
         request_key,
-        request_hash: BlobHash(
-            hash.try_into()
-                .map_err(|_| StoreError::stored(1, "invalid request hash"))?,
-        ),
+        request_hash: BlobHash(hash.try_into().map_err(|bytes: Vec<u8>| {
+            StoreError::stored(1, format!("invalid request hash: {} bytes", bytes.len()))
+        })?),
         request: serde_json::from_str(&request)?,
         stage_only,
         needs_approval,

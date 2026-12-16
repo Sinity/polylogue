@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "common": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797428585,
+        "narHash": "sha256-mMToXnSAfWhpsvQYvavkDOvdWVPxT76C8GwQhhXSdwI=",
+        "owner": "Sinity",
+        "repo": "polylogue-sinex-common",
+        "rev": "900b112c65432570f086200570ab9a4e642abe6b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Sinity",
+        "repo": "polylogue-sinex-common",
+        "type": "github"
+      }
+    },
     "crane": {
       "locked": {
         "lastModified": 1788465171,
@@ -55,6 +71,7 @@
     },
     "root": {
       "inputs": {
+        "common": "common",
         "crane": "crane",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",

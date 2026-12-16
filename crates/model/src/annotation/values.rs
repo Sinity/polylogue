@@ -840,8 +840,9 @@ impl Check {
                     ">=" => Ordering::is_ge,
                     _ => return Err("unknown comparison operator".into()),
                 };
-                let bound: serde_json::Number = serde_json::from_str(bound)
-                    .map_err(|_| "check expectation needs a JSON number")?;
+                let Ok(bound) = serde_json::from_str::<serde_json::Number>(bound) else {
+                    return Err("check expectation needs a JSON number".into());
+                };
                 if *mode == "count"
                     && (!number::integer(&bound) || number::compare(&bound, &0.into()).is_lt())
                 {

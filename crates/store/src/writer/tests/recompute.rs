@@ -5,6 +5,22 @@
 //! from the same inputs.
 use super::*;
 
+fn hook(w: &TestArchive, input: &str, kind: &str, at: i64) {
+    let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
+    hooks.parse[0].output.push_event(Event {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        session: Some(sid("s")),
+        kind: kind.into(),
+        at: Timestamp::from_unix_ms(at),
+        after: None,
+        range: Some((1, 2)),
+        data: serde_json::json!({"notification_type": "other"}),
+    });
+    w.store_reading(hooks, Some(&SOURCE_RECORD)).unwrap();
+}
+
 /// A session with prose, a tool call and its result, hook events that give
 /// it live state, and a side file of another tool beside it.
 fn filled() -> TestArchive {
@@ -41,19 +57,7 @@ fn filled() -> TestArchive {
         ("hook-b", "hook_stop", 2_000),
         ("hook-c", "hook_notification", 4_000),
     ] {
-        let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
-        hooks.parse[0].output.push_event(Event {
-            at_quality: polylogue_model::TimeQuality::Intrinsic,
-            at_precision: Some(polylogue_model::Precision::Instant),
-            at_until: None,
-            session: Some(sid("s")),
-            kind: kind.into(),
-            at: Timestamp::from_unix_ms(at),
-            after: None,
-            range: Some((1, 2)),
-            data: serde_json::json!({"notification_type": "other"}),
-        });
-        w.store_reading(hooks, Some(&SOURCE_RECORD)).unwrap();
+        hook(&w, input, kind, at);
     }
     let session = "0f4c8b1e-2d3a-4b5c-8d9e-1a2b3c4d5e6f";
     let mut todo = batch("todo", Route::Live, 0, Vec::new(), &[]);
@@ -355,6 +359,29 @@ fn rebuilding_summaries_preserves_path_dependencies_and_transcript_versions() {
 }
 
 #[test]
+fn an_append_during_a_stop_fold_keeps_the_closed_intervals() {
+    let w = test_archive();
+    hook(&w, "hook-a", "hook_permission_request", 1_000);
+    settled(&w);
+
+    let pause = w.writer.sender().pause_summary_for_test();
+    hook(&w, "hook-b", "hook_stop", 2_000);
+    pause.wait().unwrap();
+    hook(&w, "hook-c", "hook_notification", 4_000);
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    pause.release();
+    settled(&w);
+
+    assert_eq!(
+        w.rows("SELECT aspect, value, started_at, ended_at, closed_by FROM live_interval ORDER BY aspect"),
+        [
+            serde_json::json!({"aspect":"activity", "value":"waiting", "started_at":1000, "ended_at":2000, "closed_by":"hook_stop"}),
+            serde_json::json!({"aspect":"waiting_on", "value":"permission", "started_at":1000, "ended_at":2000, "closed_by":"hook_stop"}),
+        ]
+    );
+}
+
+#[test]
 fn a_live_recompute_equals_a_fresh_fill() {
     check("live", &["live"]);
 }
@@ -374,7 +401,7 @@ fn a_capture_facts_recompute_equals_a_fresh_fill() {
 
 #[test]
 fn a_search_rule_change_selects_the_new_files_on_the_open_writer() {
-    let _archive = filled().reopen_after(|index| {
+    let _archive: TestArchive = filled().reopen_after(|index| {
         let conn = crate::archive::open_write(index, 8).unwrap();
         conn.execute(
             "UPDATE meta SET value = json_set(value, '$.search.rule', 1)

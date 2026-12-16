@@ -1106,9 +1106,14 @@ fn chosen(
     else {
         return Err(invalid());
     };
-    let request: command_surface::RunnableRequest =
-        serde_json::from_value(request).map_err(|_| invalid())?;
-    let original: Rows = serde_json::from_value(request.arguments).map_err(|_| invalid())?;
+    // A malformed stored prefix is not an accepted choice. Decoding errors
+    // may quote private arguments from that prefix.
+    let Ok(request) = serde_json::from_value::<command_surface::RunnableRequest>(request) else {
+        return Err(invalid());
+    };
+    let Ok(original) = serde_json::from_value::<Rows>(request.arguments) else {
+        return Err(invalid());
+    };
     if !picking(&original) {
         return Err(invalid());
     }

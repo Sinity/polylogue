@@ -362,10 +362,9 @@ impl Bundle {
         if self.staging.join("blobs").exists() {
             for entry in fs::read_dir(self.staging.join("blobs")).map_err(string)? {
                 let entry = entry.map_err(string)?;
-                let name = entry
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| "invalid blob name")?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    return Err("blob name is not UTF-8".into());
+                };
                 let reference = format!("blob:{name}");
                 if !entry.file_type().map_err(string)?.is_file()
                     || self
@@ -771,8 +770,16 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
                 return Ok(());
             }
             let file = File::open(path.join("manifest.json"))
-                .or_else(|_| File::open(path.join("records.jsonl")))
-                .map_err(|_| "destination is not a current bundle directory".to_owned())?;
+                .or_else(|error| match error.kind() {
+                    io::ErrorKind::NotFound => File::open(path.join("records.jsonl")),
+                    _ => Err(error),
+                })
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::NotFound => {
+                        "destination is not a current bundle directory".to_owned()
+                    }
+                    _ => string(error),
+                })?;
             polylogue_sources::polylogue_bundle::manifest(file)
                 .ok_or_else(|| "destination has no manifest".to_owned())?
                 .map(|_| ())

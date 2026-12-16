@@ -146,7 +146,7 @@ fn record(row: AnnotationRow) -> Result<Annotation> {
 }
 fn links(conn: &Connection, id: &str) -> Result<Vec<AnnotationLink>> {
     let mut result = Vec::new();
-    let _ = conn.each(&AnnotationLinkRow::OF_ANNOTATION, [id], |row| {
+    let _flow = conn.each(&AnnotationLinkRow::OF_ANNOTATION, [id], |row| {
         result.push(AnnotationLink {
             role: decode_name(0, row.role)?,
             reference: Reference::parse(&row.reference).map_err(|error| {
@@ -664,7 +664,7 @@ impl<'a> StoredLinks<'a> {
     fn incoming(&self, reference: &Reference, role: LinkRole) -> Result<Vec<Revision>> {
         check_read()?;
         let mut incoming = Vec::new();
-        let _ = self.conn.each(
+        let _flow = self.conn.each(
             &IncomingLinkRow::OF_REFERENCE,
             params![reference.to_string(), role.as_str()],
             |row| {
@@ -681,7 +681,7 @@ impl<'a> StoredLinks<'a> {
     fn outgoing(&self, record: &Revision, role: LinkRole) -> Result<Vec<Reference>> {
         check_read()?;
         let mut references = Vec::new();
-        let _ = self.conn.each(
+        let _flow = self.conn.each(
             &OutgoingLinkRow::OF_ANNOTATION,
             params![native(&record.rev), role.as_str(), native(&record.root)],
             |row| {
@@ -708,7 +708,7 @@ impl Links for StoredLinks<'_> {
             Entity::Alternate => &RevisionRow::ALTERNATES,
         };
         let mut result = Vec::new();
-        let _ = self.conn.each(statement, [root.as_ref()], |row| {
+        let _flow = self.conn.each(statement, [root.as_ref()], |row| {
             if self.in_view(row.created_at) && self.committed(row.commit_number) {
                 result.push(entity.revision(&root, &row.id));
             }
