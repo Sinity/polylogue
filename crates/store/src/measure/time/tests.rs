@@ -872,3 +872,18 @@ fn a_background_call_ends_at_its_recorded_outcome() {
     assert_eq!(stored, computed);
     assert_eq!(stored[0]["tool_sum_ms"], 2_500);
 }
+
+#[test]
+fn a_turn_boundary_does_not_turn_harness_activity_into_human_wait() {
+    let (_, parties) = calculate(
+        &[
+            m("answer", Some(0), "model", "text", true),
+            m("notice", Some(30_000), "harness", "text", false),
+            m("follow-up", Some(50_000), "human", "text", false),
+        ],
+        &[],
+        CLUSTER_GAP_MS,
+    );
+    assert_eq!(party(&parties, "human"), 0);
+    assert_eq!(party(&parties, "unattributed"), 50_000);
+}
