@@ -277,7 +277,11 @@ fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
                 continue_call: None,
             },
         }),
-        History::Reconstructed { messages, digest } => {
+        History::Reconstructed {
+            messages,
+            digest,
+            instructions,
+        } => {
             let status = match digest {
                 DigestMatch::Matches => {
                     "Recorded request digest matches the reconstructed context."
@@ -293,6 +297,24 @@ fn request_items(recorded: &RecordedRequest) -> Vec<ReadItem> {
                     text: status.into(),
                 },
             });
+            for file in instructions {
+                use polylogue_store::requests::InstructionRevision;
+                let evidence = match &file.revision {
+                    InstructionRevision::Unknown => "no matching captured revision".to_owned(),
+                    InstructionRevision::Ambiguous => {
+                        "multiple matching captured revisions".to_owned()
+                    }
+                    InstructionRevision::Exact {
+                        input,
+                        number,
+                        chain,
+                    } => format!("matches input {input}, revision {number}, chain {chain}"),
+                };
+                out.push(ReadItem{
+                    source:Source::record(&file.reference),
+                    kind:ItemKind::Text{text:format!("Included in the recorded request: {} ({}), {evidence}. Model use is unknown.",file.path,file.scope)},
+                });
+            }
             for (index, message) in messages.iter().enumerate() {
                 let role = message.message["role"].as_str().unwrap_or("unknown");
                 let content = &message.message["content"];

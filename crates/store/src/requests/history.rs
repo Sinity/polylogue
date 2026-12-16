@@ -10,6 +10,7 @@ pub enum History {
     Reconstructed {
         messages: Vec<RequestMessage>,
         digest: DigestMatch,
+        instructions: Vec<Instruction>,
     },
 }
 
@@ -73,6 +74,7 @@ fn reconstruct(request: &Value, shape: &Value, messages: Vec<RequestMessage>) ->
     History::Reconstructed {
         messages,
         digest: result,
+        instructions: Vec::new(),
     }
 }
 
@@ -114,7 +116,7 @@ impl Reader<'_> {
             "SELECT e.id,e.kind,{SESSION_EVENT_COLUMNS} FROM event e INDEXED BY event_session
              JOIN event_parse p ON p.pk=e.statement_pk JOIN session s ON s.pk=e.session_pk
              WHERE e.session_pk=?1 AND p.input_pk=?2 AND p.chain=?3
-             AND p.source_start<=?4 AND e.kind IN ('api_request','api_request_blob') ORDER BY p.source_start,e.id"
+             AND ((e.kind='api_request' AND p.source_start<=?4) OR e.kind='api_request_blob') ORDER BY p.source_start,e.id"
         ))?;
         let mut rows = statement.query(params![
             source.session_pk,
@@ -229,7 +231,16 @@ impl Reader<'_> {
                 message: message.message.clone(),
             });
         }
-        Ok(reconstruct(request, shape, messages))
+        let mut history = reconstruct(request, shape, messages);
+        if let History::Reconstructed {
+            messages,
+            digest: DigestMatch::Matches,
+            instructions,
+        } = &mut history
+        {
+            *instructions = self.instructions(&source, messages)?;
+        }
+        Ok(history)
     }
 }
 
@@ -317,5 +328,100 @@ impl Reader<'_> {
                 .or_insert(RequestMessage { reference, message });
         }
         Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct Instruction {
+    pub reference: String,
+    pub path: String,
+    pub scope: String,
+    pub revision: InstructionRevision,
+}
+
+#[derive(Debug)]
+pub enum InstructionRevision {
+    Unknown,
+    Ambiguous,
+    Exact {
+        input: String,
+        number: i64,
+        chain: i64,
+    },
+}
+
+impl Reader<'_> {
+    /// Compare with revision observations on the request's machine.
+    /// Never open a path supplied by the recorded message.
+    fn instructions(
+        &self,
+        source: &RequestSource,
+        messages: &[RequestMessage],
+    ) -> Result<Vec<Instruction>> {
+        let mut files = Vec::new();
+        for message in messages {
+            for file in
+                polylogue_sources::claude_code::instructions::included_files(&message.message)
+            {
+                self.check()?;
+                let revision =
+                    self.instruction_revision(source, file.path, file.body.as_bytes())?;
+                files.push(Instruction {
+                    reference: message.reference.clone(),
+                    path: file.path.into(),
+                    scope: file.scope.into(),
+                    revision,
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    fn instruction_revision(
+        &self,
+        source: &RequestSource,
+        path: &str,
+        body: &[u8],
+    ) -> Result<InstructionRevision> {
+        use InstructionRevision::{Ambiguous, Exact, Unknown};
+        let conn = self.conn()?;
+        let mut sql=conn.prepare_cached(
+            "WITH request_capture AS (
+                SELECT o.machine FROM inputs.observation o
+                JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
+                WHERE o.input=?1 AND r.chain=?2 AND r.length>?3
+                ORDER BY o.commit_number,o.id LIMIT 1
+             )
+             SELECT DISTINCT r.input,r.number,r.chain,r.length
+             FROM request_capture c JOIN inputs.observation o ON o.machine=c.machine AND o.path_bytes=?4
+             JOIN inputs.revision r ON r.input=o.input AND r.number=o.revision
+             WHERE r.length=?5"
+        )?;
+        let mut rows = sql.query(params![
+            source.input,
+            source.chain,
+            source.start,
+            path.as_bytes(),
+            body.len()
+        ])?;
+        let store = self.blob_reader()?;
+        let mut found = Unknown;
+        while let Some(row) = rows.next()? {
+            self.check()?;
+            let input: String = row.get(0)?;
+            let chain = row.get(2)?;
+            let bytes = self.stored_range(&input, chain, 0, row.get(3)?, &store)?;
+            if bytes == body {
+                if !matches!(found, Unknown) {
+                    return Ok(Ambiguous);
+                }
+                found = Exact {
+                    input,
+                    number: row.get(1)?,
+                    chain,
+                };
+            }
+        }
+        Ok(found)
     }
 }

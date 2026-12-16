@@ -12,7 +12,7 @@ use std::io::BufReader;
 use std::sync::Arc;
 
 mod history;
-pub use history::{DigestMatch, History, RequestMessage};
+pub use history::{DigestMatch, History, Instruction, InstructionRevision, RequestMessage};
 
 const CLAUDE_CODE: &str = polylogue_sources::claude_code::ORIGIN;
 

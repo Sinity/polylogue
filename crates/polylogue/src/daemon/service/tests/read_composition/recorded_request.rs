@@ -595,3 +595,80 @@ fn recorded_request_restores_repeated_assistant_messages_by_block_index() {
         "Recorded request digest differs from the reconstructed context.",
     );
 }
+
+#[test]
+fn recorded_request_cites_the_included_file_after_an_edit_and_streams_its_blob_once() {
+    use sha2::{Digest, Sha256};
+    let home = ClaudeHome::new();
+    let path = home.file("memory/file.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "Original").unwrap();
+    let reminder = format!(
+        "<system-reminder>\nContext\n\nContents of {} (project):\n\nOriginal\n</system-reminder>",
+        path.display()
+    );
+    let body = json!({"content":[{"text":reminder,"type":"text"}],"role":"user"});
+    let hash = |mut value: Value| {
+        value.sort_all_objects();
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()))
+    };
+    let blob = json!({"type":"api-request-blob","sessionId":SESSION,"hash":hash(body.clone()),"message":body});
+    let mut a = request(
+        SESSION,
+        "q1",
+        "8a76dede2322cf82694e92cf9132071a294b547c8203f6e1d8c203fe2ff590b3",
+        "model-a",
+        TIED,
+    );
+    a["tail"] = json!([blob["hash"]]);
+    a["requestDigest"] = json!(hash(
+        json!({"messages":[body],"model":"model-a","system":[{"text":"System A","type":"text"}],"tools":[{"name":"tool_a"}]})
+    ));
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            shape(
+                SESSION,
+                a["shapeHash"].as_str().unwrap(),
+                "System A",
+                "tool_a",
+            ),
+            a,
+            response("answer", "prompt-a", "provider", Some("q1"), Some(LATE)),
+            blob.clone(),
+        ],
+    );
+    let target = message("answer");
+    let citation = |d: &Daemon| {
+        read(d, &target)
+            .into_iter()
+            .find_map(|item| match item.kind {
+                ItemKind::Text { text }
+                    if text.contains("matches input ") && text.contains("(project)") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .expect("matching revision")
+    };
+    let before = {
+        let runtime = captured(&home, 1 << 16);
+        citation(&runtime.daemon)
+    };
+    std::fs::write(&path, "Replaced").unwrap();
+    let runtime = captured(&home, 1 << 16);
+    assert_eq!(citation(&runtime.daemon), before);
+    let mut request = context_request(&target);
+    request.delivery = ReadDelivery::Stream;
+    let records = stream_records(&runtime.daemon, at_capture(request));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r.record(),Some(Record::Event(e)) if e.event.data==blob))
+            .count(),
+        1
+    );
+}

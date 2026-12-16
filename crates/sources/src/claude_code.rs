@@ -22,6 +22,7 @@ pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
 mod fields;
+pub mod instructions;
 
 pub mod side;
 
