@@ -129,7 +129,7 @@ fn a_reference_in_another_case_names_no_session() {
             Err(refused) => assert!(
                 matches!(
                     &refused,
-                    crate::StoreError::Selection {
+                    polylogue_store::StoreError::Selection {
                         code: polylogue_model::Code::NotFound,
                         ..
                     }
