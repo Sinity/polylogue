@@ -56,12 +56,21 @@ def files(root, skip=()):
 started = list(lines(section("Getting started")))
 assert any(line.startswith("polylogue demo ") for line in started), started
 assert "polylogue install claude-code --dry-run" in started, started
-before_install = files(home)
+def changed(before):
+    """The paths whose bytes differ from `before`: a preview writes none."""
+    after = files(home)
+    return sorted(str(path) for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+
 for line in started:
     if line == "polylogue install claude-code":
+        before = files(home)
         preview = json.loads(run("polylogue --json install claude-code --dry-run"))
-        assert files(home) == before_install, "the preview wrote"
+        assert not changed(before), ("the preview wrote", changed(before))
+    before = files(home)
     run(line)
+    if "--dry-run" in line:
+        assert not changed(before), ("the preview wrote", line, changed(before))
 
 # The preview named every file the install wrote, with its bytes, and the
 # skill is the manual.
@@ -81,8 +90,13 @@ demo = next(line for line in started if line.startswith("polylogue demo "))
 tour = home / shlex.split(demo)[2].removeprefix("~/")
 archive = tour / "archive"
 transcript = (tour / "transcript.md").read_text()
+# Each of the ten steps is `## title`, its description and its command line;
+# a step's output can print further command lines (a continuation), which a
+# newcomer may run too.
+steps = re.findall(r"^## .+\n\n.+\n\n(polylogue .+)\n\n", transcript, re.M)
+assert len(steps) == 10, transcript
 printed = [line for line in transcript.splitlines() if line.startswith("polylogue ")]
-assert len(printed) == 10, transcript
+assert set(steps) <= set(printed), (steps, printed)
 selected = f"polylogue --archive {shlex.quote(str(archive))} "
 daemon = subprocess.Popen(shlex.split(selected) + ["--listen", "off", "daemon", "--no-sources"],
                           env=env, cwd=tour, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

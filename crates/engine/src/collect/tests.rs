@@ -160,8 +160,7 @@ fn database_sidecars_name_the_database_for_its_capture_scheduler() {
 fn config(home: &Path) -> Config {
     Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
-        home: home.to_owned(),
-        tool_dirs: Default::default(),
+        roots: crate::Roots::new(home.to_owned()),
         workers: 1,
         memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,
@@ -253,7 +252,9 @@ fn a_tool_directory_variable_moves_the_root() {
     fs::create_dir_all(own.join("projects/-proj")).unwrap();
     fs::write(own.join("projects/-proj/s1.jsonl"), "{}\n").unwrap();
     let mut c = config(home.path());
-    c.tool_dirs.insert("CLAUDE_CONFIG_DIR".into(), own.clone());
+    c.roots
+        .tool_dirs
+        .insert("CLAUDE_CONFIG_DIR".into(), own.clone());
     let found = scan_with_file_counts(&c).found;
     assert_eq!(found.len(), 1);
     assert!(found[0].path.starts_with(&own));
@@ -334,7 +335,7 @@ fn root_follows_tool_variable_and_hermes_profiles_are_full_homes() {
     fs::write(own.join("SOUL.md"), "context").unwrap();
     fs::write(own.join("profiles/research/memories/MEMORY.md"), "memory").unwrap();
     let mut c = config(home.path());
-    c.tool_dirs.insert("HERMES_HOME".into(), own.clone());
+    c.roots.tool_dirs.insert("HERMES_HOME".into(), own.clone());
     let scan = scan_with_file_counts(&c);
     assert_eq!(scan.found.len(), 2);
     assert!(scan.found.iter().all(|file| file.path.starts_with(&own)));
@@ -656,8 +657,7 @@ fn completed_walk_distinguishes_accessible_empty_absent_and_unavailable_roots() 
     use polylogue_model::capture::Accessibility;
     let home = polylogue_testkit::ClaudeHome::new();
     let mut config = crate::test_config();
-    config.home = home.home.clone();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.home.clone());
     std::fs::create_dir_all(home.home.join(".codex")).unwrap();
     // A self-referential symlink is a real metadata failure even as root.
     std::os::unix::fs::symlink(".gemini", home.home.join(".gemini")).unwrap();
@@ -687,8 +687,7 @@ fn completed_walk_distinguishes_accessible_empty_absent_and_unavailable_roots() 
 fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored() {
     let home = polylogue_testkit::ClaudeHome::new();
     let mut config = crate::test_config();
-    config.home = home.home.clone();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.home.clone());
     let root = home.home.join(".codex");
     std::fs::create_dir_all(root.join("sessions")).unwrap();
     for i in 0..20 {
@@ -741,8 +740,7 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
 fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
     let home = polylogue_testkit::ClaudeHome::new();
     let mut config = crate::test_config();
-    config.home = home.home.clone();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.home.clone());
     let root = home.home.join(".claude");
     let write = |relative: &str, body: &[u8]| {
         let path = root.join(relative);
@@ -837,10 +835,10 @@ fn a_located_file_its_origin_declines_is_not_counted_as_collected() {
 fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
     let home = polylogue_testkit::ClaudeHome::new();
     let mut config = crate::test_config();
-    config.home = home.home.clone();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.home.clone());
     let sqlite = home.dir.path().join("state/codex-sqlite");
     config
+        .roots
         .tool_dirs
         .insert("CODEX_SQLITE_HOME".into(), sqlite.clone());
     let codex = home.home.join(".codex");
@@ -1006,8 +1004,7 @@ fn an_unreadable_declared_file_is_isolated_and_a_repaired_one_becomes_collected(
 fn polylogue_own_and_earlier_state_files_are_ignored_and_an_unmatched_spool_stays_unrecognized() {
     let home = polylogue_testkit::ClaudeHome::new();
     let mut config = crate::test_config();
-    config.home = home.home.clone();
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home.home.clone());
     let state = config.state_dir();
     let write = |relative: &str, body: &[u8]| {
         let path = state.join(relative);

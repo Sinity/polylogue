@@ -14,7 +14,7 @@ fn text(messages: &[polylogue_model::Message]) -> Vec<String> {
 fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_at(dir.path());
-    std::fs::create_dir_all(&config.home).unwrap();
+    std::fs::create_dir_all(&config.roots.home).unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     // Captures are stored in the spool; no daemon answers on this socket.
     let host = Arc::new(BrowserHost::at(&config, dir.path().join("daemon.sock")).unwrap());

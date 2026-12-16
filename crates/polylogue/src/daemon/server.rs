@@ -755,11 +755,11 @@ fn serve_owned(
     let runtime = service::start_owned(
         Arc::clone(&startup.config),
         engine,
-        run.lifetime,
+        &run,
         &owner.progress,
         &mut owner.archive,
         owner.previous.take(),
-        run.prepared_index.as_deref().map(std::ffi::OsStr::new),
+        startup.client.programs.clone(),
     )
     .map_err(ServeFailure::Start)?;
     let idle = runtime.idle();

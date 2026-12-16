@@ -485,8 +485,7 @@ fn unreadable_primary_deployment_stays_blocked_without_local_day() {
 fn fixture_configuration_uses_explicit_engine_inputs_and_has_no_external_outlets() {
     let root = tempfile::tempdir().unwrap();
     let engine = polylogue_engine::Config::new(
-        root.path().join("home"),
-        BTreeMap::new(),
+        polylogue_engine::Roots::new(root.path().join("home")),
         "fixture-machine".into(),
         "fixture-host".into(),
         2,

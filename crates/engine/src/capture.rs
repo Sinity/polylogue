@@ -834,7 +834,7 @@ impl Capture {
             );
             let state = self.config.state_dir();
             let paths = crate::collectors::CollectorPaths {
-                home: &self.config.home,
+                home: &self.config.roots.home,
                 state: &state,
                 spool: &spool,
             };

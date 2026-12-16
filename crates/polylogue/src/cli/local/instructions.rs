@@ -1,5 +1,5 @@
 //! The MCP card in each supported harness's global instructions file.
-use crate::{config::Startup, hook::Harness, installation::File};
+use crate::{config::Client, hook::Harness, installation::File};
 use std::{io, path::PathBuf};
 
 const OPEN: &str = "<!-- polylogue -->";
@@ -14,7 +14,7 @@ pub(super) fn block() -> String {
 }
 
 pub(super) fn install(
-    startup: &Startup,
+    client: &Client,
     arguments: &super::arguments::Install,
     json: bool,
     output: &mut dyn io::Write,
@@ -38,7 +38,7 @@ pub(super) fn install(
     };
     // The hook owner already resolves the harness's configured home. A settings
     // override changes only the settings file, never its global instructions.
-    let default_settings = crate::hook::settings_path(harness, &startup.engine)
+    let default_settings = crate::hook::settings_path(harness, &client.roots)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let path = default_settings.with_file_name(filename);
     if arguments.dry_run && !arguments.remove {
@@ -120,7 +120,7 @@ pub(super) fn install(
         crate::hook::install(
             &settings,
             harness,
-            || crate::hook::probe_version(harness, &startup.config.programs),
+            || crate::hook::probe_version(harness, &client.programs),
             !arguments.remove,
         )?;
         if restore {
