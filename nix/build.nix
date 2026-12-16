@@ -123,14 +123,6 @@ let
         jq -er '.chrome_extension_id' "$out/build-manifest.json" > "$out/share/polylogue/extension-id"
       '';
   checks = {
-    formats = pkgs.runCommand "polylogue-release-formats" { } ''
-      ${pkgs.jq}/bin/jq -e '
-        (.durable | keys == ["authored","inputs","queries","vectors"]) and
-        (.rebuild | has("base") and has("parse") and has("search")) and
-        (all(.durable[], .rebuild[]; type == "number" and . > 0))
-      ' ${formats}
-      cp ${formats} "$out"
-    '';
     compiler-cache = pkgs.runCommand "polylogue-compiler-cache" { } ''
       export CARGO_INCREMENTAL=1 CARGO_TARGET_DIR=/checkout/target
       export SCCACHE_CLIENT=${pkgs.writeShellScript "mock-sccache" ''
@@ -149,6 +141,14 @@ let
       touch "$out"
     '';
     settings = import ./checks/settings.nix { inherit pkgs; };
+    formats = pkgs.runCommand "polylogue-release-formats" { } ''
+      ${pkgs.jq}/bin/jq -e '
+        (.durable | keys == ["authored","inputs","queries","vectors"]) and
+        (.rebuild | has("base") and has("parse") and has("search")) and
+        (all(.durable[], .rebuild[]; type == "number" and . > 0))
+      ' ${formats}
+      cp ${formats} "$out"
+    '';
     inherit polylogue;
     fmt = craneLib.cargoFmt {
       inherit (common) src pname version;
