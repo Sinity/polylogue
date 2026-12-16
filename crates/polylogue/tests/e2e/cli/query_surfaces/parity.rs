@@ -168,7 +168,7 @@ fn morrow_totals_references_and_continuations_agree_across_transports() {
     drop(mcp);
     drop(daemon);
     polylogue_testkit::delete_index(&morrow.root);
-    let _rebuilt = start_daemon(&env);
+    let _rebuilt: crate::cli::Daemon = start_daemon(&env);
     for (via, answer) in answers(&env, &mut Mcp::start(&env), &current) {
         assert_eq!(
             value(answer).unwrap_err().kind.name(),
@@ -211,7 +211,7 @@ fn footer_reproduces_view_in_cli_and_mcp() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
     let arguments = json!({"selection":SESSION,"steps":[{"verb":"read","view":"dialogue"}]});
     let route = format!(
