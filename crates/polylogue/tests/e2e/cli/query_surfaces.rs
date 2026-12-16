@@ -611,7 +611,7 @@ fn morrow_retries_cite_the_failed_call_edit_and_pass_on_every_surface() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
     for surface in ["cli", "socket", "mcp"] {
         let reply = listing(
