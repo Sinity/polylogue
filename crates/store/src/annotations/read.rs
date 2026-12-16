@@ -313,5 +313,7 @@ fn annotation_bounds(
     }
 }
 
+mod related;
+
 #[cfg(test)]
 mod tests;

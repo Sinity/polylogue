@@ -1652,7 +1652,25 @@ fn rows_stream(
         })?;
     }
     let mut blobs = if request.delivery == ReadDelivery::Bundle {
-        Some(blobs::Blobs::new(reader)?)
+        let mut blobs = blobs::Blobs::new(reader)?;
+        // An entire kept result includes its original Save, even if no
+        // occurrence selected a row. A row address never exports its peers.
+        if reading.options.annotations()
+            && let Some(snapshot) = &header.snapshot
+            && let SelectionProof::Fixed { references, .. } = &snapshot.selection
+            && let [result @ Reference::Result { row: None, .. }] = references.as_slice()
+        {
+            authored::reference(reader, result, &mut |record, _facts| {
+                let record = ReadRecord::Original {
+                    record: Box::new(record),
+                    parts: vec![],
+                };
+                stream.record(&record)?;
+                blobs.record(&record, None, &mut stream, &check)?;
+                Ok(true)
+            })?;
+        }
+        Some(blobs)
     } else {
         None
     };
@@ -1674,6 +1692,19 @@ fn rows_stream(
                     stream.record(record)?;
                     if let Some(blobs) = &mut blobs {
                         blobs.record(record, attachments, &mut stream, &check)?;
+                        if let Some(original) = record.record() {
+                            authored::related(reader, original, &reading.options, |related| {
+                                if related.reference() == original.reference() {
+                                    return Ok(());
+                                }
+                                let extra = ReadRecord::Original {
+                                    record: Box::new(related),
+                                    parts: vec![],
+                                };
+                                stream.record(&extra)?;
+                                blobs.record(&extra, None, &mut stream, &check)
+                            })?;
+                        }
                     }
                 }
             }

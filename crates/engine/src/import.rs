@@ -842,11 +842,22 @@ impl FileImport {
         let mut restore_failed = None;
         let restored =
             authored::read_authored_log(stored.reader(Arc::new(self.archive.blobs()?)), |entry| {
-                let outcome = entry.restore(&self.writer).map_err(|error| {
-                    let text = error.to_string();
-                    restore_failed = Some(error);
-                    text
-                })?;
+                let outcome = match entry.restore(&self.writer) {
+                    Ok(outcome) => outcome,
+                    Err(polylogue_store::StoreError::Conflict(id)) => {
+                        let error = polylogue_store::StoreError::Conflict(id.clone());
+                        report.errors.push(
+                            polylogue_model::Failure::new(id, &error)
+                                .doing("restore authored record"),
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        let text = error.to_string();
+                        restore_failed = Some(error);
+                        return Err(text);
+                    }
+                };
                 *authored_position = (*authored_position).max(outcome.position.authored);
                 if outcome.outcome.repeat {
                     report.authored.present += 1;
