@@ -442,12 +442,14 @@ fn stored_id<T: StoredId>(value: ValueRef<'_>) -> FromSqlResult<T> {
 
 fn stored_hash(value: ValueRef<'_>) -> FromSqlResult<[u8; 32]> {
     let bytes = value.as_blob()?;
-    bytes.try_into().map_err(|error| {
-        other(format!(
-            "a stored hash has {} bytes, not 32: {error}",
+    // The only conversion failure is a length mismatch. Report both lengths.
+    let Ok(hash) = bytes.try_into() else {
+        return Err(other(format!(
+            "a stored hash has {} bytes, not 32",
             bytes.len()
-        ))
-    })
+        )));
+    };
+    Ok(hash)
 }
 
 fn stored_time(value: ValueRef<'_>) -> FromSqlResult<Timestamp> {

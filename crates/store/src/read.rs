@@ -1824,7 +1824,12 @@ impl Reader<'_> {
                 .attrs_json
                 .map(|attrs| serde_json::from_str(&attrs))
                 .transpose()
-                .map_err(|error| unreadable(&format!("unparseable attributes: {error}")))?;
+                .map_err(|error| {
+                    // Parser messages can quote private attributes. Keep only the location.
+                    crate::log!(error, "invalid message attributes at line {}, column {}",
+                        error.line(), error.column());
+                    unreadable("unparseable attributes")
+                })?;
             let Json((at, accuracy)) = row.at_time;
             let message = Message {
                 id: row.id,
