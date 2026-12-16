@@ -279,6 +279,29 @@ pub const PROCESS_PREFIX: &str = "process_";
 pub const REGISTRY_PREFIX: &str = "registry_";
 pub const GIT_PREFIX: &str = "git_";
 
+/// The checkout observation recorded by a hook. Older captures put the
+/// reason among all missing observations instead of on the observation.
+pub fn hook_repository_state(data: &Json) -> Option<crate::read::ValueState<Json>> {
+    use crate::read::ValueState;
+    if let Some(state) = data.get("repo_state") {
+        return Some(match state.str("unavailable") {
+            Some(reason) => ValueState::Unavailable {
+                reason: reason.to_owned(),
+            },
+            None => ValueState::known(state.clone()),
+        });
+    }
+    let reason = data
+        .get("unstated")?
+        .as_array()?
+        .iter()
+        .filter_map(Json::as_str)
+        .find(|r| r.starts_with("repository state:"))?;
+    Some(ValueState::Unavailable {
+        reason: reason.to_owned(),
+    })
+}
+
 /// Whether an event of this kind is live events.
 pub fn is_live_event(kind: &str) -> bool {
     kind.starts_with(HOOK_PREFIX)

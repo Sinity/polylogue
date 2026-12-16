@@ -508,16 +508,11 @@ pub(super) fn lay_out(
     still_wanted(reader)?;
     if options.view == View::Changes
         && entry.entry.kind == EntryKind::Event
-        && !matches!(
-            entry.entry.event_kind.as_deref(),
-            Some(
-                "hook_user_prompt_submit"
-                    | "hook_before_agent"
-                    | "hook_pre_llm_call"
-                    | "hook_stop"
-                    | "hook_after_agent"
-            )
-        )
+        && !entry
+            .entry
+            .event_kind
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with(polylogue_model::live::HOOK_PREFIX))
     {
         return Ok(laid);
     }
@@ -932,25 +927,7 @@ fn project_layout(
     {
         // Keep each observation at its event, never on an adjacent message
         // whose relationship to the hook the harness did not establish.
-        let state = row.event.data.get("repo_state");
-        let reason = row
-            .event
-            .data
-            .get("unstated")
-            .and_then(|v| v.as_array())
-            .and_then(|reasons| {
-                reasons
-                    .iter()
-                    .filter_map(|r| r.as_str())
-                    .find(|r| r.starts_with("repository state:"))
-            });
-        if state.is_some() || reason.is_some() {
-            let value = match state {
-                Some(value) => ValueState::known(value.clone()),
-                None => ValueState::Unavailable {
-                    reason: reason.unwrap_or_default().to_owned(),
-                },
-            };
+        if let Some(value) = polylogue_model::live::hook_repository_state(&row.event.data) {
             facts.cards.push(Card::Fields {
                 title: format!("Repository at {}", row.event.kind),
                 figures: vec![Figure {
