@@ -356,6 +356,69 @@ impl Watcher {
         out
     }
 
+    /// Read the kernel's current directory only while the watched process
+    /// still has the same identity. Recorded cwd values never authorize reads.
+    fn instructions(&self) -> BTreeSet<PathBuf> {
+        let mut files = BTreeSet::new();
+        let Some(proc_root) = &self.proc_root else {
+            return files;
+        };
+        for (session, watched) in &self.watched {
+            let Ok(id) = SessionId::parse(session) else {
+                continue;
+            };
+            let Some(tool) = polylogue_sources::locations::TOOLS
+                .iter()
+                .find(|tool| tool.name == id.origin().as_str())
+            else {
+                continue;
+            };
+            if self.root_running(&watched.root) != Some(true) {
+                continue;
+            }
+            let cwd = match std::fs::read_link(
+                proc_root.join(watched.root.pid.to_string()).join("cwd"),
+            ) {
+                Ok(cwd) => cwd,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    polylogue_store::log!(warning, "reading live process directory: {error}");
+                    continue;
+                }
+            };
+            if self.root_running(&watched.root) != Some(true) {
+                continue;
+            }
+            let Some(repository) = ::git_identity::repository_of(&cwd) else {
+                continue;
+            };
+            for directory in cwd
+                .ancestors()
+                .take_while(|dir| dir.starts_with(&repository))
+            {
+                for location in tool
+                    .locations
+                    .iter()
+                    .filter(|location| location.in_repository)
+                {
+                    let path = directory.join(location.pattern);
+                    match path.symlink_metadata() {
+                        Ok(metadata) if metadata.is_file() => {
+                            files.insert(path);
+                        }
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => polylogue_store::log!(
+                            warning,
+                            "checking repository instruction file: {error}"
+                        ),
+                    }
+                }
+            }
+        }
+        files
+    }
+
     /// Whether `root` still runs. An inaccessible native record leaves this
     /// unknown and must not end the archived process interval.
     fn root_running(&self, root: &ProcessIdentity) -> Option<bool> {
@@ -1544,24 +1607,51 @@ pub(crate) fn run(
                 edited_files = live.edited_files(now_ms);
                 live_clock.remember(&live.untils(now_ms));
             }
-            refreshed = Some(Instant::now());
+            // Commits between scheduled samples must not postpone checking
+            // the same process for changed files or a new working directory.
+            if refresh_due {
+                refreshed = Some(Instant::now());
+            }
         }
         if changed.content || changed.authored || refresh_due {
             crate::daemon::service::acts::finish_ended(&daemon, now_ms, false);
         }
-        if !due.is_empty() {
-            let _ = daemon.writer().live_clock(due);
+        if !due.is_empty()
+            && let Err(error) = daemon.writer().live_clock(due)
+        {
+            polylogue_store::log!(warning, "updating live session times: {error}");
         }
         if record {
             let mut process_lines = watcher.update_roots(&roots, now);
+            if refresh_due || !process_lines.is_empty() {
+                let instructions = watcher.instructions();
+                if !instructions.is_empty() {
+                    daemon.capture_instructions(instructions);
+                }
+            }
             process_lines.extend(watcher.sample(now, Instant::now()));
-            let _ = watcher.append_process(&paths.spool, &process_lines);
-            let _ = registry_lines.append(&paths.spool, &boot, &registry.read(now, identity));
-            let _ = git_lines.append(
-                &paths.spool,
-                &boot,
-                &commit_watcher.read(&edited_files, now),
-            );
+            for (source, result) in [
+                (
+                    "process",
+                    watcher.append_process(&paths.spool, &process_lines),
+                ),
+                (
+                    "registry",
+                    registry_lines.append(&paths.spool, &boot, &registry.read(now, identity)),
+                ),
+                (
+                    "git",
+                    git_lines.append(
+                        &paths.spool,
+                        &boot,
+                        &commit_watcher.read(&edited_files, now),
+                    ),
+                ),
+            ] {
+                if let Err(error) = result {
+                    polylogue_store::log!(warning, "appending live {source} observations: {error}");
+                }
+            }
         }
         // Wake for the next sample, a root's exit, the next clock
         // transition, new roots (at most a second later) or the stop signal.

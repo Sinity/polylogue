@@ -12,6 +12,7 @@ pub struct NativeDocument {
     tool: &'static str,
     purpose: DocumentPurpose,
     title: String,
+    directory: Option<std::path::PathBuf>,
 }
 
 impl NativeDocument {
@@ -31,6 +32,7 @@ impl NativeDocument {
             tool: file.tool,
             purpose,
             title: path.file_name()?.to_str()?.into(),
+            directory: path.parent().map(Path::to_path_buf),
         })
     }
 
@@ -59,7 +61,7 @@ impl DocumentParser for NativeParser {
                 let mut document =
                     Document::new(DocumentId::new(origin, native), self.file.purpose);
                 document.title = Some(self.file.title.clone());
-                document.metadata = serde_json::json!({"input":self.input,"chain":self.chain,"tool":self.file.tool});
+                document.metadata = serde_json::json!({"input":self.input,"chain":self.chain,"tool":self.file.tool,"directory":self.file.directory.as_deref().and_then(Path::to_str)});
                 document.blocks.push(Block::Text {
                     text: text.to_owned(),
                 });

@@ -118,6 +118,8 @@ pub struct Location {
     /// A glob of path components: `*` within one, `**` for any number.
     pub pattern: &'static str,
     pub kind: SideKind,
+    /// A literal file the harness also reads in a working tree.
+    pub in_repository: bool,
     /// The origin whose session the files belong to and the component of
     /// the path that names it, when the path names one.
     pub session: Option<(&'static str, SessionIn)>,
@@ -136,7 +138,15 @@ const fn at(pattern: &'static str, kind: SideKind) -> Location {
     Location {
         pattern,
         kind,
+        in_repository: false,
         session: None,
+    }
+}
+
+const fn instruction(name: &'static str) -> Location {
+    Location {
+        in_repository: true,
+        ..at(name, SideKind::Instructions)
     }
 }
 
@@ -488,7 +498,7 @@ pub static TOOLS: &[Tool] = &[
         locations: &[
             at("*.meta.json", SideKind::AgentMetadata),
             at("tool-results/**", SideKind::ToolOutput),
-            at("CLAUDE.md", SideKind::Instructions),
+            instruction("CLAUDE.md"),
             at("memory/**", SideKind::Memory),
             at("todos/**", SideKind::TodoList),
             at("tasks/**", SideKind::Task).session_directory("claude-code", 1),
@@ -548,8 +558,8 @@ pub static TOOLS: &[Tool] = &[
                 SideKind::CompressedRollout,
             ),
             at("archived_sessions/**", SideKind::SessionFile),
-            at("AGENTS.md", SideKind::Instructions),
-            at("AGENTS.override.md", SideKind::Instructions),
+            instruction("AGENTS.md"),
+            instruction("AGENTS.override.md"),
             at("memories/**/*.md", SideKind::Memory),
             at("attachments/**", SideKind::Attachment),
             at("shell_snapshots/**", SideKind::ShellSnapshot),
@@ -594,6 +604,7 @@ pub static TOOLS: &[Tool] = &[
             default: ".gemini",
         },
         locations: &[
+            instruction("GEMINI.md"),
             at("tmp/*/chats/session-*.json", SideKind::SessionFile),
             at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
             at("tmp/*/chats/*/*.json", SideKind::SessionFile),

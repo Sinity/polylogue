@@ -566,6 +566,19 @@ impl Capture {
         self.loaded = false;
     }
 
+    /// Queue verified live checkout files without walking their directories.
+    pub(crate) fn instructions(&mut self, paths: std::collections::BTreeSet<PathBuf>) {
+        let origin = polylogue_sources::origin::by_name(polylogue_sources::origin::TOOL_CONTEXT)
+            .expect("context origin");
+        for path in paths {
+            if origin.native_document(&path).is_some()
+                && !self.found.iter().any(|(file, _)| file.path == path)
+            {
+                self.found.push_back((FoundFile { path, origin }, true));
+            }
+        }
+    }
+
     /// Walks every source at the next step.
     pub(crate) fn walk(&mut self) {
         self.walk_wanted = true;
