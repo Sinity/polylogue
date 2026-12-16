@@ -2018,7 +2018,9 @@ pub(super) fn composed_apart_differences(
     unmarked_only: bool,
     every_seed: bool,
 ) -> String {
-    use crate::writer::session_rows::component::{ComposeInput, compose_component, stored};
+    use crate::writer::session_rows::component::{
+        ComposeInput, compose_component, read_message, stored,
+    };
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let names: Vec<String> = conn
         .prepare(
@@ -2046,7 +2048,8 @@ pub(super) fn composed_apart_differences(
             continue;
         }
         let composed = compose_component(&input).unwrap();
-        let held = stored(&conn, &composed).unwrap().rows;
+        let stored = stored(&conn, &composed).unwrap();
+        let held = stored.rows;
         fn differ<K: Ord + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(
             what: &str,
             composed: &BTreeMap<K, V>,
@@ -2063,7 +2066,26 @@ pub(super) fn composed_apart_differences(
             }
         }
         differ("session", &composed.sessions, &held.sessions, &mut found);
-        differ("message", &composed.messages, &held.messages, &mut found);
+        for id in composed
+            .messages
+            .keys()
+            .chain(stored.messages.keys())
+            .collect::<BTreeSet<_>>()
+        {
+            let a = composed
+                .messages
+                .contains_key(id)
+                .then(|| composed.messages.get(id).unwrap());
+            let b = stored
+                .messages
+                .get(id)
+                .map(|&pk| read_message(&conn, pk).unwrap());
+            if a != b {
+                found.push_str(&format!(
+                    "message {id:?}:\n  composed {a:?}\n  stored   {b:?}\n"
+                ));
+            }
+        }
         differ("member", &composed.members, &held.members, &mut found);
         differ("event", &composed.events, &held.events, &mut found);
         differ(
