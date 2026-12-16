@@ -223,7 +223,14 @@ fn install(startup: &Startup, driver: &auth::Drive, extra: &[&str]) -> (ExitCode
     args.extend_from_slice(extra);
     let (_, parsed) = crate::cli::parse(&args).unwrap();
     let mut output = vec![];
-    let exit = super::super::install_with_output(&parsed, startup, true, &mut output, driver);
+    let exit = super::super::install_with_output(
+        &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
+        startup,
+        true,
+        &mut output,
+        driver,
+    );
     (exit, output)
 }
 /// The one scope the Drive collector may ask for.

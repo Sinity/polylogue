@@ -28,3 +28,46 @@ pub fn query_options(now: &str, zone: &str, day_start: i8, origins: &[&str]) -> 
         conversation_session: None,
     }
 }
+
+/// Saved queries `name → text`, each prepared through the production plan
+/// factory once the names it uses are bound; a definition that never
+/// prepares stays as unparsed text.
+pub fn saved_bindings(
+    definitions: &[(&str, &str)],
+) -> std::collections::BTreeMap<String, Vec<polylogue_query::SavedQuery>> {
+    let mut bindings = polylogue_query::Bindings::default();
+    for (name, text) in definitions {
+        bindings.saved.insert(
+            (*name).into(),
+            vec![polylogue_query::SavedQuery {
+                text: (*text).into(),
+                revision: format!("{name}-revision"),
+                root: format!("{name}-first"),
+                hash: query_language::identity::QueryId([0; 32]),
+                denominator: None,
+                conflicts: vec![],
+                body: polylogue_query::SavedQueryBody::Available {
+                    object: None,
+                    syntax: (*text).into(),
+                    parsed: None,
+                },
+            }],
+        );
+    }
+    for _ in 0..definitions.len() {
+        for (name, text) in definitions {
+            if let Ok(plan) = polylogue_query::plan::prepare(text, &bindings, |_| Ok(())) {
+                bindings.saved.remove(*name);
+                bindings
+                    .add_saved(
+                        name,
+                        &plan,
+                        &format!("{name}-revision"),
+                        &format!("{name}-first"),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    bindings.saved
+}

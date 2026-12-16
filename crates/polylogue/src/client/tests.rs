@@ -137,6 +137,7 @@ fn an_async_caller_that_cancels_hangs_up_its_connection() {
             let call = call_as_bounded(
                 &target,
                 &request,
+                None,
                 &cancelled,
                 this_process(),
                 None,
@@ -188,6 +189,7 @@ fn a_call_cancelled_before_the_daemon_listens_ends_and_never_reaches_it() {
             let call = call_as_bounded(
                 &target,
                 &request,
+                None,
                 &cancelled,
                 this_process(),
                 None,

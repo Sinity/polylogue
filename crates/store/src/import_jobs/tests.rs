@@ -443,3 +443,74 @@ fn negative_stored_count_is_invalid() {
     let error = reads.reader().unwrap().import_job("job").unwrap_err();
     assert!(matches!(error, StoreError::StoredValue { .. }), "{error:?}");
 }
+
+#[test]
+fn checking_a_claim_reads_its_state_without_writing() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    start(&writer, "j1", "chatgpt");
+    let claim = || {
+        write(
+            &writer,
+            UserWrite::ImportJobClaim {
+                by: "ext-1".into(),
+                deferred: Vec::new(),
+            },
+        )
+        .unwrap();
+    };
+    claim();
+    let first = generation(&reads, "j1");
+    let reader = reads.reader().unwrap();
+    let job = reader.import_job("j1").unwrap().unwrap();
+    let at = job.events.last().unwrap().at;
+    let held = |by: &str, generation: &str, at: i64| {
+        reads
+            .reader()
+            .unwrap()
+            .import_claim_held("j1", by, generation, at)
+    };
+    assert_eq!(held("ext-1", &first, at).unwrap(), at + IMPORT_JOB_CLAIM_MS);
+    assert!(matches!(
+        held("ext-2", &first, at),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    // An expired claim is no longer held.
+    assert!(matches!(
+        held("ext-1", &first, at + IMPORT_JOB_CLAIM_MS + 1),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    assert_eq!(
+        reads
+            .reader()
+            .unwrap()
+            .import_job("j1")
+            .unwrap()
+            .unwrap()
+            .events
+            .len(),
+        job.events.len()
+    );
+    // A later claim by the same instance supersedes the earlier generation.
+    claim();
+    let next = generation(&reads, "j1");
+    let at = reads
+        .reader()
+        .unwrap()
+        .import_job("j1")
+        .unwrap()
+        .unwrap()
+        .events
+        .last()
+        .unwrap()
+        .at;
+    assert!(matches!(
+        held("ext-1", &first, at),
+        Err(StoreError::ImportJob("not_the_claimant"))
+    ));
+    assert!(held("ext-1", &next, at).is_ok());
+    write(&writer, UserWrite::ImportJobCancel { job: "j1".into() }).unwrap();
+    assert!(matches!(
+        held("ext-1", &next, at),
+        Err(StoreError::ImportJob("job_ended"))
+    ));
+}

@@ -12,7 +12,7 @@ struct SelectionSql<'s> {
     applied: Vec<(units::DefaultId, String)>,
     defaults_only: Vec<String>,
     where_sql: Vec<String>,
-    why: Vec<(String, String, Vec<String>)>,
+    why: Vec<(String, String, Vec<String>, Option<bool>)>,
     matched: Option<MatchRel>,
     measure: Option<Measure>,
     explicit_order: Option<Vec<String>>,
@@ -181,7 +181,16 @@ impl<'a> Compiler<'a> {
                 let result = self.lower(&clause.filter, &scope, cx.inner());
                 let clause_ctes = std::mem::replace(&mut self.ctes, saved_ctes);
                 let alone = result?;
-                why.push((clause.text.clone(), alone, clause_ctes));
+                // Some(true) for a `since:` bound, Some(false) for `until:`.
+                let bound = match &clause.filter {
+                    Filter::Field(field) => match field.field.declaration().name {
+                        "since" => Some(true),
+                        "until" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                why.push((clause.text.clone(), alone, clause_ctes, bound));
             }
         }
         let ranking = top_level.take().map(Ranking::Text);
@@ -836,8 +845,27 @@ impl<'a> Compiler<'a> {
         let why = parts
             .why
             .iter()
-            .map(|(clause, cond, clause_ctes)| {
+            .enumerate()
+            .map(|(i, (clause, cond, clause_ctes, bound))| {
                 let ctes = super::search::with(clause_ctes);
+                let mut others = defaults_only.clone();
+                let mut others_ctes = vec![];
+                for (j, (_, other, other_ctes, _)) in parts.why.iter().enumerate() {
+                    if j != i {
+                        others.push(other.clone());
+                        others_ctes.extend(other_ctes.iter().cloned());
+                    }
+                }
+                let others_with = super::search::with(&others_ctes);
+                let others_where = and_all(&others);
+                let nearest_sql = bound.and_then(|since| {
+                    let stored = fields::time_window(parts.scope.unit, since, &parts.scope.a)?;
+                    let extreme = if since { "max" } else { "min" };
+                    let at = &stored.at;
+                    Some(format!(
+                        "{others_with}SELECT {extreme}({at}) AS nearest FROM {from} WHERE {others_where}"
+                    ))
+                });
                 WhyClause {
                     matches_sql: None,
                     sql: format!(
@@ -845,6 +873,21 @@ impl<'a> Compiler<'a> {
                         and_all(&[defaults_only.clone(), vec![cond.clone()]].concat())
                     ),
                     clause: clause.clone(),
+                    // Counted as the answer counts: physical matches fold
+                    // into their logical roots when that default applies.
+                    without_sql: Some({
+                        let counted = if applied
+                            .iter()
+                            .any(|(id, _)| *id == units::DefaultId::LogicalSessions)
+                        {
+                            let ids: Vec<_> = applied.iter().map(|(id, _)| *id).collect();
+                            and_all(&merged_sessions(&parts.scope, &from, &others, &ids, true))
+                        } else {
+                            others_where.clone()
+                        };
+                        format!("{others_with}SELECT count(*) FROM {from} WHERE {counted}")
+                    }),
+                    nearest_sql,
                 }
             })
             .collect();
@@ -871,6 +914,8 @@ impl<'a> Compiler<'a> {
                     }),
                     clause: describe.describe(),
                     sql: format!("SELECT count(*) FROM {from} WHERE {}", and_all(&others)),
+                    without_sql: None,
+                    nearest_sql: None,
                 }
             })
             .collect();
@@ -898,7 +943,7 @@ impl<'a> Compiler<'a> {
     ) -> Ranking {
         let near = &similarity.expression;
         let (pk, _) = row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
-        let rows = format!("f{}", self.ctes.len() + 1);
+        let rows = format!("f{}", self.next_number());
         let from = self.from(scope, Some(&Ranking::Similar(similarity.clone())));
         // Each list ties as a ranked answer does: the more recent row,
         // then natural identity, so the archive's insertion order never
@@ -916,7 +961,7 @@ impl<'a> Compiler<'a> {
             tie_columns.join(", "),
             and_all(where_sql)
         ));
-        let fused = format!("f{}", self.ctes.len() + 1);
+        let fused = format!("f{}", self.next_number());
         self.ctes.push(format!(
             "{fused} AS MATERIALIZED (SELECT k, CASE WHEN count(n) OVER () = 0 THEN t ELSE \
              -(1.0 / ({FUSION_K} + row_number() OVER (ORDER BY t IS NULL, t, {ties}))) \

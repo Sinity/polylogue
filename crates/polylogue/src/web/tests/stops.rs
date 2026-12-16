@@ -1,7 +1,6 @@
 //! A deadline and a client's hang-up each stop a read in progress, on the
 //! socket and on HTTP, through the requests a client sends; a stream the
-//! daemon's stop cuts ends with `shutting_down` (docs/latency.md,
-//! docs/operations.md).
+//! daemon's stop cuts ends with `shutting_down` (docs/operations.md).
 use super::*;
 use std::io::{Read, Write};
 use std::time::Duration;

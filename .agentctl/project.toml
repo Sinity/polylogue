@@ -16,21 +16,18 @@ unset = ["CARGO_TARGET_DIR", "PYTHONPATH", "PYTHONHOME"]
 # state. Broad checks use the shared compiler cache.
 
 [operations.fast]
-source = "snapshot"
 description = "Formatting and strict Clippy"
 exec = ["dev/shell", "cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "fast"]
 environment = { CARGO_INCREMENTAL = "0" }
 result = "exit"
 
 [operations.compile]
-source = "snapshot"
 description = "Type-check while writing: selected packages and targets, e.g. -p <package> --tests; pass further Cargo check arguments"
 exec = ["dev/shell", "cargo", "check", "--locked"]
 arguments = "required"
 result = "exit"
 
 [operations.check]
-source = "snapshot"
 description = "Formatting, Clippy and all tests in one batch build: to reproduce a failure the hosted check reported, or to verify a batch of changes"
 exec = ["dev/verify", "check"]
 environment = { CARGO_INCREMENTAL = "0" }
@@ -38,7 +35,6 @@ result = "exit"
 cache = "none"
 
 [operations.scenarios]
-source = "snapshot"
 description = "End-to-end runs of the real daemon, CLI and MCP server over synthetic archives"
 exec = ["dev/shell", "cargo", "run", "--locked", "-p", "xtask", "--", "scenarios"]
 environment = { CARGO_INCREMENTAL = "0" }
@@ -46,7 +42,6 @@ result = "exit"
 cache = "none"
 
 [operations.focused]
-source = "snapshot"
 description = "Run selected tests incrementally. Optional --cached, --target-dir PATH or --disk-fixtures (override private tmpfs), then -p, a test target and -E"
 exec = ["dev/verify", "test"]
 arguments = "required"

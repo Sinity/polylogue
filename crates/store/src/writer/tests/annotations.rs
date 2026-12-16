@@ -120,6 +120,7 @@ fn quoted_span_citations_must_match_the_source_before_the_note_is_written() {
                     valid_until: Change::Set(expires),
                     ..Default::default()
                 },
+                patches: Vec::new(),
             },
         ))
         .unwrap();

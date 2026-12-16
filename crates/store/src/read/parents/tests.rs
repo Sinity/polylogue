@@ -278,3 +278,79 @@ fn a_nested_cut_uses_the_reading_conversations_active_leaf() {
         ]
     );
 }
+
+/// A child with one valid and one malformed parent link keeps the valid
+/// parent's prefix and reports the malformed parent beside it.
+#[test]
+fn a_malformed_parent_is_reported_beside_the_valid_one() {
+    let mut archive = WriterArchive::new();
+    let first = message("first", "parent", Role::User, 1, Vec::new());
+    let own = message("own", "child", Role::User, 3, Vec::new());
+    archive.write("parent", vec![first.clone()]);
+    archive.write("child", vec![own]);
+    let mut fork = link(LinkKind::Fork, "claude-code:parent", "claude-code:child");
+    fork.branch_point = Some(first.id.clone());
+    archive.write_output(
+        "point",
+        "claude-code",
+        "/synthetic/point",
+        Output {
+            links: vec![fork],
+            ..Output::default()
+        },
+        1,
+    );
+    // No writer produces a malformed parent: it is stored-data damage.
+    {
+        let index = rusqlite::Connection::open(archive.archive.paths.index_db()).unwrap();
+        let columns: Vec<String> = index
+            .prepare("SELECT name FROM pragma_table_info('session_link') WHERE pk = 0")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let list = columns.join(",");
+        let values = columns
+            .iter()
+            .map(|c| {
+                if c == "parent_id" {
+                    "'malformed'"
+                } else {
+                    c.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let copied = index
+            .execute(
+                &format!("INSERT INTO session_link({list}) SELECT {values} FROM session_link WHERE child_id='claude-code:child'"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(copied, 1);
+    }
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let conn = reader.conn().unwrap();
+    let child = sid("child");
+    let pk: i64 = conn
+        .query_row(
+            "SELECT pk FROM session WHERE id=?1",
+            [child.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (keys, issues, _) =
+        parent_keys(conn, crate::row::SessionPk(pk), &child, KeyScope::Inherited).unwrap();
+    assert!(
+        keys.iter().any(|key| key.session == sid("parent")),
+        "the valid parent's prefix is kept ({} keys)",
+        keys.len()
+    );
+    assert!(
+        issues.iter().any(|issue| matches!(issue,
+            ParentIssue::InvalidParent { parent, .. } if parent == "malformed")),
+        "{issues:?}"
+    );
+}

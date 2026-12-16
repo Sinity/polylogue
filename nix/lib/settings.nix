@@ -165,32 +165,28 @@ in
       cacheHome,
       runtimeDir,
     }:
-    pkgs.writeShellScriptBin name ''
-      export HOME=${lib.escapeShellArg home}
-      export XDG_CONFIG_HOME=${lib.escapeShellArg configHome}
-      export XDG_DATA_HOME=${lib.escapeShellArg dataHome}
-      export XDG_CACHE_HOME=${lib.escapeShellArg cacheHome}
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.makeBinaryWrapper ]; } ''
       # Repository identity and commit capture run git. The caller's git
-      # comes first; a service's minimal PATH or a shell without git falls
-      # back to this one.
-      export PATH="''${PATH:+$PATH:}${lib.getBin pkgs.gitMinimal}/bin"
-      ${
-        if runtimeDir == null then
-          ''
-            export XDG_RUNTIME_DIR="/run/user/$(${pkgs.coreutils}/bin/id -u)"
-          ''
-        else
-          ''
-            export XDG_RUNTIME_DIR=${lib.escapeShellArg runtimeDir}
-          ''
-      }
-      exec -a "$0" ${lib.getExe package} --archive ${lib.escapeShellArg archive.path} --config ${
-        configDirectory (
-          archive
-          // {
-            stateHome = if default then stateHome else "${stateHome}/polylogue-archives/${name}";
-          }
-        )
-      }/polylogue/polylogue.toml "$@"
+      # comes first; a service's minimal PATH falls back to this one.
+      makeBinaryWrapper ${lib.getExe package} "$out/bin/${name}" --inherit-argv0 \
+        --set HOME ${lib.escapeShellArg home} \
+        --set XDG_CONFIG_HOME ${lib.escapeShellArg configHome} \
+        --set XDG_DATA_HOME ${lib.escapeShellArg dataHome} \
+        --set XDG_CACHE_HOME ${lib.escapeShellArg cacheHome} \
+        --set XDG_RUNTIME_DIR ${lib.escapeShellArg runtimeDir} \
+        --suffix PATH : ${lib.getBin pkgs.gitMinimal}/bin \
+        ${lib.concatMapStringsSep " " (flag: "--add-flag ${lib.escapeShellArg flag}") [
+          "--archive"
+          archive.path
+          "--config"
+          "${
+            configDirectory (
+              archive
+              // {
+                stateHome = if default then stateHome else "${stateHome}/polylogue-archives/${name}";
+              }
+            )
+          }/polylogue/polylogue.toml"
+        ]}
     '';
 }

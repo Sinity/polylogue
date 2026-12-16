@@ -1,6 +1,5 @@
 //! A guided tour through everyday commands over a separate Morrow archive.
 
-use polylogue_model::JsonExt as _;
 mod files;
 
 use crate::commands::{self, Command};
@@ -39,17 +38,12 @@ struct Tour {
 
 pub fn tour(
     _: &Command,
-    values: &command_surface::ParsedCommand,
+    _: &command_surface::ParsedCommand,
+    arguments: crate::cli::local::arguments::Tour,
     startup: &crate::config::Startup,
     json: bool,
 ) -> ExitCode {
-    let directory = values
-        .request
-        .arguments
-        .str("directory")
-        .map(str::to_owned)
-        .unwrap_or_default();
-    match run(Path::new(&directory), startup) {
+    match run(Path::new(&arguments.directory), startup) {
         Ok(tour) => {
             if json {
                 println!(

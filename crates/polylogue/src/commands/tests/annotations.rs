@@ -93,7 +93,7 @@ fn rows_declares_closed_authored_steps_and_uses_the_write_tool() {
     assert_eq!(call["name"], "polylogue_write");
     // The row's home is the read tool; the note step needs the write tool,
     // which the shared declarations choose and accept.
-    assert_eq!(row.tool, Some(crate::commands::Tool::Read));
+    assert_eq!(row.tool, Some(crate::commands::ToolAccess::Read));
     let parsed = declarations()
         .parse_mcp_call("polylogue_write", call["arguments"].clone())
         .unwrap();

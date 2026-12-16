@@ -8,7 +8,7 @@ Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCAC
 
 ## While writing
 
-Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `--test NAME` for an integration target or `--bin polylogue` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo hakari generate` after changing dependencies or features.
+Type-check a package and its tests with `cargo check --locked -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo hakari generate` after changing dependencies or features.
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 

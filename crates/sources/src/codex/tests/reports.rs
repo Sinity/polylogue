@@ -352,3 +352,75 @@ fn observation_identity_ignores_json_object_key_order_but_preserves_values_and_a
         crate::content_ids::untagged_hash(&json!({"a":[1,2],"z":{"first":0,"second":2}}))
     );
 }
+
+fn response_record(o: u64, response: &str, input: u64, output: u64) -> Json {
+    env(
+        o,
+        "token_usage_record",
+        json!({"thread_id": THREAD, "turn_id": "t1", "response_id": response,
+            "model": "gpt-synthetic", "usage": counters(input, output)}),
+    )
+}
+
+#[test]
+fn response_records_count_each_response_once_and_replace_running_totals() {
+    // Codex records each response's usage, then the running total that
+    // includes it. Counting both would charge every response twice.
+    let trace = vec![
+        meta(json!({})),
+        response_record(2, "resp_a", 10, 2),
+        count(3, counters(10, 2), counters(10, 2)),
+        response_record(4, "resp_b", 20, 3),
+        count(5, counters(30, 5), counters(20, 3)),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&trace), 0).unwrap();
+    let r = reports(&step);
+    assert_eq!(
+        r.iter().map(|r| r.report_id.as_str()).collect::<Vec<_>>(),
+        ["response:resp_a", "response:resp_b"]
+    );
+    assert!(r.iter().all(|r| r.measured_completion == Some(true)));
+    assert_eq!(r[1].usage.input, Some(20));
+    assert_eq!(r[1].model.as_deref(), Some("gpt-synthetic"));
+}
+
+#[test]
+fn a_response_copied_into_a_fork_keeps_its_identity() {
+    let record = response_record(3, "resp_parent", 10, 2);
+    let parent = vec![env(1, "session_meta", json!({"id":PARENT})), record.clone()];
+    let child = vec![
+        meta(json!({"parent_thread_id":PARENT,"forked_from_id":PARENT,
+            "subagent_history_start_ordinal":4})),
+        record,
+        response_record(5, "resp_child", 7, 1),
+    ];
+    let parent = run(
+        &Rollout {
+            thread: Some(PARENT.into()),
+        },
+        &mut ParserState::default(),
+        &jsonl(&parent),
+        0,
+    )
+    .unwrap();
+    let child = run(&rollout(), &mut ParserState::default(), &jsonl(&child), 0).unwrap();
+    // The writer stores one report per origin and identity, so the inherited
+    // response is the parent's one report, not a second charge.
+    assert_eq!(reports(&parent)[0].report_id, reports(&child)[0].report_id);
+    let owners: Vec<_> = child
+        .output
+        .events
+        .iter()
+        .filter(|e| e.event.kind == polylogue_model::reports::USAGE_REPORT)
+        .map(|e| {
+            e.event
+                .session
+                .as_ref()
+                .unwrap()
+                .native()
+                .as_str()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(owners, [PARENT, THREAD]);
+}

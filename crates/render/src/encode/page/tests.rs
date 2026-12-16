@@ -10,6 +10,7 @@ fn slot(root: &str, source: &str, author: Author, shows: SlotContent) -> ReadIte
         kind: ItemKind::Slot {
             slot: Box::new(SlotItem {
                 slot: format!("annotation:{root}"),
+                revision: Some(format!("{root}@{root}")),
                 parent: None,
                 position: "V".into(),
                 mode: SlotMode::Current,
@@ -292,32 +293,40 @@ slot annotation:s8 · placed by operator
 ";
 
 #[test]
-fn a_page_reads_in_markdown_with_its_text_as_written_and_its_excerpts_escaped() {
+fn a_page_in_markdown_is_its_working_copy() {
+    use polylogue_model::markdown::{BlockBody, parse_working_copy};
+    let printed = encoded(Format::Markdown);
+    let copy = parse_working_copy(&printed).unwrap();
+    assert_eq!(copy.title, "Flaky CI");
+    let bodies: Vec<_> = copy.blocks.iter().map(|block| &block.body).collect();
+    assert_eq!(bodies.len(), 9, "{printed}");
+    assert_eq!(copy.blocks[0].slot.as_deref(), Some("h1@h1"));
     assert_eq!(
-        encoded(Format::Markdown),
-        format!(
-            "\
-# Flaky CI
-page:flaky-ci · transcript
-
-### Evidence
-slot annotation:h1 · placed by operator
-
-It used `>=`.
-
-# A heading the author wrote
-— finding by agent · annotation:n1@n2
-[1] span:message:codex:m1#c=0-4 · ≠ source changed
-  cited: old &lt;b&gt;
-  now: new\\x1b
-  re-parsed: cited under codex=3, read under codex=4
-[2] url:https://example.org/ · ○ outside, not checked
-slot annotation:s1 · placed by operator
-
-> \\# not a heading
-> &lt;b&gt;bold&lt;/b&gt; \\x1b[31m
-{REST}"
-        )
+        bodies[0],
+        &BlockBody::Heading {
+            level: 3,
+            text: "Evidence".into()
+        }
+    );
+    // Authored text as written, with the exact revision check-in expects.
+    let BlockBody::Text {
+        annotation, text, ..
+    } = bodies[1]
+    else {
+        panic!("{printed}")
+    };
+    assert_eq!(annotation, "annotation:n1@n2");
+    assert_eq!(text, "It used `>=`.\n\n# A heading the author wrote");
+    // Captured text is a generated region, escaped like every archived text.
+    let BlockBody::Generated { label, text } = bodies[2] else {
+        panic!("{printed}")
+    };
+    assert_eq!(label, "excerpt");
+    assert!(text.starts_with("> \\# not a heading"), "{text}");
+    assert!(
+        bodies[3..]
+            .iter()
+            .all(|body| matches!(body, BlockBody::Generated { .. }))
     );
 }
 

@@ -93,6 +93,9 @@ jobs:
         with:
           rev: ${{ inputs.rev || '' }}
       - run: cargo xtask fast
+      # The shared fuzz runner reads the targets the nightly workflow runs.
+      - name: Fuzz targets
+        run: test "$(cargo xtask fuzz list | wc -l)" = 3
       # Tree-based evidence reused from staging does not prove the
       # transition from the first parent of the landed commit.
       - name: The recorded schema does not go back

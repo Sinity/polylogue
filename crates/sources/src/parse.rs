@@ -56,6 +56,20 @@ pub struct ParseStep {
     pub repeats_whole_conversations: bool,
 }
 
+impl ParseStep {
+    /// A step covering the whole of a `length`-byte input from its start,
+    /// whose records do not repeat whole conversations.
+    pub fn whole(output: Output, counts: RecordCounts, length: u64) -> Self {
+        Self {
+            output,
+            counts,
+            consumed: length,
+            start: 0,
+            repeats_whole_conversations: false,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
     #[error("a document must be parsed from its first byte, got offset {0}")]
@@ -107,13 +121,11 @@ pub(crate) fn run_to<P: Parser>(
             "?",
             &RecordOutcome::unreadable(crate::document::RAW_DATABASE),
         );
-        return Ok(ParseStep {
-            output: Output::default(),
-            counts: sink.finish()?,
-            consumed: bytes.len() as u64,
-            start: 0,
-            repeats_whole_conversations: false,
-        });
+        return Ok(ParseStep::whole(
+            Output::default(),
+            sink.finish()?,
+            bytes.len() as u64,
+        ));
     }
     let (records, consumed) = lines::lines(bytes, base, finished);
     let mut output = Output::default();
@@ -144,13 +156,7 @@ pub(crate) fn run_to<P: Parser>(
     }
     parser.flush(parser_state, &mut output, finished);
     let counts = sink.finish()?;
-    Ok(ParseStep {
-        output,
-        counts,
-        consumed: consumed as u64,
-        start: 0,
-        repeats_whole_conversations: false,
-    })
+    Ok(ParseStep::whole(output, counts, consumed as u64))
 }
 
 /// A parser with its parser state stored as JSON, so the engine can drive any
@@ -230,13 +236,7 @@ pub(crate) fn run_document<D: DocumentParser + ?Sized>(
         event.range.get_or_insert((0, bytes.len() as u64));
     }
     let counts = sink.finish()?;
-    Ok(ParseStep {
-        output,
-        counts,
-        consumed: bytes.len() as u64,
-        start: 0,
-        repeats_whole_conversations: false,
-    })
+    Ok(ParseStep::whole(output, counts, bytes.len() as u64))
 }
 
 /// The parser an origin opens for one input. Which variant it is decides
@@ -577,13 +577,11 @@ fn mark_whole_capture(step: &mut ParseStep, start: u64, end: u64) {
 }
 
 fn empty_steps() -> Result<Vec<ParseStep>, ParseError> {
-    Ok(vec![ParseStep {
-        output: Output::default(),
-        counts: RecordCounts::default(),
-        consumed: 0,
-        start: 0,
-        repeats_whole_conversations: false,
-    }])
+    Ok(vec![ParseStep::whole(
+        Output::default(),
+        RecordCounts::default(),
+        0,
+    )])
 }
 
 #[cfg(test)]

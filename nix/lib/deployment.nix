@@ -23,6 +23,11 @@ let
         default = "polylogue-${name}";
         description = "Installed command for this archive. Use a unique shell command name.";
       };
+      options.readSources = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Read session sources. Disable to serve the archive's data without capturing (the daemon runs with --no-sources).";
+      };
     }
   );
   defaultArchive =
@@ -38,9 +43,17 @@ let
     "plg"
     "plog"
   ];
+  harnessNames = [
+    "claude-code"
+    "codex"
+    "gemini-cli"
+    "hermes"
+  ];
 in
 {
-  inherit defaultArchive aliasNames;
+  inherit defaultArchive aliasNames harnessNames;
+  # Hermes's config.yaml is its owner's to merge; install refuses to edit it.
+  installedHarnesses = lib.remove "hermes" harnessNames;
   options = {
     enable = lib.mkEnableOption "Polylogue archives";
     package = mkOption {
@@ -109,9 +122,9 @@ in
     # A clean exit nobody asked for (an out-of-memory responder's SIGTERM)
     # restarts too; a stop asked of the service manager never does.
     Restart = "always";
-    RestartSec = "5s";
-    RestartSteps = 5;
-    RestartMaxDelaySec = "5min";
+    RestartSec = "1s";
+    RestartSteps = 6;
+    RestartMaxDelaySec = "2min";
     # 78: the archive's format is refused; 74: the disk failed a sync of the
     # register, and writing stays stopped until the machine reboots.
     RestartPreventExitStatus = "74 78";
@@ -128,7 +141,26 @@ in
     IOWeight = cfg.ioWeight;
     IOSchedulingClass = "idle";
   };
+  # Restarts never stop: with Restart=always and backoff, a start limit
+  # would leave the archive down after a burst of clean exits.
+  unitConfig = {
+    StartLimitIntervalSec = 0;
+  };
+  daemonArguments = archive: [ "daemon" ] ++ lib.optional (!archive.readSources) "--no-sources";
   wrapper = settings.wrapper;
+  # One compiled exec of the package's binary: hooks start the archive
+  # command twice per tool call, so it carries no shell.
+  command =
+    {
+      name,
+      program,
+      arguments ? [ ],
+    }:
+    pkgs.runCommand name { nativeBuildInputs = [ pkgs.makeBinaryWrapper ]; } ''
+      makeBinaryWrapper ${lib.escapeShellArg program} "$out/bin/${name}" --inherit-argv0 ${
+        lib.concatMapStringsSep " " (flag: "--add-flag ${lib.escapeShellArg flag}") arguments
+      }
+    '';
   browserHostManifest =
     {
       extension,

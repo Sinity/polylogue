@@ -126,8 +126,14 @@ fn mcp_offers_one_tool_per_family_over_the_commands_marked_for_it() {
         .into_iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(tools, Tool::ALL.map(|tool| tool.name().to_owned()).to_vec());
-    for tool in Tool::ALL {
+    assert_eq!(
+        tools,
+        ToolAccess::ALL
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect::<Vec<_>>()
+    );
+    for &tool in ToolAccess::ALL {
         assert!(
             crate::mcp::operations(tool).next().is_some(),
             "{}",

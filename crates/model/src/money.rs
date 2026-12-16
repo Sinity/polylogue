@@ -4,9 +4,6 @@
 
 use query_language::number::{Decimal, decimal_text};
 
-/// Nano-USD in one USD.
-pub const NUSD_PER_USD: i64 = 1_000_000_000;
-
 /// An amount of USD written as decimal text (`2.90`, `1e-3`, a JSON number's
 /// exact spelling) in nano-USD, half ties rounded away from zero. `None` for
 /// text that is not a finite decimal or an amount outside `i64` nano-USD.

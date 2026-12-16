@@ -183,6 +183,9 @@ pub struct Rows {
     pub unknown: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<Vec<Explanation>>,
+    /// For an empty first page: each top-level condition whose removal alone gives rows, with those rows' count and, for `since:` or `until:`, the nearest bound that matches
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emptied_by: Vec<polylogue_store::query::execute::Relaxation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

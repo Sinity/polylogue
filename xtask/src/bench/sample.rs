@@ -3,7 +3,9 @@
 //! written down in a manifest with its hash.
 //!
 //! A sample has four parts, each entry marked with its part:
-//! - **body**: groups under 64 MiB, stratified by origin and format era.
+//! - **body**: groups not otherwise taken, stratified by origin and format era:
+//!   without message counts those under 64 MiB, with them those fitting an
+//!   eighth of the size.
 //!   Each stratum gets its share of bytes; inside it, groups are split by
 //!   size into ten bands of equal count, each band gets its share of the
 //!   stratum's bytes, and takes the shortest prefix of its groups in seeded
@@ -34,7 +36,8 @@ use std::{
 };
 
 pub const SCHEMA: &str = "polylogue-bench-sample/1";
-/// Groups at least this large are the tail, never the body.
+/// Without message counts, groups at least this large are the tail, never
+/// the body.
 pub const TAIL_MIN: u64 = 64 << 20;
 /// A tail group is at most this fraction of the sample's size.
 const TAIL_DIVISOR: u64 = 8;
@@ -244,6 +247,40 @@ fn take_tail(
     chosen.push((Part::Tail, group.key.clone()));
 }
 
+/// The traced groups, taken first, and their bytes.
+fn take_traced(groups: &[Group], traced: &BTreeSet<String>) -> (Vec<(Part, String)>, u64) {
+    let taken: Vec<&Group> = groups.iter().filter(|g| traced.contains(&g.key)).collect();
+    let used = taken.iter().map(|g| g.bytes).sum();
+    let chosen = taken
+        .into_iter()
+        .map(|g| (Part::Traced, g.key.clone()))
+        .collect();
+    (chosen, used)
+}
+
+/// Tail candidates as one queue per origin, longest sessions first where
+/// messages are counted, then largest; queues ordered by their heads.
+fn tail_queues<'a>(candidates: impl Iterator<Item = &'a Group>) -> Vec<Vec<&'a Group>> {
+    fn longest_first(a: &Group, b: &Group) -> std::cmp::Ordering {
+        (b.messages, b.bytes)
+            .cmp(&(a.messages, a.bytes))
+            .then_with(|| a.key.cmp(&b.key))
+    }
+    let mut by_origin: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
+    for group in candidates {
+        by_origin.entry(&group.origin).or_default().push(group);
+    }
+    let mut queues: Vec<Vec<&Group>> = by_origin
+        .into_values()
+        .map(|mut members| {
+            members.sort_by(|a, b| longest_first(a, b));
+            members
+        })
+        .collect();
+    queues.sort_by(|a, b| longest_first(a[0], b[0]));
+    queues
+}
+
 /// The draw where an index counted messages: the tail's longest sessions
 /// count against their own stratum's share (origin, session-length band,
 /// year), so each band's share of the sample follows the population's;
@@ -256,12 +293,7 @@ fn draw_by_length(
     seed: u64,
     traced: &BTreeSet<String>,
 ) -> Draw {
-    let mut chosen: Vec<(Part, String)> = Vec::new();
-    let mut used = 0u64;
-    for group in groups.iter().filter(|g| traced.contains(&g.key)) {
-        chosen.push((Part::Traced, group.key.clone()));
-        used += group.bytes;
-    }
+    let (mut chosen, mut used) = take_traced(groups, traced);
     for export in pick_exports(rows, target) {
         used += export.bytes;
         chosen.push((Part::Export, export.rel.clone()));
@@ -269,26 +301,7 @@ fn draw_by_length(
     let pool: Vec<&Group> = groups.iter().filter(|g| !traced.contains(&g.key)).collect();
     let mut left = shares(&pool, target.saturating_sub(used));
     let fits = |g: &Group| g.bytes <= target / TAIL_DIVISOR;
-    let mut queues: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
-    for group in pool.iter().filter(|g| long_or_large(g) && fits(g)) {
-        queues.entry(&group.origin).or_default().push(group);
-    }
-    let mut queues: Vec<Vec<&Group>> = queues
-        .into_values()
-        .map(|mut members| {
-            members.sort_by(|a, b| {
-                (b.messages, b.bytes)
-                    .cmp(&(a.messages, a.bytes))
-                    .then_with(|| a.key.cmp(&b.key))
-            });
-            members
-        })
-        .collect();
-    queues.sort_by(|a, b| {
-        (b[0].messages, b[0].bytes)
-            .cmp(&(a[0].messages, a[0].bytes))
-            .then_with(|| a[0].key.cmp(&b[0].key))
-    });
+    let queues = tail_queues(pool.iter().copied().filter(|g| long_or_large(g) && fits(g)));
     let mut taken_tail: BTreeSet<String> = BTreeSet::new();
     let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut over_share = Vec::new();
@@ -361,45 +374,20 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
     if groups.iter().any(|g| g.messages.is_some()) {
         return draw_by_length(&groups, rows, target, seed, traced);
     }
-    let mut chosen: Vec<(Part, String)> = Vec::new();
-    let mut used = 0u64;
-    for group in groups.iter().filter(|g| traced.contains(&g.key)) {
-        chosen.push((Part::Traced, group.key.clone()));
-        used += group.bytes;
-    }
-    let mut large: BTreeMap<&str, Vec<&Group>> = BTreeMap::new();
-    for group in groups
-        .iter()
-        .filter(|g| long_or_large(g) && !traced.contains(&g.key))
-    {
-        large.entry(&group.origin).or_default().push(group);
-    }
+    let (mut chosen, mut used) = take_traced(&groups, traced);
     // The tail takes the share of the size that large groups have in the
     // population, filled round by round: each origin's next largest group
     // that fits an eighth of the size, at most three per origin.
+    let queues = tail_queues(
+        groups
+            .iter()
+            .filter(|g| long_or_large(g) && !traced.contains(&g.key)),
+    );
     let watched: u64 = groups.iter().map(|g| g.bytes).sum();
-    let large_bytes: u64 = large.values().flatten().map(|g| g.bytes).sum();
+    let large_bytes: u64 = queues.iter().flatten().map(|g| g.bytes).sum();
     let mut budget = ((u128::from(target) * u128::from(large_bytes) / u128::from(watched.max(1)))
         as u64)
         .min((target as f64 * TAIL_MAX) as u64);
-    let mut queues: Vec<Vec<&Group>> = large
-        .into_values()
-        .map(|mut members| {
-            // Longest sessions first where messages are counted, then
-            // largest.
-            members.sort_by(|a, b| {
-                (b.messages, b.bytes)
-                    .cmp(&(a.messages, a.bytes))
-                    .then_with(|| a.key.cmp(&b.key))
-            });
-            members
-        })
-        .collect();
-    queues.sort_by(|a, b| {
-        (b[0].messages, b[0].bytes)
-            .cmp(&(a[0].messages, a[0].bytes))
-            .then_with(|| a[0].key.cmp(&b[0].key))
-    });
     let mut taken_tail: BTreeSet<&str> = BTreeSet::new();
     for _ in 0..TAIL_PER_ORIGIN {
         for queue in &queues {
@@ -425,20 +413,12 @@ pub fn draw(rows: &[Row], target: u64, seed: u64, traced: &BTreeSet<String>) -> 
         used += export.bytes;
         chosen.push((Part::Export, export.rel.clone()));
     }
-    // The body draws from everything not taken otherwise that fits an
-    // eighth of the size; with messages counted, its strata include the
-    // session-length bands, the longest band too.
-    let counted = groups.iter().any(|g| g.messages.is_some());
+    // Without message counts the body draws from everything not taken
+    // otherwise under the tail's size.
     let body_groups: Vec<&Group> = groups
         .iter()
         .filter(|g| !traced.contains(&g.key) && !taken_tail.contains(g.key.as_str()))
-        .filter(|g| {
-            if counted {
-                g.bytes <= target / TAIL_DIVISOR
-            } else {
-                g.bytes < TAIL_MIN
-            }
-        })
+        .filter(|g| g.bytes < TAIL_MIN)
         .collect();
     chosen.extend(
         body(&body_groups, target.saturating_sub(used), seed)

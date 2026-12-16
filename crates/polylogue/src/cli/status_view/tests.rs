@@ -126,12 +126,15 @@ fn store(
     documents: u64,
 ) -> crate::protocol::status::Store {
     crate::protocol::status::Store {
-        sessions,
-        sessions_physical: sessions,
-        messages,
-        tool_calls,
-        documents,
-        stored_bytes: 44_234_567_890,
+        figures: polylogue_store::Status {
+            sessions,
+            sessions_physical: sessions,
+            messages,
+            tool_calls,
+            documents,
+            stored_bytes: 44_234_567_890,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -341,11 +344,10 @@ fn catching_up_after_a_start() {
     status.uptime_seconds = 6 * 60;
     status.caught_up = false;
     status.loop_status.busy = true;
-    status.store = Some(crate::protocol::status::Store {
-        summaries_pending: 9_400,
-        search_pending: 210_000,
-        ..store(11_980, 1_240_000, 270_114, 2_040)
-    });
+    let mut figures = store(11_980, 1_240_000, 270_114, 2_040);
+    figures.summaries_pending = 9_400;
+    figures.search_pending = 210_000;
+    status.store = Some(figures);
     status.origins = vec![polylogue_store::read::OriginSessions {
         origin: "codex".into(),
         sessions: 2_500,

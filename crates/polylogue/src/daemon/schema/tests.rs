@@ -183,6 +183,28 @@ fn schema_tools_no_values_stored_revisions_and_unreadable_records() {
 }
 
 #[test]
+fn browser_captures_are_refused_without_reading_their_bytes() {
+    let stored = Stored::new();
+    let origin = polylogue_sources::browser_capture::ORIGIN;
+    stored.put(
+        "capture",
+        origin,
+        false,
+        "/absent/capture.log",
+        10,
+        b"{\"id\":\"synthetic\"}",
+    );
+    let report = stored.read(selection(Some(origin), &["capture"], None));
+    let schema = &report.origins[origin];
+    assert_eq!(
+        schema.selection[0].unreadable.as_deref(),
+        Some("browser_capture_format")
+    );
+    assert_eq!((schema.records, schema.unreadable_inputs), (0, 1));
+    assert_eq!(report.selection.read_bytes, 0);
+}
+
+#[test]
 fn schema_selection_continues_every_page_and_time_bound_is_observation_time() {
     let stored = Stored::new();
     for i in 0..130 {

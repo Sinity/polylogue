@@ -47,6 +47,7 @@ fn install(startup: &Startup, harness: &str, extra: &[&str]) -> (ExitCode, Vec<u
     let mut output = Vec::new();
     let code = super::super::install_with_output(
         &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
         true,
         &mut output,

@@ -33,11 +33,11 @@ fn a_committed_page_edit_keeps_its_receipt_after_the_old_name_is_reused() {
     let original = json!({"verb":"note", "as":"page", "text":"Original board"});
     let edit = json!({"verb":"edit", "key":"moved", "text":"Moved board"});
     let created = pages.write("create-original", "page:plan", original);
-    let (_, first) = pages.call(Tool::Write, "move-board", "page:plan", edit.clone());
+    let (_, first) = pages.call(ToolAccess::Write, "move-board", "page:plan", edit.clone());
     let replacement = json!({"verb":"note", "as":"page", "text":"Replacement board"});
     pages.write("reuse-name", "page:plan", replacement);
 
-    let (_, replay) = pages.call(Tool::Write, "move-board", "page:plan", edit);
+    let (_, replay) = pages.call(ToolAccess::Write, "move-board", "page:plan", edit);
     let outcome = |value: &Value| value["reply"]["steps"][0]["outcome"].clone();
     let (first, replay) = (outcome(&first), outcome(&replay));
     assert_eq!(first["status"], "done");
@@ -145,7 +145,7 @@ fn restored_page_steps_replay_only_the_same_authored_intent() {
                     "{id}"
                 );
             } else {
-                let (_, answer) = pages.call(Tool::Write, id, selection, step);
+                let (_, answer) = pages.call(ToolAccess::Write, id, selection, step);
                 assert_eq!(
                     answer["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"], true,
                     "{id}: {answer}",
@@ -166,14 +166,14 @@ fn recorded_placement_remains_bound_to_the_page_across_renames_and_restore_order
             "page:plan",
             json!({"verb":"note","as":"page","text":"Board"}),
         );
-        let (_, initial) = pages.call(Tool::Write, "place", "page:plan", step.clone());
+        let (_, initial) = pages.call(ToolAccess::Write, "place", "page:plan", step.clone());
         pages.write("move", "page:plan", json!({"verb":"edit","key":"moved"}));
         pages.write(
             "new-page",
             "page:plan",
             json!({"verb":"note","as":"page","text":"New board"}),
         );
-        let (_, repeated) = pages.call(Tool::Write, "place", "page:plan", step.clone());
+        let (_, repeated) = pages.call(ToolAccess::Write, "place", "page:plan", step.clone());
         assert_eq!(
             initial["reply"]["steps"][0]["outcome"]["undo"],
             repeated["reply"]["steps"][0]["outcome"]["undo"]
@@ -209,7 +209,7 @@ fn recorded_placement_remains_bound_to_the_page_across_renames_and_restore_order
     ));
     assert!(!recorded(&pages).contains_key("place-1"));
     restore(&original["place-1"]).unwrap();
-    let (_, reply) = pages.call(Tool::Write, "place", "page:plan", step);
+    let (_, reply) = pages.call(ToolAccess::Write, "place", "page:plan", step);
     assert_eq!(
         reply["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
         true
@@ -236,7 +236,7 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     let submit = |pages: &Pages| {
         call_with_limit(
             pages.daemon.daemon.archive.paths(),
-            Tool::Write.name(),
+            ToolAccess::Write.name(),
             args(json!({"request_id":"multi","arguments":arguments})),
             None,
             &CancellationToken::new(),
@@ -285,7 +285,7 @@ fn historical_root_only_edit_cannot_choose_between_archived_bases() {
     restore(old_line);
     restore(history["note-1"].clone());
     restore(history["edited-1"].clone());
-    let (_, first) = target.call(Tool::Write, "edited", subject, edit.clone());
+    let (_, first) = target.call(ToolAccess::Write, "edited", subject, edit.clone());
     assert_eq!(
         first["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
         true
@@ -311,7 +311,7 @@ fn ordinary_save_rejects_an_alternative_population_under_the_same_intent() {
             &format!("page:{name}"),
             json!({"verb":"note","as":"page","text":name}),
         );
-        pages.call(Tool::Write, "keep-pages", "pages", save.clone());
+        pages.call(ToolAccess::Write, "keep-pages", "pages", save.clone());
         let rows = pages.rows("read-kept", "result:keep-pages-1");
         assert_eq!(rows[0]["name"], name);
         (recorded(&pages), rows)
@@ -341,7 +341,7 @@ fn ordinary_save_rejects_an_alternative_population_under_the_same_intent() {
     ));
     assert!(!recorded(&target).contains_key(child));
     restore(&original[child]).unwrap();
-    let (_, repeated) = target.call(Tool::Write, "keep-pages", "pages", save);
+    let (_, repeated) = target.call(ToolAccess::Write, "keep-pages", "pages", save);
     assert_eq!(
         repeated["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
         true
@@ -363,7 +363,13 @@ impl Pages {
         }
     }
 
-    fn call(&self, tool: Tool, request: &str, selection: &str, step: Value) -> (String, Value) {
+    fn call(
+        &self,
+        tool: ToolAccess,
+        request: &str,
+        selection: &str,
+        step: Value,
+    ) -> (String, Value) {
         let (text, answer, failed) = call_with_limit(
             self.daemon.daemon.archive.paths(),
             tool.name(),
@@ -383,7 +389,7 @@ impl Pages {
 
     /// Runs one write step and returns the annotations it wrote, by ID.
     fn write(&self, request: &str, selection: &str, step: Value) -> Vec<String> {
-        let (_, value) = self.call(Tool::Write, request, selection, step);
+        let (_, value) = self.call(ToolAccess::Write, request, selection, step);
         let undo = value["reply"]["steps"][0]["outcome"]["undo"][0]
             .as_str()
             .unwrap_or_else(|| panic!("{request} wrote nothing: {value}"))
@@ -397,7 +403,7 @@ impl Pages {
     fn refused(&self, request: &str, selection: &str, step: Value) -> command_surface::Failure {
         let (_, answer, failed) = call_with_limit(
             self.daemon.daemon.archive.paths(),
-            Tool::Write.name(),
+            ToolAccess::Write.name(),
             args(json!({
                 "request_id": request,
                 "arguments": {"selection": selection, "steps": [step]},
@@ -414,7 +420,7 @@ impl Pages {
 
     /// The page as the MCP read prints it, and its typed reading.
     fn read(&self, request: &str, page: &str) -> (String, Value) {
-        let (text, value) = self.call(Tool::Read, request, page, json!({"verb": "read"}));
+        let (text, value) = self.call(ToolAccess::Read, request, page, json!({"verb": "read"}));
         let document = value["reply"]["steps"][0]["outcome"]["reply"]["reply"]["document"].clone();
         (text, document)
     }
@@ -422,7 +428,7 @@ impl Pages {
     fn rows(&self, request: &str, query: &str) -> Vec<Value> {
         let (text, answer, failed) = call_with_limit(
             self.daemon.daemon.archive.paths(),
-            Tool::Read.name(),
+            ToolAccess::Read.name(),
             args(json!({"request_id": request, "arguments": {"selection": query}})),
             None,
             &CancellationToken::new(),
@@ -1309,7 +1315,7 @@ fn competing_saved_slot_bodies_are_readable_evidence_but_never_placements() {
     let page = json!({"verb":"note","as":"page","text":"Original claims"});
     pages.write("make-original", "page:legacy", page);
     let (_, kept) = pages.call(
-        Tool::Write,
+        ToolAccess::Write,
         "keep-session",
         "sessions where origin:codex | limit 1",
         json!({"verb":"save"}),

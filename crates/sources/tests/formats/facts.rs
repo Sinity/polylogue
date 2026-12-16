@@ -21,7 +21,6 @@ fn parser_outputs_match_the_hand_written_facts() {
         let facts_path = case.join("facts.json");
         let text = match fs::read_to_string(&facts_path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 failures.push(format!("{}: {error}", facts_path.display()));
                 continue;
@@ -90,7 +89,7 @@ fn parser_outputs_match_the_hand_written_facts() {
             ));
         }
     }
-    assert!(compared > 0, "no hand-written parser facts found");
+    assert!(compared > 0, "no golden cases found");
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 

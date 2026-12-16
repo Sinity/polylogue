@@ -128,13 +128,11 @@ impl ExportParser for OpenAiChat {
         let mut output = Output::default();
         let mut records = Records::default();
         self.start_session(&doc, &fallback, &mut Sink::new(&mut output, &mut records));
-        Ok(Some(crate::parse::ParseStep {
+        Ok(Some(crate::parse::ParseStep::whole(
             output,
-            counts: records.finish().map_err(|e| e.to_string())?,
-            start: 0,
-            consumed: length,
-            repeats_whole_conversations: false,
-        }))
+            records.finish().map_err(|e| e.to_string())?,
+            length,
+        )))
     }
     fn item(
         &mut self,

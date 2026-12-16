@@ -22,7 +22,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 8);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 2);
+    crate::origin::ParserPart::new("codex-rollout", 3);
 
 mod fields;
 mod header;
@@ -1524,7 +1524,10 @@ impl Parser for Rollout {
         parser_state.copied_session = copied
             .then(|| parser_state.copied_from.as_deref().and_then(session_id))
             .flatten();
-        let token_observation = ty == "event_msg" && sub == "token_count";
+        // Usage stays readable from a copy whose parent rollout is missing;
+        // its report identity keeps it to one count when both are read.
+        let token_observation =
+            (ty == "event_msg" && sub == "token_count") || ty == "token_usage_record";
         if copied && ty != "response_item" && !token_observation {
             return RecordOutcome::skipped("copied from the parent thread, which stores it");
         }
@@ -1628,7 +1631,23 @@ impl Parser for Rollout {
                 self.event(parser_state, p, "turn_context", at, out)
             }
             "token_usage_record" => {
-                self.event_by_time(parser_state, p, "token_usage_record", at, out)
+                let outcome = self.event_by_time(parser_state, p, "token_usage_record", at, out);
+                if outcome == RecordOutcome::Used
+                    && let Some(report) = parser_state.usage.record(
+                        p,
+                        parser_state.model.clone(),
+                        parser_state.tier.clone(),
+                    )
+                {
+                    self.event_by_time(
+                        parser_state,
+                        &serde_json::to_value(report).expect("usage reading"),
+                        polylogue_model::reports::USAGE_REPORT,
+                        at,
+                        out,
+                    );
+                }
+                outcome
             }
             "compacted" => {
                 records.fields("compacted", p, &fields::COMPACTED);

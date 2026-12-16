@@ -2117,6 +2117,15 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         "{explicit}"
     );
     assert!(would.contains(&format!("--resume={CLOSED}")), "{explicit}");
+    // Off a terminal, plain `resume` prints the command instead of running
+    // it: no harness is on this `PATH`, so running it would fail (exit 4).
+    let printed = run(&[&format!("session:claude-code:{CLOSED}"), "resume"]);
+    assert_eq!(printed.status.code(), Some(0), "{printed:?}");
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    assert!(
+        printed.contains(&format!("claude --resume={CLOSED}")),
+        "{printed}"
+    );
 }
 
 #[test]

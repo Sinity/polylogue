@@ -24,7 +24,14 @@ pub struct OpenCalls {
 struct Process {
     primary: Cursor,
     fallback: Cursor,
-    calls: BTreeMap<String, OpenCall>,
+    calls: BTreeMap<String, Open>,
+}
+
+/// An open tool call and, for a shell call, the command it runs.
+#[derive(Clone)]
+struct Open {
+    call: OpenCall,
+    command: Option<String>,
 }
 
 /// Whose an open tool call is.
@@ -76,6 +83,14 @@ struct Payload {
     session_id: Option<String>,
     tool_use_id: Option<String>,
     agent_id: Option<String>,
+    tool_name: Option<String>,
+    #[serde(default)]
+    tool_input: ToolInput,
+}
+
+#[derive(Default, Deserialize)]
+struct ToolInput {
+    command: Option<String>,
 }
 
 /// The harness's hook record of an open tool call.
@@ -137,13 +152,10 @@ impl OpenCalls {
                     hook: None,
                 };
             }
-            // No open call: the caller named no tool call, or its harness
-            // recorded none. Under Claude Code this is every command line:
-            // the harness exports no tool-call ID to the commands it runs,
-            // and several subagents' calls can be open in one process at
-            // once, so neither the process tree nor the time ties a command
-            // to its call. The environment's session, the process's (for a
-            // subagent, its parent), is the author.
+            // No open call: the caller named no tool call and its command
+            // matched no single open call, or its harness recorded none.
+            // The environment's session, the process's (for a subagent,
+            // its parent), is the author.
             None => command_surface::author_of(caller, via, None),
         };
         let session = match &authorship.author {
@@ -174,8 +186,16 @@ impl OpenCalls {
         }
     }
 
+    /// The open call the caller runs under: the one its tool-call ID names,
+    /// or, for a caller with no tool-call ID (a Claude Code command line:
+    /// the harness exports none, and several subagents' calls can be open
+    /// in one process at once), the one open shell call whose command is
+    /// the caller's tool command. Several calls running the same command
+    /// select none.
     fn open_call(&self, key: &ProcessKey, caller: &CallerEvidence) -> Option<OpenCall> {
-        let tool = caller.tool_call_id.as_ref()?;
+        if caller.tool_call_id.is_none() && caller.tool_command.is_none() {
+            return None;
+        }
         let mut processes = self.processes.locked();
         let process = processes.entry(key.clone()).or_default();
         if !process.read(&self.directory, key).ok()? {
@@ -186,7 +206,20 @@ impl OpenCalls {
                 return None;
             }
         }
-        let selected = process.calls.get(tool).cloned();
+        let selected = match (&caller.tool_call_id, &caller.tool_command) {
+            (Some(tool), _) => process.calls.get(tool).map(|open| open.call.clone()),
+            (None, Some(command)) => {
+                let mut running = process
+                    .calls
+                    .values()
+                    .filter(|open| open.command.as_ref() == Some(command));
+                match (running.next(), running.next()) {
+                    (Some(open), None) => Some(open.call.clone()),
+                    _ => None,
+                }
+            }
+            (None, None) => None,
+        };
         selected.filter(|call| {
             caller
                 .harness
@@ -231,6 +264,9 @@ impl Process {
 
     fn observe(&mut self, event: Event) {
         let tool = event.tool_use_id.or(event.payload.tool_use_id);
+        let command = (event.payload.tool_name.as_deref() == Some("Bash"))
+            .then_some(event.payload.tool_input.command)
+            .flatten();
         let agent = event.agent_id.or(event.payload.agent_id);
         // The author of a tool call is the session the event belongs to for
         // authorship, decided once for every harness. A call of a known
@@ -264,6 +300,7 @@ impl Process {
                     tool_call_id: tool.clone(),
                     session,
                     agent_id: None,
+                    tool_command: command.clone(),
                 },
                 process_session,
             })),
@@ -276,8 +313,8 @@ impl Process {
                 self.calls.clear();
             }
             "PreToolUse" => {
-                if let (Some(tool), Some(identity)) = (tool, identity) {
-                    self.calls.insert(tool, identity);
+                if let (Some(tool), Some(call)) = (tool, identity) {
+                    self.calls.insert(tool, Open { call, command });
                 }
             }
             "PostToolUse" | "PostToolUseFailure" | "ToolUseCancelled" => {

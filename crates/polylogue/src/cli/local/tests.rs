@@ -21,6 +21,7 @@ fn install_zsh_dry_run_prints_completion_script() {
     assert_eq!(
         install_with_output(
             &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
             &startup,
             false,
             &mut output,
@@ -58,6 +59,7 @@ fn install_harness_writes_hooks() {
     assert_eq!(
         install_with_output(
             &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
             &startup,
             true,
             &mut output,
@@ -90,7 +92,220 @@ fn install_harness_writes_hooks() {
         );
     }
     let report: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(report, json!({"removed":false,"files":[settings]}));
+    let home = directory.path().join("home");
+    assert_eq!(
+        report,
+        json!({"removed":false,"files":[
+            settings,
+            home.join(".claude.json"),
+            home.join(".claude/skills/polylogue/SKILL.md"),
+        ]})
+    );
+}
+
+fn run_install(startup: &crate::config::Startup, words: &[&str]) -> (ExitCode, Vec<u8>) {
+    let mut arguments = vec!["polylogue", "install"];
+    arguments.extend_from_slice(words);
+    let (_, parsed) = crate::cli::parse(&arguments).unwrap();
+    let mut output = Vec::new();
+    let exit = install_with_output(
+        &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
+        startup,
+        true,
+        &mut output,
+        &crate::auth::Drive::default(),
+    );
+    (exit, output)
+}
+
+/// Every file under `root` with its bytes, in path order.
+fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push((path.clone(), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(home.clone()),
+        &directory.path().join("archive"),
+    );
+    // A harness's own settings stay as written; Polylogue's parts join them.
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(home.join(".codex/config.toml"), "model = \"synthetic\"\n").unwrap();
+    std::fs::write(home.join(".claude.json"), "{\"numStartups\": 3}\n").unwrap();
+    let before = tree(&home);
+    let skill = |content: &str| {
+        content.starts_with("---\nname: polylogue\n") && content.ends_with(&crate::manual::text())
+    };
+    for (harness, roles) in [
+        ("claude-code", vec!["hooks", "MCP server", "skill"]),
+        ("codex", vec!["hooks", "MCP server", "skill"]),
+        ("gemini-cli", vec!["hooks and MCP server", "skill"]),
+        ("hermes", vec!["hooks and MCP server to merge", "skill"]),
+    ] {
+        let (exit, output) = run_install(&startup, &[harness, "--dry-run"]);
+        assert_eq!(
+            exit,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let files = preview["files"].as_array().unwrap();
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            roles,
+            "{harness}"
+        );
+        assert_eq!(tree(&home), before, "{harness} wrote during a dry run");
+        for file in files {
+            let content = file["content"].as_str().unwrap();
+            match file["role"].as_str().unwrap() {
+                "skill" => assert!(skill(content), "{harness}: {content}"),
+                "hooks and MCP server to merge" => {
+                    assert!(
+                        content.contains("polylogue internal hook pre_llm_call --harness hermes")
+                    );
+                    assert!(content.contains("mcp_servers:\n  polylogue:\n    command: \"polylogue\"\n    args: [\"mcp\"]\n"), "{content}");
+                }
+                "MCP server" if harness == "codex" => assert_eq!(
+                    content,
+                    "model = \"synthetic\"\n# polylogue\n[mcp_servers.polylogue]\ncommand = \"polylogue\"\nargs = [\"mcp\"]\n# /polylogue\n"
+                ),
+                "MCP server" => {
+                    let value: serde_json::Value = serde_json::from_str(content).unwrap();
+                    assert_eq!(value["numStartups"], 3);
+                    assert_eq!(
+                        value["mcpServers"]["polylogue"],
+                        json!({"type": "stdio", "command": "polylogue", "args": ["mcp"]})
+                    );
+                }
+                _ => {
+                    let value: serde_json::Value = serde_json::from_str(content).unwrap();
+                    assert!(
+                        value["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("polylogue internal hook SessionStart")
+                    );
+                    if harness == "gemini-cli" {
+                        assert_eq!(
+                            value["mcpServers"]["polylogue"],
+                            json!({"command": "polylogue", "args": ["mcp"]})
+                        );
+                    }
+                }
+            }
+        }
+        // The text form names each file on its own line before its bytes.
+        let (_, parsed) =
+            crate::cli::parse(&["polylogue", "install", harness, "--dry-run"]).unwrap();
+        let mut text = Vec::new();
+        install_with_output(
+            &parsed,
+            &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
+            &startup,
+            false,
+            &mut text,
+            &crate::auth::Drive::default(),
+        );
+        let text = String::from_utf8(text).unwrap();
+        for file in files {
+            let line = format!(
+                "# {} ({})\n",
+                file["path"].as_str().unwrap(),
+                file["role"].as_str().unwrap()
+            );
+            assert!(
+                text.contains(&format!("{line}{}", file["content"].as_str().unwrap())),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn install_harness_writes_what_its_dry_run_printed_once_and_removes_it_exactly() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(home.clone()),
+        &directory.path().join("archive"),
+    );
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(home.join(".codex/config.toml"), "model = \"synthetic\"\n").unwrap();
+    std::fs::write(home.join(".claude.json"), "{\"numStartups\": 3}\n").unwrap();
+    let original = tree(&home);
+    for harness in ["claude-code", "codex", "gemini-cli"] {
+        let (_, output) = run_install(&startup, &[harness, "--dry-run"]);
+        let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        let (exit, output) = run_install(&startup, &[harness]);
+        assert_eq!(
+            exit,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        for file in preview["files"].as_array().unwrap() {
+            assert_eq!(
+                std::fs::read_to_string(file["path"].as_str().unwrap()).unwrap(),
+                file["content"].as_str().unwrap(),
+                "{harness}"
+            );
+        }
+        let installed = tree(&home);
+        let (exit, output) = run_install(&startup, &[harness]);
+        assert_eq!(exit, ExitCode::SUCCESS);
+        assert_eq!(
+            tree(&home),
+            installed,
+            "{harness}: a second install changed bytes"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap()["files"],
+            json!([])
+        );
+    }
+    for harness in ["claude-code", "codex", "gemini-cli"] {
+        let (exit, output) = run_install(&startup, &[harness, "--remove"]);
+        assert_eq!(
+            exit,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+    assert_eq!(tree(&home), original);
+    // Hermes's configuration is the person's to merge; install refuses.
+    let (exit, output) = run_install(&startup, &["hermes"]);
+    assert_eq!(
+        exit,
+        ExitCode::from(2),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 fn chrome_path(startup: &crate::config::Startup) -> std::path::PathBuf {
@@ -112,6 +327,7 @@ fn chrome_install(startup: &crate::config::Startup, options: &[&str]) -> (ExitCo
     let mut output = Vec::new();
     let exit = install_with_output(
         &parsed,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
         true,
         &mut output,

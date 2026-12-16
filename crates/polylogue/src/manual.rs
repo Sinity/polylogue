@@ -18,10 +18,10 @@ pub fn text() -> String {
         include_str!("../../../docs/agent-guide.md")
     );
     let verbs = crate::daemon::verbs::declarations();
-    for tool in crate::commands::Tool::ALL {
+    for &tool in crate::commands::ToolAccess::ALL {
         let _ = writeln!(text, "\n### `{}`\n", tool.name());
         for verb in verbs.verbs() {
-            if verb.offered_to_agents() && verb.access() == tool.access().surface() {
+            if verb.offered_to_agents() && verb.access() == tool.surface() {
                 let _ = writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence());
             }
         }

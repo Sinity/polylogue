@@ -63,6 +63,11 @@ pub(super) struct Observer {
     recorded: Option<String>,
     consumed: Option<Counters>,
     continuous: bool,
+    /// The rollout records each response's own usage
+    /// (`token_usage_record`), so a running-total report would count the
+    /// same responses a second time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    per_response: bool,
 }
 
 impl Observer {
@@ -70,6 +75,36 @@ impl Observer {
     pub(super) fn start(&mut self) {
         self.observed = Some(Counters::default());
         self.continuous = true;
+    }
+
+    /// One response's own usage (`token_usage_record`), named by its
+    /// response ID: every copy of the record in a fork's inherited history
+    /// is the same report, so each response is counted once. From here on
+    /// the rollout's running-total reports add nothing.
+    pub(super) fn record(
+        &mut self,
+        p: &Json,
+        model: Option<String>,
+        tier: Option<String>,
+    ) -> Option<UsageReport> {
+        let response = p.str("response_id").filter(|id| !id.is_empty())?;
+        let raw = p.get("usage").filter(|usage| usage.is_object())?;
+        let (usage, input, output) = counted(raw, tier)?;
+        self.per_response = true;
+        Some(UsageReport {
+            report_id: format!("response:{response}"),
+            usage,
+            model: p
+                .str("model")
+                .filter(|model| !model.is_empty())
+                .map(str::to_owned)
+                .or(model),
+            response: None,
+            measured_completion: Some(true),
+            measured_at: None,
+            input_including_cache: input,
+            output_including_reasoning: output,
+        })
     }
 
     pub(super) fn read(
@@ -97,7 +132,7 @@ impl Observer {
             self.continuous = false;
         }
         let report = crate::content_ids::untagged_hash(info);
-        if self.report.replace(report.clone()).as_ref() == Some(&report) {
+        if self.report.replace(report.clone()).as_ref() == Some(&report) || self.per_response {
             return None;
         }
         if total.is_some() && total == previous && last.is_some_and(Counters::consistent) {
@@ -112,46 +147,7 @@ impl Observer {
         if self.recorded.as_ref() == Some(&report_id) {
             return None;
         }
-        let n = |key: &str| raw.u64(key);
-        let input = n("input_tokens");
-        let output = n("output_tokens");
-        let cached =
-            n("cached_input_tokens").filter(|cached| input.is_none_or(|input| *cached <= input));
-        let reported_reasoning = n("reasoning_output_tokens");
-        let reasoning =
-            reported_reasoning.filter(|reasoning| output.is_none_or(|output| *reasoning <= output));
-        let usage = Usage {
-            input: Usage::uncached_input(input, cached),
-            cached_input: cached,
-            // OpenAI does not bill cache writes. Codex's token event
-            // keeps any supplied field without inventing a charged token kind.
-            cache_write: None,
-            // Output excludes reasoning. Unreported reasoning leaves reasoning
-            // unknown and output whole; reasoning above output leaves output
-            // unknown.
-            output: match (output, reported_reasoning) {
-                (Some(output), Some(reasoning)) => output.checked_sub(reasoning),
-                (output, None) => output,
-                (None, Some(_)) => None,
-            },
-            reasoning,
-            service_tier: tier,
-            ..Usage::default()
-        };
-        if [
-            usage.input,
-            usage.cached_input,
-            usage.cache_write,
-            usage.output,
-            usage.reasoning,
-            input,
-            output,
-        ]
-        .iter()
-        .all(Option::is_none)
-        {
-            return None;
-        }
+        let (usage, input, output) = counted(raw, tier)?;
         let completion = match (total, previous, last) {
             (Some(total), Some(previous), Some(last)) => {
                 self.continuous
@@ -176,4 +172,50 @@ impl Observer {
             output_including_reasoning: output,
         })
     }
+}
+
+/// One counters object as usage by token kind, with the reported inclusive
+/// input and output; None when it reports no token kind at all.
+fn counted(raw: &Json, tier: Option<String>) -> Option<(Usage, Option<u64>, Option<u64>)> {
+    let n = |key: &str| raw.u64(key);
+    let input = n("input_tokens");
+    let output = n("output_tokens");
+    let cached =
+        n("cached_input_tokens").filter(|cached| input.is_none_or(|input| *cached <= input));
+    let reported_reasoning = n("reasoning_output_tokens");
+    let reasoning =
+        reported_reasoning.filter(|reasoning| output.is_none_or(|output| *reasoning <= output));
+    let usage = Usage {
+        input: Usage::uncached_input(input, cached),
+        cached_input: cached,
+        // OpenAI does not bill cache writes. Codex's token event
+        // keeps any supplied field without inventing a charged token kind.
+        cache_write: None,
+        // Output excludes reasoning. Unreported reasoning leaves reasoning
+        // unknown and output whole; reasoning above output leaves output
+        // unknown.
+        output: match (output, reported_reasoning) {
+            (Some(output), Some(reasoning)) => output.checked_sub(reasoning),
+            (output, None) => output,
+            (None, Some(_)) => None,
+        },
+        reasoning,
+        service_tier: tier,
+        ..Usage::default()
+    };
+    if [
+        usage.input,
+        usage.cached_input,
+        usage.cache_write,
+        usage.output,
+        usage.reasoning,
+        input,
+        output,
+    ]
+    .iter()
+    .all(Option::is_none)
+    {
+        return None;
+    }
+    Some((usage, input, output))
 }

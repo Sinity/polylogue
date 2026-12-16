@@ -39,7 +39,7 @@ const LATEST_KEPT: i64 = 4;
 /// power of two, so its states number about log2(rows / EVERY) plus eight
 /// and do not grow with it: a state can itself grow with the session (the
 /// span fold's time per tool key), and keeping one at every 512th row of a
-/// 39,185-message session stored 95 MB (applied/write-path.md). A change
+/// 39,185-message session stored 95 MB. A change
 /// before the window, which is rare, reads at most half the rows before it.
 const DENSE_ROWS: i64 = 4_096;
 

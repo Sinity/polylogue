@@ -43,6 +43,7 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             definitions: vec![],
             unknown: Default::default(),
             why: None,
+            emptied_by: Vec::new(),
         })),
         outcome,
         notes: notes.iter().map(|note| (*note).to_owned()).collect(),

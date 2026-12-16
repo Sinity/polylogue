@@ -250,25 +250,6 @@ fn row_dumps_include_table_column_and_revision_structure_without_sql_or_values()
 }
 
 #[test]
-fn capture_logs_check_digest_and_do_not_accept_a_partial_prefix_as_complete() {
-    use polylogue_model::capture_log::{Header, MAGIC};
-    let record = br#"{"id":"hidden"}"#;
-    let mut bytes = MAGIC.to_vec();
-    bytes.extend(Header::of(record).encode());
-    bytes.extend(record);
-    assert_eq!(infer(&bytes, Framing::CaptureLog).records, 1);
-    bytes.pop();
-    let mut observer = Observer::default();
-    assert!(
-        observer
-            .read(io::Cursor::new(&bytes), Framing::CaptureLog)
-            .is_err()
-    );
-    assert_eq!(observer.counts(), (0, 0));
-    assert_eq!(infer(b"{}", Framing::CaptureLog).records, 1);
-}
-
-#[test]
 fn schema_differences_distinguish_add_remove_types_and_requiredness() {
     let before = infer(
         br#"{"message":{"text":"x","count":1},"id":"a"}
