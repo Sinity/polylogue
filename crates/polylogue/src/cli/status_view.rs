@@ -489,6 +489,12 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
             count_words(store.tool_calls),
             count_words(store.documents)
         ));
+        if store.unapplied_markers > 0 {
+            lines.push(format!(
+                "{} markers not applied · messages where unapplied_marker:true",
+                count_words(store.unapplied_markers)
+            ));
+        }
         if let Some(latest) = status
             .origins
             .iter()

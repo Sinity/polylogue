@@ -233,6 +233,7 @@ fn competing_appends_share_the_section_but_undo_only_their_own_occurrences() {
     use polylogue_model::user::UserWrite;
     let conn = archive(&[]);
     let command = |title: &str| Append {
+        origin: None,
         destination: Destination::Ensure("work".into()),
         section: Some(title.into()),
         items: Items::Rows(
@@ -311,6 +312,7 @@ fn a_bound_append_follows_its_root_through_name_reuse_and_refuses_withdrawal() {
         page("other", "other", "work", "Replacement", &[]),
     ]);
     let bound = || Append {
+        origin: None,
         destination: Destination::Existing("first".into()),
         section: None,
         items: Items::Heading(polylogue_model::annotation::values::Heading {

@@ -574,6 +574,8 @@ pub struct Status {
     /// and not hidden.
     pub sessions_physical: u64,
     pub messages: u64,
+    /// Source markers without an accepted annotation request.
+    pub unapplied_markers: u64,
     pub documents: u64,
     pub tool_calls: u64,
     pub inputs: u64,
@@ -1948,6 +1950,10 @@ impl Reader<'_> {
             sessions,
             sessions_physical,
             messages,
+            unapplied_markers: count(&format!(
+                "SELECT count(*) FROM ({})",
+                crate::annotations::markers::UNAPPLIED
+            ))?,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
             inputs: inputs.inputs,

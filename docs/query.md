@@ -235,12 +235,16 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
   "unit": "sessions", "shape": "rows",
   "columns": [{"name": "id", "kind": "text", "reference": "session"}],
   "rows": [], "count": 3, "offset": 0, "previous": null, "next": null, "ranked": true,
-  "query": "query:9f2c…", "run": "run:…", "result": null, "pre_registered": false,
+  "result": null,
   "definitions": [], "read_as": "…", "why": null,
   "notes": [], "missing": [],
   "unknown": {"similar": 0, "cost": 2, "unparsed_inputs": 0},
   "read_position": {"index_instance": "…", "index": 1234, "inputs": 87, "authored": 12, "queries": 40, "cursor": "…"},
-  "resolved": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240},
+  "resolved": {
+    "query": "query:9f2c…", "run": "run:…",
+    "registration": {"question": "query:9f2c…", "registered_by": null},
+    "context": {"ran_at": "…Z", "clock": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240}}
+  },
   "positions": null
 }
 ```

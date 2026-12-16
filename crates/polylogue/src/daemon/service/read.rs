@@ -11,6 +11,26 @@ use polylogue_store::{Reader, WriterSender};
 use std::sync::Arc;
 
 impl ReadServices for Daemon {
+    fn assess_method(
+        &self,
+        reader: &Reader<'_>,
+        operation: &Arc<Context>,
+        method: &polylogue_model::annotation::values::Method,
+    ) -> Result<MethodAssessment, Error> {
+        use crate::daemon::query::{self, QueryRequest};
+        let request = QueryRequest::new("", Arc::clone(operation));
+        let opts = query::execution_options(reader, &request, 0)
+            .map_err(|failure| query::annotations::store_error(&failure, "method conditions"))?;
+        Ok(reader.assess_method(method, "here", &opts)?)
+    }
+    fn check_claim(
+        &self,
+        reader: &Reader<'_>,
+        operation: &Arc<Context>,
+        check: &polylogue_model::annotation::values::Check,
+    ) -> ClaimCheck {
+        evaluate(reader, operation, check).unwrap_or_else(|reason| ClaimCheck::Unknown { reason })
+    }
     fn requests(&self) -> &polylogue_model::user::RequestMetadata {
         &self.config.requests
     }
@@ -96,4 +116,44 @@ impl ReadServices for Daemon {
     fn writer(&self) -> Option<WriterSender> {
         Some(Daemon::writer(self))
     }
+}
+
+/// Evaluate with the viewer's grants, on the same snapshot as the claim.
+/// This is an internal listing, with no run, seen mark or model call.
+fn evaluate(
+    reader: &Reader<'_>,
+    operation: &Arc<Context>,
+    check: &polylogue_model::annotation::values::Check,
+) -> Result<ClaimCheck, String> {
+    use crate::daemon::query::{self, QueryRequest};
+    use polylogue_model::annotation::values::Expectation;
+    let mut ask = QueryRequest::new(&check.query, Arc::clone(operation));
+    ask.page_size = Some(8);
+    let expectation = check.expectation()?;
+    let answer = if matches!(expectation, Expectation::Count(_)) {
+        query::run(reader, ask)
+    } else {
+        query::page(reader, ask)
+    }
+    .map_err(|failure| failure.error.message)?;
+    if matches!(answer.outcome, query::Outcome::Incomplete) {
+        return Err("query incomplete".into());
+    }
+    let rows = answer
+        .value
+        .into_rows()
+        .map_err(|_| "check did not return rows")?;
+    if !rows.incomplete.is_empty() {
+        return Err("incomplete index".into());
+    }
+    if rows.unknown.values().any(|n| *n > 0) {
+        return Err("unknown values in query".into());
+    }
+    ClaimCheck::assess(
+        expectation,
+        rows.rows,
+        rows.next.is_some(),
+        rows.count.filter(|_| rows.count_exact != Some(false)),
+        rows.shape == polylogue_query::Shape::Summary,
+    )
 }

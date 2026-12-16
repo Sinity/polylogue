@@ -57,6 +57,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::authored_records::declared_rows(&mut check);
     crate::import_jobs::declared_rows(&mut check);
     crate::tool_databases::declared_rows(&mut check);
+    check.row::<crate::summary::links::ResultBody>();
 
     // The vector statements name `vectors.<table>`: the file is attached
     // under that name on a `:memory:` main, as the vector handle opens it.

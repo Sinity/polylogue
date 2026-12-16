@@ -1055,6 +1055,7 @@ fn two_requests_making_one_page_place_on_the_page_that_exists() {
         request: invocation.request(
             step.request_id(),
             StepWrite::Append(Append {
+                origin: None,
                 destination: Destination::Ensure("foo".into()),
                 section: None,
                 items: Items::Rows(vec![(target.clone(), None)], Display::default()),

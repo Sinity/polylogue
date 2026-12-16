@@ -544,6 +544,20 @@ fn import_files(
         .iter()
         .map(|path| call.path(path, "import path"))
         .collect::<Result<Vec<_>, _>>()?;
+    if arguments.origin.is_none()
+        && let Some((mut rows, notes)) = crate::daemon::verbs::page::markdown_import(
+            &paths,
+            &super::line::step_request(call.request_id, 0),
+        )?
+    {
+        rows.dry_run = arguments.dry_run;
+        let mut answer = super::line::Line::run(rows, call)?
+            .map(|page| protocol::import::Answer::Page(Box::new(page)));
+        for note in notes {
+            answer = answer.with_note(note);
+        }
+        return Ok(answer);
+    }
     let d = call.daemon;
     let invocation = call.invocation;
     let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {
@@ -658,6 +672,10 @@ pub(crate) fn save_selection(
         .as_ref()
         .and_then(|selection| selection.run.clone())
     {
+        if let Some(selected) = &selection.retained {
+            kept["output_metadata"]["question"] =
+                serde_json::json!(selected.binding.replay.context.query.to_string());
+        }
         kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
     }
     drop(reader);

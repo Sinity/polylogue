@@ -214,6 +214,7 @@ pub struct SessionSummary {
     /// Commits (hashes) and pull requests (`owner/repo#n`) its commands made.
     pub commits: Vec<String>,
     pub pull_requests: Vec<String>,
+    pub issues: Vec<String>,
     /// Its last message is a person's prompt with no answer after it.
     pub unanswered_prompt: bool,
     /// Its newest tool call has no result.
@@ -255,10 +256,10 @@ impl Reader<'_> {
             )?
             .query_map([pk], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let pull_requests: Vec<String> = conn
-            .prepare_cached(
-                "SELECT repo, number FROM pull_request_link WHERE session_pk = ?1 ORDER BY repo, number",
-            )?
+        let references = |table: &str| -> rusqlite::Result<Vec<String>> {
+            conn.prepare_cached(&format!(
+                "SELECT repo,number FROM {table} WHERE session_pk=?1 ORDER BY repo,number"
+            ))?
             .query_map([pk], |r| {
                 Ok(format!(
                     "{}#{}",
@@ -266,7 +267,10 @@ impl Reader<'_> {
                     r.get::<_, i64>(1)?
                 ))
             })?
-            .collect::<rusqlite::Result<_>>()?;
+            .collect()
+        };
+        let pull_requests = references("pull_request_link")?;
+        let issues = references("issue_link")?;
         let unanswered_prompt = conn.query_row(
             &format!("SELECT {}", crate::session_sql::unanswered_prompt("?1")),
             [pk],
@@ -320,6 +324,7 @@ impl Reader<'_> {
             recent_files: files.into_iter().take(RECENT_FILES).collect(),
             commits,
             pull_requests,
+            issues,
             unanswered_prompt,
             unfinished_tool_call,
             failed_calls,

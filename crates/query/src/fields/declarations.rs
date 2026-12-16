@@ -29,6 +29,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::alternate_lang),
             MessagesCodeLang = sp(Messages,"code_lang","A language of its code: one the source declares, or a fence's language tag")
                 => Rule::NONE.custom(custom::code_lang),
+            MessagesUnappliedMarker = f(Messages,"unapplied_marker",Bool,"Contains a marker without an accepted annotation request")
+                => Rule::NONE.sql_fn(unapplied_marker),
             MessagesAlternate = f(Messages,"alternate",Bool,"A current alternate holds text for this message")
                 => Rule::NONE.sql_fn(message_alternate),
             AnnotationsAt = f(Annotations,"at",Time,"When this annotation was authored")
@@ -528,6 +530,8 @@ macro_rules! polylogue_field_declarations {
                     "a commit recorded or linked (prefix, 7+ hex digits)",
                 )
                 => Rule::NONE.custom(custom::commit),
+            SessionsIssue = sp(Sessions,"issue","a GitHub issue URL witnessed in tool output")
+                => Rule::NONE.custom(custom::issue),
             SessionsPr = sp(Sessions, "pr", "a pull request linked to the session")
                 => Rule::NONE.custom(custom::pr),
             SessionsOutcome = v(
@@ -1267,6 +1271,8 @@ macro_rules! polylogue_field_declarations {
                     "the operator's judgment of this revision: accepted, rejected, deferred or conflict",
                 ).stored_unknown("unknown")
                 => Rule::NONE.sql_fn(notes_judged),
+            AnnotationsApplies = sp(Annotations,"applies","method conditions hold in here, repo:NAME or cwd:PATH").reference_argument()
+                => Rule::NONE.custom(custom::applies),
             AnnotationsAbout = sp(
                     Annotations,
                     "about",

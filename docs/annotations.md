@@ -255,13 +255,31 @@ On rows that are not annotations or alternates, the refusal gives an executable 
 
 ### Annotation lines
 
-A batch of different annotations about different rows is a file of annotation lines brought in with `polylogue import FILE`: each JSON line names its kind, key, value, links and optional request ID; each line is checked first, bad lines are reported by number and not written, and good lines share one request and one origin, so the returned undo command withdraws just the revisions they created. Moving user state between archives (`read --to DIR`, then `import`) is [primary-mode.md](primary-mode.md#moving-user-state).
+Use `polylogue import-lines - < notes.jsonl` or a single `import-lines` step with
+`lines` containing the same newline-delimited JSON. Each nonblank line
+names its own targets. For example,
+
+```sh
+polylogue import-lines '{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}'
+```
+
+The reply lists accepted line numbers and individual input errors. The
+line request binds the input digest. Only valid statements enter the
+authored step. They share the caller's authorship, one request ID and one
+undo command. Invalid JSON, values, links and Markdown are refused before
+submission. Constraints that depend on the archive, such as a changed
+revision or a missing rubric, are checked together in the writer transaction.
+For moving existing user state see [bundle import](primary-mode.md#moving-user-state).
 
 ## Checked claims
 
 A `claim` or `finding` may carry `--check QUERY --expect E`, where `E` is `rows`, `no_rows`, `count OP N` or `agg OP N`. The check is evaluated at read over the current archive and shown beside the annotation everywhere as `holds`, `fails` (with the rows it returned), `unknown` (the reply was incomplete or depends on data not collected) or `unchecked`.
 
-- A check is a fact about the archive, not a verdict; `holds` accepts nothing.
+- Annotation readings key checks by revision ID beside the immutable record.
+  They use the viewer’s query context. A failing check shows the first eight
+  result rows and whether more exist. Run the stored query to continue.
+  An aggregate comparison requires one scalar summary. A check never accepts
+  a proposal.
 - `status` counts operator-accepted claims whose check now fails.
 - A `claim` or `question` may carry `outcomes: [{observation, implies}]`: the possible results of the next check and what each would mean.
 - "Claim" in Polylogue means this kind and nothing else. A task someone has taken in a task tracker is a "task".
@@ -325,7 +343,7 @@ CREATE TABLE alternate_part (
 
 ## Markup
 
-*Markup is designed and not built: no parser extracts markers yet, so the current build writes no markup annotations and keeps no storage for them; the extraction brings its own storage when it is built.*
+During catch-up, Polylogue reads markers in selected message text and writes annotations and page placements. `status` counts markers without an accepted write, including pending work during catch-up. Use `polylogue 'messages where unapplied_marker:true'` to list their messages. Bracketed sends and automatic placement of replies to deliveries are planned separately. Capturing a message never sends it.
 
 Markup writes the [annotation kinds](annotations.md#kinds) that declare a marker, through the same checks as the write path ([annotations.md](annotations.md#the-write-path)), places them on pages, and sends messages to bracketed addresses ([Sends](#sends)).
 
@@ -352,8 +370,8 @@ A footnote that gives a container and a quotation is pinned to the exact span wh
 
 **Where markers count.** At the start of a line, after at most three spaces; only in text written by a person or a model. Never inside fenced or indented code, on a quoted line, after `\::`, in thinking, tool calls, tool results, attachments, inherited copies, harness-written text or known pasted spans. Text inside a code fence or a stored prompt is data.
 
-**Extraction and identity** (as designed).
-- Markers are to be extracted when the message is parsed (the `sources` crate), into annotations authored by the message's author, with `via: markup` and the message as `origin`.
+**Extraction and identity**.
+- A marker belongs to the message’s author, with `via: markup` and the message as `origin`.
 - The ID is derived from the origin, the provider message ID, the BLAKE3 of the marker line and its occurrence among identical lines in that message. Position, arrival, parser and parse version never enter it, so re-parsing, re-importing or a copy in a resumed session finds the existing row and creates nothing.
 - A marker annotation is in force while the current parse of its message still contains it; otherwise it shows "marker no longer present" and leaves results like a withdrawn one. Annotations that revise, reply to or cite it remain.
 - **Success is silent.** Failures (unknown kind, unresolvable reference, wrong value shape, a rubric refusal) are counted in `status` and listed by a query.

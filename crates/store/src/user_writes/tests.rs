@@ -361,6 +361,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
                 request: "forged-request".into(),
                 repeat: true,
                 saved_rows: polylogue_model::saved_queries::SavedResultSummary {
+                    registration: None,
                     result: "result:caller-cannot-choose-this".into(),
                     rows: 0,
                     at: Timestamp::from_unix_ms(1).unwrap(),

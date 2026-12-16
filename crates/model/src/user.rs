@@ -282,6 +282,10 @@ pub enum UserWrite {
         /// alone.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         patches: Vec<crate::annotation::AnnotationPatch>,
+        /// New statements in the same edit, numbered before revisions so
+        /// their references remain stable when a stale revision is skipped.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        additions: Vec<crate::annotation::NewAnnotation>,
     },
     WithdrawAnnotations {
         targets: Vec<crate::Reference>,
