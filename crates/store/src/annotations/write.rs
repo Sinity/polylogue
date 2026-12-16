@@ -149,11 +149,9 @@ fn validate_value(
             return Err(refused("a rationale").into());
         }
         let mut rubric_run_found = false;
-        for origin in statement
-            .links
-            .iter()
-            .filter(|link| link.role == LinkRole::Origin)
-        {
+        for origin in statement.links.iter().filter(|link| {
+            link.role == LinkRole::Origin && matches!(link.reference, Reference::Annotation(_))
+        }) {
             let rubric_run = exact_fact(conn, &origin.reference)?;
             if rubric_run.kind != AnnotationKind::RubricRun
                 || rubric_run.author != request.authorship.author

@@ -40,6 +40,7 @@ mod id;
 pub mod injection;
 pub mod live;
 pub mod markdown;
+pub mod markup;
 pub mod saved_result;
 pub use injection::{HookContextEmission, ParsedHookField};
 mod message;
