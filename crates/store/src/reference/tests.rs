@@ -517,3 +517,30 @@ fn structured_annotations_remain_readable_with_unavailable_text_and_not_applicab
         Some(BlobHash::of(b""))
     );
 }
+
+#[test]
+fn a_container_quote_pins_original_bytes_and_refuses_even_overlapping_matches() {
+    let source = Reference::parse("message:codex:m").unwrap();
+    let text = "π ‘day’\t  one and two";
+    let found = citation::locate(&source, text, "'day' one … two").unwrap();
+    assert_eq!(
+        found.to_string(),
+        format!("span:message:codex:m#b=3-{}", text.len())
+    );
+    for (body, words) in [
+        ("aaa", "aa"),
+        ("start end end", "start...end"),
+        ("start start end", "start…end"),
+    ] {
+        let error = citation::locate(&source, body, words)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("span:message:codex:m#b="), "{error}");
+    }
+    assert!(
+        citation::locate(&source, text, "Day")
+            .unwrap_err()
+            .to_string()
+            .contains("this text is not in")
+    );
+}

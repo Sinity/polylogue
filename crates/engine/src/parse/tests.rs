@@ -1009,7 +1009,10 @@ fn marker_written_when_message_parsed_and_reparse_writes_nothing_new() {
         "continuation.jsonl",
         &fragment("reply", "::finding: Reproduced the missing row."),
     );
-    for _pass in 0..2 {
+    for rebuild in [false, true] {
+        if rebuild {
+            polylogue_testkit::delete_index(&home.root);
+        }
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
         let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
@@ -1036,5 +1039,45 @@ fn marker_heading_and_slot_write_page_structure() {
             "SELECT count(*) AS n FROM authored.annotation WHERE kind='slot' AND via='markup'"
         ),
         2
+    );
+}
+
+#[test]
+fn marker_on_page_pins_its_footnote_and_records_the_reply() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &claude_user("prompt", "continuation", "a missing row"),
+    );
+    home.append("continuation.jsonl",&fragment("reply","::finding(page=plan, section=Evidence, replies_to=message:claude-code:prompt): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='cites' AND ref='span:message:claude-code:prompt#b=2-13'"),1);
+    assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='replies_to' AND ref='message:claude-code:prompt'"),1);
+}
+
+#[test]
+fn an_invalid_marker_is_counted_without_losing_the_next_note() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &fragment("reply", "::setting: forbidden\n::note: kept"),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.to_string().contains("unsupported marker setting")),
+        "{report:?}"
+    );
+    assert_eq!(home.read(|reader| reader.status(&[])).unapplied_markers, 1);
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='note' AND via='markup'"
+        ),
+        1
     );
 }

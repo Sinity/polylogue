@@ -98,11 +98,6 @@ pub fn links(source: &str) -> Result<Vec<TextLink>, TextError> {
                 if let Some(quote) = note.quote.finish()? {
                     for index in note.citations {
                         let citation = &mut output[index];
-                        if matches!(citation.reference, Reference::Message(_)) {
-                            return Err(TextError::NotBuilt {
-                                what: "citing a message by quote",
-                            });
-                        }
                         citation.quotes.push(quote.clone());
                     }
                 }

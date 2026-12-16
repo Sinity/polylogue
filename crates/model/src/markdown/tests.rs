@@ -172,12 +172,15 @@ fn query_values_and_session_citations_name_the_unbuilt_behavior() {
 }
 
 #[test]
-fn a_message_cited_by_quote_names_the_unbuilt_behavior() {
+fn a_message_citation_keeps_the_words_to_locate_at_write_time() {
     assert_eq!(
-        links("A source.[^one]\n\n[^one]: \"words\" <message:codex:m>"),
-        Err(TextError::NotBuilt {
-            what: "citing a message by quote",
-        }),
+        links("A source.[^one]\n\n[^one]: \"words\" <message:codex:m>").unwrap(),
+        [link(
+            LinkRole::Cites,
+            "message:codex:m",
+            Some("words"),
+            None
+        )],
     );
     // Without a quote a message is cited as written.
     assert_eq!(
