@@ -2366,10 +2366,7 @@ fn unavailable_selected_message_is_identified_as_missing() {
 
 #[test]
 fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
-    use polylogue_model::{
-        annotation::{LinkRole, NewAnnotation, NewAnnotationLink},
-        user::UserWrite,
-    };
+    use polylogue_model::{annotation::NewAnnotation, user::UserWrite};
     let mut f = WriterArchive::new();
     for (name, path, body) in [
         ("original", "/work/original", "count mismatch"),
@@ -2391,7 +2388,7 @@ fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
     let accepted=f.user(UserWrite::Assert{annotations:vec![NewAnnotation{
         kind:AnnotationKind::Method,key:Some("recount".into()),valid_until:None,
         value:Some(serde_json::json!({"inputs":["two counts"],"conditions":[{"name":"different totals","check":{"query":"messages where mismatch","expect":"rows"}}],"steps":["Group by source and count each group"],"expected":"locate the difference","stop":["counts agree"]})),
-        links:vec![NewAnnotationLink{role:LinkRole::About,reference:Reference::parse("session:claude-code:original").unwrap()}]
+        links:vec![]
     }]}).unwrap();
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();

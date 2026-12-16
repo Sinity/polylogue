@@ -1443,7 +1443,7 @@ fn unlimited_session_response_fields_share_the_message_scan() {
 #[test]
 fn applies_field_marks_each_method_state() {
     use polylogue_model::{
-        annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink},
+        annotation::{AnnotationKind, NewAnnotation},
         read::Applicability,
         user::UserWrite,
     };
@@ -1473,10 +1473,7 @@ fn applies_field_marks_each_method_state() {
                 key: Some("compare_counts".into()),
                 value: Some(method.clone()),
                 valid_until: None,
-                links: vec![NewAnnotationLink {
-                    role: LinkRole::About,
-                    reference: Reference::parse("session:test:one").unwrap(),
-                }],
+                links: vec![],
             }],
         })
         .unwrap();
