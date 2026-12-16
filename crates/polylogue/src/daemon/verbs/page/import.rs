@@ -15,6 +15,13 @@ use std::{
 };
 
 fn markdown_file(path: &Path) -> bool {
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(polylogue_sources::origin::Package::root_name)
+    {
+        return false;
+    }
     path.extension()
         .and_then(|s| s.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
@@ -38,7 +45,12 @@ fn collect(paths: &[PathBuf]) -> Result<BTreeSet<PathBuf>, Failure> {
             let kind = entry.file_type().map_err(Failure::io)?;
             if kind.is_dir() {
                 dirs.push(entry.path());
-            } else if kind.is_file() && markdown_file(&entry.path()) {
+            } else if kind.is_file() {
+                // Leave mixed inputs together for the archive importer.
+                // A provider export can contain Markdown sidecars.
+                if !markdown_file(&entry.path()) {
+                    return Ok(BTreeSet::new());
+                }
                 files.insert(entry.path());
             }
         }

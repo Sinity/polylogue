@@ -751,3 +751,30 @@ fn markdown_import_binds_files_before_links_and_keeps_front_matter() {
         Call::new("rows", json!({"selection":"annotations where kind:tag"})).answer(&test.daemon);
     assert_eq!(tags.value().unwrap()["reply"]["count"], 2);
 }
+
+#[test]
+fn absent_slot_is_reported_without_withdrawing_it() {
+    use polylogue_model::markdown::{parse_working_copy, print_working_copy};
+    let test = test_daemon::start("seed");
+    for verb in [
+        json!({"verb":"note","text":"Plan","as":"page"}),
+        json!({"verb":"note","text":"Still here","section":"Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(&test.daemon));
+    }
+    let mut copy = parse_working_copy(&working_copy(&test, "page:plan")).unwrap();
+    copy.blocks.pop().expect("placed note");
+    copy.title = "Revised plan".into();
+    let answer = line(
+        "page:plan",
+        json!({"verb":"edit","text":print_working_copy(&copy)}),
+    )
+    .answer(&test.daemon);
+    assert!(crate::protocol::notes(&answer).any(|note| note == "1 slot missing, not withdrawn"));
+    step(answer);
+    let current = working_copy(&test, "page:plan");
+    assert!(
+        current.contains("Still here") && current.contains("Revised plan"),
+        "{current}"
+    );
+}

@@ -14,7 +14,7 @@ pub(crate) fn check_in(
     page: &RevisionReference,
     reader: &Reader<'_>,
     request: &str,
-) -> Result<UserWrite, Failure> {
+) -> Result<(UserWrite, usize), Failure> {
     use polylogue_model::markdown::{BlockBody, parse_working_copy};
     let copy = parse_working_copy(text).map_err(|error| Failure::bad_value(error.to_string()))?;
     let found = stored(reader, page)?
@@ -208,17 +208,30 @@ pub(crate) fn check_in(
             }
         }
     }
+    let missing = reader
+        .page_slots(&found.root)?
+        .into_iter()
+        .filter(|slot| !seen.contains(&slot.fact.root))
+        .map(|slot| slot.fact.root)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
     if bases.is_empty() && additions.is_empty() {
+        if missing > 0 {
+            return Err(Failure::bad_request(missing_slots(missing)));
+        }
         return Err(Failure::bad_request(
             "the working copy is unchanged; nothing to check in",
         ));
     }
-    Ok(UserWrite::ReviseAnnotations {
-        bases,
-        patch: AnnotationPatch::default(),
-        patches,
-        additions,
-    })
+    Ok((
+        UserWrite::ReviseAnnotations {
+            bases,
+            patch: AnnotationPatch::default(),
+            patches,
+            additions,
+        },
+        missing,
+    ))
 }
 
 fn narrowed_links(
@@ -333,3 +346,8 @@ pub(super) fn new_item(body: &polylogue_model::markdown::BlockBody) -> Result<It
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn missing_slots(count: usize) -> String {
+    let noun = if count == 1 { "slot" } else { "slots" };
+    format!("{count} {noun} missing, not withdrawn")
+}
