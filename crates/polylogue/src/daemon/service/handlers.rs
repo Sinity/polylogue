@@ -544,6 +544,20 @@ fn import_files(
         .iter()
         .map(|path| call.path(path, "import path"))
         .collect::<Result<Vec<_>, _>>()?;
+    if arguments.origin.is_none()
+        && let Some((mut rows, notes)) = crate::daemon::verbs::page::markdown_import(
+            &paths,
+            &super::line::step_request(call.request_id, 0),
+        )?
+    {
+        rows.dry_run = arguments.dry_run;
+        let mut answer = super::line::Line::run(rows, call)?
+            .map(|page| protocol::import::Answer::Page(Box::new(page)));
+        for note in notes {
+            answer = answer.with_note(note);
+        }
+        return Ok(answer);
+    }
     let d = call.daemon;
     let invocation = call.invocation;
     let Ok(inbox) = d.loop_tx.lock().map(|tx| tx.clone()) else {

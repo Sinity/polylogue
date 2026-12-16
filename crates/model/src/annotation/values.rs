@@ -218,8 +218,8 @@ pub fn valid_page_name(name: &str) -> bool {
                 && group.split('-').all(|word| {
                     !word.is_empty()
                         && word
-                            .bytes()
-                            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+                            .chars()
+                            .all(|c| c.is_alphanumeric() && !c.is_uppercase())
                 })
         })
 }

@@ -171,6 +171,7 @@ fn withdrawn_and_revised_tags_change_counts_without_derivation() {
             ..Default::default()
         },
         patches: Vec::new(),
+        additions: Vec::new(),
     })
     .unwrap();
     let pool = f.reads().unwrap();

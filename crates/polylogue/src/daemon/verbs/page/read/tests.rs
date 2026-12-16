@@ -566,3 +566,215 @@ fn a_working_copy_checks_in_block_by_block() {
     assert!(now.contains("First step, revised\n"), "{now}");
     assert!(now.contains("Second step, revised\n"), "{now}");
 }
+
+#[test]
+fn check_out_edit_check_in_preserves_moved_slots_and_inserts_new_text_once() {
+    use polylogue_model::markdown::{Block, BlockBody, parse_working_copy, print_working_copy};
+    let test = test_daemon::start("seed");
+    for verb in [
+        json!({"verb":"note","text":"Plan","as":"page"}),
+        json!({"verb":"note","text":"First step","section":"Steps"}),
+        json!({"verb":"note","text":"Second step","section":"Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(&test.daemon));
+    }
+    let mut copy = parse_working_copy(&working_copy(&test, "page:plan")).unwrap();
+    let first = copy.blocks[1].slot.clone().unwrap();
+    let source = print_working_copy(&copy);
+    step(
+        line(
+            "page:plan",
+            json!({"verb":"edit","text":source.replace("First step","Elsewhere")}),
+        )
+        .answer(&test.daemon),
+    );
+    copy.blocks.swap(1, 2);
+    copy.blocks.insert(
+        1,
+        Block {
+            slot: None,
+            body: BlockBody::New {
+                text: "Before both".into(),
+            },
+        },
+    );
+    let edited = print_working_copy(&copy).replace("First step", "My proposal");
+    let action = || {
+        line("page:plan", json!({"verb":"edit","text":edited}))
+            .id("check-in")
+            .answer(&test.daemon)
+    };
+    for repeat in [false, true] {
+        let answer = action();
+        assert_eq!(
+            answer.value().unwrap()["reply"]["steps"][0]["outcome"]["undo"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let StepAnswer::Revised(report) = step(answer) else {
+            panic!("expected edit")
+        };
+        assert_eq!(report.repeat, repeat);
+        assert_eq!(report.refused.len(), 1);
+        assert_eq!(report.written, 3);
+    }
+    let current = working_copy(&test, "page:plan");
+    assert_eq!(current.matches("Before both").count(), 1);
+    assert!(current.find("Before both").unwrap() < current.find("Second step").unwrap());
+    assert!(current.find("Second step").unwrap() < current.find("Elsewhere").unwrap());
+    assert!(current.contains(first.split_once('@').unwrap().0));
+    assert!(!current.contains("My proposal"));
+}
+
+#[test]
+fn markdown_import_and_checkout_checkin() {
+    let test = test_daemon::start("seed");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.md");
+    let import = || Call::new("import", json!({"paths":[path]})).answer(&test.daemon);
+    std::fs::write(
+        &path,
+        "# Plan\n\nSee [[Next steps]].\n\nA source.[^a]\n\n[^a]: [Outside](https://example.org/)\n",
+    )
+    .unwrap();
+    ok(import());
+    let copy = working_copy(&test, "page:plan");
+    let parsed = polylogue_model::markdown::parse_working_copy(&copy).unwrap();
+    assert_eq!(parsed.blocks.len(), 3, "{copy}");
+    assert!(copy.contains("[Next steps](page:next-steps)"), "{copy}");
+    assert!(copy.contains("[Outside](https://example.org/)"), "{copy}");
+    std::fs::write(&path, copy.replace("A source.", "Another source.")).unwrap();
+    ok(import());
+    let revised = working_copy(&test, "page:plan");
+    assert!(revised.contains("Another source."), "{revised}");
+    assert_eq!(revised.matches("Another source.").count(), 1);
+}
+
+#[test]
+fn working_copy_roundtrip() {
+    let test = test_daemon::start_over_morrow(&|_| {});
+    let sample = "First paragraph.\n\n```html\n<!-- slot example@example heading -->\n```\n\nLast paragraph.";
+    for verb in [
+        json!({"verb":"note","text":"Triage","as":"page"}),
+        json!({"verb":"note","text":sample,"section":"Findings"}),
+        json!({"verb":"note","text":"At the root"}),
+    ] {
+        step(line("page:triage", verb).answer(&test.daemon));
+    }
+    place(&test, "sessions", true);
+    let copy = working_copy(&test, "page:triage");
+    assert!(
+        copy.contains(sample) && copy.contains(" generated "),
+        "{copy}"
+    );
+    let response = line("page:triage", json!({"verb":"edit","text":copy}))
+        .id("unchanged")
+        .answer(&test.daemon);
+    let error = crate::test_answers::refusal(response);
+    assert!(error.message.contains("unchanged"), "{error:?}");
+    assert!(
+        test.daemon
+            .reads
+            .reader()
+            .unwrap()
+            .user_request("unchanged-1")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(working_copy(&test, "page:triage"), copy);
+}
+
+#[test]
+fn excerpt_trim_narrows_on_checkin_and_retains_the_source() {
+    let test = test_daemon::start("Å 夏 café end");
+    step(
+        line(
+            "page:quote",
+            json!({"verb":"note","as":"page","text":"Quote"}),
+        )
+        .answer(&test.daemon),
+    );
+    step(
+        line(
+            "message:claude-code:u1",
+            json!({"verb":"save","name":"page:quote","as":"excerpt"}),
+        )
+        .answer(&test.daemon),
+    );
+    let copy = working_copy(&test, "page:quote");
+    assert!(
+        copy.contains("> Å 夏 café end") && copy.contains("message:claude-code:u1"),
+        "{copy}"
+    );
+    let check =
+        |text: String| line("page:quote", json!({"verb":"edit","text":text})).answer(&test.daemon);
+    let invalid = crate::test_answers::refusal(check(copy.replace("café", "made up")));
+    assert!(
+        invalid.message.contains("not in the excerpt"),
+        "{invalid:?}"
+    );
+    let StepAnswer::Revised(report) = step(check(copy.replace("Å 夏 café end", "夏 café")))
+    else {
+        panic!("expected a revision")
+    };
+    assert_eq!(report.written, 1);
+    let narrowed = working_copy(&test, "page:quote");
+    assert!(
+        narrowed.contains("> 夏 café\n") && narrowed.contains("span:message:claude-code:u1#c=2-8"),
+        "{narrowed}"
+    );
+}
+
+#[test]
+fn markdown_import_binds_files_before_links_and_keeps_front_matter() {
+    let test = test_daemon::start("seed");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("first.md"),"---\ntitle: Release notes\ntags: [review, guide]\naliases: [old]\n---\n# Changes\n\nRead [the guide](second.md).\n\n`[sample](second.md)`\n").unwrap();
+    std::fs::write(dir.path().join("second.md"), "The guide.\n").unwrap();
+    let imported = Call::new("import", json!({"paths":[dir.path()]})).answer(&test.daemon);
+    assert!(
+        serde_json::to_string(&imported)
+            .unwrap()
+            .contains("aliases")
+    );
+    ok(imported);
+    let guide = working_copy(&test, "page:second");
+    let second = polylogue_model::markdown::parse_working_copy(&guide).unwrap();
+    let root = second.record.split_once('@').unwrap().0;
+    let first = working_copy(&test, "page:first");
+    assert!(first.contains("title: Release notes"), "{first}");
+    assert!(first.contains(&format!("[the guide]({root})")), "{first}");
+    assert!(first.contains("`[sample](second.md)`"), "{first}");
+    let tags =
+        Call::new("rows", json!({"selection":"annotations where kind:tag"})).answer(&test.daemon);
+    assert_eq!(tags.value().unwrap()["reply"]["count"], 2);
+}
+
+#[test]
+fn absent_slot_is_reported_without_withdrawing_it() {
+    use polylogue_model::markdown::{parse_working_copy, print_working_copy};
+    let test = test_daemon::start("seed");
+    for verb in [
+        json!({"verb":"note","text":"Plan","as":"page"}),
+        json!({"verb":"note","text":"Still here","section":"Steps"}),
+    ] {
+        step(line("page:plan", verb).answer(&test.daemon));
+    }
+    let mut copy = parse_working_copy(&working_copy(&test, "page:plan")).unwrap();
+    copy.blocks.pop().expect("placed note");
+    copy.title = "Revised plan".into();
+    let answer = line(
+        "page:plan",
+        json!({"verb":"edit","text":print_working_copy(&copy)}),
+    )
+    .answer(&test.daemon);
+    assert!(crate::protocol::notes(&answer).any(|note| note == "1 slot missing, not withdrawn"));
+    step(answer);
+    let current = working_copy(&test, "page:plan");
+    assert!(
+        current.contains("Still here") && current.contains("Revised plan"),
+        "{current}"
+    );
+}
