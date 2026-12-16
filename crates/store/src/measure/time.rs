@@ -769,7 +769,7 @@ pub(crate) fn selected_spans(
     reader: &Reader<'_>,
     selection: &Selection,
 ) -> Result<(Vec<Span>, u64)> {
-    let (condition, params) = selection.session_condition("s.pk")?;
+    let (condition, params) = selection.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let (count, pk): (i64, Option<i64>) = conn.query_row(
         &format!("SELECT count(*),min(s.pk) FROM session s WHERE {condition}"),
@@ -1000,7 +1000,7 @@ pub fn pending(reader: &Reader<'_>, selection: &Selection) -> Result<u64> {
     if selection.single(reader)?.is_some() {
         return Ok(0);
     }
-    let (condition, params) = selection.session_condition("s.pk")?;
+    let (condition, params) = selection.member_condition("s.pk")?;
     Ok(reader.conn()?.query_row(
         &format!(
             "SELECT count(*) FROM session s WHERE {condition} AND NOT ({})",

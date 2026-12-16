@@ -195,13 +195,19 @@ pub struct WithdrawStep {
     pub reason: Option<String>,
 }
 
-/// `judge VERDICT`: accept or reject an annotation an agent wrote.
+/// `judge VERDICT`: accept, reject or defer an annotation an agent wrote.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeStep {
-    /// accept or reject
+    /// accept, reject or defer
     #[schemars(extend("argument_form" = "positional"))]
     pub verdict: String,
+    /// Dimension on which to compare rows
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// The seed shown by the blind comparison of this saved result
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     /// Why
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

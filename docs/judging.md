@@ -6,15 +6,13 @@ Judgment is optional and never a gate: most agent annotations will never be seen
 
 ## Verdicts on annotations
 
-`judge accept|reject [--reason TEXT]` records a `judgment` on the exact revision selected: `polylogue annotation:01JB7Q2M@2 judge accept`. Any author may judge, and the judgment records its true author. The review queue is the built-in saved query `review` (annotations not by the operator that the counted judges have not judged); `polylogue review pick judge accept` triages several. `judge defer` is planned, not built; it is refused as not built.
+`judge accept|reject|defer [--reason TEXT]` records a `judgment` on the exact revision selected: `polylogue annotation:01JB7Q2M@2 judge accept`. Any author may judge, and the judgment records its true author. The review queue is the built-in saved query `review` (annotations not by the operator that the counted judges have not judged); `polylogue review pick judge accept` triages several. `judge defer` records a decision to wait. Skipping a row writes nothing.
 
 `judged:` reads the operator's judgments and `judged_by:` defaults to them; `judged_by:agent:<…>` and `judged_by:*` widen it. Judging a revision again revises the judge's earlier judgment of it, so which judgment is current follows the revision links, never the writers' clocks; two current operator judgments of one revision that differ (written apart and merged) are a conflict. Operator-authored annotations need none. No score, check result or count of agent judgments accepts anything; there is no promotion.
 
-**The one-key loop** (planned, not built: the picker has no judging keys yet). In the picker over annotations (`polylogue review pick`), `Ctrl-a`, `Ctrl-x` and `Ctrl-d` record accept, reject and defer on the highlighted row and move to the next; moving past a row writes nothing. Each key is one `judge` request with the same reply and undo line as the typed verb. The key table is [terminal.md](terminal.md#keys).
+**The one-key loop.** In the picker over annotations (`polylogue review pick`), `Ctrl-a`, `Ctrl-x` and `Ctrl-d` record accept, reject and defer on the highlighted row and move to the next; moving past a row writes nothing. Each key is one `judge` request with the same reply and undo line as the typed verb. The key table is [terminal.md](terminal.md#keys).
 
 ## The better of several rows
-
-Planned, not built: `judge` over several rows is refused as not built; only accept and reject of one annotation exist.
 
 On two or more rows, the verdict is the preferred row and `--on` names the dimension: `polylogue '@1,2' judge @2 --on correctness` records a `comparison` keyed by the dimension (the query condition `on:` selects comparisons by it). Other verdicts on several rows:
 
@@ -31,13 +29,11 @@ On two or more rows, the verdict is the preferred row and `--on` names the dimen
 
 ## Blind
 
-Planned, not built: the `compare` view, `--blind` and `judge LABEL --seed N` do not exist yet.
-
 References name their provider (`session:codex:…`), so blind judging never shows or takes a reference. The rows are first kept: `polylogue '@1,2' save` prints `result:01JD7Q4M`. Then `polylogue result:01JD7Q4M read --view compare --blind` shows them labelled `A`, `B` (`1…k` beyond two), with references, origin, model, harness, author, cost, tokens, times, durations, working directories and earlier verdicts removed, and tool names shown by family (shell, edit, read); it prints the seed it used and the ready line `polylogue result:01JD7Q4M judge A --on correctness --seed 7`. `judge LABEL --seed N` on a saved result records the preference: the daemon maps the label back from the saved result and the seed, with no server-side session. The comparison stores the real references, the seed, the label mapping and the list of hidden fields. `--blind` on any selection other than a saved result is refused with the `save` line ([reading.md](reading.md#compare-and-blind)). The text can still name a model; the record says what was hidden, not that identity was unknowable. Every verdict above works blind, with labels in place of rows: `polylogue result:01JD7Q4M judge 'B>A' --on correctness --seed 7` maps each label back the same way, and `polylogue result:01JD7Q4M judge tie --on correctness --seed 7` records a tie.
 
 ## Sampled judging
 
-The `| sample` transform is described in [query.md](query.md#transforms); judging the sample through the blind `compare` view below is planned, not built.
+The `| sample` transform is described in [query.md](query.md#transforms); judging the sample through the blind `compare` view keeps the sampled identities fixed.
 
 A reproducible sample is a transform ([query.md](query.md#transforms)): `| sample N seed S` draws N rows with seed S, and the same seed over the same rows draws the same sample. The sample is kept first, so what is judged stays fixed while the archive grows:
 
@@ -52,11 +48,11 @@ The saved result records the query with its seed, so the sample can be drawn aga
 
 ## Rankings
 
-Planned; `measure ranking` is not built yet. Many comparisons on one dimension will give an order: `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`. The reply will list each compared row with its win rate and its Bradley-Terry strength, each rank with the number of comparisons behind it, and the pairs whose order the comparisons do not settle as ready `judge` lines, fewest comparisons first, because choosing between two things is easier than scoring one. The selection decides whose comparisons count (an `author:` condition narrows it). How the figures are computed is [measures.md](measures.md#rankings-and-agreement).
+Comparisons on one dimension give an order with `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`. The reply lists each compared row with its win rate and its Bradley-Terry strength, each rank with the number of comparisons behind it, and the pairs whose order the comparisons do not settle as ready `judge` lines, fewest comparisons first, because choosing between two things is easier than scoring one. The selection decides whose comparisons count (an `author:` condition narrows it). How the figures are computed is [measures.md](measures.md#rankings-and-agreement).
 
 ## Agreement
 
-Planned; `measure agreement` is not built yet. How far a rubric run agrees with a reference judge: `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply will give the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
+To compare a rubric run with a reference judge, use `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
 
 ## Forecasts
 

@@ -319,9 +319,10 @@ impl<'a> Compiler<'a> {
         if rest.iter().any(|argument| !matches!(argument, ExtensionArgument::Optional(values) if values.is_empty())) {
             return Err(not_built("measure by"));
         }
-        if selection.unit != Unit::Sessions {
+        if !matches!(selection.unit, Unit::Sessions | Unit::Annotations) {
             return Err(QueryError::Invalid {
-                message: "`| measure WHAT` follows a session query and ends it".into(),
+                message: "`| measure WHAT` follows a session or annotation query and ends it"
+                    .into(),
                 position: span.start,
             });
         }

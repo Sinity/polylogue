@@ -69,9 +69,9 @@ record!(Forecast {
     resolves_by: String,
     check: Option<ForecastCheck>
 });
-record!(Blind {order:u64,hidden:Vec<String>,seed:Option<String>});
-record!(Judgment {reason:Option<String>,blind:Option<Blind>});
-record!(Comparison {verdict:Verdict,rubric:Option<Reference>});
+record!(Judgment {reason:Option<String>});
+record!(BlindComparison {result:Reference,seed:u64,labels:BTreeMap<String,Reference>,hidden:Vec<String>});
+record!(Comparison {verdict:Verdict,rubric:Option<Reference>,blind:Option<BlindComparison>,reason:Option<String>});
 record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
 record!(Field {name:String,value_type:FieldType,enum_values:Option<Vec<Json>>,minimum:Option<serde_json::Number>,maximum:Option<serde_json::Number>,required:Option<bool>,description:Option<String>});
 record!(RubricRun {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
@@ -558,6 +558,36 @@ pub struct ShapeError {
     pub message: String,
 }
 
+impl Comparison {
+    pub fn validate_items<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Reference>,
+    ) -> Result<(), ShapeError> {
+        let items: BTreeSet<_> = items.collect();
+        let invalid = |message: &str| ShapeError {
+            kind: "comparison".into(),
+            message: message.into(),
+        };
+        let valid = match &self.verdict {
+            Verdict::Prefer(item) => items.contains(item),
+            Verdict::Ranking(order) => order.iter().all(|item| items.contains(item)),
+            _ => true,
+        };
+        if !valid {
+            return Err(invalid("preferences must name rows of the comparison"));
+        }
+        if let Some(blind) = &self.blind
+            && (blind.labels.len() != items.len()
+                || blind.labels.values().collect::<BTreeSet<_>>() != items)
+        {
+            return Err(invalid(
+                "the displayed labels must identify each compared row exactly once",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn decode(
     kind: super::AnnotationKind,
     key: Option<&str>,
@@ -657,13 +687,9 @@ pub fn decode(
                     return Err("judgment key must be accepted, rejected or deferred".into());
                 }
                 let judgment = match value {
-                    None | Some(Json::Null) => Judgment {
-                        reason: None,
-                        blind: None,
-                    },
+                    None | Some(Json::Null) => Judgment { reason: None },
                     Some(Json::String(reason)) => Judgment {
                         reason: Some(reason.clone()),
-                        blind: None,
                     },
                     Some(value) => parse(value)?,
                 };

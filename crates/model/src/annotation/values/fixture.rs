@@ -21,9 +21,7 @@ pub fn examples() -> Vec<(K, Option<&'static str>, Option<Json>)> {
         (
             K::Judgment,
             Some("accepted"),
-            Some(
-                serde_json::json!({"reason":"supported","blind":{"order":3,"hidden":["author","model"],"seed":"sample-a"}}),
-            ),
+            Some(serde_json::json!({"reason":"supported"})),
         ),
         (
             K::Comparison,

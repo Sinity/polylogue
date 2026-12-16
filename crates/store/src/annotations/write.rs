@@ -69,6 +69,20 @@ fn shape(statement: &NewAnnotation) -> Result<values::Value> {
         kind: statement.kind.as_str().into(),
         problem: error.to_string(),
     })?;
+    if let values::Value::Comparison(comparison) = &value {
+        comparison
+            .validate_items(
+                statement
+                    .links
+                    .iter()
+                    .filter(|link| link.role == LinkRole::About)
+                    .map(|link| &link.reference),
+            )
+            .map_err(|error| Reason::BadAnnotationValue {
+                kind: error.kind,
+                problem: error.message,
+            })?;
+    }
     if let values::Value::Slot(slot) = &value {
         slot.body(
             statement

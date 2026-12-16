@@ -193,7 +193,7 @@ pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
 
 /// The exact rubric revision an annotation was derived from: the one
 /// `derived_from` link to a stored rubric.
-fn rubric_of<'a>(
+pub(crate) fn rubric_of<'a>(
     conn: &Connection,
     links: impl IntoIterator<Item = (LinkRole, &'a Reference)>,
 ) -> Result<Option<Reference>> {

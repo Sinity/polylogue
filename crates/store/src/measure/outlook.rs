@@ -128,7 +128,7 @@ pub fn outlook(
     now: i64,
     options: &str,
 ) -> Result<Outlook> {
-    selection.session_condition("s.pk")?;
+    selection.member_condition("s.pk")?;
     let (provider, method) = options.split_once(':').unwrap_or((options, "linear"));
     validate_method(method)?;
     let mut answer = Outlook {
