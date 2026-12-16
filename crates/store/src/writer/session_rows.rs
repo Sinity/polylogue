@@ -648,6 +648,7 @@ impl<'c> CompositionWork<'_, 'c> {
             self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
+        crate::fault::check("write.composing", "")?;
         self.pair_calls(calls)?;
         self.compose_events(events)?;
         self.prepared = Default::default();

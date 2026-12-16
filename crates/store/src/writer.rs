@@ -610,7 +610,6 @@ impl IndexWriter {
             wake.try_send(IndexWriterMessage::Follow).ok();
         }
         let mut inner = IndexWriterThread {
-            deferred_summaries: false,
             foreground_summaries: HashSet::new(),
             batch: None,
             isolated: HashSet::new(),
@@ -988,7 +987,6 @@ impl WriterSender {
 }
 
 struct IndexWriterThread {
-    deferred_summaries: bool,
     /// Ends a summary pass or a first build's ending early.
     stop: crate::cancellation::Cancellation,
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
@@ -1359,11 +1357,11 @@ impl IndexWriterThread {
 
     // Coalesce folds while batches arrive. A paused parser must still
     // leave committed sessions visible, including after a restart.
-    fn request_background_summaries(&mut self) {
-        self.deferred_summaries = self.filling();
-        if !self.deferred_summaries {
-            self.summaries
-                .request(summary_thread::SummaryWaiter::Nobody);
+    fn request_background_summaries(&self) {
+        if self.filling() {
+            self.summaries.defer_background();
+        } else {
+            self.summaries.wake_background();
         }
     }
 
@@ -1557,7 +1555,7 @@ impl IndexWriterThread {
             } else {
                 // Idle, the write-ahead logs are truncated once
                 // (docs/operations.md, idle and steady-state work).
-                let timeout = if self.deferred_summaries {
+                let timeout = if self.summaries.background_deferred() {
                     crate::summary::QUIET_FOR
                 } else {
                     IDLE_AFTER
@@ -1565,9 +1563,8 @@ impl IndexWriterThread {
                 match rx.recv_timeout(timeout) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if std::mem::take(&mut self.deferred_summaries) {
-                            self.summaries
-                                .request(summary_thread::SummaryWaiter::Nobody);
+                        if self.summaries.background_deferred() {
+                            self.summaries.wake_background();
                             continue;
                         }
                         while self.merge_row_keys() {}
@@ -2061,9 +2058,7 @@ impl IndexWriterThread {
                         self.commits
                             .locked()
                             .committed(crate::completion::CommittedParts::CONTENT);
-                        self.deferred_summaries = false;
-                        self.summaries
-                            .request(summary_thread::SummaryWaiter::Nobody);
+                        self.summaries.wake_background();
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -2844,6 +2839,9 @@ impl IndexWriterThread {
             inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
         });
         let commit_time = if reparsed.is_none() || self.batch.is_some() {
+            if self.batch.is_none() && self.filling() {
+                self.summaries.defer_background();
+            }
             tx.release_into_batch()?;
             let batch = self.batch.get_or_insert_with(|| {
                 OpenBatch::new(

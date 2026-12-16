@@ -91,7 +91,7 @@ fn summaries(w: &TestArchive, waiting: bool) -> u64 {
             &mut |write| write_summary(&sender, write),
             &|| false,
             waiting,
-            &mut || Ok(()),
+            &mut || true,
         )
         .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());

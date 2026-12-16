@@ -411,7 +411,7 @@ pub(crate) fn run(index: &mut Connection) -> Result<u64> {
         &mut |write| apply(index, &write, versions),
         &|| false,
         true,
-        &mut || Ok(()),
+        &mut || true,
     )
 }
 
@@ -541,7 +541,7 @@ impl<'a> Pass<'a> {
         write: &mut dyn FnMut(Write) -> Result<Applied>,
         stopping: &dyn Fn() -> bool,
         waiting: bool,
-        between_batches: &mut dyn FnMut() -> Result<()>,
+        keep_running: &mut dyn FnMut() -> bool,
     ) -> Result<u64> {
         let mut done = 0;
         let mut progress = Progress {
@@ -554,12 +554,16 @@ impl<'a> Pass<'a> {
             },
             whole: FromStartCount::default(),
         };
-        between_batches()?;
-        while let Some(mut pending) = self.next_page(read, &mut progress)? {
+        if !keep_running() {
+            return Ok(done);
+        }
+        'pages: while let Some(mut pending) = self.next_page(read, &mut progress)? {
             while !pending.is_empty() {
                 let batch = self.commit_batch(read, &mut pending, waiting, stopping)?;
                 done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
-                between_batches()?;
+                if !keep_running() {
+                    break 'pages;
+                }
             }
         }
         let whole = progress.whole;

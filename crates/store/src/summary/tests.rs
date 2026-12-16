@@ -80,7 +80,7 @@ fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
         },
         &|| false,
         true,
-        &mut || Ok(()),
+        &mut || true,
     );
     assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
     assert_eq!(
