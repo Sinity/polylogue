@@ -192,6 +192,9 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
             value
         } else {
             match (check, expect) {
+                (None, None) if kind == AnnotationKind::Method => {
+                    serde_json::from_str(text).map_err(Failure::bad_value)?
+                }
                 (None, None) => Value::String(text.clone()),
                 (Some(query), Some(expect)) => {
                     let check = polylogue_model::annotation::values::Check {

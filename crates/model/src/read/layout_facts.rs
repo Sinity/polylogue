@@ -134,6 +134,8 @@ pub struct LayoutFacts {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, ClaimCheck>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub methods: BTreeMap<String, MethodAssessment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rubric_progress: BTreeMap<String, RubricProgress>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolutions: BTreeMap<String, ForecastResolution>,
@@ -216,4 +218,70 @@ pub enum ForecastResolution {
         at: crate::Timestamp,
         outcome: crate::annotation::values::Outcome,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Applicability {
+    Applicable,
+    NotApplicable,
+    Unassessed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MethodAssessment {
+    pub state: Applicability,
+    pub conditions: BTreeMap<String, ClaimCheck>,
+}
+
+impl MethodAssessment {
+    pub fn new(conditions: BTreeMap<String, ClaimCheck>) -> Self {
+        let state = if conditions
+            .values()
+            .any(|result| matches!(result, ClaimCheck::Fails { .. }))
+        {
+            Applicability::NotApplicable
+        } else if conditions
+            .values()
+            .all(|result| matches!(result, ClaimCheck::Holds))
+        {
+            Applicability::Applicable
+        } else {
+            Applicability::Unassessed
+        };
+        Self { state, conditions }
+    }
+}
+
+impl ClaimCheck {
+    pub fn assess(
+        expectation: crate::annotation::values::Expectation,
+        rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        more: bool,
+        count: Option<u64>,
+        summary: bool,
+    ) -> Result<Self, String> {
+        use crate::annotation::values::Expectation;
+        let holds = match expectation {
+            Expectation::Rows(want) => rows.is_empty() != want,
+            Expectation::Count(test) => test.holds(&count.ok_or("exact count unavailable")?.into()),
+            Expectation::Aggregate(test) => {
+                if !summary || more || rows.len() != 1 || rows[0].len() != 1 {
+                    return Err("expected one aggregate value".into());
+                }
+                test.holds(
+                    rows[0]
+                        .values()
+                        .next()
+                        .and_then(|v| v.as_number())
+                        .ok_or("aggregate is not numeric")?,
+                )
+            }
+        };
+        Ok(if holds {
+            Self::Holds
+        } else {
+            Self::Fails { rows, more }
+        })
+    }
 }

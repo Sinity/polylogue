@@ -58,9 +58,7 @@ pub(super) fn observations(
     at: polylogue_model::Timestamp,
     record: &Record,
     facts: &mut LayoutFacts,
-    evaluate: &dyn Fn(
-        &polylogue_model::annotation::values::Check,
-    ) -> polylogue_model::read::ClaimCheck,
+    rendering: &super::Rendering<'_>,
 ) -> Result<(), Error> {
     use polylogue_model::{annotation::AnnotationKind, read::ClaimCheck};
     let annotations = match record {
@@ -69,6 +67,14 @@ pub(super) fn observations(
         _ => return Ok(()),
     };
     for note in annotations {
+        if note.kind == AnnotationKind::Method {
+            let method = serde_json::from_value(note.value.clone().unwrap_or_default())
+                .map_err(|error| Error::BadValue(error.to_string()))?;
+            facts
+                .methods
+                .insert(note.id.clone(), (rendering.assess_method)(&method)?);
+            continue;
+        }
         if note.kind == AnnotationKind::RubricRun
             && let Some(progress) = reader.rubric_progress(note)?
         {
@@ -110,7 +116,7 @@ pub(super) fn observations(
                 ClaimCheck::Unknown {
                     reason: "malformed check".into(),
                 },
-                |check| evaluate(&check),
+                |check| (rendering.check_claim)(&check),
             ),
         };
         facts.checks.insert(note.id.clone(), result);

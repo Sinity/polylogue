@@ -410,7 +410,7 @@ impl Walk<'_, '_, '_, '_> {
                         rendering.at,
                         original,
                         &mut facts,
-                        rendering.check_claim,
+                        rendering,
                     )?;
                 }
                 layout_facts::annotate(

@@ -1125,6 +1125,9 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
 }
 
 fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.methods.is_empty() {
+        data["methods"] = json!(facts.methods);
+    }
     if !facts.resolutions.is_empty() {
         data["resolutions"] = json!(facts.resolutions);
         data["calibration_count"] = json!(
