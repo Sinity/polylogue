@@ -22,7 +22,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
     );
     std::fs::write(&source, &raw).unwrap();
     let first = {
-        let _daemon = start_daemon(&env);
+        let _daemon: crate::cli::Daemon = start_daemon(&env);
         let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
         let _ = import_report(&env, &imported);
         let out = cli(
@@ -100,7 +100,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
         let second_env =
             crate::Fixture::new(second_archive.as_path(), home.as_path(), config.as_path());
         {
-            let _second = start_daemon(&second_env);
+            let _second: crate::cli::Daemon = start_daemon(&second_env);
             let result = cli(
                 &second_env,
                 &["--json", "import", imported_path.to_str().unwrap()],
@@ -232,7 +232,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
     };
     std::fs::remove_file(&source).unwrap();
     polylogue_testkit::delete_index(&archive);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     caught_up_rows(&env, "events where source:hermes | sort by id", |rows| {
         count_kind(rows, "hermes_approval_response") == 1
     });
@@ -330,7 +330,7 @@ fn hermes_verification_restart_and_rebuild_agree() {
             DELETE FROM verification_events WHERE id=1;
             COMMIT;").unwrap();
         drop(db);
-        let _daemon = start_daemon(&env);
+        let _daemon: crate::cli::Daemon = start_daemon(&env);
         let final_rows = caught_up_rows(&env, "events where source:hermes | sort by id", |rows| {
             count_kind(rows, "hermes_verification_event") == 2
                 && count_kind(rows, "hermes_verification_state") == 2
@@ -352,7 +352,7 @@ fn hermes_verification_restart_and_rebuild_agree() {
     };
     std::fs::remove_file(&verification_db).unwrap();
     polylogue_testkit::delete_index(&archive);
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let rebuilt = caught_up_rows(&env, "events where source:hermes | sort by id", |rows| {
         count_kind(rows, "hermes_verification_event") == 2
             && count_kind(rows, "hermes_verification_state") == 2
@@ -376,7 +376,7 @@ fn hermes_atif_documents_preserve_roles_unknown_media_and_ordered_parts() {
     let raw = serde_json::to_vec_pretty(&value).unwrap();
     let source = dir.path().join("trajectory-synthetic.json");
     std::fs::write(&source, &raw).unwrap();
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
     let _ = import_report(&env, &imported);
     let listed = query_rows(

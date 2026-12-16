@@ -210,11 +210,9 @@ pub fn originals(dir: &Path) -> Result<impl Iterator<Item = Result<HookOriginal>
                 blob_offset,
                 extent_commit,
             ) = extents.next().ok_or("missing extent")??;
-            let hash = BlobHash(
-                hash.decode()?
-                    .try_into()
-                    .map_err(|_| "invalid extent hash width")?,
-            );
+            let hash = BlobHash(hash.decode()?.try_into().map_err(|bytes: Vec<u8>| {
+                format!("invalid extent hash width: {} bytes", bytes.len())
+            })?);
             if input <= last
                 || input != chain_input
                 || input != revision_input

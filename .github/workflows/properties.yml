@@ -40,10 +40,10 @@ jobs:
         run: |
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
-          cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
-          cargo xtask test -p polylogue -E 'test(read_step_round_trips_every_option)'
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue -E 'test(read_step_round_trips_every_option)'
       - name: Twenty thousand generated arrival-order worlds
         run: |
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
-          cargo xtask test -p polylogue-store --lib --run-ignored only --test-threads 1 -E 'test(twenty_thousand_generated_worlds)'
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue-store --lib --run-ignored only --test-threads 1 -E 'test(twenty_thousand_generated_worlds)'

@@ -59,7 +59,7 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     );
     let number: u64 = number
         .parse()
-        .map_err(|_| format!("{text:?} is not a size such as 5G"))?;
+        .map_err(|e| format!("{text:?} is not a size such as 5G: {e}"))?;
     let factor = match unit {
         "G" | "GB" => 1_000_000_000,
         "M" | "MB" => 1_000_000,

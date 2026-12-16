@@ -253,7 +253,8 @@ struct Publication {
 impl WriterPublication {
     fn wake(&self) {
         if let Some(cue) = self.progress.locked().as_ref() {
-            let _ = cue.try_send(());
+            // One cue covers all published progress until the subscriber wakes.
+            cue.try_send(()).ok();
         }
     }
 
@@ -284,14 +285,14 @@ impl WriterQueue {
         crate::ReadPool::for_index(&self.location, self.files()?, readers, memory_bytes)
     }
 
-    fn send(&self, message: IndexWriterMessage) -> std::result::Result<(), ()> {
+    fn send(&self, message: IndexWriterMessage) -> Result<()> {
         self.bulk
             .lock()
-            .map_err(|_| ())?
+            .map_err(|error| StoreError::internal(format!("index writer queue: {error}")))?
             .as_ref()
-            .ok_or(())?
+            .ok_or(StoreError::WriterGone)?
             .send(message)
-            .map_err(|_| ())
+            .map_err(|std::sync::mpsc::SendError(..)| StoreError::WriterGone)
     }
 
     fn ask<T>(
@@ -299,9 +300,9 @@ impl WriterQueue {
         message: impl FnOnce(SyncSender<Result<T>>) -> IndexWriterMessage,
     ) -> Result<T> {
         let (reply, wait) = sync_channel(1);
-        self.send(message(reply))
-            .map_err(|_| StoreError::WriterGone)?;
-        wait.recv().map_err(|_| StoreError::WriterGone)?
+        self.send(message(reply))?;
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
     }
 
     fn stop(&self) {
@@ -311,7 +312,8 @@ impl WriterQueue {
         if let Ok(mut accepting) = self.bulk.lock()
             && let Some(sender) = accepting.take()
         {
-            let _ = sender.send(IndexWriterMessage::Stop);
+            // A closed receiver means the index writer has already exited.
+            sender.send(IndexWriterMessage::Stop).ok();
         }
     }
 }
@@ -406,8 +408,9 @@ fn wait_for_commit(
 ) -> Result<()> {
     if !commits.position().index_covers(&required) {
         let wake = follow.wake_handle();
-        let _cancel = stop.on_cancel(move || {
-            let _ = wake.try_send(());
+        let _cancel: crate::cancellation::CancellationWake = stop.on_cancel(move || {
+            // A pending wake is enough for the waiter to observe cancellation.
+            wake.try_send(()).ok();
         });
         while !commits.position().index_covers(&required) {
             stop.check()?;
@@ -622,7 +625,8 @@ impl IndexWriter {
                 if let Ok(wake) = wake.lock()
                     && let Some(wake) = wake.as_ref()
                 {
-                    let _ = wake.try_send(IndexWriterMessage::Follow);
+                    // A full queue already wakes the writer to check the archive position.
+                    wake.try_send(IndexWriterMessage::Follow).ok();
                 }
             })
         };
@@ -632,7 +636,8 @@ impl IndexWriter {
             && let Some(wake) = queue.wake.locked().as_ref()
         {
             // A previously committed position will not send a new wake.
-            let _ = wake.try_send(IndexWriterMessage::Follow);
+            // An earlier wake also covers this initial position.
+            wake.try_send(IndexWriterMessage::Follow).ok();
         }
         let mut inner = IndexWriterThread {
             foreground_summaries: HashSet::new(),
@@ -698,8 +703,10 @@ impl IndexWriter {
 
     fn stop(&mut self) {
         self.queue.stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            crate::log!(error, "index writer panicked during execution");
         }
     }
 }
@@ -808,12 +815,13 @@ impl WriterSender {
         let stop = self.index.location.stop().clone();
         let wake = |published: Arc<WriterPublication>| {
             move || {
-                let _state = published.state.lock();
+                let _state: std::sync::MutexGuard<'_, Publication> = published.state.locked();
                 published.changed.notify_all();
             }
         };
-        let _stopped = stop.on_cancel(wake(Arc::clone(published)));
-        let _cancelled =
+        let _stopped: crate::cancellation::CancellationWake =
+            stop.on_cancel(wake(Arc::clone(published)));
+        let _cancelled: Option<crate::cancellation::CancellationWake> =
             limit.map(|limit| limit.cancellation.on_cancel(wake(Arc::clone(published))));
         let mut state = published.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut asked = false;
@@ -836,7 +844,8 @@ impl WriterSender {
                 && let Ok(wake) = self.index.wake.lock()
                 && let Some(wake) = wake.as_ref()
             {
-                let _ = wake.try_send(IndexWriterMessage::Follow);
+                // A queued message already gets the writer out of its idle wait.
+                wake.try_send(IndexWriterMessage::Follow).ok();
             }
             let wait = limit
                 .and_then(crate::read::limit::ReadLimit::remaining)
@@ -970,7 +979,8 @@ impl WriterSender {
         let summarized = self
             .index
             .ask(|reply| IndexWriterMessage::Summarize(reply, Some(search)))?;
-        wait.recv().map_err(|_| StoreError::WriterGone)??;
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)??;
         Ok(summarized)
     }
 
@@ -1010,7 +1020,7 @@ impl WriterSender {
         let mut report = self.flush_at(Some(search))?;
         if let Err(error) = wait
             .recv()
-            .map_err(|_| StoreError::WriterGone)
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)
             .and_then(|result| result)
         {
             report
@@ -1443,7 +1453,8 @@ impl IndexWriterThread {
         if self.compositions.is_empty() || self.copying.is_some() || !self.index.is_autocommit() {
             return;
         }
-        let _doing = crate::activity::doing("applying composed sessions");
+        let _doing: crate::activity::ActivityGuard =
+            crate::activity::doing("applying composed sessions");
         let composed = std::mem::take(&mut self.compositions);
         let started = std::time::Instant::now();
         let (rows, replies): (Vec<_>, Vec<_>) = composed.into_iter().unzip();
@@ -1463,7 +1474,8 @@ impl IndexWriterThread {
                 }
                 self.copy_index_log();
                 for (reply, applied) in replies.into_iter().zip(applied) {
-                    let _ = reply.send(Ok(applied));
+                    // The rows are applied even if the composing worker stopped waiting.
+                    reply.send(Ok(applied)).ok();
                 }
             }
             Err(error) => {
@@ -1472,7 +1484,8 @@ impl IndexWriterThread {
                     .errors
                     .push(polylogue_model::Failure::new("composition", &error));
                 for reply in replies {
-                    let _ = reply.send(Err(error.for_group_member()));
+                    // The failure is already in the report. Notify all remaining workers.
+                    reply.send(Err(error.for_group_member())).ok();
                 }
             }
         }
@@ -1708,8 +1721,9 @@ impl IndexWriterThread {
                 }
             };
             idle_truncated = false;
-            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
-            let _doing = crate::activity::doing("writing");
+            let _busy: crate::timing::TimedStageTimer =
+                crate::timing::start_stage(crate::timing::TimedStage::Writer);
+            let _doing: crate::activity::ActivityGuard = crate::activity::doing("writing");
             let mut stopping = false;
             // The subscription remembers the commit even if the wake
             // could not enter a full queue. Do not let bulk replay keep
@@ -1919,7 +1933,8 @@ impl IndexWriterThread {
             // Its acknowledgement, like a reader's, needs the outer commit.
             for (mut write, waited_for, reply) in summary_writes.drain(..) {
                 let needs_commit = waited_for || write.precedes_folds() || write.is_waited_for();
-                let _doing = crate::activity::doing("writing session summaries");
+                let _doing: crate::activity::ActivityGuard =
+                    crate::activity::doing("writing session summaries");
                 let result = crate::summary::apply(&self.index, &write, &crate::summary::VERSIONS);
                 match &result {
                     Ok(applied) => {
@@ -1973,7 +1988,8 @@ impl IndexWriterThread {
                                 Some(error) => Err(error.for_group_member()),
                                 None => result,
                             };
-                            let _ = reply.send(result);
+                            // The summary is committed or rolled back even if its worker exited.
+                            reply.send(result).ok();
                         }));
                         continue;
                     }
@@ -1981,7 +1997,8 @@ impl IndexWriterThread {
                 } else {
                     publish_cache(None);
                 }
-                let _ = reply.send(result);
+                // A stopped summary worker no longer needs its answer.
+                reply.send(result).ok();
             }
             let search_waited = search_waited
                 || !search_waits.is_empty()
@@ -2009,7 +2026,8 @@ impl IndexWriterThread {
                 }
             }
             for (entries, reply) in search_writes.drain(..) {
-                let _doing = crate::activity::doing("settling search entries");
+                let _doing: crate::activity::ActivityGuard =
+                    crate::activity::doing("settling search entries");
                 let result = crate::text_rows::settle_entries(&self.index, &entries);
                 // Settled search text is a commit its readers see: status
                 // stops saying search text is pending.
@@ -2132,7 +2150,8 @@ impl IndexWriterThread {
             }
             let replaced = !replacements.is_empty();
             for (input, chain, length, replacement, reply) in replacements.drain(..) {
-                let _doing = crate::activity::doing("replacing a chain's parse");
+                let _doing: crate::activity::ActivityGuard =
+                    crate::activity::doing("replacing a chain's parse");
                 let weight = replacement.weight();
                 let result = self.replace_chain(input, chain, length, replacement);
                 if result.is_ok()
@@ -2146,10 +2165,12 @@ impl IndexWriterThread {
                             Some(error) => Err(error.for_group_member()),
                             None => result,
                         };
-                        let _ = reply.send(result);
+                        // The deferred response belongs only to the original caller.
+                        reply.send(result).ok();
                     }));
                 } else {
-                    let _ = reply.send(result);
+                    // Losing the caller cannot undo work already applied.
+                    reply.send(result).ok();
                 }
                 if self
                     .batch
@@ -2167,15 +2188,18 @@ impl IndexWriterThread {
                 self.copy_index_log();
             }
             for (again, reply) in agains.drain(..) {
-                let _ = reply.send(self.again(&again));
+                // Requeue the work even if the requester disconnected.
+                reply.send(self.again(&again)).ok();
             }
             for (budget, reply) in recomputes.drain(..) {
-                let _doing = crate::activity::doing("recomputing an index group");
+                let _doing: crate::activity::ActivityGuard =
+                    crate::activity::doing("recomputing an index group");
                 let result = self.recompute_step(budget);
                 if let Err(error) = &result {
                     self.after_failed_unit(error, &[]);
                 }
-                let _ = reply.send(result);
+                // The unit has already settled independently of the waiter.
+                reply.send(result).ok();
             }
             if let Some(counts) = counts_cache.drain(..).next_back()
                 && let Err(error) =
@@ -2226,15 +2250,18 @@ impl IndexWriterThread {
                 }
             }
             for reply in pending_counts.drain(..) {
-                let _ = reply.send(
-                    self.index
-                        .scalar::<i64>(
-                            "SELECT (SELECT count(*) FROM summary_pending)
-                                  + (SELECT count(*) FROM compose_pending)",
-                            [],
-                        )
-                        .map(|n| n.max(0) as u64),
-                );
+                // The pending count is only for the requesting reader.
+                reply
+                    .send(
+                        self.index
+                            .scalar::<i64>(
+                                "SELECT (SELECT count(*) FROM summary_pending)
+                                                  + (SELECT count(*) FROM compose_pending)",
+                                [],
+                            )
+                            .map(|n| n.max(0) as u64),
+                    )
+                    .ok();
             }
 
             for reply in search_waits.drain(..) {
@@ -2247,10 +2274,12 @@ impl IndexWriterThread {
                 self.request_summary(summary_thread::SummaryWaiter::Summarize(reply));
             }
             for (fact, reply) in coverage.drain(..) {
-                let _ = reply.send(self.write_file_walk(*fact));
+                // Record the walk even when its caller has disconnected.
+                reply.send(self.write_file_walk(*fact)).ok();
             }
             for (sessions, reply) in live_clock.drain(..) {
-                let _ = reply.send(self.write_live_clock(&sessions));
+                // Clock updates survive cancellation of the requesting reader.
+                reply.send(self.write_live_clock(&sessions)).ok();
             }
             if !flushes.is_empty()
                 && let Err(error) = self.follow_archive_fully()
@@ -2273,7 +2302,8 @@ impl IndexWriterThread {
                     ));
                     continue;
                 }
-                let _ = reply.send(Ok(report));
+                // Only the caller of this flush can receive its report.
+                reply.send(Ok(report)).ok();
             }
             if stopping {
                 break;
@@ -2358,7 +2388,8 @@ impl IndexWriterThread {
             self.published.publish(followed);
             return Ok(());
         }
-        let _doing = crate::activity::doing("applying archive commits");
+        let _doing: crate::activity::ActivityGuard =
+            crate::activity::doing("applying archive commits");
         let tx = crate::unit::Unit::begin(&self.index)?;
         // Seals and follow cursors must commit even when the archive write
         // (e.g. a seen mark) has no index projection. Only projection writes
@@ -2439,10 +2470,12 @@ impl IndexWriterThread {
         match boundary {
             Ok(Some(through)) => self.search.finish_through(through, reply),
             Ok(None) => {
-                let _ = reply.send(Ok(()));
+                // With no search work, there is nothing to settle after cancellation.
+                reply.send(Ok(())).ok();
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                // There is no search wait to release if the caller has gone.
+                reply.send(Err(error)).ok();
             }
         }
     }
@@ -2538,18 +2571,23 @@ impl IndexWriterThread {
         match (prepared, waiting) {
             (Ok(()), waiting) => self.summaries.request(waiting),
             (Err(StoreError::WriterGone), summary_thread::SummaryWaiter::Summarize(reply)) => {
-                let _ = reply.send(Err(StoreError::WriterGone));
+                // The writer stopped. The requester may already have stopped too.
+                reply.send(Err(StoreError::WriterGone)).ok();
             }
             (Err(e), summary_thread::SummaryWaiter::Summarize(reply)) => {
-                let _ = reply.send(Err(StoreError::Failed(polylogue_model::Failure::new(
-                    "summary", &e,
-                ))));
+                // Only the original summary requester consumes this refusal.
+                reply
+                    .send(Err(StoreError::Failed(polylogue_model::Failure::new(
+                        "summary", &e,
+                    ))))
+                    .ok();
             }
             (Err(e), summary_thread::SummaryWaiter::Flush(reply, mut report)) => {
                 report
                     .errors
                     .push(polylogue_model::Failure::new("summary", &e));
-                let _ = reply.send(Ok(*report));
+                // The report belongs to this flush, whose caller may have cancelled.
+                reply.send(Ok(*report)).ok();
             }
             (
                 Err(e),
@@ -2592,7 +2630,7 @@ impl IndexWriterThread {
     /// Queue neighbours share publication, never commit. Release each
     /// payload before answering its sender or taking the next unit.
     fn write_group(&mut self, group: Vec<capture::ParsedGroup>) {
-        let _doing = crate::activity::doing("writing parsed rows");
+        let _doing: crate::activity::ActivityGuard = crate::activity::doing("writing parsed rows");
         for mut parsed in group {
             let batches = std::mem::take(&mut parsed.batches);
             let unwaited = parsed.waits != Waits::Reader;
@@ -2638,16 +2676,20 @@ impl IndexWriterThread {
                         // The export cursor must be synced before the next delivery.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
-                            let _ = reply.send(match lost {
-                                Some(error) => Err(error.for_group_member()),
-                                None => answer,
-                            });
+                            // A lost parser will restart from the committed checkpoint.
+                            reply
+                                .send(match lost {
+                                    Some(error) => Err(error.for_group_member()),
+                                    None => answer,
+                                })
+                                .ok();
                             progress.wake();
                         }));
                     } else {
                         // Live appends request an immediate commit, but
                         // their workers only need the accepted checkpoint.
-                        let _ = reply.send(answer);
+                        // Publish progress below even when the parser has gone away.
+                        reply.send(answer).ok();
                         self.published.wake();
                     }
                 }
@@ -2667,8 +2709,10 @@ impl IndexWriterThread {
                                 }
                             }
                         }
-                        let _ =
-                            reply.send(capture::stored_answer(stored, &positions, answer, atomic));
+                        // The fixture caller may have exited before this batch committed.
+                        reply
+                            .send(capture::stored_answer(stored, &positions, answer, atomic))
+                            .ok();
                     });
                     match &mut self.batch {
                         Some(open) if !unwaited || continues => open.owed.push(owed),

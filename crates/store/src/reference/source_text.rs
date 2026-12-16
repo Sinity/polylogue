@@ -93,8 +93,9 @@ impl ReferenceText<'_> {
                 )?;
                 let mut rows = statement.query([pk])?;
                 while let Some(row) = rows.next()? {
-                    let index = usize::try_from(row.get::<_, i64>(1)?)
-                        .map_err(|_| StoreError::stored(1, "invalid stored block index"))?;
+                    let index = usize::try_from(row.get::<_, i64>(1)?).map_err(|error| {
+                        StoreError::stored(1, format!("invalid stored block index: {error}"))
+                    })?;
                     let ordinal =
                         selection
                             .block_ordinals
@@ -156,7 +157,7 @@ impl ReferenceText<'_> {
                     .ok_or_else(|| {
                         unavailable(reference, "the block has no recorded textual body")
                     })?;
-                let _ = text.body(*n, body)?;
+                let _flow = text.body(*n, body)?;
             }
             Reference::Document(id) => {
                 let Some(document) = crate::documents::text_read(conn, id)? else {
@@ -170,7 +171,7 @@ impl ReferenceText<'_> {
                         Err(_) => ControlFlow::Break(()),
                     }
                 })?;
-                let _ = result?;
+                let _flow = result?;
             }
             _ => {
                 return Err(unavailable(

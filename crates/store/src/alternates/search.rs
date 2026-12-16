@@ -73,8 +73,11 @@ impl Reader<'_> {
             let alternate = super::rows::get(conn, &id)?.ok_or_else(|| {
                 StoreError::stored(0, "alternate search refers to an absent alternate")
             })?;
-            let n = u64::try_from(n).map_err(|_| {
-                crate::StoreError::stored(0, "negative indexed alternate part number")
+            let n = u64::try_from(n).map_err(|error| {
+                crate::StoreError::stored(
+                    0,
+                    format!("negative indexed alternate part number: {error}"),
+                )
             })?;
             let part = super::rows::get_part(conn, &id, n)?.ok_or_else(|| {
                 StoreError::stored(1, "alternate search refers to an absent part")

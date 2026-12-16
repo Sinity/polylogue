@@ -103,7 +103,7 @@ impl RunningRequest {
                 self.0.foreground(true);
             }
         }
-        let _restore = self.foreground.get().then(|| {
+        let _restore: Option<Restore<'_>> = self.foreground.get().then(|| {
             self.foreground(false);
             Restore(self)
         });
@@ -185,13 +185,14 @@ impl Requests {
         claim: impl FnOnce(&mut Activity),
     ) -> Result<(), StoreError> {
         let limit = ReadLimit::current();
-        let _wake = limit.as_ref().map(|limit| {
-            let shared = Arc::clone(&self.0);
-            limit.cancellation.on_cancel(move || {
-                let _held = shared.state.locked();
-                shared.changed.notify_all();
-            })
-        });
+        let _wake: Option<polylogue_store::cancellation::CancellationWake> =
+            limit.as_ref().map(|limit| {
+                let shared = Arc::clone(&self.0);
+                limit.cancellation.on_cancel(move || {
+                    let _held: std::sync::MutexGuard<'_, Activity> = shared.state.locked();
+                    shared.changed.notify_all();
+                })
+            });
         let mut state = self.0.state.locked();
         let mut before_waiting = Some(before_waiting);
         while !ready(&state) {

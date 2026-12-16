@@ -82,8 +82,10 @@ fn value(text: &str, at: &mut usize) -> io::Result<SpannedValue> {
                 }
                 let key_start = *at;
                 string(bytes, at)?;
-                let key: String = serde_json::from_str(&text[key_start..*at])
-                    .map_err(|_| malformed(key_start))?;
+                // Report the absolute position, never the private settings key.
+                let Ok(key) = serde_json::from_str::<String>(&text[key_start..*at]) else {
+                    return Err(malformed(key_start));
+                };
                 *at = skip_space(bytes, *at);
                 if bytes.get(*at) != Some(&b':') {
                     return Err(malformed(*at));

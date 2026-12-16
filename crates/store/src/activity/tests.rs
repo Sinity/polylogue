@@ -70,7 +70,7 @@ fn a_running_statement_is_listed_with_its_thread_until_it_ends() {
 /// The calling thread reads the list and is left out of it.
 #[test]
 fn the_reading_thread_is_left_out() {
-    let _doing = doing("reading the activity");
+    let _doing: crate::activity::ActivityGuard = doing("reading the activity");
     let me = std::thread::current().name().unwrap().to_owned();
     assert_eq!(
         threads(Duration::ZERO)
@@ -108,9 +108,10 @@ fn run_blocked_statement(
         },
     )
     .unwrap();
-    let _outer = doing("testing");
+    let _outer: crate::activity::ActivityGuard = doing("testing");
     {
-        let _inner = doing_on("waiting in a statement", "the test's release");
+        let _inner: crate::activity::ActivityGuard =
+            doing_on("waiting in a statement", "the test's release");
         let counted: i64 = conn
             .query_row(
                 "SELECT count(*) FROM held
@@ -128,7 +129,7 @@ fn run_blocked_statement(
 #[test]
 fn slow_statements_keep_counts_and_leave_warnings_in_the_event_log() {
     crate::log!(warning, "synthetic warning before slow SQL");
-    let _operation = doing("synthetic read");
+    let _operation: crate::activity::ActivityGuard = doing("synthetic read");
     for n in 0..300 {
         finished_slow_statement("reader", "SELECT synthetic", Duration::from_secs(1 + n % 3));
     }

@@ -175,14 +175,13 @@ impl PresentationMap {
             } else {
                 &alternate.text
             };
-            let start = usize::try_from(patch.start)
-                .map_err(|_| ReadError::invalid("alternate range exceeds address space"))?;
-            let end = patch
-                .end
-                .map(usize::try_from)
-                .transpose()
-                .map_err(|_| ReadError::invalid("alternate range exceeds address space"))?
-                .unwrap_or(original.len());
+            let (Ok(start), Ok(end)) = (
+                usize::try_from(patch.start),
+                patch.end.map(usize::try_from).transpose(),
+            ) else {
+                return Err(ReadError::invalid("alternate range exceeds address space"));
+            };
+            let end = end.unwrap_or(original.len());
             if original.get(start..end).is_none() {
                 return Err(ReadError::invalid(
                     "alternate range is outside original UTF-8 body boundaries",

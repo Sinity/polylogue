@@ -200,10 +200,22 @@ pub fn index_entry(name: &str, pattern: &str) -> bool {
 /// that creates it first must do the same before copying any databases.
 /// This also lets cp reflink files from a +C source on the same filesystem.
 fn database_directory(directory: &Path) {
-    let _ = Command::new("chattr")
+    // Other filesystems may not support +C. Report the failure before
+    // timing begins and let no_cow_flag record the actual file attributes.
+    match Command::new("chattr")
         .args(["+C", "--"])
         .arg(directory)
-        .output();
+        .output()
+    {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!(
+            "chattr +C {} ({}): {}",
+            directory.display(),
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(e) => eprintln!("chattr +C {}: {e}", directory.display()),
+    }
 }
 
 fn create_archive(directory: &Path) -> Result<(), String> {
@@ -741,12 +753,26 @@ impl Run {
                     .canonicalize()
                     .map_err(|e| format!("{}: {e}", source_home.display()))?;
                 let probe = home.join(".polylogue-bench-write-probe");
-                if fs::File::create_new(&probe).is_ok() {
-                    let _ = fs::remove_file(&probe);
-                    return Err(format!(
-                        "{} is writable; a population run reads a read-only home (a read-only bind mount)",
-                        home.display()
-                    ));
+                match fs::File::create_new(&probe) {
+                    Ok(file) => {
+                        drop(file);
+                        fs::remove_file(&probe).map_err(|e| {
+                            format!("removing write probe {}: {e}", probe.display())
+                        })?;
+                        return Err(format!(
+                            "{} is writable; a population run reads a read-only home (a read-only bind mount)",
+                            home.display()
+                        ));
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ReadOnlyFilesystem
+                                | std::io::ErrorKind::PermissionDenied
+                        ) => {}
+                    Err(e) => {
+                        return Err(format!("probing {} for write access: {e}", home.display()));
+                    }
                 }
                 (home, dir.join("state"))
             }
@@ -872,7 +898,7 @@ impl Run {
     /// Keeps the archive for another benchmark after this run reports.
     pub fn keep_archive(&mut self, external_index: Option<tempfile::TempDir>) {
         if let Some(index) = external_index {
-            let _ = index.keep();
+            drop(index.keep());
         }
         self.copies.retained = true;
     }

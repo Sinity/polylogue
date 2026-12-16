@@ -10,9 +10,14 @@
     url = "github:nix-community/home-manager/2c0350c759688177331b8f5242311fae8877bdb3";
     inputs.nixpkgs.follows = "nixpkgs";
   };
+  inputs.common = {
+    url = "github:Sinity/polylogue-sinex-common";
+    flake = false;
+  };
   outputs =
     {
       self,
+      common,
       nixpkgs,
       rust-overlay,
       crane,
@@ -30,24 +35,27 @@
         source = self.outPath;
         revision = self.rev or self.dirtyRev or "unavailable";
       };
+      shells = import (common + "/dev/mkRustDevShell.nix") {
+        inherit pkgs toolchain;
+        packages = [
+          pkgs.nix
+          pkgs.gcc
+          pkgs.cargo-hakari
+          pkgs.nodejs_22
+          pkgs.python3
+          pkgs.zip
+          pkgs.zstd
+          pkgs.dbus
+          pkgs.util-linux
+          pkgs.sqlite
+          pkgs.zsh
+          pkgs.fish
+          pkgs.jq
+        ];
+      };
     in
     {
-      packages.${system} = build.packages // {
-        # The programs the hosted check's Rust jobs run beside the toolchain,
-        # at the versions the development shell has.
-        check-tools = pkgs.buildEnv {
-          name = "polylogue-check-tools";
-          paths = [
-            pkgs.cargo-nextest
-            pkgs.cargo-hakari
-            pkgs.zsh
-            pkgs.fish
-            pkgs.zip
-            pkgs.nodejs_22
-            pkgs.mold
-          ];
-        };
-      };
+      packages.${system} = build.packages;
       checks.${system} = build.checks // rec {
         modules = import ./nix/checks/modules.nix {
           inherit pkgs nixpkgs;
@@ -57,7 +65,8 @@
         };
         quick = pkgs.linkFarm "polylogue-quick-checks" (
           pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) {
-            inherit (build.checks) compiler-cache nix-fmt settings;
+            inherit (build.checks) nix-fmt settings;
+            inherit (shells) compiler-cache;
             inherit modules;
             formats = build.checks.formats;
           }
@@ -93,9 +102,6 @@
       overlays.default = final: _: {
         inherit (self.packages.${final.stdenv.hostPlatform.system}) polylogue polylogue-extension;
       };
-      devShells.${system} = {
-        default = build.devShell;
-        format = build.formatShell;
-      };
+      devShells.${system} = { inherit (shells) default format; };
     };
 }

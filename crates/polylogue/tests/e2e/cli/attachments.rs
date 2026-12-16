@@ -352,7 +352,7 @@ fn directory_and_zip_imports_describe_stored_attachment_bytes() {
             }
             let separate_root = fixture._dir.path().join("archive-with-claims-only");
             let separate = crate::Fixture::new(&separate_root, &fixture.home, &fixture.config);
-            let _separate_daemon = start_daemon(&separate);
+            let _separate_daemon: crate::cli::Daemon = start_daemon(&separate);
             for path in [files_only, claims_only] {
                 let report = cli(&separate, &["--json", "import", path.to_str().unwrap()]);
                 assert!(report.status.success(), "{report:?}");
@@ -701,7 +701,7 @@ fn sparse_attachment_suppliers_keep_empty_and_conflicting_claims_through_transfe
     };
     let receiver =
         crate::Fixture::new(&root.join("sparse-archive"), &fixture.home, &fixture.config);
-    let _daemon = start_daemon(&receiver);
+    let _daemon: crate::cli::Daemon = start_daemon(&receiver);
     // The message header can have only one supplier. Each disjoint
     // fragment carries independent evidence for the same native file ID.
     for (ordinal, name) in [(2, "empty-claim"), (7, "two-claims")] {
@@ -819,7 +819,7 @@ fn sparse_attachment_suppliers_keep_empty_and_conflicting_claims_through_transfe
         SECRET
     );
     let next = crate::Fixture::new(&root.join("joined-archive"), &fixture.home, &fixture.config);
-    let _next_daemon = start_daemon(&next);
+    let _next_daemon: crate::cli::Daemon = start_daemon(&next);
     receive(&next, "joined");
     check(&next);
     let rows = export(&next, "message:chatgpt:asset-message", "again");

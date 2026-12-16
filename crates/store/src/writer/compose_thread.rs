@@ -99,14 +99,17 @@ impl ComposeThread {
                     crate::log!(warning, "composition: {error}");
                 }
                 for reply in waiting {
-                    let _ = reply.send(match &result {
-                        Ok(round) => Ok(*round),
-                        Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
-                        Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
-                            "composition",
-                            error,
-                        ))),
-                    });
+                    // One cancelled waiter must not prevent answers to the others.
+                    reply
+                        .send(match &result {
+                            Ok(round) => Ok(*round),
+                            Err(StoreError::WriterGone) => Err(StoreError::WriterGone),
+                            Err(error) => Err(StoreError::Failed(polylogue_model::Failure::new(
+                                "composition",
+                                error,
+                            ))),
+                        })
+                        .ok();
                 }
                 if gone {
                     break;
@@ -124,7 +127,8 @@ impl ComposeThread {
     /// Asks for a round: a commit left a session marked.
     pub(super) fn wake(&self) {
         if let Some(wake) = &self.wake {
-            let _ = wake.send(None);
+            // The mark is durable and remains pending if the worker has stopped.
+            wake.send(None).ok();
         }
     }
 
@@ -135,11 +139,13 @@ impl ComposeThread {
                 if let Err(refused) = wake.send(Some(reply))
                     && let Some(reply) = refused.0
                 {
-                    let _ = reply.send(Err(StoreError::WriterGone));
+                    // Only this requester could consume the refusal after shutdown.
+                    reply.send(Err(StoreError::WriterGone)).ok();
                 }
             }
             None => {
-                let _ = reply.send(Err(StoreError::WriterGone));
+                // The requester may have exited as part of the same shutdown.
+                reply.send(Err(StoreError::WriterGone)).ok();
             }
         }
     }
@@ -150,8 +156,10 @@ impl ComposeThread {
         for interrupt in self.interrupt.locked().iter() {
             interrupt.interrupt();
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            crate::log!(error, "composition worker panicked during execution");
         }
     }
 }
@@ -192,7 +200,8 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.result.recv();
+        // After a round consumes the result, disconnection signals completion.
+        self.result.recv().ok();
     }
 }
 
@@ -332,7 +341,9 @@ impl Worker {
         }
         round.failed = self.failed.len();
         for reply in replies {
-            reply.recv().map_err(|_| StoreError::WriterGone)??;
+            reply
+                .recv()
+                .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)??;
         }
         Ok(round)
     }
@@ -345,8 +356,7 @@ impl Worker {
         }
         let (reply, wait) = sync_channel(1);
         self.queue
-            .send(IndexWriterMessage::ComposeWrite(Box::new(rows), reply))
-            .map_err(|_| StoreError::WriterGone)?;
+            .send(IndexWriterMessage::ComposeWrite(Box::new(rows), reply))?;
         Ok(wait)
     }
 
@@ -372,7 +382,8 @@ impl Worker {
                 let snapshot = read.unchecked_transaction()?;
                 composed(&ComposeInput::of_names(&snapshot, names)?)
             });
-            let _ = done.send(outcome);
+            // The round may have ended early and released its receiver.
+            done.send(outcome).ok();
         });
         (lent.submit)(job).then_some(Running { result })
     }

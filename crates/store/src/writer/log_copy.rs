@@ -74,8 +74,10 @@ impl LogCopier {
 
     pub(super) fn stop(&mut self) {
         self.start.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(handle) = self.handle.take()
+            && handle.join().is_err()
+        {
+            crate::log!(error, "log copier panicked during execution");
         }
     }
 }
@@ -96,10 +98,13 @@ struct Done<'q> {
 
 impl Drop for Done<'_> {
     fn drop(&mut self) {
-        let _ = self.queue.send(IndexWriterMessage::LogCopied(
-            self.copied.unwrap_or_default(),
-            self.started.elapsed(),
-        ));
+        // An exited writer has no remaining work blocked on this copy.
+        self.queue
+            .send(IndexWriterMessage::LogCopied(
+                self.copied.unwrap_or_default(),
+                self.started.elapsed(),
+            ))
+            .ok();
     }
 }
 
@@ -110,7 +115,8 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         } else {
             Duration::ZERO
         };
-        let _doing = crate::activity::doing("copying the index log into the index");
+        let _doing: crate::activity::ActivityGuard =
+            crate::activity::doing("copying the index log into the index");
         let mut done = Done {
             queue,
             copied: None,

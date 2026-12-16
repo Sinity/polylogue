@@ -653,9 +653,12 @@ pub(super) fn runs(
     // The other place: a message, or just before the Nth-last boundary.
     let other = if let Some(rest) = diff.strip_prefix("compaction") {
         let back: usize = match rest.strip_prefix(':') {
-            Some(n) => n
-                .parse()
-                .map_err(|_| Reason::CompactionCount { text: n.to_owned() })?,
+            Some(n) => {
+                let Ok(count) = n.parse() else {
+                    return Err(Reason::CompactionCount { text: n.to_owned() }.into());
+                };
+                count
+            }
             None if rest.is_empty() => 1,
             None => {
                 return Err(Reason::DiffTarget {}.into());

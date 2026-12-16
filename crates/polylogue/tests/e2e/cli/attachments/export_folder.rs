@@ -61,7 +61,7 @@ fn export_folder_import_resolves_assets_after_rebuild() {
             std::fs::remove_file(&unknown).unwrap();
             std::fs::remove_dir_all(&source).unwrap();
             polylogue_testkit::delete_index(&archive);
-            let _rebuilt = start_daemon(&env);
+            let _rebuilt: crate::cli::Daemon = start_daemon(&env);
             wait_status(&env, |status| status["store"]["messages"] == 1);
             check(&env);
             return;
