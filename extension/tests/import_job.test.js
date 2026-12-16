@@ -11,9 +11,10 @@ import { fakeChrome, json } from "./support/fake_chrome.js";
 function setup({
   job, held, listing = null, conversation = null, acceptReport = () => true,
   database = new IDBFactory(), files = [], fetchFile = () => ({ status: 404 }), archived = new Map(),
-  scheduler, binding = { kind: "unbound" }, generation = "new-claim",
+  scheduler, binding = { kind: "unbound" }, generation = "new-claim", checkExpiresIn = 180_000,
 }) {
   const reports = [];
+  const checks = [];
   const problems = [];
   const stored = [];
   const operations = {
@@ -22,6 +23,11 @@ function setup({
       const report = { by: body.by, ...body.report };
       reports.push(report);
       return report.by === job.claimed_by && report.generation === generation && acceptReport(report) ? { json: { job: { ...job, status: report.kind } } } : { status: 409, json: { error: "not_the_claimant" } };
+    },
+    "internal import check": (body) => {
+      checks.push(body);
+      return body.by === job.claimed_by && body.generation === generation && acceptReport({ kind: "check", by: body.by, generation })
+        ? { json: { expires_in_ms: checkExpiresIn } } : { status: 409, json: { error: "not_the_claimant" } };
     },
     "spooled": ({ ids }) => ({ json: { spooled: ids.map((id) => held[id]?.spooled === true) } }),
     "internal conversations": (body) => {
@@ -68,7 +74,7 @@ function setup({
   const host = new Host(chrome.runtime);
   const capturer = new Capturer({ chrome, host, instance: async () => job.claimed_by, outbox: new Outbox(database), seen: chrome.storage.session, scheduler });
   const importJob = new ImportJob({ chrome, host, capturer, indexedDB: database, instance: async () => job.claimed_by, log: (text) => problems.push(text), sleep: async () => {} });
-  return { importJob, reports, stored, lists, chrome, capturer, problems, database, archived };
+  return { importJob, reports, checks, stored, lists, chrome, capturer, problems, database, archived };
 }
 
 const local = { kind: "local", by: "ext-1" };
@@ -494,4 +500,22 @@ it("does not fetch a conversation if the first binding was not acknowledged", as
   await run.importJob.step();
   expect(fetches).toEqual([]);
   expect(run.reports.at(-1).kind).toBe("verified");
+});
+
+it("checks the claim before each request of one conversation and reports only changed progress", async () => {
+  const run = setup({ job, files, held: {}, listing: () => listingPage(["c1"], null), fetchFile: fileResponse });
+  await run.importJob.step();
+  // The listing count changes once; the remaining requests only check.
+  expect(run.checks.length).toBeGreaterThanOrEqual(2);
+  expect(run.checks.every((check) => check.generation === "new-claim" && check.id === "job")).toBe(true);
+  expect(run.reports.map((report) => report.kind)).toEqual(["verified", "progress", "finished"]);
+});
+
+it("renews the claim when little of it remains even without new progress", async () => {
+  const run = setup({ job, files, held: {}, listing: () => listingPage(["c1"], null), fetchFile: fileResponse, checkExpiresIn: 30_000 });
+  await run.importJob.step();
+  const renewals = run.reports.filter((report) => report.kind === "progress");
+  expect(run.checks.length).toBeGreaterThanOrEqual(2);
+  expect(renewals).toHaveLength(run.checks.length + 1);
+  expect(run.reports.at(-1).kind).toBe("finished");
 });
