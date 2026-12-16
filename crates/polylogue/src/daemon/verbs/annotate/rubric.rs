@@ -57,7 +57,7 @@ pub(super) fn start(
             if fact.kind != AnnotationKind::Rubric || fact.key.as_ref() != Some(name) {
                 return Err(unproven_retry(call));
             }
-            if let [definition, _] = stored {
+            if let [definition, _] = stored.as_slice() {
                 annotations.push(definition.clone());
             }
             reference
