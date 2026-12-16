@@ -836,6 +836,18 @@ fn hidden_logical_root_still_counts_in_a_measurement() {
 }
 
 #[test]
+fn saved_session_activity_keeps_the_selected_scope() {
+    let archive = logical_work();
+    let pool = archive.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for text in ["sessions", "sessions where physical:true"] {
+        let listed = run(&reader, ask(text)).unwrap();
+        let saved = save_rows(&reader, ask(text)).unwrap();
+        assert_eq!(saved["rows"], listed["rows"], "{text}");
+    }
+}
+
+#[test]
 fn accepted_rank_and_attached_hits_survive_native_hydration() {
     let archive = morrow();
     let pool = archive.reads().unwrap();
