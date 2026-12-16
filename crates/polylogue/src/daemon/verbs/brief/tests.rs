@@ -315,3 +315,73 @@ fn selection_and_hook_record_keep_the_read_before_a_new_note() {
     assert!(fresh.prepared.text.contains("written after selection"));
     assert!(fresh.record.unwrap().read_position.unwrap().authored >= committed);
 }
+
+fn scoped_page(mode: &str, selection: Option<&str>, text: &str, budget: u64) -> String {
+    let d = test_daemon::start("original passage");
+    let scope = format!("cwd:{}", d.home.display());
+    for step in [
+        json!({"verb":"note","as":"page","text":"Team work","brief":mode,"scope":[scope]}),
+        json!({"verb":"note","section":"Evidence","text":text}),
+    ] {
+        crate::test_answers::step(
+            Call::new("rows", json!({"selection":"page:team","steps":[step]}))
+                .by_operator()
+                .answer(&d.daemon),
+        );
+    }
+    let mut args = json!({"steps":[{"verb":"brief","cwd":d.home,"budget":budget}]});
+    if let Some(page) = selection {
+        args["selection"] = json!(page)
+    }
+    let result = crate::test_answers::line(Call::new("rows", args).by_operator().answer(&d.daemon));
+    result["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"]["text"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[test]
+fn brief_full_page_cited_within_budget() {
+    let text = scoped_page("full", None, "Held evidence", 2000);
+    assert!(
+        text.contains("Held evidence") && text.contains("annotation:") && text.len() <= 8000,
+        "{text}"
+    );
+    let overflow = scoped_page("full", None, &"excess ".repeat(2000), 1000);
+    assert!(
+        overflow.contains("polylogue page:team read")
+            && !overflow.contains("excess")
+            && overflow.len() <= 4000,
+        "{overflow}"
+    );
+    assert!(!scoped_page("off", None, "Held evidence", 2000).contains("page:team"));
+}
+
+#[test]
+fn contents_pages_listed_with_open_items_and_changes() {
+    let text = scoped_page("contents", None, "Hidden text", 2000);
+    assert!(
+        text.contains("Team work")
+            && text.contains("open")
+            && text.contains("changed sources")
+            && text.contains("no seen mark")
+            && !text.contains("Hidden text"),
+        "{text}"
+    );
+}
+
+#[test]
+fn page_brief_is_a_context_bundle() {
+    let text = scoped_page(
+        "off",
+        Some("page:team"),
+        "Read [the source](session:claude-code:s1)",
+        2000,
+    );
+    assert!(
+        text.contains("Read [the source]")
+            && text.contains("session:claude-code:s1")
+            && text.contains("annotation:"),
+        "{text}"
+    );
+}

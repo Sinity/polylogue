@@ -782,6 +782,7 @@ fn attributed_note(
 
 /// One line (or a few) of a brief section, with what it cites.
 enum Expansion {
+    Page(Box<BriefItem>),
     Row(Reference),
     Annotation(polylogue_model::RevisionReference),
     Session(Box<ScopeSession>),
@@ -1088,6 +1089,23 @@ impl Fitter {
                     continue;
                 };
                 if available.left == 0 {
+                    continue;
+                }
+                // Replace a contents entry only when the whole cited page fits.
+                if let Some(Expansion::Page(full)) = &item.expansion {
+                    let bytes = full.text.len();
+                    if available.replace(entry(item, start).len(), entry(full, bytes).len(), 0) {
+                        let Some(Expansion::Page(full)) = item.expansion.take() else {
+                            unreachable!()
+                        };
+                        *item = *full;
+                        *length = Some(bytes);
+                    } else {
+                        self.left_out.push(LeftOut {
+                            item: item.refs.join(" "),
+                            reason: "full page exceeds budget, showing contents".into(),
+                        });
+                    }
                     continue;
                 }
                 let expanded = match expand(item) {
@@ -1785,6 +1803,9 @@ fn session_start(
         "operator notes",
         &operator_notes_command,
     );
+    if let Some(pages) = deadline.section(reader, "pages", || pages::scoped(brief, &targets)) {
+        fit.section("Pages here:", pages, "pages", "polylogue pages");
+    }
     if let Some(methods) =
         deadline.section(reader, "method checks", || directory_methods(brief, cwd))
     {
@@ -2135,6 +2156,13 @@ fn rows_brief(
     let mut fitter = Fitter::new(budget, first_line("rows brief", brief.delivery_id))?;
     let mut rows = Vec::new();
     for reference in references {
+        if let Reference::Page(page) = reference {
+            let stored = reader
+                .page(page)?
+                .ok_or_else(|| StoreError::NotFound(reference.to_string()))?;
+            rows.push(pages::entry_for(brief, &stored, true)?);
+            continue;
+        }
         let line = format!(
             "polylogue {} read",
             polylogue_render::shell_quote(&reference.to_string())
@@ -3113,6 +3141,7 @@ fn search_brief(
     })
 }
 
+mod pages;
 mod recall;
 
 #[cfg(test)]

@@ -516,7 +516,7 @@ fn review(
 }
 
 /// An authored annotation's text; a card names its kind and author too.
-fn annotation(
+pub(crate) fn annotation(
     reader: &Reader<'_>,
     revision: &RevisionReference,
     card: bool,
