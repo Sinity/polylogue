@@ -246,7 +246,7 @@ fn measure_ends_a_session_query() {
             .unwrap()
             .everything
     );
-    assert!(compile_err("messages | measure usage").contains("session query"));
+    assert!(compile_err("messages | measure usage").contains("session or annotation query"));
     assert!(compile_err("sessions | measure usage | sort by cost").contains("last transform"));
 }
 
