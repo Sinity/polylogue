@@ -971,6 +971,12 @@ pub(crate) fn unplaced_event_order_key(input: &str, seq: i64, position: i64) -> 
     bytes
 }
 
+/// Whether a session order is an unplaced event's
+/// ([`unplaced_event_order_key`]): after every placed row.
+pub(crate) fn is_unplaced(order: &[u8]) -> bool {
+    order.first() == Some(&2)
+}
+
 /// The order time a session order was made with ([`message_order_key`]).
 pub(crate) fn order_time_of(order: &[u8]) -> Option<i64> {
     let time: [u8; 8] = order.get(1..9)?.try_into().ok()?;

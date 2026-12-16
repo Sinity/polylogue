@@ -57,12 +57,13 @@ const END_STATES_BYTES: usize = 256 << 20;
 
 /// Each session's latest fold states, in memory, for the index whose
 /// instance they were folded on: the state after the last row a run read,
-/// and the state before the first row of that run holding a call no result
-/// names yet. A state stands for the rows up to its row as a run read
+/// the state before the first row of that run holding a call no result
+/// names yet, and the state before its first unplaced event. A state stands for the rows up to its row as a run read
 /// them; a change at or before that row marks the session pending from no
 /// later than it, so a run resumes from a state only when it is before
 /// where the session is pending from, as with a stored state. An append
-/// resumes from the end; a result that answers a call of the run before
+/// resumes from the end, or from before the unplaced events it comes
+/// before; a result that answers a call of the run before
 /// resumes from before that call, and reads again only the rows since.
 #[derive(Default)]
 pub(crate) struct EndStates {
@@ -612,7 +613,22 @@ impl OrderedSummaryDriver<'_> {
         // The state before the run's first row holding a call no result
         // names yet: where the run after a result's arrival resumes from.
         let mut open: Option<ResumeState> = None;
+        // The state before the run's first unplaced event: every placed
+        // row a later append adds comes before those events, so that run
+        // resumes from here and reads again only them.
+        let mut placed: Option<ResumeState> = None;
         while let Some(row) = reader.next(self.conn)? {
+            if self.end_states.is_some()
+                && placed.is_none()
+                && let Some(before) = &last
+                && crate::encoding::is_unplaced(&row.key().0)
+            {
+                placed = Some(ResumeState {
+                    after: Key::clone(before),
+                    rows,
+                    state: settled_copy(&states)?,
+                });
+            }
             // The state kept here is a settled copy, and the run goes on
             // from its own: a run from the first row settles nothing
             // early, yet keeps this state, so the runs after a result's
@@ -693,6 +709,7 @@ impl OrderedSummaryDriver<'_> {
                     polylogue_model::LockExt::locked(end_states).put(
                         session_pk,
                         open.into_iter()
+                            .chain(placed)
                             .chain([ResumeState {
                                 after: last,
                                 rows,
