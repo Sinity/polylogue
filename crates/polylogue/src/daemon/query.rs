@@ -163,7 +163,7 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
         Some((provider, text))
     })();
     if let Some((provider, text)) = wanted {
-        let _ = daemon.warm.query_vector(&provider, &text);
+        daemon.warm.query_vector(&provider, &text).ok();
     }
 }
 
@@ -437,6 +437,7 @@ fn describe_saved(
     let output_metadata = polylogue_model::saved_result::OutputMetadata::captured(schema, None);
     polylogue_query::SavedResultSource {
         output_metadata: polylogue_model::saved_result::OutputMetadata {
+            question: None,
             rows: output_metadata.rows.clone(),
             matches: matches.and_then(|part| part.schema.clone()),
         },
@@ -1354,6 +1355,10 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             context,
         };
         let resolved = crate::protocol::query::ResolvedQuery {
+            registration: run
+                .as_ref()
+                .map(|_| reader.registration(query_id, evaluation.clock.now.into()))
+                .transpose()?,
             context: evaluation.run_context(),
             times: program.resolved_times.clone(),
             query: run.as_ref().map(|_| polylogue_model::Reference::Query {
@@ -1802,8 +1807,12 @@ fn read_page(
 fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
     let position = reader.read_position()?;
     let counter = |value: i64| {
-        u64::try_from(value)
-            .map_err(|_| Failure::new(polylogue_model::Code::Store, "a change counter is negative"))
+        u64::try_from(value).map_err(|error| {
+            Failure::new(
+                polylogue_model::Code::Store,
+                format!("negative change counter {value}: {error}"),
+            )
+        })
     };
     Ok(crate::protocol::query::Position {
         cursor: position.to_string(),

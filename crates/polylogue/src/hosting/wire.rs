@@ -194,7 +194,8 @@ impl HostedStdio {
                 }
             }
             open.store(false, Ordering::Release);
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            // The reader may have exited because the host already closed the socket.
+            socket.shutdown(std::net::Shutdown::Both).ok();
         })?;
         Ok((client, hello))
     }
@@ -226,8 +227,11 @@ impl HostedStdio {
         if let Err(error) = crate::socket::send_until(&self.socket, &bytes, until) {
             // An early harness exit may already have queued its diagnostic.
             // Let the reader take it before shutting down this half too.
-            let _ = self.socket.shutdown(std::net::Shutdown::Write);
-            let _ = replies.recv_timeout(until.saturating_duration_since(Instant::now()));
+            // A disconnected socket or absent reply leaves the original send error authoritative.
+            self.socket.shutdown(std::net::Shutdown::Write).ok();
+            replies
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .ok();
             self.close();
             return Err(SendFailure::Unknown(
                 self.ended
@@ -317,7 +321,8 @@ impl HostedStdio {
     }
 
     pub(crate) fn stop(&self) {
-        let _ = self.exchange(Call::StopEmpty, None);
+        // The host can refuse this cleanup if a first prompt arrived concurrently.
+        self.exchange(Call::StopEmpty, None).ok();
     }
 
     pub(crate) fn open(&self) -> bool {
@@ -331,7 +336,8 @@ impl HostedStdio {
 
     fn close(&self) {
         self.open.store(false, Ordering::Release);
-        let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        // The reader may have closed the same socket first.
+        self.socket.shutdown(std::net::Shutdown::Both).ok();
     }
 }
 

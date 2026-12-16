@@ -441,14 +441,14 @@ fn visit_content(
             source,
             kind: ItemKind::Other {
                 type_name: "annotation".into(),
-                data: json!({"record":row}),
+                data: annotation_data(json!({"record":row}), facts),
             },
         },
         Record::Authored(row) if options.annotations() => ReadItem {
             source,
             kind: ItemKind::Other {
                 type_name: "authored".into(),
-                data: json!({"record":row,"selection":facts.authored}),
+                data: annotation_data(json!({"record":row,"selection":facts.authored}), facts),
             },
         },
         _ => return Ok(true),
@@ -1122,4 +1122,33 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
         }
         _ => None,
     }
+}
+
+fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.methods.is_empty() {
+        data["methods"] = json!(facts.methods);
+    }
+    if !facts.resolutions.is_empty() {
+        data["resolutions"] = json!(facts.resolutions);
+        data["calibration_count"] = json!(
+            facts
+                .resolutions
+                .values()
+                .filter(|r| matches!(
+                    r,
+                    polylogue_model::read::ForecastResolution::Eligible { .. }
+                ))
+                .count()
+        );
+    }
+    if !facts.rubric_progress.is_empty() {
+        data["rubric_progress"] = json!(facts.rubric_progress);
+    }
+    if !facts.registrations.is_empty() {
+        data["registrations"] = json!(facts.registrations);
+    }
+    if !facts.checks.is_empty() {
+        data["checks"] = json!(facts.checks);
+    }
+    data
 }

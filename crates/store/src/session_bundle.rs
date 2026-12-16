@@ -106,7 +106,7 @@ impl Reader<'_> {
         let mut reader = crate::content::Reader::default();
         let conn = self.conn()?;
         let mut events = Vec::new();
-        let _ = conn.each(
+        let _flow = conn.each(
             &BundleEvent::OF_SESSION,
             rusqlite::params![pk, id.to_string()],
             |row| {
@@ -206,7 +206,7 @@ impl Reader<'_> {
         let Ok(ordinal) = i64::try_from(ordinal) else {
             return Ok(());
         };
-        let _ = self.conn()?.each(
+        let _flow = self.conn()?.each(
             statement,
             rusqlite::params![id.to_string(), ordinal],
             |BundleLink {

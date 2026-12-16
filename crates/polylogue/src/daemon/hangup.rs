@@ -27,7 +27,7 @@ struct HangupShared {
 
 pub(crate) struct Watcher {
     shared: Arc<HangupShared>,
-    stop: UnixStream,
+    stop: Option<UnixStream>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -57,7 +57,7 @@ impl Watcher {
         };
         Ok(Self {
             shared,
-            stop,
+            stop: Some(stop),
             thread: Some(thread),
         })
     }
@@ -123,7 +123,9 @@ impl HangupShared {
 
 impl Drop for WatchedConnection {
     fn drop(&mut self) {
-        self.shared.events.remove(&self.fd);
+        if let Err(error) = self.shared.events.remove(&self.fd) {
+            polylogue_store::log!(warning, "removing client hang-up watch: {error}");
+        }
         if let Some(connections) = self.shared.watched.locked().as_mut() {
             connections.remove(&self.id);
         }
@@ -132,9 +134,12 @@ impl Drop for WatchedConnection {
 
 impl Drop for Watcher {
     fn drop(&mut self) {
-        let _ = self.stop.shutdown(std::net::Shutdown::Write);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // EOF wakes the queue even if the worker has already stopped reading.
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            polylogue_store::log!(error, "hang-up watcher panicked");
         }
     }
 }

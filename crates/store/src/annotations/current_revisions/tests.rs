@@ -83,6 +83,7 @@ impl World {
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         })
     }
     fn withdraw(&mut self, target: &str) -> String {
@@ -174,6 +175,7 @@ fn a_command_on_a_stale_base_is_refused_and_a_forking_channel_makes_a_visible_co
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         )
         .unwrap()
@@ -192,6 +194,7 @@ fn a_command_on_a_stale_base_is_refused_and_a_forking_channel_makes_a_visible_co
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         })
         .unwrap()
         .id;
@@ -614,6 +617,7 @@ fn concurrent_revisions_are_both_current_in_either_write_order() {
                             ..Default::default()
                         },
                         patches: Vec::new(),
+                        additions: Vec::new(),
                     },
                     Authorship {
                         author: Author::Operator,
@@ -654,6 +658,7 @@ fn a_revision_of_a_withdrawn_revision_is_current() {
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         )
         .unwrap()

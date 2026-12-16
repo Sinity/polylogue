@@ -225,7 +225,7 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
         let (send, received) = std::sync::mpsc::sync_channel(1);
         let daemon = &d.daemon;
         scope.spawn(move || {
-            let _ = send.send(request.answer(daemon));
+            send.send(request.answer(daemon)).expect("request receiver");
         });
 
         // A page that will be retried keeps the required read phase open.

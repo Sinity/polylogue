@@ -152,7 +152,7 @@ impl Copies {
     pub(super) fn of(conn: &Connection, child: &SessionId) -> Result<Self> {
         let mut copies = Self::default();
         let query = Lookup::Child.statement(child.origin().as_str() == "chatgpt");
-        let _ = conn.each(&query, [child.to_string()], |row| {
+        let _flow = conn.each(&query, [child.to_string()], |row| {
             let observed = copies.0.entry(row.run()).or_default();
             observed.native |= row.native;
             observed.expected = observed.expected.max(row.expected_members);
@@ -254,7 +254,7 @@ impl Reader<'_> {
     pub fn copied_for(&self, id: &MessageId) -> Result<Vec<CopiedFor>> {
         let query = Lookup::Message.statement(id.origin().as_str() == "chatgpt");
         let mut copies = std::collections::BTreeSet::new();
-        let _ = self.conn()?.each(&query, [id.to_string()], |row| {
+        let _flow = self.conn()?.each(&query, [id.to_string()], |row| {
             copies.insert(CopiedFor {
                 run: row.run(),
                 position: row.position()?,

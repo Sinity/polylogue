@@ -116,7 +116,7 @@ fn the_hook_receipt_keeps_the_context_the_harness_read() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = crate::cli::start_daemon(&env);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&env);
     let mut command = env.command();
     command.args(["internal", "hook", "SessionStart", "--harness", "codex"]);
     let output = run_with_payload(

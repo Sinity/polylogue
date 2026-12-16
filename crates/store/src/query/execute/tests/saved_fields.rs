@@ -1325,6 +1325,7 @@ fn since_seen_tracks_the_computed_author_and_new_source_or_authored_work() {
                     ..Default::default()
                 },
                 patches: Vec::new(),
+                additions: Vec::new(),
             },
         ))
         .unwrap()

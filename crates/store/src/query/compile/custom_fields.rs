@@ -1250,3 +1250,66 @@ pub(crate) fn run_outcome(
     }
     any_of(x, parts)
 }
+
+pub(super) fn method_scope(
+    c: &mut Compiler<'_>,
+    scope: &RowContext,
+    source: &str,
+) -> Result<String, QueryError> {
+    let span = Span { start: 0, end: 0 };
+    c.session_alias(scope, span)?;
+    let (name, text) = match source {
+        "here" => ("here", "here".to_owned()),
+        value => match polylogue_model::Reference::parse(value) {
+            Ok(polylogue_model::Reference::Repo(name)) => ("repo", name),
+            Ok(polylogue_model::Reference::Cwd(path)) => ("cwd", path),
+            _ => {
+                return Err(QueryError::Invalid {
+                    message: "expected here, repo:NAME or cwd:PATH".into(),
+                    position: 0,
+                });
+            }
+        },
+    };
+    let call = Call {
+        unit: scope.unit,
+        name,
+        test: &Test::Special(SpecialCondition::One { text, quoted: true }),
+        scope,
+        span,
+        cx: LoweringContext::plain(false),
+    };
+    match name {
+        "repo" => repo(c, &call),
+        "cwd" => cwd(c, &call),
+        _ => here(c, &call, false),
+    }
+}
+
+pub(crate) fn applies(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let target = x.value()?;
+    if target != "here"
+        && !matches!(
+            polylogue_model::Reference::parse(&target),
+            Ok(polylogue_model::Reference::Repo(_) | polylogue_model::Reference::Cwd(_))
+        )
+    {
+        return Err(x.bad(target, "expected here, repo:NAME or cwd:PATH".into()));
+    }
+    let Methods::Read(reader) = c.methods else {
+        return Err(QueryError::Unavailable {
+            reason: "applies needs an archive and cannot itself be a method condition".into(),
+        });
+    };
+    let answers =
+        reader
+            .method_states(&target, c.opts)
+            .map_err(|error| QueryError::Unavailable {
+                reason: error.to_string(),
+            })?;
+    let states = c.text_param(&answers);
+    Ok(format!(
+        "(SELECT m.value FROM json_each({states}) m WHERE m.key={}.id)",
+        x.row()
+    ))
+}

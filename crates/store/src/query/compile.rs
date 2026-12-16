@@ -393,6 +393,22 @@ pub fn lower_bound(
     bound: Option<&QueryBinding>,
     opts: &Options,
 ) -> Result<Program, QueryError> {
+    lower_with_methods(plan, bound, opts, Methods::Unavailable)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Methods<'a> {
+    Unavailable,
+    Read(&'a crate::Reader<'a>),
+    Condition(&'a str),
+}
+
+pub(crate) fn lower_with_methods(
+    plan: &polylogue_query::plan::Plan,
+    bound: Option<&QueryBinding>,
+    opts: &Options,
+    methods: Methods<'_>,
+) -> Result<Program, QueryError> {
     let mut captured = opts.clone();
     captured.saved = plan.bindings().saved.clone();
     captured.saved_results = plan.bindings().saved_results.clone();
@@ -423,6 +439,7 @@ pub fn lower_bound(
         }
     };
     let mut compiler = Compiler::new(plan.diagnostic_text(), opts);
+    compiler.methods = methods;
     compiler.explain = true;
     let relation = compiler
         .lower_relation(bound, RowPurpose::answer())
@@ -496,6 +513,7 @@ struct MatchRel {
 }
 
 pub(crate) struct Compiler<'a> {
+    methods: Methods<'a>,
     resolved_times: std::cell::RefCell<Vec<query_language::time::ResolvedTime>>,
     text: &'a str,
     opts: &'a Options,
@@ -542,6 +560,7 @@ impl<'a> Compiler<'a> {
         Self {
             text,
             opts,
+            methods: Methods::Unavailable,
             params: Default::default(),
             ctes: vec![],
             logical_sessions: Default::default(),
@@ -574,6 +593,7 @@ impl<'a> Compiler<'a> {
         'a: 'b,
     {
         let mut nested = Compiler::new(text, self.opts);
+        nested.methods = self.methods;
         nested.slots = self.slots.clone();
         nested
     }
@@ -841,11 +861,11 @@ fn parse_random_seed(operand: &Expression, at: usize) -> Result<Option<u64>, Que
             let text = literal_expression(v)?
                 .text()
                 .ok_or_else(|| not_built("this random seed"))?;
-            text.parse().map_err(|_| QueryError::BadValue {
+            text.parse().map_err(|error| QueryError::BadValue {
                 field: "random".into(),
                 value: text.to_string(),
                 position: at,
-                message: format!("random seed {text:?} is not an unsigned integer"),
+                message: format!("random seed {text:?} is not an unsigned integer: {error}"),
             })
         })
         .transpose()

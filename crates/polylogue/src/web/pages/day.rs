@@ -43,33 +43,37 @@ pub fn day(
         link(date.yesterday().ok(), "Previous day"),
         link(date.tomorrow().ok(), "Next day"),
     );
-    let _ = write!(
+    write!(
         body,
         "<h2>Sessions</h2>{}{}{}",
         rows_or_none(sessions),
         search::section_links(next[0]),
         line(0)
-    );
-    let _ = write!(
+    )
+    .expect("writing to a String");
+    write!(
         body,
         "<h2>Usage during the day</h2><pre>{}</pre>{}",
         esc(&polylogue_render::measures::usage(&usage["data"])),
         line(1)
-    );
-    let _ = write!(
+    )
+    .expect("writing to a String");
+    write!(
         body,
         "<h2>Messages by day in {}</h2>{}{}",
         date.strftime("%Y-%m"),
         month(date, calendar),
         line(2)
-    );
-    let _ = write!(
+    )
+    .expect("writing to a String");
+    write!(
         body,
         "<h2>This day in other years</h2>{}{}{}",
         rows_or_none(other_years),
         search::section_links(next[3]),
         line(3)
-    );
+    )
+    .expect("writing to a String");
     layout(&date.to_string(), &queries[0], commands[0], &body)
 }
 
@@ -93,10 +97,11 @@ fn month(date: jiff::civil::Date, calendar: &Value) -> String {
         } else {
             ""
         };
-        let _ = write!(
+        write!(
             table,
             "<tr{current}><td><a href=\"/day/{label}\">{label}</a></td><td>{count}</td></tr>"
-        );
+        )
+        .expect("writing to a String");
         match cell.tomorrow() {
             Ok(next) if next.month() == date.month() => cell = next,
             _ => break,

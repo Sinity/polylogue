@@ -32,17 +32,18 @@ pub fn cost_form(scope: &str) -> String {
         } else {
             ""
         };
-        let _ = write!(
+        write!(
             form,
             "<a href=\"/cost?q={}\"{current}>{label}</a>",
             encode_id(period)
-        );
+        )
+        .expect("writing to a String");
     }
-    let _ = write!(
+    write!(
         form,
         "</nav><form class=\"scope\" action=\"/cost\" method=\"get\"><label for=\"scope\">Session query</label> <input id=\"scope\" name=\"q\" value=\"{}\"> <button>Measure</button></form>",
         esc(scope)
-    );
+    ).expect("writing to a String");
     form
 }
 
@@ -58,11 +59,12 @@ fn part(title: &str, listed: &Listed<'_>, figures: impl FnOnce(&Value) -> String
         body.push_str(&figures(&value["reply"]));
     }
     body.push_str(&search::section_links(&listed.answer.envelope.next));
-    let _ = write!(
+    write!(
         body,
         "<p class=\"meta\"><code>{}</code></p></section>",
         esc(listed.command)
-    );
+    )
+    .expect("writing to a String");
     body
 }
 
@@ -80,13 +82,13 @@ pub fn cost(scope: &str, usage: &Listed<'_>, daily: &Listed<'_>, expensive: &Lis
     // the view, and its failure is the view's.
     if let Some(value) = usage.answer.value() {
         let data = &value["reply"]["data"];
-        let _ = write!(
+        write!(
             body,
             "{}<details class=\"as-text\"><summary>As the command line prints it</summary><pre>{}</pre></details><p class=\"meta\"><code>{}</code></p>",
             polylogue_render::measures::usage_html(data).into_string(),
             esc(&polylogue_render::measures::usage(data)),
             esc(usage.command)
-        );
+        ).expect("writing to a String");
     }
     body.push_str(&part("By day", daily, |reply| {
         polylogue_render::measures::daily_html(&reply["data"]).into_string()
@@ -104,10 +106,11 @@ pub fn cost(scope: &str, usage: &Listed<'_>, daily: &Listed<'_>, expensive: &Lis
             encode_id(&queries[2])
         )
     }));
-    let _ = write!(
+    write!(
         body,
         "<p class=\"meta\"><a href=\"/search?q={}\">Browse selected sessions</a></p>",
         encode_id(scope)
-    );
+    )
+    .expect("writing to a String");
     layout("Cost", "", usage.command, &body).in_section(Section::Cost)
 }

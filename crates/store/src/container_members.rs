@@ -26,9 +26,10 @@ pub(crate) fn check_shape(container: &InContainer) -> Result<InContainer> {
                 .iter()
                 .map(|directory| directory.position),
         ) {
-            i64::try_from(value).map_err(|_| {
-                StoreError::Internal("a container position or length exceeds SQLite's range".into())
-            })?;
+            crate::to_i64(
+                value,
+                "a container position or length exceeds SQLite's range",
+            )?;
         }
         if container.kind.is_empty() || container.format.is_empty() {
             return Err(StoreError::Internal(
@@ -135,9 +136,10 @@ impl UnstoredMember {
     pub(crate) fn record(&self, tx: &Connection, seq: i64) -> Result<()> {
         let place = check_shape(&self.place)?;
         let length = match (place.kind.as_str(), self.length) {
-            ("file", Some(length)) => Some(i64::try_from(length).map_err(|_| {
-                StoreError::Internal("a member length exceeds SQLite's range".into())
-            })?),
+            ("file", Some(length)) => Some(crate::to_i64(
+                length,
+                "a member length exceeds SQLite's range",
+            )?),
             ("directory", None) => None,
             _ => {
                 return Err(StoreError::Internal(

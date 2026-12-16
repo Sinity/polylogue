@@ -834,8 +834,18 @@ fn watch_status(
                 Err(error) => error.to_string(),
             },
         };
-        print!("\x1b[H\x1b[2J{frame}");
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        {
+            use std::io::Write as _;
+            let mut out = std::io::stdout().lock();
+            if let Err(error) = write!(out, "\x1b[H\x1b[2J{frame}").and_then(|()| out.flush()) {
+                return fail(
+                    client.output,
+                    json,
+                    polylogue_model::Code::Io,
+                    &error.to_string(),
+                );
+            }
+        }
         std::thread::sleep(std::time::Duration::from_secs(2));
         answer = match crate::client::call_ready(&daemon, &values.request) {
             Ok(answer) => answer,

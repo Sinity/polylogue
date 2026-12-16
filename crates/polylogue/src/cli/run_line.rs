@@ -1,4 +1,5 @@
 //! Runs the same rows request as the other surfaces and delivers each reply in order.
+mod editor;
 use super::{line::*, picker};
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::{Answer, Outcome, RunnableRequest};
@@ -320,6 +321,17 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
         Ok(request) => request,
         Err(error) => return refusal(error, client, json),
     };
+    if terminal()
+        && !json
+        && !parsed.line.dry_run
+        && !parsed.line.explain
+        && matches!(parsed.steps.as_slice(), [step] if step.opens_editor)
+    {
+        return match editor::run(request, client) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => super::fail(client.output, false, Code::BadRequest, &error),
+        };
+    }
     let mut output_state = OutputState::default();
     if let std::ops::ControlFlow::Break(exit) =
         choose_in_picker(&mut parsed, &mut request, client, &mut output_state)
@@ -1293,7 +1305,8 @@ impl picker::Source for Source {
                         .expect("confirmed picker transfer")
                         .page(&request, || send.is_closed())
                 })();
-                let _ = send.send(result);
+                // Closing the picker cancels a page still being fetched.
+                send.send(result).ok();
             });
             return receive.await.map_err(Failure::internal)?;
         }

@@ -244,6 +244,10 @@ fn copy() -> WorkingCopy {
                     text: "> quoted".into(),
                 },
             },
+            Block {
+                slot: Some("s5@s5".into()),
+                body:BlockBody::Excerpt{source:"— user · message:codex:m · current".into(),text:"夏\nÅ".into()},
+            },
         ],
     }
 }
@@ -327,4 +331,18 @@ fn marker_in_code_or_quote_ignored() {
     );
     assert_eq!(lines[0].continuation, "second line");
     assert_eq!(lines[0].offset, source.find("::finding: retained").unwrap());
+}
+
+#[test]
+fn wiki_titles_keep_distinct_letters_and_skip_examples() {
+    let text = "[[Łódź]] [[東京|Tokyo]] and `[[Łódź]]`\n\n```\n[[東京]]\n```";
+    assert_eq!(
+        wiki_links(text),
+        "[Łódź](page:łódź) [Tokyo](page:東京) and `[[Łódź]]`\n\n```\n[[東京]]\n```"
+    );
+    for title in ["Łódź", "東京"] {
+        let name = page_name(title);
+        assert!(crate::annotation::values::valid_page_name(&name));
+        assert!(crate::Reference::parse(&format!("page:{name}")).is_ok());
+    }
 }
