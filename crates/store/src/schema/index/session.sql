@@ -159,28 +159,6 @@ CREATE TRIGGER session_directory_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_directory WHERE session_pk = OLD.pk;
 END;
 
--- A stated session whose composed rows (session, message, message_route,
--- block, tool_call, event, session_link and its transcript) may trail its
--- statements since commit from_counter. The component is keyed by session:
--- the writer marks every session, by its stated and shown IDs, that a
--- deferred change can reach through aliases, shared message IDs, links,
--- copied prefixes and call outcomes, and composing a marked session
--- composes it whole. Reads of a marked session report it pending.
--- marked_at is the last commit that marked it: a composition read at a
--- snapshot applies only while the marks it read are unchanged.
-CREATE TABLE compose_pending (
-  session_id        TEXT PRIMARY KEY,
-  from_counter      INTEGER NOT NULL,
-  marked_at         INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
--- Content groups a withdrawn or replaced statement named while composition
--- was deferred: stale block rows can still name them, so they are freed
--- when composition applies, once nothing names them.
-CREATE TABLE compose_released (
-  content_group     INTEGER PRIMARY KEY
-) STRICT;
-
 -- A chain's statement keeps its own names, coordinates and body even
 -- when it stops supplying the displayed message. message_pk links every
 -- associated statement, including the selected one, to the displayed row.
@@ -214,9 +192,9 @@ CREATE TABLE message_parse (
   -- that row is in a session other than the one the statement's session is
   -- shown as, or there is none; 1 when it states other content than the
   -- selected statement; NULL otherwise. Kept equal to the view
-  -- `statement_apart` by its triggers once the index has filled; a fill
-  -- from empty leaves it NULL and sets it in one pass at its end.
-  apart             INTEGER CHECK (apart IN (1, 2)),
+  -- `statement_apart` by its triggers. A new statement has no owner
+  -- until selection assigns one, so it starts apart.
+  apart             INTEGER DEFAULT 2 CHECK (apart IN (1, 2)),
   UNIQUE (input_pk, chain, message_id, session_id)
 ) STRICT;
 CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
@@ -425,8 +403,7 @@ CREATE TABLE event (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
--- Composition reads an event's row by the ID it is shown as.
-CREATE INDEX event_id ON event(id);
+-- event_key resolves displayed IDs, including those still in the writer batch.
 CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
@@ -501,9 +478,7 @@ FROM session_alias a WHERE a.session_id <> a.alias;
 -- What `message_parse.apart` holds for each statement, from the facts it
 -- follows: the statement's membership, session and content, its message's
 -- session and selected statement, and the binding of the statement's
--- session. The triggers below keep the column equal to it, except while
--- the index fills from empty (`meta.index_start`): composition then reads
--- the view's joins, and the fill's end sets the column in one pass.
+-- session. The triggers maintain the sparse index during every commit.
 CREATE VIEW statement_apart AS
 SELECT p.pk,
        CASE WHEN m.pk IS NULL OR m.session_pk IS NOT (SELECT s.pk FROM session s WHERE s.id = coalesce(
@@ -515,13 +490,17 @@ FROM message_parse p
 LEFT JOIN message m ON m.pk = p.message_pk
 LEFT JOIN message_parse selected ON selected.pk = m.statement_pk;
 CREATE TRIGGER message_parse_apart_added AFTER INSERT ON message_parse
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+WHEN NEW.message_pk IS NOT NULL
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = NEW.pk)
   WHERE pk = NEW.pk;
 END;
+-- A freshly selected singleton sets its membership and clears apart in
+-- one write. Every other membership change needs the general comparison.
 CREATE TRIGGER message_parse_apart AFTER UPDATE OF message_pk, session_id, hash ON message_parse
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
+WHEN NOT (OLD.message_pk IS NULL AND NEW.message_pk IS NOT NULL
+          AND OLD.apart IS 2 AND NEW.apart IS NULL
+          AND OLD.session_id IS NEW.session_id AND OLD.hash IS NEW.hash)
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE pk = NEW.pk
@@ -532,14 +511,12 @@ BEGIN
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER message_apart_added AFTER INSERT ON message
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE message_pk = NEW.pk
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER message_apart_moved AFTER UPDATE OF session_pk, statement_pk ON message
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE message_pk = NEW.pk
@@ -547,16 +524,14 @@ BEGIN
 END;
 -- A binding follows the distinct pairs of an alias and its claimant.
 CREATE TRIGGER session_alias_apart_added AFTER INSERT ON session_alias
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-  AND (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
+WHEN (SELECT count(*) FROM session_alias WHERE alias = NEW.alias AND session_id = NEW.session_id) = 1
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE session_id = NEW.alias
     AND apart IS NOT (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk);
 END;
 CREATE TRIGGER session_alias_apart_removed AFTER DELETE ON session_alias
-WHEN NOT EXISTS (SELECT 1 FROM meta WHERE key = 'index_start')
-  AND NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
+WHEN NOT EXISTS (SELECT 1 FROM session_alias WHERE alias = OLD.alias AND session_id = OLD.session_id)
 BEGIN
   UPDATE message_parse SET apart = (SELECT a.apart FROM statement_apart a WHERE a.pk = message_parse.pk)
   WHERE session_id = OLD.alias
@@ -629,7 +604,7 @@ CREATE TABLE transcript_line (
   message_pk        INTEGER,
   event_pk          INTEGER,
   time_bound        INTEGER,
-  row_key           BLOB,
+  session_order     BLOB,
   body              BLOB NOT NULL,
   class             INTEGER NOT NULL,
   call_id           TEXT,
@@ -640,7 +615,7 @@ CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE messag
 CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
 CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
   WHERE call_id IS NOT NULL;
-CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
+CREATE INDEX transcript_line_row ON transcript_line(session_pk, session_order) WHERE session_order IS NOT NULL;
 CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
 CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
 CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;

@@ -115,8 +115,7 @@ impl IndexWriterThread {
             .locked()
             .committed(crate::completion::CommittedParts::CONTENT);
         self.search.wake();
-        self.summaries
-            .request(summary_thread::SummaryWaiter::Nobody);
+        self.request_background_summaries();
         self.report.transactions += 1;
         Ok(Some(RecomputeProgress {
             group,

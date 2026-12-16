@@ -61,9 +61,6 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         // A checkpoint token identifies a commit in this index generation.
         // Compare the checkpoint and every field it protects, not its local ticket.
         ("parse_state", "incarnation") => None,
-        // Whether `apart` is set yet follows whether the index was filling
-        // from empty; its value is `statement_apart`'s, checked apart.
-        ("message_parse", "apart") => None,
         // Row IDs are assigned in write order; rows naming one are compared
         // by what it names.
         (_, "pk") => None,
@@ -476,13 +473,10 @@ fn unmatched(left: &[Digest], right: &[Digest]) -> (HashMap<Digest, u64>, HashMa
     only
 }
 
-/// The work an index still has queued: sessions whose composition trails
-/// their statements, sessions waiting for their summaries, and texts
-/// waiting for their full-text entries. Two indexes are compared once
-/// neither has any.
+/// Compare indexes once both have finished their session summaries and
+/// full-text entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Queued {
-    pub composition: u64,
     pub summaries: u64,
     pub search: u64,
 }
@@ -502,7 +496,6 @@ pub fn pending(index_db: &Path) -> Result<Queued> {
             .max(0) as u64)
     };
     Ok(Queued {
-        composition: count("compose_pending")?,
         summaries: count("summary_pending")?,
         search: count("search_pending")?,
     })

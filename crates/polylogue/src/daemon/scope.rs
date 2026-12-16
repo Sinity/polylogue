@@ -56,11 +56,7 @@ impl StatusWorker {
                             return Ok(());
                         }
                         polylogue_store::fault::check("status_snapshot.refresh", "")?;
-                        let result = daemon.reads.reader().map(|reader| {
-                            daemon
-                                .status_snapshot
-                                .refresh(&daemon, &reader, commits_read);
-                        });
+                        let result = daemon.status_snapshot.refresh(&daemon, commits_read);
                         if matches!(result, Err(polylogue_store::StoreError::IndexBuilding(_))) {
                             daemon.status_snapshot.clear(&daemon);
                         }

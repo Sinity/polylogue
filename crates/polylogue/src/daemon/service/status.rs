@@ -3,6 +3,7 @@ use super::Daemon;
 use polylogue_model::LockExt as _;
 use polylogue_model::missing::Missing;
 use polylogue_store::activity::Stage;
+use polylogue_store::read::limit::ReadLimit;
 
 /// How many failed files `status` names with their reasons; the counts
 /// cover the rest.
@@ -62,11 +63,11 @@ struct Snapshot {
     drive_revisions: crate::protocol::status::DriveRevisions,
 }
 
-impl Snapshot {
+impl StatusSnapshot {
     /// Each part is read in a read of its own (the reader restarts between
     /// them), so no read is held for longer than one part takes. Each part
     /// shows at least the `commits_read` commits.
-    fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
+    fn read(&self, d: &Daemon, reader: polylogue_store::Reader<'_>, commits_read: u64) -> Snapshot {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::parser_contracts();
@@ -86,24 +87,52 @@ impl Snapshot {
         };
         let files = reader.file_counts(&contracts).map_err(text);
         restart();
-        let missing_context = crate::hook::missing_context(reader).ok();
-        restart();
         let store = reader.status(&contracts).map_err(text);
         restart();
-        let notices = crate::notices::recent(reader, now).map_err(text);
+        // A cold count can outlast a refresh interval. Finish the counts
+        // before limiting the remaining observations during replay.
+        if store.as_ref().is_ok_and(|s| s.index_start.is_some())
+            && let Some(limit) = ReadLimit::current()
+        {
+            limit.stop_by(std::time::Instant::now() + REFRESH_GAP);
+        }
+        let missing_context = crate::hook::missing_context(&reader).ok();
+        restart();
+        let notices = crate::notices::recent(&reader, now).map_err(text);
+        restart();
         let running = reader.running_candidates(now).map_err(text);
+        restart();
         let quota = polylogue_store::measure::quota::current_cached(
-            reader,
+            &reader,
             now,
             &crate::daemon::measure::quota_limits(),
-            &mut d.status_snapshot.quota.locked(),
+            &mut self.quota.locked(),
         )
         .map_err(text);
         restart();
-        let previous = match d.status_snapshot.latest() {
+        let failed = reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text);
+        restart();
+        let side_files = reader.side_files().map_err(text);
+        restart();
+        let origins = reader.origin_sessions().map_err(text);
+        restart();
+        let runs = reader.stage_runs();
+        restart();
+        if let Ok(runs) = runs {
+            polylogue_store::activity::set_earlier_runs(runs);
+        }
+
+        // Read the costly price window last. A missed deadline leaves the
+        // other observations intact and is retried on the next refresh.
+        ReadLimit::set_stage("status prices");
+        let previous = match self.latest() {
             LatestSnapshot::Read(previous)
                 if previous.unpriced_models.is_ok()
-                    && previous.unpriced_read.elapsed() < UNPRICED_EVERY =>
+                    && previous.unpriced_read.elapsed() < UNPRICED_EVERY
+                    // An early scan can be empty simply because the fill
+                    // had yet to reach the responses in this window.
+                    && matches!((&previous.store, &store), (Ok(before), Ok(after))
+                        if before.index_start == after.index_start) =>
             {
                 Some(previous)
             }
@@ -113,18 +142,17 @@ impl Snapshot {
             Some(previous) => (previous.unpriced_models.clone(), previous.unpriced_read),
             None => {
                 let models = polylogue_store::measure::unpriced_models_since(
-                    reader,
+                    &reader,
                     now - crate::protocol::status::UNPRICED_WINDOW_MS,
                 )
                 .map_err(text);
-                restart();
                 (models, std::time::Instant::now())
             }
         };
-        let failed = reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text);
-        let side_files = reader.side_files().map_err(text);
-        let origins = reader.origin_sessions().map_err(text);
-        Self {
+        // No index snapshot or pool slot may survive into filesystem
+        // observations or sends to the writer's bounded queue.
+        drop(reader);
+        Snapshot {
             scope,
             read_at: read_at.into(),
             commits_read,
@@ -177,17 +205,13 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// A parsed file can still be waiting for composition to publish its
-/// session. Until then a missing session is not evidence that it ended.
+/// Until stored files are parsed, a missing session need not have ended.
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead
-                | MissingKind::FilesReadAgain
-                | MissingKind::IndexBuilding
-                | MissingKind::Composition
+            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
         )
     })
 }
@@ -218,20 +242,23 @@ impl Default for StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    /// Reads a new snapshot from `reader`, opened after the writer had made
-    /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap. The file counts go to the run state beside the index when they
+    /// Read and publish a snapshot covering at least `commits_read` commits.
+    /// The lock is held only for the swap. The file counts go to the run state beside the index when they
     /// changed, so the next start can show them before its own count; the
     /// finished stages go to `stage_run`, and the stored runs come back for
     /// estimates.
-    pub(crate) fn refresh(
-        &self,
-        d: &Daemon,
-        reader: &polylogue_store::Reader<'_>,
-        commits_read: u64,
-    ) {
+    pub(crate) fn refresh(&self, d: &Daemon, commits_read: u64) -> polylogue_store::Result<()> {
         let started = std::time::Instant::now();
-        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
+        let limit = ReadLimit::current()
+            .unwrap_or_else(|| ReadLimit::without_deadline(d.archive.stop().clone()));
+        let snapshot = limit.scope(|| {
+            let reader = d.reads.reader()?;
+            Ok::<_, polylogue_store::StoreError>(std::sync::Arc::new(self.read(
+                d,
+                reader,
+                commits_read,
+            )))
+        })?;
         let previous = match &*self.latest.locked() {
             LatestSnapshot::Read(previous) => previous.files.clone().ok(),
             LatestSnapshot::NotRead(_) => None,
@@ -244,9 +271,6 @@ impl StatusSnapshot {
         let runs = polylogue_store::activity::take_finished_runs();
         if !runs.is_empty() {
             d.writer().record_stage_runs(runs);
-        }
-        if let Ok(runs) = reader.stage_runs() {
-            polylogue_store::activity::set_earlier_runs(runs);
         }
         {
             let store = snapshot.store.as_ref().ok();
@@ -271,6 +295,7 @@ impl StatusSnapshot {
         let ended = std::time::Instant::now();
         *self.read_end.locked() = Some((ended, ended - started));
         d.status.changed();
+        Ok(())
     }
 
     /// When the snapshot is to be read again: once the writer has made more
@@ -292,11 +317,10 @@ impl StatusSnapshot {
     }
 
     /// Whether stored files are still being read: never read, read again by
-    /// an updated reader, an index being filled, or sessions put together
-    /// again. Assumed until a snapshot says otherwise. A live file's new
-    /// lines are not this. The snapshot can be up to [`REFRESH_GAP`] and a
-    /// read old: this is for display and for planning; a decision that acts on
-    /// it reads [`catching_up_in`] instead.
+    /// an updated reader, or an index being filled. Assumed until a
+    /// snapshot says otherwise. New lines in a live file do not count.
+    /// For display and planning this can be up to [`REFRESH_GAP`] plus a
+    /// read old. A decision that acts on it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
         match self.latest() {
             LatestSnapshot::Read(snapshot) => snapshot
@@ -888,7 +912,6 @@ pub(super) fn wait(
     after: Option<u64>,
     answer: impl Fn() -> command_surface::Answer<crate::protocol::status::Answer>,
 ) -> Result<command_surface::Answer<crate::protocol::status::Answer>, super::Failure> {
-    use polylogue_store::read::limit::ReadLimit;
     // The rule of every wait inside a request (`super::wait`); this one wakes
     // on changes to what status reports rather than on commits.
     let until = super::wait::until(wait, Some(call.limit));

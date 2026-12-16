@@ -135,7 +135,6 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
             flush: vec![false],
             derive: vec![false],
             recompute: None,
-            deferred: vec![false],
         },
     );
     let parent_route = |archive| {
@@ -635,7 +634,6 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
-            deferred: vec![false],
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");
@@ -1633,13 +1631,8 @@ fn the_active_path_runs_through_messages_another_session_shows() {
     );
 }
 
-/// A message the session's path runs through is shown in another session,
-/// and that session's statement of it, which named another parent, is
-/// replaced by one that names none: the path is walked again through the
-/// parent the session states, though none of the session's own rows changed.
-#[test]
-fn a_parent_changed_in_another_session_walks_the_path_again() {
-    let world = World {
+fn changing_parent() -> World {
+    World {
         inputs: vec![
             input(
                 "a",
@@ -1685,7 +1678,80 @@ fn a_parent_changed_in_another_session_walks_the_path_again() {
             },
         ],
         ..World::default()
+    }
+}
+
+#[test]
+fn a_parent_replaced_during_child_composition_publishes_in_the_next_commit() {
+    use crate::fault::{self, Action};
+    let world = changing_parent();
+    let mut build = Build {
+        world: &world,
+        w: test_archive(),
+        parsed: BTreeMap::new(),
+        contents: BTreeMap::new(),
     };
+    build.arrive(part(1, 0));
+    super::super::recompute::settled(&build.w);
+    let child = build
+        .w
+        .commit_source(build.part(0, 0, false), &bytes("a", 0))
+        .unwrap();
+    let parent = &build.parsed[&1];
+    let Change::Reparse { chain } = parent.change else {
+        unreachable!()
+    };
+    let mut replacement = Replacement::new().unwrap();
+    replacement
+        .push(build.part(1, 0, false).parse.remove(0))
+        .unwrap();
+    let (reply, ready) = sync_channel(1);
+    let pinned = crate::archive::open_read(&build.w.archive.index_db()).unwrap();
+    pinned.execute_batch("BEGIN").unwrap();
+    let ids = || {
+        pinned
+            .prepare("SELECT id FROM message ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let before = ids();
+    assert_eq!(before.len(), 2);
+    fault::arm("write.composing", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    build.w.writer.send(child).unwrap();
+    fault::wait_held();
+    build
+        .w
+        .writer
+        .send_chain(
+            parent.input.clone(),
+            chain,
+            parent.length,
+            replacement,
+            reply,
+        )
+        .unwrap();
+    assert!(matches!(ready.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(ids(), before);
+    drop(release);
+    ready.recv().unwrap().unwrap();
+    fault::clear();
+    super::super::recompute::settled(&build.w);
+    assert_eq!(ids(), before);
+    drop(pinned);
+    assert_eq!(differences(&built_once(&world), &build.w), "");
+}
+
+/// A message the session's path runs through is shown in another session,
+/// and that session's statement of it, which named another parent, is
+/// replaced by one that names none: the path is walked again through the
+/// parent the session states, though none of the session's own rows changed.
+#[test]
+fn a_parent_changed_in_another_session_walks_the_path_again() {
+    let world = changing_parent();
     let w = assert_orders_agree(
         &world,
         &[
@@ -2010,7 +2076,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let head = w.head(input).unwrap();
         let mut batch = four_messages(input, content);
         // A change of session kind affects the precedence of every
-        // statement from this chain. Exercise genuine deferred work, even
+        // statement from this chain. Exercise whole-session composition, even
         // in the batch that loses its outer commit.
         if input != "gate" {
             batch.parse[0].output.sessions[0].kind = SessionKind::Compaction;

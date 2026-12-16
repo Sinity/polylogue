@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::summary::{ask::SummaryRequest, owners::SessionOwners};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 /// The summary thread's name.
@@ -52,6 +53,7 @@ pub(super) enum SummaryWaiter {
 /// The summary thread's handle. Dropping it stops the thread: a computation
 /// in progress is interrupted.
 pub(super) struct SummaryThread {
+    deferred: Arc<AtomicBool>,
     requests: Option<Sender<SummaryWaiter>>,
     /// A child of the archive's stop request, also cancelled when the writer ends.
     stopping: crate::cancellation::Cancellation,
@@ -78,7 +80,9 @@ impl SummaryThread {
         let foreground_kib = (work_kib / 8).max(1);
         let interrupt = Arc::new(Mutex::new(Vec::new()));
         let end_states = Arc::default();
+        let deferred = Arc::new(AtomicBool::new(false));
         let worker = |cache_mib, work_kib| Worker {
+            deferred: Arc::clone(&deferred),
             cache_mib,
             work_kib,
             owners: Arc::clone(&owners),
@@ -98,6 +102,7 @@ impl SummaryThread {
             work_kib.saturating_sub(foreground_kib).max(1),
         );
         let mut thread = Self {
+            deferred,
             requests: Some(requests),
             stopping,
             interrupt,
@@ -134,6 +139,22 @@ impl SummaryThread {
             }
         }));
         Ok(thread)
+    }
+
+    // The writer owns the wake. A pass started during an idle interval
+    // yields between batches once parsing resumes. Explicit requests and
+    // already claimed sessions always finish.
+    pub(super) fn defer_background(&self) {
+        self.deferred.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn background_deferred(&self) -> bool {
+        self.deferred.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn wake_background(&self) {
+        self.deferred.store(false, Ordering::Relaxed);
+        self.request(SummaryWaiter::Nobody);
     }
 
     /// Queues a pass; `waiting` is answered when it is done. The writer
@@ -185,6 +206,7 @@ impl Drop for SummaryThread {
 }
 
 struct Worker {
+    deferred: Arc<AtomicBool>,
     cache_mib: i64,
     work_kib: u64,
     owners: Arc<SessionOwners>,
@@ -261,10 +283,11 @@ impl Worker {
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(every, large_requests)
             });
-            waiting_left = self
-                .conn
-                .as_ref()
-                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
+            waiting_left = !self.deferred.load(Ordering::Relaxed)
+                && self
+                    .conn
+                    .as_ref()
+                    .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {
@@ -425,7 +448,7 @@ impl Worker {
             every,
             &mut || {
                 self.answer_opened(large_requests.try_iter().flatten().collect(), None);
-                Ok(())
+                every || !self.deferred.load(Ordering::Relaxed)
             },
         );
         match result {

@@ -105,8 +105,8 @@ impl Reader<'_> {
         let source=conn.query_row(
             "SELECT e.session_pk,p.input_pk,i.id,p.chain,p.source_start
              FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
-             WHERE e.id=?1 AND p.source_start IS NOT NULL",
-            [event_id], |r| Ok(RequestSource {session_pk:r.get(0)?,input_pk:r.get(1)?,input:r.get(2)?,chain:r.get(3)?,start:r.get(4)?})
+             WHERE e.pk IN (SELECT value FROM json_each(?1)) AND p.source_start IS NOT NULL",
+            [crate::row_keys::read_rows(conn, crate::row_keys::Keyed::Event, event_id)?], |r| Ok(RequestSource {session_pk:r.get(0)?,input_pk:r.get(1)?,input:r.get(2)?,chain:r.get(3)?,start:r.get(4)?})
         ).optional()?;
         let Some(source) = source else {
             return Ok(Unavailable("request source coordinates unavailable"));

@@ -21,6 +21,7 @@ pub(super) fn page_size() -> usize {
 }
 
 /// One chain's statement under its original event ID.
+#[derive(Clone)]
 struct EventStatement {
     input_pk: i64,
     input: String,
@@ -182,24 +183,77 @@ fn each(
     Ok(())
 }
 
-fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
-    Ok(tx.prepare_cached(
-        "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,
-             source_length,after_message_id,kind,at,hash,imported_sources,
-             content_group,content_start,content_length,data_length)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
-         ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
-             position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
-             after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
-             imported_sources=excluded.imported_sources,
-             content_group=excluded.content_group,content_start=excluded.content_start,
-             content_length=excluded.content_length,data_length=excluded.data_length
-         RETURNING pk",
+/// New statements need their keys before composition. This transaction is
+/// the only writer, so assign from the same high water mark as AUTOINCREMENT,
+/// including statements withdrawn before this step.
+#[derive(Default)]
+struct NewStatements {
+    last: Option<i64>,
+    rows: Vec<[Value; 18]>,
+}
+
+impl NewStatements {
+    fn push(&mut self, tx: &Connection, statement: EventStatement) -> Result<i64> {
+        let last: i64 = match self.last {
+            Some(last) => last,
+            None => tx.scalar(
+                "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='event_parse'),0),
+                            coalesce((SELECT max(pk) FROM event_parse),0))",
+                [],
+            )?,
+        };
+        let pk = last
+            .checked_add(1)
+            .ok_or_else(|| StoreError::internal("event statement keys exhausted"))?;
+        self.last = Some(pk);
+        self.rows.push([
+            pk.into(),
+            statement.input_pk.into(),
+            statement.chain.into(),
+            statement.id.into(),
+            statement.session.into(),
+            statement.route.as_str().to_owned().into(),
+            statement.position.into(),
+            statement.start.into(),
+            statement.length.into(),
+            statement.after.into(),
+            statement.kind.into(),
+            statement.at.into(),
+            statement.hash.into(),
+            statement.imported.into(),
+            statement.piece.group.into(),
+            statement.piece.start.into(),
+            statement.piece.length.into(),
+            statement.piece.data_length.into(),
+        ]);
+        if self.rows.len() == parses::ROWS_PER_INSERT {
+            self.flush(tx)?;
+        }
+        Ok(pk)
+    }
+
+    fn flush(&mut self, tx: &Connection) -> Result<()> {
+        parses::insert_rows(
+            tx,
+            "INSERT INTO event_parse(pk,input_pk,chain,event_id,session_id,route,position,source_start,
+                 source_length,after_message_id,kind,at,hash,imported_sources,
+                 content_group,content_start,content_length,data_length)",
+            18,
+            &self.rows,
+        )?;
+        self.rows.clear();
+        Ok(())
+    }
+}
+
+fn restate(tx: &Connection, pk: i64, statement: &EventStatement) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE event_parse SET session_id=?2,route=?3,position=?4,source_start=?5,source_length=?6,
+             after_message_id=?7,kind=?8,at=?9,hash=?10,imported_sources=?11,
+             content_group=?12,content_start=?13,content_length=?14,data_length=?15 WHERE pk=?1",
     )?
-    .query_row(params![
-        statement.input_pk,
-        statement.chain,
-        statement.id,
+    .execute(params![
+        pk,
         statement.session,
         statement.route.as_str(),
         statement.position,
@@ -214,7 +268,25 @@ fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
         statement.piece.start,
         statement.piece.length,
         statement.piece.data_length,
-    ], |row| row.get(0))?)
+    ])?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct NewEvents(Vec<[Value; 10]>);
+
+impl NewEvents {
+    fn flush(&mut self, tx: &Connection) -> Result<()> {
+        parses::insert_rows(
+            tx,
+            "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,at_until,
+                 at_precision,session_order,statement_pk)",
+            10,
+            &self.0,
+        )?;
+        self.0.clear();
+        Ok(())
+    }
 }
 
 struct ShownEvent {
@@ -365,77 +437,6 @@ impl CompositionWork<'_, '_> {
         })
     }
 
-    fn show_event(
-        &mut self,
-        row: Option<&ShownEvent>,
-        id: &str,
-        statement: &Candidate,
-        time: (Option<i64>, Option<i64>, Option<&str>),
-    ) -> Result<()> {
-        let placed = self.event_placement(statement)?;
-        if row.is_some_and(|row| {
-            row.statement_pk == statement.pk
-                && row.place == placed
-                && row.kind == statement.kind
-                && (row.at, row.until, row.precision.as_deref()) == time
-        }) {
-            return Ok(());
-        }
-        let pk = row.map(|row| row.pk);
-        let key: &dyn rusqlite::ToSql = match &pk {
-            Some(pk) => pk,
-            None => &id,
-        };
-        let values = params![
-            key,
-            placed.session_pk,
-            placed.position,
-            placed.after,
-            statement.kind,
-            time.0,
-            time.1,
-            time.2,
-            placed.order,
-            statement.pk,
-        ];
-        match pk {
-            Some(pk) => {
-                self.context.changes.event(self.tx(), pk)?;
-                self.tx()
-                    .prepare_cached(
-                        "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,
-                             at=?6,at_until=?7,at_precision=?8,session_order=?9,statement_pk=?10
-                         WHERE pk=?1",
-                    )?
-                    .execute(values)?;
-            }
-            None => {
-                self.tx()
-                    .prepare_cached(
-                        "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,at_until,
-                             at_precision,session_order,statement_pk)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    )?
-                    .execute(values)?;
-                match (placed.session_pk, &placed.order) {
-                    (Some(session), Some(order)) => self.context.changes.inserted_event(
-                        session,
-                        crate::summary::Key::event(order, id),
-                        crate::summary::is_path_marker(&statement.kind),
-                    ),
-                    _ => self
-                        .context
-                        .changes
-                        .new_event(self.tx().last_insert_rowid()),
-                }
-            }
-        }
-        if let Some(session) = placed.session_pk {
-            self.context.changes.session(session);
-        }
-        Ok(())
-    }
-
     pub(super) fn remove_event(&self, pk: i64) -> Result<()> {
         self.context.changes.event(self.tx(), pk)?;
         self.tx()
@@ -572,14 +573,15 @@ pub(in crate::writer) fn write(
     )?;
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;
-    for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
+    let mut new = NewStatements::default();
+    for (i, (event, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
         let replaces = touched
             .replaced
             .get_mut(&(chain.input_pk, chain.chain))
             .is_some_and(|restated| restated.rows.events.insert(id.clone(), true) != Some(true));
         let existing = stored.remove(id);
-        let restated = existing.is_some();
+        let prior_pk = existing.as_ref().map(|old| old.pk);
         let own = existing.as_ref().map(|existing| &existing.source);
         let mut earlier_sources = Vec::new();
         let fields_length = prepared.fields_length as i64;
@@ -646,6 +648,12 @@ pub(in crate::writer) fn write(
             }
             continue;
         }
+        if event.at.is_some() {
+            touched.prepared.admit_event_time(
+                (piece.group, piece.start, piece.length),
+                crate::encoding::TimeColumns::of(event.at, event.accuracy),
+            );
+        }
         // Keep the old membership until publication. A replacement can
         // withdraw and restate the same alias in different parts.
         let mut selected = None;
@@ -661,29 +669,38 @@ pub(in crate::writer) fn write(
             selected = old.selected;
             shown_as = old.shown_as;
         }
-        let pk = store(tx, &statement)?;
-        if selected.is_none() && shown_as.is_none() && !replaces && !restated {
+        let repeat = repeated.contains(id.as_str()).then(|| statement.clone());
+        let session = statement.session.clone();
+        let pk = if let Some(pk) = prior_pk {
+            // A prior occurrence of this ID in this step may still be buffered.
+            if repeat.is_some() {
+                new.flush(tx)?;
+            }
+            restate(tx, pk, &statement)?;
+            pk
+        } else {
+            new.push(tx, statement)?
+        };
+        touched.sessions.extend(session.iter().cloned());
+        if !replaces && prior_pk.is_none() {
             // A first statement of the ID by this chain: selection weighs it
             // against the statement shown ([`CompositionWork::screen_event_additions`]).
-            touched.sessions.extend(statement.session.iter().cloned());
             touched
                 .event_additions
-                .entry(statement.id.clone())
+                .entry(id.clone())
                 .or_default()
                 .push(pk);
         } else {
-            touch(&statement, shown_as.as_deref(), touched);
+            touched
+                .events
+                .insert(shown_as.as_ref().unwrap_or(id).clone());
         }
         if shown_as.is_some() {
             touched.event_rows.entry(None).or_default().push(pk);
-        } else if statement.session.is_some() {
-            touched
-                .event_rows
-                .entry(statement.session.clone())
-                .or_default()
-                .push(pk);
+        } else if session.is_some() {
+            touched.event_rows.entry(session).or_default().push(pk);
         }
-        if repeated.contains(id.as_str()) {
+        if let Some(statement) = repeat {
             stored.insert(
                 id.clone(),
                 StoredEvent {
@@ -696,7 +713,7 @@ pub(in crate::writer) fn write(
             );
         }
     }
-    Ok(())
+    new.flush(tx)
 }
 
 /// Withdraws only the missing source. The existing projection can be
@@ -726,7 +743,6 @@ pub(in crate::writer) fn withdraw_unrestated(
             |event| {
                 touch(&event.source, event.shown_as.as_deref(), touched);
                 touched.released_groups.insert(event.source.piece.group);
-                touched.withdrawn_events.insert(event.pk);
                 withdrawn.push(event.pk);
                 Ok(())
             },
@@ -960,15 +976,17 @@ impl CompositionWork<'_, '_> {
             let page: BTreeMap<_, _> = ids.by_ref().take(page_size()).collect();
             let names: Vec<String> = page.keys().cloned().collect();
             let projections = self.event_projections(&names)?;
+            let mut new = NewEvents::default();
             let mut again = Vec::new();
             for (id, (shown, candidates)) in page {
                 let row = projections.get(&id);
                 if row.is_some_and(|row| row.statement_pk == shown) {
-                    self.compose_event(&id, candidates, row)?;
+                    self.compose_event(&id, candidates, row, &mut new)?;
                 } else {
                     again.push(id);
                 }
             }
+            new.flush(self.tx())?;
             if !again.is_empty() {
                 self.compose_event_page(&again)?;
             }
@@ -1025,15 +1043,16 @@ impl CompositionWork<'_, '_> {
                 .expect("destination in page");
             votes.push(candidate(r)?);
         }
+        let mut new = NewEvents::default();
         for (id, statements) in candidates {
             let row = projections.get(id);
             if !statements.is_empty() {
-                self.compose_event(id, statements, row)?;
+                self.compose_event(id, statements, row, &mut new)?;
             } else if let Some(row) = row {
                 self.remove_event(row.pk)?;
             }
         }
-        Ok(())
+        new.flush(tx)
     }
 
     /// Select from the newest chain stating this event for each input.
@@ -1043,6 +1062,7 @@ impl CompositionWork<'_, '_> {
         id: &str,
         candidates: Vec<Candidate>,
         row: Option<&ShownEvent>,
+        new: &mut NewEvents,
     ) -> Result<()> {
         let selected = self.select_event(candidates)?;
         let time = match row {
@@ -1055,7 +1075,68 @@ impl CompositionWork<'_, '_> {
             }
             _ => self.event_time(&selected)?,
         };
-        self.show_event(row, id, &selected, (time.0, time.1, time.2.as_deref()))
+        let placed = self.event_placement(&selected)?;
+        if let Some(row) = row {
+            if row.statement_pk == selected.pk
+                && row.place == placed
+                && row.kind == selected.kind
+                && (row.at, row.until, &row.precision) == (time.0, time.1, &time.2)
+            {
+                return Ok(());
+            }
+            self.context.changes.event(self.tx(), row.pk)?;
+            self.tx()
+                .prepare_cached(
+                    "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,
+                         at=?6,at_until=?7,at_precision=?8,session_order=?9,statement_pk=?10
+                     WHERE pk=?1",
+                )?
+                .execute(params![
+                    row.pk,
+                    placed.session_pk,
+                    placed.position,
+                    placed.after,
+                    selected.kind,
+                    time.0,
+                    time.1,
+                    time.2,
+                    placed.order,
+                    selected.pk
+                ])?;
+        } else {
+            if let (Some(session), Some(order)) = (placed.session_pk, &placed.order) {
+                self.context.changes.inserted_event(
+                    session,
+                    crate::summary::Key::event(order, id),
+                    crate::summary::is_path_marker(&selected.kind),
+                );
+            }
+            new.0.push([
+                id.to_owned().into(),
+                placed.session_pk.into(),
+                placed.position.into(),
+                placed.after.into(),
+                selected.kind.into(),
+                time.0.into(),
+                time.1.into(),
+                time.2.into(),
+                placed.order.into(),
+                selected.pk.into(),
+            ]);
+            // A sessionless event needs its actual generated key for change tracking.
+            if new.0.len() == parses::ROWS_PER_INSERT || placed.session_pk.is_none() {
+                new.flush(self.tx())?;
+            }
+            if placed.session_pk.is_none() {
+                self.context
+                    .changes
+                    .new_event(self.tx().last_insert_rowid());
+            }
+        }
+        if let Some(session) = placed.session_pk {
+            self.context.changes.session(session);
+        }
+        Ok(())
     }
 
     /// The statement shown of an event's statements: from the newest chain
@@ -1088,8 +1169,17 @@ impl CompositionWork<'_, '_> {
         if selected.at.is_none() {
             return Ok((None, None, None));
         }
-        let event: Event = self.reader.json(self.tx(), selected.piece.body())?;
-        let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
+        let body = selected.piece.body();
+        let time = match self
+            .prepared
+            .event_time((body.group, body.start, body.length))
+        {
+            Some(time) => time,
+            None => {
+                let event: Event = self.reader.json(self.tx(), body)?;
+                crate::encoding::TimeColumns::of(event.at, event.time_accuracy())
+            }
+        };
         Ok((
             time.at,
             time.until,

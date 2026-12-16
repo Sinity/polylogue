@@ -180,26 +180,45 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// was read; never later than the time it was read, so a file time in the
 /// future is no newer than what is written after it was seen), and, for an
 /// input whose path is a side file of its origin, the
-/// file's kind and the session its path names. Upserts only, so taking a
-/// commit in again changes nothing.
+/// file's kind and the session its path names. Taking a commit in
+/// again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
     debug_assert!(through <= newest);
-    let (after, through, newest) = (after as i64, through as i64, newest as i64);
+    // Group before looking up origins: many revisions and observations can
+    // belong to the same input. Use local commit numbers here, since restored
+    // hook observations retain their original archive's IDs.
+    let origins: Vec<_> = polylogue_sources::origin::ORIGINS
+        .iter()
+        .filter(|origin| origin.side_file.is_some())
+        .map(|origin| origin.name)
+        .collect();
+    // Finish the order write before changing side_file. A commit can have
+    // many more paths than fit in memory, so let SQLite spill the range.
+    tx.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS input_activity(input TEXT, at INTEGER, last_id TEXT) STRICT;
+         DELETE FROM temp.input_activity",
+    )?;
+    tx.prepare_cached(&format!(
+        "INSERT INTO temp.input_activity
+         WITH touched AS (
+             SELECT input, {ACTIVITY_AT} AS at, id FROM inputs.observation
+             WHERE commit_number > ?1 AND commit_number <= ?2
+             UNION ALL
+             SELECT input, {ACTIVITY_AT}, NULL FROM inputs.revision
+             WHERE commit_number > ?1 AND commit_number <= ?2
+         )
+         SELECT input, max(at), max(id) FROM touched GROUP BY input"
+    ))?
+    .execute(params![after, through])?;
     tx.prepare_cached(&format!(
         "INSERT INTO catch_up_order(input, format, chain, observed_at)
          SELECT t.input, i.origin,
                 coalesce((SELECT r.chain FROM inputs.revision r
-                          WHERE r.input = t.input AND r.commit_number <= ?3
+                          WHERE r.input = t.input AND r.commit_number <= ?1
                           ORDER BY r.number DESC LIMIT 1), 0),
-                coalesce({stated}, max(t.at))
-         FROM (SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
-               WHERE commit_number > ?1 AND commit_number <= ?2
-               UNION ALL
-               SELECT input, {ACTIVITY_AT} FROM inputs.revision
-               WHERE commit_number > ?1 AND commit_number <= ?2) t
-         JOIN inputs.input i ON i.id = t.input
+                coalesce({stated}, t.at)
+         FROM temp.input_activity t CROSS JOIN inputs.input i ON i.id = t.input
          WHERE true
-         GROUP BY t.input
          ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
@@ -208,34 +227,38 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated = stated_activity("t.input"),
         stated_now = stated_activity("excluded.input"),
     ))?
-    .execute(params![after, through, newest])?;
-    // Side files: the newest path each touched input was observed at, as of
-    // `newest`. An observation's ID starts with its commit number in
-    // fixed-width hex (inputs.sql), so the IDs of commits up to `newest` sort
-    // before `newest + 1` in hex. The newest observation of an input in the
-    // range is its row with the largest ID there (SQLite takes the other
-    // columns from that row); it stands unless the input was observed again
-    // after the range, which the input's index entries answer without
-    // reading its rows. One pass over the range, never a lookup per
-    // observation.
-    let observed: Vec<(String, String, Vec<u8>)> = tx
-        .prepare_cached(
-            "SELECT o.input, i.origin, o.path_bytes, max(o.id) FROM inputs.observation o
-             JOIN inputs.input i ON i.id = o.input
-             WHERE o.commit_number > ?1 AND o.commit_number <= ?2
-             GROUP BY o.input
-             HAVING NOT EXISTS (SELECT 1 FROM inputs.observation n
-                                WHERE n.input = o.input AND n.id >= printf('%016x', ?2 + 1)
-                                  AND n.id < printf('%016x', ?3 + 1))",
-        )?
-        .query_map(params![after, through, newest], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    .execute([newest])?;
+    // Only the winning observation can change the side file. Look up its
+    // path by primary key, including moves away from recognized locations.
+    // Side-file origins use the fixed-width local commit prefix. The
+    // observation_input index contains the ID, so checking for a later
+    // observation need not fetch any of its potentially large payloads.
+    // Restored hooks with foreign prefixes have no side-file rules.
+    let mut paths = tx.prepare_cached(
+        "SELECT t.input, w.format, o.path_bytes FROM temp.input_activity t
+         CROSS JOIN catch_up_order w ON w.input=t.input
+         CROSS JOIN inputs.observation o ON o.id=t.last_id
+         WHERE t.last_id IS NOT NULL AND w.format IN (SELECT value FROM json_each(?1))
+           AND (?2 = ?3 OR NOT EXISTS (
+               SELECT 1 FROM inputs.observation n INDEXED BY observation_input
+               WHERE n.input = w.input AND n.id >= ?2 AND n.id < ?3))",
+    )?;
+    let mut rows = paths.query(params![
+        serde_json::to_string(&origins)?,
+        format!("{:016x}", through + 1),
+        format!("{:016x}", newest + 1),
+    ])?;
     let mut side_files_changed = false;
-    for (input, origin, path) in observed {
+    while let Some(row) = rows.next()? {
+        let input: String = row.get(0)?;
+        let origin: String = row.get(1)?;
+        let path: Vec<u8> = row.get(2)?;
         let path = String::from_utf8_lossy(&path);
         let Some(side) = polylogue_sources::locations::side_file(&origin, &path) else {
+            side_files_changed |= tx
+                .prepare_cached("DELETE FROM side_file WHERE input=?1")?
+                .execute([input])?
+                != 0;
             continue;
         };
         let changed = tx
@@ -255,6 +278,8 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
             ])?;
         side_files_changed |= changed != 0;
     }
+    drop(rows);
+    tx.execute("DELETE FROM temp.input_activity", [])?;
     if side_files_changed {
         tx.prepare_cached(
             "INSERT INTO meta(key, value) VALUES (?1, '1')

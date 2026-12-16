@@ -31,7 +31,6 @@ mod arrival_orders;
 mod batches;
 mod build_upkeep;
 mod capture_commits;
-mod composition_pending;
 mod empty_source;
 mod event_statements;
 mod extent_checkpoint;

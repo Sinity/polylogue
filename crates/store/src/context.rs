@@ -421,7 +421,6 @@ impl Reader<'_> {
     /// unknown authorship kept and said so.
     pub fn prompts(&self, session: &str) -> Result<Vec<Prompt>> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, session)?;
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT m.id, m.at, pl_group_body(g.body,g.at,g.length), t.start, t.length, m.written_by
                FROM session s

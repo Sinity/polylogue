@@ -24,12 +24,12 @@ use polylogue_model::{FieldGroup, FinishState, MessageId, Route, SessionKind};
 use rusqlite::types::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+#[cfg(test)]
 pub(crate) mod component;
 mod events;
 mod insert;
 mod links;
 pub(super) mod messages;
-mod pending;
 pub(crate) use events::event_parses;
 #[cfg(test)]
 pub(crate) use events::set_events_per_page;
@@ -44,8 +44,6 @@ pub(in crate::writer) use messages::{
     OrderChanges, PreparedValues, fold_order, validate_sparse,
     withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
 };
-pub(crate) use pending::SESSION_COMPOSING;
-pub(in crate::writer) use pending::defer;
 #[cfg(test)]
 pub(crate) use {
     events::statement_reads as event_statement_reads,
@@ -216,17 +214,11 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the snapshot lock, with the
-/// sessions whose composition earlier transactions left pending.
+/// Reduce the affected destinations once before committing the batch.
 pub(super) fn compose(
     context: &Context<'_>,
     touched: ChangedNames,
 ) -> Result<super::record::MessageWork> {
-    pending::compose_reached_marks(context, &touched)?;
-    compose_now(context, touched)
-}
-
-fn compose_now(context: &Context<'_>, touched: ChangedNames) -> Result<super::record::MessageWork> {
     let mut work = CompositionWork::new(context, Identities::new(context.tx));
     work.counts.sessions_composed_whole = touched.whole.len() as u64;
     let result = work.run(touched);
@@ -537,8 +529,6 @@ impl<'c> CompositionWork<'_, 'c> {
             order: _,
             released_texts,
             released_groups,
-            withdrawn_members: _,
-            withdrawn_events: _,
             replaced: _,
             counter: _,
         } = touched;
@@ -658,9 +648,10 @@ impl<'c> CompositionWork<'_, 'c> {
             self.insert_page(&mut fresh)?;
             std::mem::swap(&mut pending, &mut self.displaced);
         }
-        self.prepared = Default::default();
+        crate::fault::check("write.composing", "")?;
         self.pair_calls(calls)?;
         self.compose_events(events)?;
+        self.prepared = Default::default();
         self.compose_links(links, &whole_sessions)?;
         for document in documents {
             self.compose_document(&document)?;

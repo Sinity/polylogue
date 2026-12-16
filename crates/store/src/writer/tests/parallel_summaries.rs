@@ -222,7 +222,7 @@ fn pending_transcript_rejects_a_background_write_from_an_earlier_pending_cycle()
                 &mut |step| send_step(&sender, step),
                 &|| false,
                 true,
-                &mut || Ok(())
+                &mut || true
             )
             .unwrap(),
         1
@@ -294,7 +294,7 @@ fn branch_marks_are_current_before_the_worker_starts_the_fold() {
             },
             &|| false,
             true,
-            &mut || Ok(()),
+            &mut || true,
         )
         .unwrap();
     assert_eq!(writes, 1);
@@ -391,7 +391,7 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
             },
             &|| false,
             true,
-            &mut || Ok(()),
+            &mut || true,
         )
         .unwrap();
     assert_eq!(unordered, 0);

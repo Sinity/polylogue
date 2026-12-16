@@ -80,7 +80,7 @@ fn a_reopened_fold_reaches_a_renamed_command_in_its_saved_prefix() {
         },
         &|| false,
         true,
-        &mut || Ok(()),
+        &mut || true,
     );
     assert!(matches!(interrupted, Err(crate::StoreError::WriterGone)));
     assert_eq!(
@@ -1653,4 +1653,43 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
     );
     assert!(pending(&index).is_empty());
     assert_eq!(super::run(&mut index).unwrap(), 0);
+}
+
+#[test]
+fn only_commands_between_a_script_and_its_result_replace_its_count() {
+    use polylogue_model::{Block, ToolAction};
+    let script = |n, at| {
+        let mut pair = bash("s", n, at, "script", true, "done");
+        let Block::ToolCall { action, .. } = &mut pair[0].blocks[0] else {
+            unreachable!()
+        };
+        *action = ToolAction::Code;
+        pair
+    };
+    let command = |n, at| {
+        let mut pair = bash("s", n, at, "compile", true, "done");
+        let Block::ToolCall { run_by_script, .. } = &mut pair[0].blocks[0] else {
+            unreachable!()
+        };
+        *run_by_script = true;
+        pair
+    };
+    let mut w = WriterArchive::new();
+    let mut messages = command(1, 100);
+    messages.extend(script(2, 200));
+    let mut wrapper = script(3, 300);
+    let mut result = wrapper.pop().unwrap();
+    result.at = polylogue_model::Timestamp::from_unix_ms(600);
+    messages.extend(wrapper);
+    messages.extend(command(4, 400));
+    messages.extend(command(5, 500));
+    messages.push(result);
+    messages.extend(script(6, 700));
+    messages.extend(command(7, 800));
+    w.write("s", messages);
+    // Four commands and the two scripts with no command of their own.
+    assert_eq!(
+        one(&w, "SELECT tool_call_count FROM session"),
+        json!({"tool_call_count": 6})
+    );
 }

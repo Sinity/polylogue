@@ -480,3 +480,61 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
     let bytes = crate::blobs::read(&reads, &archive.blobs().unwrap(), &asset.hash()).unwrap();
     assert_eq!(bytes, b"synthetic decoded replay asset");
 }
+
+#[test]
+fn capture_uses_local_commits_for_activity_and_the_last_side_path_in_the_snapshot() {
+    use crate::ConnExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
+    let conn = Connection::open(archive.paths.index_db()).unwrap();
+    crate::source::attach_writable(&conn, &archive.paths, crate::source::ArchiveSchema::Inputs)
+        .unwrap();
+    // A restored hook keeps its predecessor's ID. The side file moves twice
+    // at the hex boundary, then once beyond the snapshot we're taking in.
+    conn.execute_batch(
+        "INSERT INTO inputs.input VALUES ('hook','hook-spool'), ('side','tool-context');
+         INSERT INTO inputs.observation(id,input,machine,kind,polylogue_version,seen_at,
+                                        commit_number,path_bytes) VALUES
+            ('00000000000000ff-1','hook','m','imported','v',80,16,x'61'),
+            ('000000000000000f-1','side','m','first','v',90,15,CAST('/.claude/todos/a' AS BLOB)),
+            ('0000000000000010-1','side','m','back','v',50,16,CAST('/.claude/todos/b' AS BLOB)),
+            ('0000000000000010-2','side','m','back','v',10,16,CAST('/.claude/plans/c' AS BLOB)),
+            ('0000000000000011-1','side','m','back','v',99,17,CAST('/.claude/todos/d' AS BLOB))",
+    )
+    .unwrap();
+    let activity = |input: &str| {
+        conn.scalar::<i64>(
+            "SELECT observed_at FROM catch_up_order WHERE input=?1",
+            [input],
+        )
+        .unwrap()
+    };
+    let kind = || {
+        conn.scalar::<String>("SELECT kind FROM side_file WHERE input='side'", [])
+            .unwrap()
+    };
+    take_in_inputs(&conn, 15, 16, 16).unwrap();
+    assert_eq!(activity("hook"), 80);
+    assert_eq!(activity("side"), 50);
+    assert_eq!(kind(), "plan");
+    take_in_inputs(&conn, 14, 15, 16).unwrap();
+    assert_eq!(activity("side"), 90);
+    assert_eq!(kind(), "plan");
+    take_in_inputs(&conn, 16, 17, 17).unwrap();
+    assert_eq!(kind(), "todo list");
+    conn.execute_batch(
+        "INSERT INTO inputs.observation(id,input,machine,kind,polylogue_version,seen_at,
+                                        commit_number,path_bytes) VALUES
+            ('0000000000000012-1','side','m','back','v',101,18,x'61')",
+    )
+    .unwrap();
+    take_in_inputs(&conn, 17, 18, 18).unwrap();
+    take_in_inputs(&conn, 14, 17, 18).unwrap();
+    assert_eq!(
+        conn.scalar::<i64>("SELECT count(*) FROM side_file", [])
+            .unwrap(),
+        0
+    );
+    assert_eq!(activity("side"), 101);
+}

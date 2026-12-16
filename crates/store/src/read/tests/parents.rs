@@ -506,3 +506,18 @@ fn continuation_and_resume_use_the_recorded_branch_point() {
         }
     }
 }
+
+mod scaling;
+
+/// Exercise a single connected history at two database sizes. An append
+/// beyond the fork cannot change any inherited prefix.
+#[test]
+#[ignore = "large linked history with concurrent readers"]
+fn a_hundred_thousand_linked_messages_keep_append_work_local() {
+    let small = scaling::cost(10);
+    let large = scaling::cost(100);
+    assert!(
+        small > 0 && large <= small * 2,
+        "{small} versus {large} steps"
+    );
+}

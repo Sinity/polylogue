@@ -712,17 +712,6 @@ impl WriterArchive {
     /// composition finds a session's parent readers by it alone.
     fn assert_statements_apart(&self) {
         let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
-        // A fill from empty sets `apart` at its end.
-        let filling: bool = index
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if filling {
-            return;
-        }
         let wrong: Vec<(String, String, Option<i64>, Option<i64>)> = index
             .prepare(
                 "SELECT p.session_id, p.message_id, p.apart, expected FROM (

@@ -495,6 +495,7 @@ pub(crate) fn start_owned(
 /// Loads the vectors in use, then keeps the resident set filled.
 fn prepare_reads(daemon: &Daemon) {
     if let Ok(reader) = daemon.reads.reader()
+        && matches!(reader.index_filling(), Ok(false))
         && let Ok(settings) = reader.settings_snapshot(daemon.config.requests.machine())
         && let Ok(Some(provider)) = crate::embeddings::Provider::from_settings(
             &settings,

@@ -77,24 +77,9 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
     w.write("s", messages);
     w.writer.summarize().unwrap();
     let before = crate::writer::record();
-    *crate::activity::WRITER_STEPS_BY_SQL.lock().unwrap() = Some(Default::default());
     w.write("s", prose("s", length, 900_000, "one more question"));
     w.writer.summarize().unwrap();
     let after = crate::writer::record();
-    let mut by: Vec<_> = crate::activity::WRITER_STEPS_BY_SQL
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap()
-        .into_iter()
-        .collect();
-    by.sort_by_key(|(_, steps)| std::cmp::Reverse(*steps));
-    for (sql, steps) in by.iter().take(8) {
-        eprintln!(
-            "length {length}: {steps} steps: {}",
-            &sql[..sql.len().min(160)]
-        );
-    }
     (
         after.vm_steps - before.vm_steps,
         after.fold_rows - before.fold_rows,
@@ -122,5 +107,34 @@ fn composing_an_append_reads_the_tail_not_the_session() {
     assert!(
         long_steps <= short_steps * 2,
         "writer steps for one append: {short_steps} at 5 prompts, {long_steps} at 400"
+    );
+}
+
+/// The initial fill and a serving writer use the same parent dependencies.
+/// An unrelated prefix should change only the depth of the index lookup.
+#[test]
+fn appending_during_a_fill_does_not_scan_the_session() {
+    fn append(length: u32) -> u64 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = WriterArchive::at(&dir.path().join("archive"));
+        let prefix = (0..length)
+            .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "a question"))
+            .collect();
+        w.write_underived("s", prefix);
+        w.restart();
+        let before = crate::writer::record().vm_steps;
+        w.write_underived("s", prose("s", length, 900_000, "one more question"));
+        let steps = crate::writer::record().vm_steps - before;
+        w.writer.index_filled();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(w.writer.summaries_pending().unwrap(), 0);
+        steps
+    }
+    let short = append(5);
+    let long = append(400);
+    assert!(
+        short > 0 && long <= 2 * short,
+        "{short} versus {long} steps"
     );
 }

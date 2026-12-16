@@ -61,6 +61,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.definition",
     "write.source_pinned",
     "write.wait_snapshot_lock",
+    "write.composing",
     "write.coverage",
     "write.index_commit",
     "write.enqueued",
