@@ -1,0 +1,245 @@
+//! One archive and one request. Only the transport and the presentation vary.
+use super::*;
+use command_surface::{Answer, Deadline, RunnableRequest};
+
+const SESSION: &str = "session:codex:01a20000-0005-7000-8000-000000000005";
+
+fn http(env: &crate::Fixture, path: &str, body: Option<&str>) -> String {
+    let status = wait_status(env, |s| s["web"]["origin"].is_string());
+    let origin = status["web"]["origin"].as_str().unwrap();
+    let host = origin.strip_prefix("http://").unwrap();
+    let mut peer = std::net::TcpStream::connect(host).unwrap();
+    peer.set_read_timeout(Some(READY_DEADLINE)).unwrap();
+    let method = if body.is_some() { "POST" } else { "GET" };
+    let body = body.unwrap_or_default();
+    write!(peer,"{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    let mut reply = String::new();
+    peer.read_to_string(&mut reply).unwrap();
+    let (headers, content) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(!headers.contains("transfer-encoding: chunked"), "{headers}");
+    content.to_owned()
+}
+
+pub(super) fn answers(
+    env: &crate::Fixture,
+    mcp: &mut Mcp,
+    request: &RunnableRequest,
+) -> Vec<(&'static str, Answer<Value>)> {
+    let body = serde_json::to_string(request).unwrap();
+    let output = cli(env, &["--json", "--request", &body]);
+    let line: Answer<Value> =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    assert_eq!(
+        output.status.code(),
+        Some(i32::from(line.exit_code())),
+        "{output:?}"
+    );
+    let mut socket = UnixStream::connect(env.socket()).unwrap();
+    socket.set_read_timeout(Some(READY_DEADLINE)).unwrap();
+    writeln!(socket, "{}", request_line(env, request)).unwrap();
+    let native = socket_answer(socket);
+    let json = http(env, "/api/v1/rows", Some(&body));
+    let web = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}: {json}"));
+    let tool = tool_answer(
+        mcp,
+        "polylogue_read",
+        serde_json::to_value(request).unwrap(),
+    );
+    vec![
+        ("cli", line),
+        ("socket", native),
+        ("http", web),
+        ("mcp", tool),
+    ]
+}
+
+fn tool_answer(mcp: &mut Mcp, tool: &str, arguments: Value) -> Answer<Value> {
+    let reply = mcp.request("tools/call", json!({"name":tool,"arguments":arguments}));
+    assert!(reply["error"].is_null(), "{reply}");
+    let answer: Answer<Value> =
+        serde_json::from_value(reply["result"]["structuredContent"].clone())
+            .unwrap_or_else(|e| panic!("{e}: {reply}"));
+    assert_eq!(reply["result"]["isError"], answer.is_error(), "{reply}");
+    answer
+}
+
+pub(super) fn request(id: &str, arguments: Value) -> RunnableRequest {
+    let mut request = RunnableRequest::new("rows", arguments, id);
+    request.format = command_surface::Format::Json;
+    request.deadline = Deadline::Milliseconds(30000);
+    request.fresh = true;
+    request
+}
+
+#[test]
+fn morrow_totals_references_and_continuations_agree_across_transports() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    let first = request(
+        "first",
+        json!({"selection":"sessions | sort by id","page_size":2,"fields":["id"]}),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = first.clone();
+    for offset in [0, 2, 4] {
+        let replies = answers(&env, &mut mcp, &current);
+        let expected = listing(replies[0].1.value().unwrap().clone());
+        let mut continuation = None;
+        for (via, answer) in replies {
+            let page = listing(
+                answer
+                    .value()
+                    .unwrap_or_else(|| panic!("{via}: {answer:?}"))
+                    .clone(),
+            );
+            assert_eq!(
+                answer.envelope.count,
+                Some(command_surface::Count::exact(6)),
+                "{via}"
+            );
+            assert_eq!(answer.envelope.shown, Some(2), "{via}");
+            assert_eq!(page["offset"], offset, "{via}");
+            assert_eq!(page["count"], 6, "{via}");
+            assert_eq!(page["count_exact"], true, "{via}");
+            for field in ["rows", "references", "incomplete"] {
+                assert_eq!(page[field], expected[field], "{via} {field}");
+            }
+            if offset == 4 {
+                assert!(page["next"].is_null(), "{via}");
+            } else {
+                let cursor = page["next"].as_str().unwrap();
+                let next = answer
+                    .envelope
+                    .next
+                    .iter()
+                    .find(|n| n.request.cursor.as_deref() == Some(cursor))
+                    .unwrap_or_else(|| panic!("{via}: {answer:?}"));
+                assert_eq!(next.request.arguments, first.arguments, "{via}");
+                assert_eq!(next.request.deadline, first.deadline, "{via}");
+                continuation = Some(next.request.clone());
+            }
+        }
+        for reference in expected["references"].as_array().unwrap() {
+            let reference = reference.as_str().unwrap();
+            assert!(reference.starts_with("session:"), "{reference}");
+            assert!(seen.insert(reference.to_owned()));
+        }
+        if let Some(next) = continuation {
+            current = next;
+        }
+    }
+    assert_eq!(seen.len(), 6);
+    assert!(seen.contains(SESSION));
+    let refused = request("refusal", json!({"selection":"messges cargo"}));
+    for (via, answer) in answers(&env, &mut mcp, &refused) {
+        assert_eq!(
+            value(answer).unwrap_err().kind,
+            command_surface::FailureKind::NotAQuery,
+            "{via}"
+        );
+    }
+    let mut expired = first;
+    expired.request_id = "expired".into();
+    expired.deadline = Deadline::Milliseconds(0);
+    for (via, answer) in answers(&env, &mut mcp, &expired) {
+        assert_eq!(
+            value(answer).unwrap_err().code.as_deref(),
+            Some("deadline_exceeded"),
+            "{via}"
+        );
+    }
+    drop(mcp);
+    drop(daemon);
+    polylogue_testkit::delete_index(&morrow.root);
+    let _rebuilt = start_daemon(&env);
+    for (via, answer) in answers(&env, &mut Mcp::start(&env), &current) {
+        assert_eq!(
+            value(answer).unwrap_err().kind.name(),
+            "stale_cursor",
+            "{via}"
+        );
+    }
+}
+
+fn footer(html: &str) -> (String, String) {
+    let mut line = None;
+    let mut tool = None;
+    for encoded in html.split("data-copy=\"").skip(1) {
+        let decoded = encoded
+            .split_once('"')
+            .unwrap()
+            .0
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        let target: Value = serde_json::from_str(&decoded).unwrap();
+        let form = &target["forms"][0];
+        if target["label"] == "page" {
+            line = Some(form["text"].as_str().unwrap().to_owned());
+        }
+        if form["label"] == "MCP call" {
+            tool = Some(form["text"].as_str().unwrap().to_owned());
+        }
+    }
+    (line.expect("page command"), tool.expect("page MCP call"))
+}
+
+#[test]
+fn footer_reproduces_view_in_cli_and_mcp() {
+    let morrow = polylogue_testkit::Morrow::build(polylogue_testkit::MorrowSet::Main);
+    let env = crate::Fixture::new(
+        &morrow.root,
+        &morrow.home,
+        &morrow.dir.path().join("config"),
+    );
+    let _daemon = start_daemon(&env);
+    let mut mcp = Mcp::start(&env);
+    let arguments = json!({"selection":SESSION,"steps":[{"verb":"read","view":"dialogue"}]});
+    let route = format!(
+        "/rows?arguments={}&request_id=reader&fresh=true&deadline=30000&format=json",
+        web_shell::encode_url_component(&arguments.to_string())
+    );
+    let html = http(&env, &route, None);
+    let prompt = "Review src/parse.rs for edge cases in weekday handling.";
+    assert!(html.contains(prompt), "{html}");
+    let (line, call) = footer(&html);
+    let expected: Answer<Value> =
+        serde_json::from_str(&http(&env, &format!("/api/v1{route}"), None)).unwrap();
+    let expected = read_page(value(expected).unwrap());
+    assert_eq!(expected.document.header.target, SESSION);
+    assert!(read_text(&expected.document.items).contains(prompt));
+    let output = printed_cli(&env, &line);
+    let cli: Answer<Value> = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{line}: {e}: {output:?}"));
+    let (tool, args) = call.split_once(' ').unwrap();
+    let args: Value = serde_json::from_str(args).unwrap();
+    assert_eq!(args["arguments"], arguments);
+    assert_eq!(args["deadline"], 30000);
+    assert_eq!(args["fresh"], true);
+    let mcp = tool_answer(&mut mcp, tool, args);
+    for (via, answer) in [("cli", cli), ("mcp", mcp)] {
+        let page = read_page(value(answer).unwrap());
+        assert_eq!(
+            page.document.header.view, expected.document.header.view,
+            "{via}"
+        );
+        assert_eq!(page.document.items, expected.document.items, "{via}");
+        assert_eq!(
+            page.document.footer.coverage, expected.document.footer.coverage,
+            "{via}"
+        );
+        assert_eq!(page.snapshot.missing, expected.snapshot.missing, "{via}");
+        assert_eq!(
+            page.snapshot.incomplete, expected.snapshot.incomplete,
+            "{via}"
+        );
+    }
+}

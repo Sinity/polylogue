@@ -124,57 +124,6 @@ fn cli_answer(env: &crate::Fixture, text: &str) -> command_surface::Answer<Value
     answer
 }
 
-/// The whole typed answer one surface gave, with the CLI's exit status.
-fn surface_answer(
-    env: &crate::Fixture,
-    mcp: &mut Mcp,
-    surface: &str,
-    text: &str,
-) -> command_surface::Answer<Value> {
-    match surface {
-        "cli" => cli_answer(env, text),
-        "socket" => {
-            let mut stream = UnixStream::connect(env.socket()).unwrap();
-            let request = command_surface::Request {
-                operation: "rows".into(),
-                arguments: json!({"selection":text}),
-                request_id: uuid::Uuid::now_v7().to_string(),
-                deadline: command_surface::Deadline::Default,
-                budget_tokens: Default::default(),
-                cursor: None,
-                fresh: false,
-                format: Default::default(),
-            };
-            writeln!(stream, "{}", super::request_line(env, &request)).unwrap();
-            super::socket_answer(stream)
-        }
-        "mcp" => {
-            let reply = mcp.request(
-                "tools/call",
-                json!({"name":"polylogue_read", "arguments":{
-                    "operation":"rows", "arguments":{"selection":text}, "format":"json", "request_id":uuid::Uuid::now_v7().to_string()
-                }}),
-            );
-            assert!(reply["error"].is_null(), "{reply}");
-            let result = &reply["result"];
-            let answered: command_surface::Answer<Value> =
-                serde_json::from_value(result["structuredContent"].clone()).unwrap();
-            assert_eq!(
-                result["isError"],
-                matches!(
-                    answered,
-                    command_surface::Answer {
-                        outcome: command_surface::Outcome::Error(_),
-                        ..
-                    }
-                )
-            );
-            answered
-        }
-        _ => unreachable!(),
-    }
-}
-
 #[test]
 fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
     let directory = tempfile::tempdir().unwrap();
@@ -403,7 +352,7 @@ fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
 
 /// An answer assembled with a missing part is degraded on every surface,
 /// keeps its rows, and names the missing part in its notes: the daemon's
-/// typed outcome reaches CLI JSON, the socket and MCP structured output
+/// typed outcome reaches CLI JSON, the socket, HTTP and MCP structured output
 /// unchanged.
 #[test]
 fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
@@ -424,8 +373,8 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
     let mut mcp = Mcp::start(&env);
     let text = "walrus similar:\"walrus migration\"";
     let mut answers = Vec::new();
-    for surface in ["cli", "socket", "mcp"] {
-        let answer = surface_answer(&env, &mut mcp, surface, text);
+    let request = parity::request("degraded", json!({"selection":text}));
+    for (surface, answer) in parity::answers(&env, &mut mcp, &request) {
         let command_surface::Answer {
             outcome:
                 command_surface::Outcome::Degraded {
@@ -653,3 +602,5 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
             && note.ends_with("; rows are ordered by time and unranked")
     });
 }
+
+mod parity;

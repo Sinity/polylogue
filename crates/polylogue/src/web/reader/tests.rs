@@ -180,3 +180,57 @@ fn html_and_json_report_the_failed_step_and_keep_a_completed_read() {
         }
     });
 }
+
+#[test]
+fn read_route_params_equal_read_arguments() {
+    use serde_json::json;
+    let target = "session:claude-code:s1";
+    let steps = crate::commands::declarations()
+        .steps("rows", "steps")
+        .unwrap();
+    let read = steps
+        .verbs()
+        .iter()
+        .find(|decl| decl.verb() == "read")
+        .unwrap();
+    for (name, value, expected) in [
+        ("view", "dialogue", json!("dialogue")),
+        ("show", "inherited", json!(["inherited"])),
+        ("hide", "tools", json!(["tools"])),
+        ("from", "2", json!("2")),
+        ("until", "3", json!("3")),
+        ("first", "2", json!(2)),
+        ("last", "3", json!(3)),
+        ("around", "4", json!(4)),
+        ("diff", "base", json!("base")),
+        ("alternate", "translated", json!("translated")),
+        ("physical", "true", json!(true)),
+        ("neutral_names", "true", json!(true)),
+        ("at", "2026-10-05", json!("2026-10-05")),
+        ("format", "markdown", json!("markdown")),
+        ("budget", "100", json!(100)),
+        ("cursor", "page-two", json!("page-two")),
+        ("input", "attachment", json!("attachment")),
+    ] {
+        assert!(
+            read.arguments().iter().any(|arg| arg.name == name),
+            "{name}"
+        );
+        let pairs = vec![(name.into(), value.into())];
+        let object =
+            api::object_request(target.into(), &pairs).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut line = pairs;
+        line.extend([
+            ("selection".into(), target.into()),
+            ("steps".into(), "read".into()),
+        ]);
+        let rows = api::get_request(line_row(), &line).unwrap();
+        assert_eq!(rows.arguments, object.arguments, "{name}");
+        assert_eq!(
+            rows.arguments,
+            json!({"selection":target,"steps":[{"verb":"read",(name):expected}]}),
+            "{name}"
+        );
+        assert!(rows.cursor.is_none());
+    }
+}
