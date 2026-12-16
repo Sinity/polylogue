@@ -25,6 +25,7 @@ pub(crate) struct Links;
 pub(crate) struct CallLinks {
     /// Each commit hash a call reported, with the first such call's block.
     commits: BTreeMap<String, (i64, Key)>,
+    issues: BTreeMap<(String, i64), (i64, Key)>,
     /// Each pull request a call created: `(owner/repo, number, url)`.
     pulls: BTreeMap<(String, i64, String), Key>,
 }
@@ -39,7 +40,7 @@ impl CallLinks {
 impl OrderedSummary for Links {
     type State = ();
     const NAME: &'static str = "links";
-    const VERSION: i64 = 1;
+    const VERSION: i64 = 3;
 
     fn step(
         _: &mut (),
@@ -52,19 +53,26 @@ impl OrderedSummary for Links {
         };
         let state = out.links.get_or_insert_default();
         for call in &m.calls {
+            if !call.paired {
+                continue;
+            }
+            let Some(output) = result(cx, call.pk)? else {
+                continue;
+            };
+            for issue in issues(&output) {
+                state
+                    .issues
+                    .entry(issue)
+                    .or_insert_with(|| (call.block_pk, m.key.clone()));
+            }
             let Some(command) = call.command.as_deref().filter(|_| call.outcome == "ok") else {
                 continue;
             };
             let stages = effective_commands(command);
-            let output = if stages.iter().any(makes_artifact) {
-                result(cx.conn, call.pk)?
-            } else {
-                None
-            };
             for stage in &stages {
                 match (stage.program.as_str(), stage.subcommand()) {
                     ("git", Some("commit")) => {
-                        for hash in committed(output.as_deref().unwrap_or("")) {
+                        for hash in committed(&output) {
                             state
                                 .commits
                                 .entry(hash)
@@ -72,7 +80,7 @@ impl OrderedSummary for Links {
                         }
                     }
                     ("gh", Some("pr")) if is_create(stage) => {
-                        for pull in pull_requests(output.as_deref().unwrap_or("")) {
+                        for pull in pull_requests(&output) {
                             state.pulls.entry(pull).or_insert_with(|| m.key.clone());
                         }
                     }
@@ -89,41 +97,43 @@ impl OrderedSummary for Links {
     }
 }
 
-/// The stored output of a call. Only commands that make a commit or pull
-/// request read it.
-fn result(conn: &Connection, call_pk: i64) -> Result<Option<String>> {
-    let (text, piece): (Option<String>, Option<crate::content::ContentPiece>) = conn
+/// The stored output of a call, including references in failure text.
+fn result(cx: &Context<'_>, call_pk: i64) -> Result<Option<String>> {
+    use crate::content::ContentRange;
+    let range = cx
+        .conn
         .prepare_cached(
-            "SELECT pl_group_body(rg.body,rg.at,rg.length), rt.start, rt.length, rb.content_group, rb.content_start,
-                 rb.content_length, rb.data_length FROM tool_call t
-             LEFT JOIN message rm ON rm.id = t.result_message_id
-             LEFT JOIN block rb ON rb.message_pk = rm.pk AND rb.position = t.result_position
-             LEFT JOIN text rt ON rt.id = rb.text_id
-             LEFT JOIN content_group rg ON rg.id = rt.group_id WHERE t.pk = ?1",
+            "SELECT rt.group_id, rt.start, rt.length, rb.content_group, rb.content_start,
+                rb.content_length FROM tool_call t
+         LEFT JOIN message rm ON rm.id=t.result_message_id
+         LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
+         LEFT JOIN text rt ON rt.id=rb.text_id WHERE t.pk=?1",
         )?
-        .query_and_then([call_pk], |r| {
-            let piece = match r.get::<_, Option<i64>>(3)? {
-                Some(_) => Some(crate::content::ContentPiece::of(r, 3)?),
-                None => None,
+        .query_row([call_pk], |r| {
+            let pos = if r.get::<_, Option<i64>>(0)?.is_some() {
+                0
+            } else {
+                3
             };
-            Ok::<_, crate::StoreError>((crate::text_rows::column(r, 0)?, piece))
-        })?
-        .next()
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)??;
-    match (text, piece) {
-        (Some(text), _) => Ok(Some(text)),
-        (None, Some(piece)) => Ok(
-            match crate::ordered_blocks::body(
-                conn,
-                &mut crate::content::Reader::default(),
-                piece,
-                false,
-            )? {
-                Block::ToolResult { output, .. } => output,
-                _ => None,
-            },
-        ),
-        (None, None) => Ok(None),
+            let Some(group) = r.get::<_, Option<i64>>(pos)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                pos == 0,
+                ContentRange {
+                    group,
+                    start: r.get(pos + 1)?,
+                    length: r.get(pos + 2)?,
+                },
+            )))
+        })?;
+    match range {
+        Some((true, at)) => cx.text(at).map(Some),
+        Some((false, at)) => match cx.json::<Block>(at)? {
+            Block::ToolResult { output, .. } => Ok(output),
+            _ => Ok(None),
+        },
+        None => Ok(None),
     }
 }
 
@@ -182,6 +192,15 @@ pub(super) fn apply(
         "DELETE FROM pull_request_link WHERE session_pk = ?1 AND evidence = 'gh-output' AND row_key > ?2",
     )?
     .execute(params![session_pk, after.0])?;
+    tx.prepare_cached("DELETE FROM issue_link WHERE session_pk=?1 AND row_key>?2")?
+        .execute(params![session_pk, after.0])?;
+    let mut issue = tx.prepare_cached(
+        "INSERT INTO issue_link(session_pk,repo,number,evidence_block_pk,row_key)
+        VALUES (?1,?2,?3,?4,?5) ON CONFLICT(session_pk,repo,number) DO NOTHING",
+    )?;
+    for ((repo, n), (block, at)) in &found.issues {
+        issue.execute(params![session_pk, repo, n, block, at.0])?;
+    }
     let mut commit = tx.prepare_cached(
         "INSERT INTO commit_link(session_pk, commit_hash, evidence_block_pk, evidence, row_key)
          VALUES (?1, ?2, ?3, 'commit-output', ?4) ON CONFLICT(session_pk, commit_hash) DO NOTHING",
@@ -203,10 +222,33 @@ fn is_create(stage: &PipelineCommand) -> bool {
     stage.operands().first().is_some_and(|o| o == "create")
 }
 
-/// Only artifact-producing commands read their output.
-fn makes_artifact(stage: &PipelineCommand) -> bool {
-    (stage.program == "git" && stage.subcommand() == Some("commit"))
-        || (stage.program == "gh" && stage.subcommand() == Some("pr") && is_create(stage))
+fn issues(output: &str) -> impl Iterator<Item = (String, i64)> + '_ {
+    output
+        .match_indices("https://github.com/")
+        .filter_map(|(index, prefix)| {
+            let mut parts = output[index + prefix.len()..].split('/');
+            let owner = parts.next()?;
+            let repo = parts.next()?;
+            if parts.next()? != "issues"
+                || [owner, repo].iter().any(|s| {
+                    s.is_empty()
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                })
+            {
+                return None;
+            }
+            let tail = parts.next()?;
+            let end = tail
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(tail.len());
+            if tail[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+                return None;
+            }
+            let n = tail[..end].parse::<i64>().ok()?;
+            (n > 0).then(|| (format!("{owner}/{repo}").to_ascii_lowercase(), n))
+        })
 }
 
 #[cfg(test)]

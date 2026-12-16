@@ -427,7 +427,7 @@ fn worked_directory() -> WriterArchive {
             Some("git commit -m fix"),
             None,
             ToolOutcome::Ok,
-            "[main abc1234f] fix\n 1 file changed",
+            "[main abc1234f] fix\n 1 file changed\nhttps://github.com/example/morrow/issues/42",
         ),
     ]
     .into_iter()
@@ -547,7 +547,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "Recent sessions here, and what they did:\n",
             "fix the parser\n\nStored session/model record:\n",
             "- 2026-10-01 12:00 +00:00  recorded title: parser work  (3 messages)  claude-code:s1\n",
-            "    did: 1 commit (abc1234f); changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
+            "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
             "    last answer: \"Finished the parser fix; one test still fails.\"\n",
             "- 2026-10-01 11:59 +00:00  recorded title: formatting  (1 messages)  claude-code:s2\n",
             "    open: a tool call never finished\n",

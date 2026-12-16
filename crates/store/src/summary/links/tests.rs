@@ -121,69 +121,27 @@ fn deriving_again_changes_nothing() {
 }
 
 #[test]
-fn command_only_links_do_not_read_tool_result_bodies() {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-
+fn output_mentions_do_not_establish_a_commit_or_live_task() {
     let mut w = WriterArchive::new();
-    let mut messages = bash(
+    w.write(
         "s",
-        1,
-        1_000,
-        "cargo test",
-        true,
-        "large test output".repeat(4096).as_str(),
+        bash(
+            "s",
+            1,
+            1000,
+            "bd update demo-9 --claim",
+            true,
+            "[main 1a2b3c4] unrelated output https://github.com/example/demo/issues/9",
+        ),
     );
-    messages.extend(bash(
-        "s",
-        2,
-        2_000,
-        "git commit -m failed",
-        false,
-        "failed commit output",
-    ));
-    messages.extend(bash(
-        "s",
-        3,
-        3_000,
-        "gh pr view",
-        true,
-        "unrelated pull request output",
-    ));
-    messages.extend(bash(
-        "s",
-        4,
-        4_000,
-        "bd update demo-9 --claim",
-        true,
-        "claimed",
-    ));
-    w.write("s", messages);
-    let mut index = rusqlite::Connection::open(w.archive.index_db()).unwrap();
-    crate::content::register_group_body(&index).unwrap();
-    let session_pk: i64 = index
-        .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    index
-        .authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "text" | "block",
-                column_name: "body",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }))
-        .unwrap();
-    let tx = index.transaction().unwrap();
-    from_start(&tx, session_pk);
-    tx.commit().unwrap();
-    index
-        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-        .unwrap();
     assert_eq!(w.live_task("s")["task"], json!(null));
     assert_eq!(
         w.rows("SELECT count(*) AS n FROM commit_link"),
         vec![json!({"n":0})]
+    );
+    assert_eq!(
+        w.rows("SELECT number FROM issue_link"),
+        vec![json!({"number":9})]
     );
 }
 
@@ -408,4 +366,30 @@ fn from_start(tx: &rusqlite::Transaction<'_>, pk: i64) {
     .session(pk, &crate::summary::Key::start())
     .unwrap();
     super::apply(tx, pk, &folded.after, folded.output.links.as_ref().unwrap()).unwrap();
+}
+
+#[test]
+fn issue_link_keeps_earliest_call_in_either_arrival_order() {
+    for order in [[1, 2], [2, 1]] {
+        let mut w = WriterArchive::new();
+        for n in order {
+            let (command, output) = if n == 1 {
+                (
+                    "cargo test",
+                    "see [bug](https://github.com/Example/Morrow/issues/42#details)",
+                )
+            } else {
+                (
+                    "gh issue create",
+                    "https://github.com/example/morrow/issues/42",
+                )
+            };
+            w.write_from(
+                &format!("route{n}"),
+                polylogue_model::Session::new(sid("s"), polylogue_model::SessionKind::Main),
+                bash("s", n, i64::from(n) * 1000, command, n == 2, output),
+            );
+        }
+        assert_eq!(w.rows("SELECT repo,number,t.call_id FROM issue_link i JOIN tool_call t ON t.call_block_pk=i.evidence_block_pk"),vec![json!({"repo":"example/morrow","number":42,"call_id":"t1"})]);
+    }
 }
