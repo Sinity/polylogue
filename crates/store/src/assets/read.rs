@@ -245,9 +245,10 @@ impl Reader<'_> {
                 continue;
             }
             let supplier = Supplier::selected(self.conn()?, &message.id, block, version)?;
-            let position = usize::try_from(block).map_err(|_| {
-                StoreError::stored_data("attachment position exceeds address space")
-            })?;
+            let position = crate::ResultExt::or_stored(
+                usize::try_from(block),
+                "attachment position exceeds address space",
+            )?;
             for (index, source) in body.attachments().iter().enumerate() {
                 self.check()?;
                 let resolved = self.resolve_attachment(
@@ -513,8 +514,10 @@ impl AttachmentExport {
     // Import inputs are content-addressed. A split chain has no single
     // blob extent, so establish its hash once and check the accepted ID.
     fn receive(&mut self, reader: &Reader<'_>, asset: &AssetMatch) -> Result<BlobHash> {
-        let expected = BlobHash::parse(&asset.input)
-            .map_err(|_| StoreError::stored_data("invalid attachment member hash"))?;
+        let expected = crate::ResultExt::or_stored(
+            BlobHash::parse(&asset.input),
+            "invalid attachment member hash",
+        )?;
         if let std::collections::btree_map::Entry::Vacant(entry) = self.bodies.entry(expected) {
             if asset.blob.is_none() && reader.attachment_hash(asset)? != expected {
                 return Err(StoreError::BlobCorrupt(expected));
@@ -775,10 +778,12 @@ fn takeout_matches(
     )?;
     for row in rows {
         let (input, observation, member, size, hash) = row?;
-        let blob =
-            BlobHash(hash.try_into().map_err(|_| {
-                StoreError::stored_data("an export asset has an invalid stored hash")
-            })?);
+        let blob = BlobHash(hash.try_into().map_err(|bytes: Vec<u8>| {
+            StoreError::stored_data(format!(
+                "an export asset has an invalid stored hash: {} bytes",
+                bytes.len()
+            ))
+        })?);
         let Some(source) = received_source(conn, &input, &observation)? else {
             continue;
         };

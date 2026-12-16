@@ -50,7 +50,7 @@ fn read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool
                 &restore.join("home"),
                 &restore.join("config"),
             );
-            let _restored = start_daemon(&restored);
+            let _restored: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
                 &[

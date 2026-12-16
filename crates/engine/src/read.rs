@@ -260,7 +260,7 @@ pub(crate) fn stored_prefix_intact(
     staging: &Path,
     work: &mut CaptureTimes,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
-    let _doing = polylogue_store::activity::doing_on(
+    let _doing: polylogue_store::activity::ActivityGuard = polylogue_store::activity::doing_on(
         "comparing a source prefix",
         path.display().to_string(),
     );
@@ -318,7 +318,7 @@ pub(crate) fn stored_tail_intact(
     staging: &Path,
     work: &mut CaptureTimes,
 ) -> io::Result<(bool, Option<FrozenFile>)> {
-    let _doing =
+    let _doing: polylogue_store::activity::ActivityGuard =
         polylogue_store::activity::doing_on("comparing a spool tail", path.display().to_string());
     let mut file = match File::open(path) {
         Ok(file) => file,
@@ -402,7 +402,7 @@ pub(crate) fn read_after_growth<R: Read>(
         return Ok(None);
     };
     if committed > 0 {
-        let _doing = polylogue_store::activity::doing_on(
+        let _doing: polylogue_store::activity::ActivityGuard = polylogue_store::activity::doing_on(
             "comparing a source prefix",
             path.display().to_string(),
         );

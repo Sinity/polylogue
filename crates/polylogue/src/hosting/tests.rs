@@ -162,7 +162,7 @@ while [ ! -f "$1.exit" ]; do sleep 0.01; done
     let server = hosting.server.take().unwrap();
     let (finished, outcome) = std::sync::mpsc::channel();
     let waiter = std::thread::spawn(move || {
-        let _ = finished.send(server.join());
+        assert!(finished.send(server.join()).is_ok());
     });
     let result = outcome.recv_timeout(std::time::Duration::from_secs(5));
     // Release the pipe before asserting, including when the old joining path hung.

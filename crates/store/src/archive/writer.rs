@@ -402,17 +402,20 @@ impl ArchiveWriter {
         let handles = vec![
             polylogue_model::spawn_named(CAPTURE_WRITER_THREAD, move || {
                 let shared = Arc::clone(&capture.shared);
-                let _exit = shared.exit_guard(CAPTURE_WRITER_THREAD);
+                let _exit: crate::writer_exit::ExitGuard<'_> =
+                    shared.exit_guard(CAPTURE_WRITER_THREAD);
                 capture.run_capture(&capture_rx, segments)
             })?,
             polylogue_model::spawn_named(AUTHORED_WRITER_THREAD, move || {
                 let shared = Arc::clone(&authored.shared);
-                let _exit = shared.exit_guard(AUTHORED_WRITER_THREAD);
+                let _exit: crate::writer_exit::ExitGuard<'_> =
+                    shared.exit_guard(AUTHORED_WRITER_THREAD);
                 authored.run_queue(&authored_rx, Queue::Authored)
             })?,
             polylogue_model::spawn_named(QUERY_WRITER_THREAD, move || {
                 let shared = Arc::clone(&queries.shared);
-                let _exit = shared.exit_guard(QUERY_WRITER_THREAD);
+                let _exit: crate::writer_exit::ExitGuard<'_> =
+                    shared.exit_guard(QUERY_WRITER_THREAD);
                 queries.run_queue(&queries_rx, Queue::Queries)
             })?,
         ];
@@ -431,7 +434,9 @@ impl ArchiveWriter {
     pub fn stop(&mut self) {
         self.sender.close();
         for handle in self.handles.drain(..) {
-            let _ = handle.join();
+            if handle.join().is_err() {
+                crate::log!(error, "archive writer panicked during execution");
+            }
         }
     }
 }
@@ -457,7 +462,7 @@ impl ArchiveSender {
             .as_ref()
             .ok_or_else(|| self.0.gone())?
             .send(message)
-            .map_err(|_| self.0.gone())
+            .map_err(|std::sync::mpsc::SendError(..)| self.0.gone())
     }
 
     /// Store unattached bodies through the same queue as observations.
@@ -475,7 +480,8 @@ impl ArchiveSender {
         }
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Admit(captured::Submission::Blobs(files, reply)))?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
     }
 
     fn signal(&self, queue: Queue) -> &Mutex<Option<SyncSender<Signal>>> {
@@ -497,7 +503,8 @@ impl ArchiveSender {
     /// queue at each one.
     fn wake(&self, queue: Queue) {
         if let Some(wake) = self.signal(queue).locked().as_ref() {
-            let _ = wake.try_send(Signal::Wake);
+            // A stopped writer cannot be woken. A full queue already has a signal.
+            wake.try_send(Signal::Wake).ok();
         }
     }
 
@@ -508,11 +515,13 @@ impl ArchiveSender {
         self.0.users.close();
         self.0.query_queue.close();
         if let Some(sender) = self.0.capture.locked().take() {
-            let _ = sender.send(Capture::Stop);
+            // A disconnected capture queue means the writer has already stopped.
+            sender.send(Capture::Stop).ok();
         }
         for queue in [Queue::Authored, Queue::Queries] {
             if let Some(sender) = self.signal(queue).locked().take() {
-                let _ = sender.send(Signal::Stop);
+                // A queue whose worker has already exited needs no stop signal.
+                sender.send(Signal::Stop).ok();
             }
         }
     }
@@ -520,7 +529,10 @@ impl ArchiveSender {
     fn send_user(&self, queue: Queue, message: UserMsg) -> Result<()> {
         self.queue(queue)
             .push_wait(message)
-            .map_err(|_| self.0.gone())?;
+            .map_err(|error| match error {
+                StoreError::WriterGone => self.0.gone(),
+                other => other,
+            })?;
         self.wake(queue);
         Ok(())
     }
@@ -541,9 +553,10 @@ impl ArchiveSender {
                 .as_ref()
                 .ok_or_else(|| self.0.gone())?
                 .send(Signal::Restored(Box::new(group), reply))
-                .map_err(|_| self.0.gone()),
+                .map_err(|std::sync::mpsc::SendError(..)| self.0.gone()),
         }?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
     }
 
     /// Records container entries no stored input carries: the refused
@@ -557,7 +570,8 @@ impl ArchiveSender {
     pub fn flush(&self) -> Result<()> {
         let (reply, wait) = sync_channel(1);
         self.send_capture(Capture::Flush(reply))?;
-        wait.recv().map_err(|_| self.0.gone())
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())
     }
 
     /// Writes one user request once its request ID, and waits for its
@@ -592,7 +606,8 @@ impl ArchiveSender {
         let (reply, wait) = sync_channel(1);
         slot.push(UserMsg::Request(Box::new(submission), step, reply))?;
         self.wake(Queue::Authored);
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
     }
 
     /// [`Self::submit`] with no limit, answering only the outcome.
@@ -650,7 +665,10 @@ impl ArchiveSender {
                 None,
                 reply,
             ))
-            .map_err(|_| self.0.gone())?;
+            .map_err(|error| match error {
+                StoreError::WriterGone => self.0.gone(),
+                other => other,
+            })?;
         pending.push(request);
         drop(pending);
         self.wake(Queue::Authored);
@@ -708,7 +726,8 @@ impl ArchiveSender {
             Queue::Authored,
             UserMsg::Consume(Box::new(request), parent, reply),
         )?;
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
     }
 
     pub fn pending_mail(
@@ -786,9 +805,13 @@ impl ArchiveSender {
         self.0
             .query_queue
             .push_unbounded(UserMsg::PreparedObjects(Box::new(prepared), reply))
-            .map_err(|_| self.0.gone())?;
+            .map_err(|error| match error {
+                StoreError::WriterGone => self.0.gone(),
+                other => other,
+            })?;
         self.wake(Queue::Queries);
-        wait.recv().map_err(|_| self.0.gone())?
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| self.0.gone())?
     }
 }
 
@@ -840,8 +863,10 @@ impl WriterThread {
             .take()
             .or_else(|| idle.receive(rx, || self.restart_full_log(0)))
         {
-            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
-            let _doing = crate::activity::doing("writing captured inputs");
+            let _busy: crate::timing::TimedStageTimer =
+                crate::timing::start_stage(crate::timing::TimedStage::Writer);
+            let _doing: crate::activity::ActivityGuard =
+                crate::activity::doing("writing captured inputs");
             match first {
                 Capture::Admit(first) => {
                     let mut bytes = first.size();
@@ -870,7 +895,8 @@ impl WriterThread {
                 }
                 Capture::Commit(group, reply) => self.restore(*group, reply),
                 Capture::Flush(reply) => {
-                    let _ = reply.send(());
+                    // The flush barrier has passed even if the waiting thread exited.
+                    reply.send(()).ok();
                 }
                 Capture::Stop => {
                     segments.close();
@@ -887,8 +913,9 @@ impl WriterThread {
     fn run_queue(&mut self, rx: &Receiver<Signal>, queue: Queue) {
         let mut idle = crate::archive::Idle::default();
         while let Some(signal) = idle.receive(rx, || self.restart_full_log(0)) {
-            let _busy = crate::timing::start_stage(crate::timing::TimedStage::Writer);
-            let _doing = crate::activity::doing(match queue {
+            let _busy: crate::timing::TimedStageTimer =
+                crate::timing::start_stage(crate::timing::TimedStage::Writer);
+            let _doing: crate::activity::ActivityGuard = crate::activity::doing(match queue {
                 Queue::Authored => "writing authored records",
                 Queue::Queries => "writing query records",
             });
@@ -941,7 +968,8 @@ impl WriterThread {
                     outcome: Outcome::Restored(committed.outcome),
                 }),
         };
-        let _ = reply.send(result);
+        // A restored group stays committed after the caller disconnects.
+        reply.send(result).ok();
     }
 
     /// Records container entries no stored input carries, in one commit.
@@ -1038,7 +1066,8 @@ impl WriterThread {
                     let result = self
                         .check_user_parent(&request.id, parent.as_deref())
                         .and_then(|()| self.consume(*request));
-                    let _ = reply.send(result);
+                    // Consuming a request is independent of the lifetime of its caller.
+                    reply.send(result).ok();
                 }
                 UserMsg::Request(submission, step, reply) => {
                     let CheckedRequest {
@@ -1086,25 +1115,29 @@ impl WriterThread {
                     let result = self
                         .check_user_parent(&object.id.to_string(), parent.as_deref())
                         .and_then(|()| self.write_query_object(&object));
-                    let _ = reply.send(result);
+                    // Object writes are final even when the requester stopped waiting.
+                    reply.send(result).ok();
                 }
                 UserMsg::QueryRun(object, run, parent, reply) => {
                     if let Err(error) = self.check_user_parent(run.id.as_str(), parent.as_deref()) {
-                        let _ = reply.send(Err(error));
+                        // Parent cancellation can also close the reply channel.
+                        reply.send(Err(error)).ok();
                         continue;
                     }
                     let result = self.write_query_run(object.as_deref(), &run, None);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run {}", run.id), error);
                     }
-                    let _ = reply.send(result);
+                    // Any failure was recorded above, even for a cancelled caller.
+                    reply.send(result).ok();
                 }
                 UserMsg::QueryRunOutcome(outcome, reply) => {
                     let result = self.write_query_run_outcome(&outcome);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run outcome {}", outcome.run), error);
                     }
-                    let _ = reply.send(result);
+                    // The outcome has already been recorded independently of the waiter.
+                    reply.send(result).ok();
                 }
                 UserMsg::History(history, reply) => {
                     let result = self
@@ -1119,10 +1152,12 @@ impl WriterThread {
                     if let Err(error) = &result {
                         self.failed(format_args!("query history {}", history.run.id), error);
                     }
-                    let _ = reply.send(result);
+                    // A reader can finish before the asynchronous history write.
+                    reply.send(result).ok();
                 }
                 UserMsg::PreparedObjects(prepared, reply) => {
-                    let _ = reply.send(self.write_prepared_objects(*prepared));
+                    // Finish the transfer even if the authored writer has shut down.
+                    reply.send(self.write_prepared_objects(*prepared)).ok();
                 }
             }
         }

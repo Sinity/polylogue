@@ -70,7 +70,7 @@ static THREAD_OBSERVER: std::sync::OnceLock<fn() -> Box<dyn std::any::Any>> =
 /// of its threads' work without each thread asking for it. The first
 /// observer set stays.
 pub fn observe_threads(observer: fn() -> Box<dyn std::any::Any>) {
-    let _ = THREAD_OBSERVER.set(observer);
+    THREAD_OBSERVER.get_or_init(|| observer);
 }
 
 /// Start a thread whose name appears in panics, debuggers and `top -H`.
@@ -85,7 +85,8 @@ where
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            let _observed = THREAD_OBSERVER.get().map(|observer| observer());
+            let _observed: Option<Box<dyn std::any::Any>> =
+                THREAD_OBSERVER.get().map(|observer| observer());
             f()
         })
 }

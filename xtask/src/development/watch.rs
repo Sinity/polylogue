@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, sync_channel};
 use std::time::Duration;
 
 /// The Cargo workspace and the daemon's embedded assets outside its crates.
@@ -101,7 +101,9 @@ impl SourceWatch {
                 }
             };
             if needed {
-                let _ = changed.try_send(());
+                // A full slot already requests a rescan. A dropped receiver
+                // means the development loop has stopped watching.
+                changed.try_send(()).ok();
             }
         })
         .map_err(|e| format!("watching development sources: {e}"))?;
@@ -122,7 +124,10 @@ impl SourceWatch {
     }
 
     pub(super) fn take_pending(&self) {
-        let _ = self.changes.try_recv();
+        // Drain at most one coalesced notice. changed() reports a stopped watcher.
+        if let Err(TryRecvError::Disconnected) = self.changes.try_recv() {
+            eprintln!("development source watcher stopped");
+        }
     }
 
     pub(super) fn fingerprint(&mut self) -> Result<blake3::Hash, String> {
@@ -133,7 +138,9 @@ impl SourceWatch {
             if directories.contains(path) {
                 true
             } else {
-                let _ = self.watcher.unwatch(path);
+                if let Err(e) = self.watcher.unwatch(path) {
+                    eprintln!("removing watch on {}: {e}", path.display());
+                }
                 false
             }
         });
@@ -171,8 +178,13 @@ impl SourceWatch {
         } else if meta.is_dir() {
             let identity = (meta.dev(), meta.ino());
             if self.watched.get(&path) != Some(&identity) {
-                if self.watched.remove(&path).is_some() {
-                    let _ = self.watcher.unwatch(&path);
+                if self.watched.remove(&path).is_some()
+                    && let Err(e) = self.watcher.unwatch(&path)
+                {
+                    eprintln!(
+                        "removing watch on replaced directory {}: {e}",
+                        path.display()
+                    );
                 }
                 // Watch the parent before enumerating its children. A child
                 // added while we register these watches sends another notice.

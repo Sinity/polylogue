@@ -207,7 +207,7 @@ fn host_forwards_an_operation_by_name() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let environment = fixture(dir.path());
-    let _daemon = crate::cli::start_daemon(&environment);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&environment);
     crate::cli::wait_status(&environment, |_| true);
     let answer = native(
         &environment,
@@ -226,7 +226,7 @@ fn a_large_daemon_answer_arrives_in_parts() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let environment = fixture(dir.path());
-    let _daemon = crate::cli::start_daemon(&environment);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&environment);
     crate::cli::wait_status(&environment, |_| true);
     let ids: Vec<_> = (0..1000).map(|i| format!("conversation-{i}")).collect();
     let answer = native(
@@ -318,7 +318,7 @@ fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
     assert_eq!(status, 200, "{saved}");
     assert_eq!(saved["repeat"], false);
     drop(daemon);
-    let _daemon = start();
+    let _daemon: crate::cli::Daemon = start();
     let (status, retried) = native("internal selection-note", &note);
     assert_eq!(status, 200, "{retried}");
     assert_eq!(retried["repeat"], true);
@@ -361,7 +361,7 @@ fn web_chat_acts_run_through_the_command_line_and_the_popup() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = crate::cli::start_daemon(&environment);
+    let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&environment);
     let cli = |args: &[&str]| -> String {
         let output = environment.command().args(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");

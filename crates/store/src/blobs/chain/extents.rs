@@ -108,7 +108,8 @@ impl ExtentList {
         chain: i64,
         range: Range<u64>,
     ) -> Result<(Self, Option<BlobHash>)> {
-        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
+        let _timing: crate::timing::TimedStageTimer =
+            crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let Range { start, end: length } = range;
         let checked = check(conn, input, chain, start, length, None)?;
         Ok((
@@ -143,12 +144,11 @@ impl ExtentList {
     /// Every extent covering the loaded range, in order, cut to the
     /// range's end.
     pub fn extents(&self) -> Result<Vec<super::ChainExtent>> {
-        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
+        let _timing: crate::timing::TimedStageTimer =
+            crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         let mut extents = Vec::new();
-        let mut slot = self
-            .snapshot
-            .lock()
-            .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
+        let mut slot =
+            crate::ResultExt::or_internal(self.snapshot.lock(), "stored extents lock poisoned")?;
         let conn = match slot.take() {
             Some(snapshot) => snapshot.conn,
             None => open(&self.catalog)?,
@@ -160,23 +160,22 @@ impl ExtentList {
     /// The extent holding byte `at`. A forward reader consumes the page
     /// before the next query. A window starting elsewhere seeks a new page.
     pub fn select(&self, at: u64, end: u64) -> Result<Extent> {
-        let mut slot = self
-            .snapshot
-            .lock()
-            .map_err(|_| crate::StoreError::internal("stored extents lock poisoned"))?;
+        let mut slot =
+            crate::ResultExt::or_internal(self.snapshot.lock(), "stored extents lock poisoned")?;
         if let Some(snapshot) = slot.as_ref()
             && let Some(row) = predecessor(&snapshot.page, at)
             && row.covers(at)
         {
             return row.extent();
         }
-        let _timing = crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
+        let _timing: crate::timing::TimedStageTimer =
+            crate::timing::start_stage(crate::timing::TimedStage::BlobCatalog);
         if slot.is_none() {
             *slot = Some(Snapshot::new(self.reopen()?));
         }
         let snapshot = slot.as_mut().expect("opened above");
         snapshot.page.clear();
-        let _ = snapshot.conn.each(
+        let _flow = snapshot.conn.each(
             &ExtentRow::PAGE,
             params![self.input, self.chain, at as i64, end as i64, BATCH],
             |row| {
@@ -277,7 +276,7 @@ fn check(
     let mut single = None;
     let mut count = 0u64;
     let mut previous_end = None;
-    let _ = conn.each(
+    let _flow = conn.each(
         &ExtentRow::RANGE,
         params![input, chain, length as i64, start as i64, listing.is_some()],
         |ExtentRow {
