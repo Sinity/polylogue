@@ -583,7 +583,7 @@ pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
 
 /// A pull request as `N`, `owner/name#N` or its GitHub URL: the repository
 /// when named, and the number.
-pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
+pub(super) fn parse_forge_ref(v: &str, kind: &str) -> Option<(Option<String>, i64)> {
     if let Ok(n) = v.parse::<i64>() {
         return Some((None, n));
     }
@@ -591,7 +591,7 @@ pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
     if let Some((_, rest)) = v.split_once("github.com/") {
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
         let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" {
+        if parts.len() >= 4 && parts[2] == kind {
             return Some((
                 Some(format!("{}/{}", parts[0], parts[1])),
                 parts[3].parse().ok()?,
@@ -604,11 +604,25 @@ pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
 }
 
 pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    forge_link(c, x, "pull", "pull_request_link", "pr")
+}
+
+pub(crate) fn issue(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    forge_link(c, x, "issues", "issue_link", "issue")
+}
+
+fn forge_link(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    kind: &str,
+    table: &str,
+    field: &str,
+) -> Result<String, QueryError> {
     let v = x.value()?;
-    let Some((repo, number)) = parse_pr(&v) else {
+    let Some((repo, number)) = parse_forge_ref(&v, kind) else {
         return Err(x.bad(
             v,
-            "pr takes a number, owner/name#N, or a pull request URL".into(),
+            format!("{field} takes a number, owner/name#N, or a GitHub {kind} URL"),
         ));
     };
     let s = x.s();
@@ -617,11 +631,11 @@ pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Q
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());
             format!(
-                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
+                "EXISTS (SELECT 1 FROM {table} pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
             )
         }
         None => format!(
-            "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n})"
+            "EXISTS (SELECT 1 FROM {table} pl WHERE pl.session_pk = {s}.pk AND pl.number = {n})"
         ),
     })
 }
