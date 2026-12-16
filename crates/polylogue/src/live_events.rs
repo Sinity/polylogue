@@ -904,8 +904,10 @@ impl CodexConnection {
             let message = self.lines.recv_timeout(left).map_err(|error| {
                 std::io::Error::new(
                     match error {
-                        std::sync::mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
-                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                        crossbeam_channel::RecvTimeoutError::Timeout => {
+                            std::io::ErrorKind::TimedOut
+                        }
+                        crossbeam_channel::RecvTimeoutError::Disconnected => {
                             std::io::ErrorKind::UnexpectedEof
                         }
                     },
