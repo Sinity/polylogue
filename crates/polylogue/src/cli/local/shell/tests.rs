@@ -259,6 +259,8 @@ fn alt_p_inserts_both_references_before_the_cursor_suffix() {
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
             .env("TERM", "xterm")
+            // The pseudo-terminal has no emulator to answer device queries.
+            .env("fish_features", "no-query-term")
             .current_dir(home.path())
             .stdin(terminal.try_clone().unwrap())
             .stdout(terminal.try_clone().unwrap())
