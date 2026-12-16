@@ -257,6 +257,22 @@ fn a_working_copy_reads_back_as_it_was_printed() {
 }
 
 #[test]
+fn working_copy_examples_and_generated_output_cannot_introduce_slots() {
+    let mut page = copy();
+    let BlockBody::Text { text, .. } = &mut page.blocks[1].body else {
+        unreachable!()
+    };
+    *text = "````md\n```\n<!-- slot example@1 heading -->\n````\n\n~~~\n~~~rust\n<!-- slot example@2 text annotation:x@y -->\n~~~".into();
+    let BlockBody::Generated { text, .. } = &mut page.blocks[2].body else {
+        unreachable!()
+    };
+    *text = "<!-- slot included@1 text annotation:a@b -->\nIncluded text".into();
+    page.blocks.push(page.blocks[0].clone());
+    let file = print_working_copy(&page).replace('\n', "\r\n");
+    assert_eq!(parse_working_copy(&file).unwrap(), page);
+}
+
+#[test]
 fn text_without_a_slot_comment_is_new_and_a_bad_header_is_refused() {
     let printed =
         print_working_copy(&copy()).replace("## Findings\n", "## Findings\n\nA new paragraph.\n");

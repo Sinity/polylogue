@@ -406,19 +406,27 @@ pub fn parse_working_copy(source: &str) -> Result<WorkingCopy, TextError> {
     // comment) and the lines under it.
     type SlotComment = Option<(usize, Vec<String>)>;
     let mut parts: Vec<(SlotComment, Vec<&str>)> = vec![(None, Vec::new())];
-    let mut fence: Option<&str> = None;
+    // Use the same CommonMark boundaries as link extraction. A shorter
+    // fence or a line with an info string cannot close a code sample.
+    let body = lines[at..].join("\n");
+    let mut comments = Parser::new_ext(&body, Options::ENABLE_FOOTNOTES)
+        .into_offset_iter()
+        .filter_map(|(event, range)| matches!(event, Event::Html(_)).then_some(range.start))
+        .peekable();
+    let mut offset = 0;
+    let mut generated = false;
     for (index, line) in lines.iter().enumerate().skip(at) {
-        let trimmed = line.trim_start();
-        if let Some(open) = fence {
-            if trimmed.starts_with(open) {
-                fence = None;
-            }
-        } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
-        } else if let Some(words) = line
-            .strip_prefix("<!-- slot ")
-            .and_then(|rest| rest.trim_end().strip_suffix("-->"))
+        let start = offset;
+        offset += line.len() + 1;
+        while comments.next_if(|pos| *pos < start).is_some() {}
+        if generated {
+            generated = *line != GENERATED_END;
+        } else if comments.next_if_eq(&start).is_some()
+            && let Some(words) = line
+                .strip_prefix("<!-- slot ")
+                .and_then(|rest| rest.trim_end().strip_suffix("-->"))
         {
+            generated = words.split_whitespace().nth(1) == Some("generated");
             parts.push((
                 Some((
                     index + 1,
