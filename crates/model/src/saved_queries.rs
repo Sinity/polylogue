@@ -101,10 +101,14 @@ pub struct DependentSavedQuery {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct Registration {
     pub question: crate::Reference,
-    pub pre_registered: bool,
     pub registered_by: Option<crate::Reference>,
 }
 
+impl Registration {
+    pub fn pre_registered(&self) -> bool {
+        self.registered_by.is_some()
+    }
+}
 impl std::fmt::Display for Registration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.registered_by {

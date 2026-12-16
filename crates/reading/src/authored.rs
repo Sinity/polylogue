@@ -73,8 +73,9 @@ pub(super) fn check_claims(
             .value
             .as_ref()
             .and_then(|v| match note.kind {
-                AnnotationKind::Forecast => v.get("resolves_by"),
-                AnnotationKind::Claim | AnnotationKind::Finding => v.pointer("/check/query"),
+                AnnotationKind::Forecast | AnnotationKind::Finding | AnnotationKind::Claim => {
+                    v.pointer("/check/query")
+                }
                 _ => None,
             })
             .and_then(|v| v.as_str())

@@ -844,10 +844,10 @@ fn question_saved_before_first_run_is_pre_registered() {
     let at = Timestamp::from_unix_ms(20).unwrap();
     let observed = pool.reader().unwrap().registration(object.id, at).unwrap();
     assert_eq!(
-        observed.registered_by.unwrap().to_string(),
+        observed.registered_by.as_ref().unwrap().to_string(),
         format!("annotation:{witness}@{witness}")
     );
-    assert!(observed.pre_registered);
+    assert!(observed.pre_registered());
     let unrelated = sample_object("messages");
     assert!(
         !pool
@@ -855,7 +855,7 @@ fn question_saved_before_first_run_is_pre_registered() {
             .unwrap()
             .registration(unrelated.id, at)
             .unwrap()
-            .pre_registered
+            .pre_registered()
     );
     begin("first", 1);
     assert!(
@@ -864,6 +864,6 @@ fn question_saved_before_first_run_is_pre_registered() {
             .unwrap()
             .registration(object.id, at)
             .unwrap()
-            .pre_registered
+            .pre_registered()
     );
 }

@@ -171,25 +171,14 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
                 ));
             }
             if let Some(query) = check {
-                if Reference::parse(query)
-                    .ok()
-                    .and_then(|r| r.query_id())
-                    .is_none()
-                {
-                    return Err(Failure::bad_value(
-                        "forecast --check needs an exact query:HASH",
-                    ));
-                }
                 let fields = value
                     .as_object_mut()
                     .ok_or_else(|| Failure::bad_value("forecast needs a JSON object"))?;
                 if fields
-                    .insert("resolves_by".into(), Value::String(query.clone()))
+                    .insert("check".into(), serde_json::json!({"query":query}))
                     .is_some()
                 {
-                    return Err(Failure::bad_value(
-                        "give only one of resolves_by and --check",
-                    ));
+                    return Err(Failure::bad_value("give the forecast check only once"));
                 }
             }
             value

@@ -412,10 +412,10 @@ fn save_after_first_run_is_not_pre_registration() {
     for reply in [first.clone(), again] {
         let registration = &reply["resolved"]["registration"];
         assert_eq!(&registration["question"], expected);
-        assert_eq!(registration["pre_registered"], false);
+        assert!(registration["registered_by"].is_null());
     }
     let summary = kept.saved_rows.registration.unwrap();
-    assert!(!summary.pre_registered);
+    assert!(!summary.pre_registered());
     let history = d
         .daemon
         .reads
@@ -445,22 +445,33 @@ fn forecast_check_names_hash_and_reports_pre_registration() {
         };
         written.id.unwrap()
     };
+    let forecast = write(
+        "prediction",
+        json!({"verb":"note","as":"forecast","key":"review","text":r#"{"probability":0.8,"horizon":"2027-01-01T00:00:00Z","resolves_by":"published count"}"#,"check":hash}),
+        1,
+    );
+    let prediction = crate::test_answers::read(line(
+        &d,
+        "before-claim",
+        json!({"selection":format!("annotation:{forecast}"),"steps":[{"verb":"read"}]}),
+    ));
+    let polylogue_model::read::ItemKind::Other { data, .. } = &prediction.document.items[0].kind
+    else {
+        panic!("expected forecast")
+    };
+    let standalone = &data["registrations"][&forecast];
+    assert_eq!(standalone["question"], hash);
+    assert!(standalone["registered_by"].is_null());
     let claim = write(
         "question",
         json!({"verb":"note","as":"claim","text":"There are sessions","check":hash,"expect":"rows"}),
-        1,
+        2,
     );
     let run = rows(&d, "first-run", "sessions");
     let evidence = &run["resolved"]["registration"];
     assert_eq!(
         evidence["registered_by"],
         format!("annotation:{claim}@{claim}")
-    );
-    assert_eq!(evidence["pre_registered"], true);
-    let forecast = write(
-        "prediction",
-        json!({"verb":"note","as":"forecast","key":"review","text":r#"{"probability":0.8,"horizon":"2027-01-01T00:00:00Z"}"#,"check":hash}),
-        2,
     );
     for id in [&forecast, &claim] {
         let answer = line(

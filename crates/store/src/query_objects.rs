@@ -1,6 +1,7 @@
 //! Stored queries (query objects), their runs and run outcomes.
 
 use crate::ConnExt as _;
+use crate::row::{Rows as _, row};
 use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
     ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
@@ -572,8 +573,26 @@ impl Reader<'_> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests;
+row! {
+    struct RegistrationRow {
+        root: String,
+        id: String,
+    }
+    statements {
+        // A current execution may not have reached this snapshot. A plain-text
+        // claim, even one mentioning the hash, is not a check.
+        const EARLIEST = "SELECT root,id FROM authored.annotation
+            WHERE kind IN ('saved_query','claim','finding')
+              AND created_at < min(?1,coalesce((
+                  SELECT started_at FROM queries.query_run WHERE query=?2
+                  AND started_at IS NOT NULL ORDER BY started_at,id LIMIT 1
+              ),?1))
+              AND CASE WHEN json_valid(value) THEN
+                 CASE kind WHEN 'saved_query' THEN json_extract(value,'$.hash')=?2
+                 ELSE json_extract(value,'$.check.query')=?3 END END
+            ORDER BY created_at,id LIMIT 1";
+    }
+}
 
 impl Reader<'_> {
     /// The run in progress may not yet be visible to its own read snapshot.
@@ -586,27 +605,22 @@ impl Reader<'_> {
         use polylogue_model::{Reference, RevisionReference, saved_queries::Registration};
         let conn = self.conn()?;
         let key = id.to_string();
-        let first:Option<i64>=conn.query_row(
-            "SELECT started_at FROM queries.query_run WHERE query=?1 AND started_at IS NOT NULL ORDER BY started_at,id LIMIT 1",
-            [&key],|row|row.get(0)).optional()?;
-        let before = first.map_or(at.unix_ms(), |first| first.min(at.unix_ms()));
         let question = Reference::Query {
             key: key.clone(),
             parameters: Vec::new(),
         };
-        // Plain text claims need not contain JSON. Do not interpret text
-        // containing a reference or a query name as an explicit registration.
-        let registered_by=conn.query_row(
-            "SELECT root,id FROM authored.annotation WHERE kind IN ('saved_query','claim','finding')
-             AND created_at < ?1 AND CASE WHEN json_valid(value) THEN
-               CASE kind WHEN 'saved_query' THEN json_extract(value,'$.hash')=?2
-                 ELSE json_extract(value,'$.check.query')=?3 END END
-             ORDER BY created_at,id LIMIT 1",
-            params![before,key,question.to_string()],|row|Ok(Reference::Annotation(RevisionReference::exact(row.get::<_,String>(0)?,row.get::<_,String>(1)?)))).optional()?;
+        let registered_by = conn
+            .maybe(
+                &RegistrationRow::EARLIEST,
+                params![at.unix_ms(), key, question.to_string()],
+            )?
+            .map(|row| Reference::Annotation(RevisionReference::exact(row.root, row.id)));
         Ok(Registration {
             question,
-            pre_registered: registered_by.is_some(),
             registered_by,
         })
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

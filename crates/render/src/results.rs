@@ -701,7 +701,7 @@ fn footer(data: &Value, format: Format, out: &mut dyn Write, counted: bool) -> i
         && let Ok(evidence) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(
             registration.clone(),
         )
-        && evidence.pre_registered
+        && evidence.pre_registered()
     {
         lines.push(evidence.to_string());
     }
