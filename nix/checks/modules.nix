@@ -166,25 +166,27 @@ assert lib.assertMsg (
 ) "The service must keep readiness, liveness and its failure notice.";
 # unit_restarts_always_with_backoff: a clean exit nobody asked for restarts,
 # quickly at first and backing off to two minutes, without a start limit.
-assert lib.assertMsg (
-  let
-    unit = homeUnit homeBase;
-  in
-  unit.Service.Restart == "always"
-  && unit.Service.RestartSec == "1s"
-  && unit.Service.RestartSteps == 6
-  && unit.Service.RestartMaxDelaySec == "2min"
-  && unit.Service.TimeoutStopSec == "15min"
-  && unit.Unit.StartLimitIntervalSec == 0
-  && lib.all (line: lib.hasInfix line (systemUnit systemBase)) [
-    "Restart=always"
-    "RestartSec=1s"
-    "RestartSteps=6"
-    "RestartMaxDelaySec=2min"
-    "StartLimitIntervalSec=0"
-    "TimeoutStopSec=15min"
-  ]
-) "unit_restarts_always_with_backoff: Restart=always, RestartSec=1s, RestartSteps=6, RestartMaxDelaySec=2min, no start limit.";
+assert lib.assertMsg
+  (
+    let
+      unit = homeUnit homeBase;
+    in
+    unit.Service.Restart == "always"
+    && unit.Service.RestartSec == "1s"
+    && unit.Service.RestartSteps == 6
+    && unit.Service.RestartMaxDelaySec == "2min"
+    && unit.Service.TimeoutStopSec == "15min"
+    && unit.Unit.StartLimitIntervalSec == 0
+    && lib.all (line: lib.hasInfix line (systemUnit systemBase)) [
+      "Restart=always"
+      "RestartSec=1s"
+      "RestartSteps=6"
+      "RestartMaxDelaySec=2min"
+      "StartLimitIntervalSec=0"
+      "TimeoutStopSec=15min"
+    ]
+  )
+  "unit_restarts_always_with_backoff: Restart=always, RestartSec=1s, RestartSteps=6, RestartMaxDelaySec=2min, no start limit.";
 # schema_refusal_is_not_restarted: 78 (a refused archive format) and 74 (a
 # failed sync) end the service until someone acts.
 assert lib.assertMsg (
@@ -193,10 +195,13 @@ assert lib.assertMsg (
 ) "schema_refusal_is_not_restarted: exit 74 and 78 must be in the no-restart list.";
 # harness_activation_runs_install_per_harness: the installer, once per
 # listed harness, and nothing without a list.
-assert lib.assertMsg (
-  activation == "run ${lib.escapeShellArg "${app}/bin/polylogue"} install claude-code\nrun ${lib.escapeShellArg "${app}/bin/polylogue"} install codex\n"
-  && !(homeBase.home.activation ? polylogueHarnesses)
-) "harness_activation_runs_install_per_harness: activation must run `install HARNESS` for each listed harness.";
+assert lib.assertMsg
+  (
+    activation
+    == "run ${lib.escapeShellArg "${app}/bin/polylogue"} install claude-code\nrun ${lib.escapeShellArg "${app}/bin/polylogue"} install codex\n"
+    && !(homeBase.home.activation ? polylogueHarnesses)
+  )
+  "harness_activation_runs_install_per_harness: activation must run `install HARNESS` for each listed harness.";
 assert lib.assertMsg (
   !(builtins.hasAttr "MemoryMax" (homeUnit homeBase).Service)
 ) "The module must not impose a memory cap.";

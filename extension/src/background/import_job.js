@@ -61,7 +61,9 @@ export class ImportJob {
     const { listed, captured, unchanged, failed } = job;
     const accepted = { listed, captured, unchanged, failed };
     let verified = false;
-    let reported = null;
+    // The claim recorded the accepted counts, so the first request reports
+    // nothing new unless the claim needs renewal.
+    let reported = JSON.stringify([null, accepted]);
     const save = (listingChanged = false) => this.checkpoints.save(job.provider, state, listingChanged);
     const reportBody = (kind, detail) => {
       const reportingListing = verified || kind === "verified";

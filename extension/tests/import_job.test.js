@@ -224,13 +224,20 @@ it("continues the other ChatGPT partitions after a date cutoff in each partition
 it("observes cancellation within an unchanged page", async () => {
   const job = { id: "j1", provider: "chatgpt", claimed_by: "ext-1", listed: 0, captured: 0, unchanged: 0, failed: 0 };
   const conversations = Array.from({ length: 30 }, (_, i) => ({ id: String(i), updated_at: "2026-01-02T00:00:00Z" }));
-  let reportsSeen = 0;
+  // The job is cancelled as soon as the listing is verified.
+  let cancelled = false;
+  let refused = 0;
   const { importJob, reports } = setup({ job, held: Object.fromEntries(conversations.map((c) => [c.id, HELD["old-same"]])),
-    acceptReport: () => ++reportsSeen < 2,
+    acceptReport: (report) => {
+      if (report.kind === "verified") return (cancelled = true);
+      if (cancelled) refused += 1;
+      return !cancelled;
+    },
     listing: () => ({ status: 200, info: { conversations, done: true, next: null } }),
   });
   await importJob.step();
-  expect(reports).toHaveLength(2);
+  // The first claim check or report in the page sees the cancellation and the import stops there.
+  expect(refused).toBe(1);
   expect(reports.some((report) => report.kind === "finished")).toBe(false);
 });
 

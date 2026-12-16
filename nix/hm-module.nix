@@ -32,7 +32,8 @@ let
   ) cfg.archives;
   aliasNames = lib.optionals hasDefault (lib.remove "polylogue" deployment.aliasNames);
   # Every name a person types: each archive's command and the default's aliases.
-  commandNames = map (archive: archive.command) (builtins.attrValues cfg.archives)
+  commandNames =
+    map (archive: archive.command) (builtins.attrValues cfg.archives)
     ++ lib.optionals hasDefault deployment.aliasNames;
   # The calling process's startup needs a named zone; the build has none.
   generated =
