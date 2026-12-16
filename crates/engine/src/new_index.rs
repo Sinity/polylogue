@@ -28,8 +28,10 @@ fn background<T: Send + 'static>(
     polylogue_model::spawn_named("polylogue-new-index", move || {
         let result =
             polylogue_model::caught(work).unwrap_or_else(|panic| Err(EngineError::internal(panic)));
-        let _ = reply.send(result);
-        let _ = wake.try_send(());
+        if reply.send(result).is_ok() {
+            // One queue entry wakes every pending rebuild. Shutdown closes the channel.
+            wake.try_send(()).ok();
+        }
     })?;
     Ok(ready)
 }
@@ -88,7 +90,8 @@ impl NewIndex {
 
     fn answer(&mut self, result: Result<Position, EngineError>) {
         if let Some(reply) = self.reply.take() {
-            let _ = reply.send(result);
+            // The requester can disconnect while the rebuild is settling.
+            reply.send(result).ok();
         }
     }
 
@@ -229,10 +232,13 @@ impl Engine {
 
     pub(super) fn build_new_index(&mut self, serving: ServingWriter, parent: Parent, reply: Reply) {
         if self.new_index.is_some() {
-            let _ = reply.send(Err(StoreError::Invalid(
-                "an index rebuild is already running".into(),
-            )
-            .into()));
+            // A disconnected requester no longer needs the refusal.
+            reply
+                .send(Err(StoreError::Invalid(
+                    "an index rebuild is already running".into(),
+                )
+                .into()))
+                .ok();
             return;
         }
         let sender = self.writer.sender();
@@ -255,7 +261,8 @@ impl Engine {
                 });
             }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                // Only the original requester can receive this startup failure.
+                reply.send(Err(error)).ok();
             }
         }
     }

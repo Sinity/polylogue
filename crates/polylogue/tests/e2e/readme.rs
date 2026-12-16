@@ -88,7 +88,11 @@ impl Terminal {
             };
             // SAFETY: event is writable, and the master stays open through poll.
             #[allow(unsafe_code)]
-            let _ready = unsafe { libc::poll(&mut event, 1, 20) };
+            let ready = unsafe { libc::poll(&mut event, 1, 20) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+            }
         };
         // What the command wrote before it ended.
         self.read_available(&mut bytes);
@@ -149,7 +153,7 @@ fn readme_examples_run_against_morrow() {
         &directory.join("config"),
     );
     // The daemon line: the daemon serves the archive the demo built.
-    let _daemon = super::cli::start_daemon(&env);
+    let _daemon: crate::cli::Daemon = super::cli::start_daemon(&env);
     let status = super::cli::wait_status(&env, |status| status["web"]["origin"].is_string());
     check_reader(&env, status["web"]["origin"].as_str().unwrap());
     // Logical sessions as `sessions` lists them, and every session: #3

@@ -978,7 +978,8 @@ fn a_held_import_allows_live_capture_and_retry_after_a_committed_group() {
     struct StopLoop(crossbeam_channel::Sender<LoopMsg>);
     impl Drop for StopLoop {
         fn drop(&mut self) {
-            let _ = self.0.send(LoopMsg::Stop);
+            // A loop that already exited needs no stop signal during teardown.
+            self.0.send(LoopMsg::Stop).ok();
         }
     }
     let home = polylogue_testkit::ClaudeHome::new();

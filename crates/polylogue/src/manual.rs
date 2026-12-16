@@ -19,10 +19,11 @@ pub fn text() -> String {
     );
     let verbs = crate::daemon::verbs::declarations();
     for &tool in crate::commands::ToolAccess::ALL {
-        let _ = writeln!(text, "\n### `{}`\n", tool.name());
+        writeln!(text, "\n### `{}`\n", tool.name()).expect("writing to a String");
         for verb in verbs.verbs() {
             if verb.offered_to_agents() && verb.access() == tool.surface() {
-                let _ = writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence());
+                writeln!(text, "- step `{}`: {}", verb.signature(), verb.sentence())
+                    .expect("writing to a String");
             }
         }
         for command in crate::mcp::operations(tool) {
@@ -41,7 +42,7 @@ pub fn text() -> String {
             } else {
                 format!("polylogue {}", command.cli_words().join(" "))
             };
-            let _ = writeln!(
+            writeln!(
                 text,
                 "- `{}` (CLI `{cli}`): {}; arguments: {}",
                 command.name,
@@ -51,7 +52,8 @@ pub fn text() -> String {
                 } else {
                     arguments.join(", ")
                 }
-            );
+            )
+            .expect("writing to a String");
         }
     }
     text

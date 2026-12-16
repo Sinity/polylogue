@@ -233,7 +233,8 @@ impl<T: Send + 'static> PickerWork<T> {
     ) -> Self {
         let (send, reply) = mpsc::channel();
         let task = runtime.spawn(async move {
-            let _ = send.send(work.await);
+            // A newer query cancels its predecessor by dropping the receiver.
+            send.send(work.await).ok();
         });
         Self { task, reply }
     }
@@ -734,9 +735,9 @@ fn start_overview<S: Source>(
         };
         tokio::time::timeout(PREVIEW_DEADLINE, source.preview(request))
             .await
-            .map_err(|_| {
+            .map_err(|elapsed| {
                 Failure::deadline_exceeded(format!(
-                    "overview exceeded its {} ms deadline",
+                    "overview exceeded its {} ms deadline: {elapsed}",
                     PREVIEW_DEADLINE.as_millis()
                 ))
             })?

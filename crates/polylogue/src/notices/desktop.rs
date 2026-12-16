@@ -65,11 +65,7 @@ fn recover(
         {
             requests
                 .send(NotificationRequest::Deliver(Box::new(metadata.notice)))
-                .map_err(|error| {
-                    polylogue_store::StoreError::internal(format!(
-                        "recover desktop delivery: {error}"
-                    ))
-                })?;
+                .map_err(|mpsc::error::SendError(_)| polylogue_store::StoreError::WriterGone)?;
         }
         Ok(())
     })
@@ -100,14 +96,8 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
     });
     let result = drive(&d, &stop, &mut changes).await;
     done.store(true, std::sync::atomic::Ordering::Release);
-    match wake.try_send(()) {
-        Ok(()) => {}
-        // A queued wake already releases the bridge. Disconnection means it exited.
-        Err(
-            std::sync::mpsc::TrySendError::Full(())
-            | std::sync::mpsc::TrySendError::Disconnected(()),
-        ) => {}
-    }
+    // A full queue already wakes the bridge. A closed one means it exited.
+    wake.try_send(()).ok();
     let joined = bridge
         .await
         .map_err(|error| HeldNoticeBody::from(format!("signal commit bridge: {error}")));
@@ -216,10 +206,8 @@ async fn drive(
                     break;
                 };
                 match persist_update(d,&update) {
-                    Ok(())=>if update.persisted.send(()).is_err(){
-                        failure=Some(HeldNoticeBody::from("desktop worker stopped before persistence acknowledgement"));
-                        break;
-                    }
+                    // Persistence is complete even if the requesting task was cancelled.
+                    Ok(()) => { update.persisted.send(()).ok(); }
                     Err(error) if error.during_stop(d)=>break,
                     Err(error)=>{failure=Some(error);break;}
                 }
@@ -265,13 +253,8 @@ async fn drain_worker(
     while let Some(update) = returned.recv().await {
         match persist_update(d, &update) {
             Ok(()) => {
-                if update.persisted.send(()).is_err() {
-                    failure.get_or_insert_with(|| {
-                        HeldNoticeBody::from(
-                            "desktop worker stopped before persistence acknowledgement",
-                        )
-                    });
-                }
+                // Draining may outlive the task awaiting confirmation.
+                update.persisted.send(()).ok();
             }
             Err(error) if error.during_stop(d) => {}
             Err(error) => {

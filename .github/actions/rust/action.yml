@@ -1,94 +1,10 @@
-name: Check job setup
-description: >
-  Nix for all checks, the flake's test tools for Rust tests, and the
-  toolchain and master's restored build for compiling jobs.
-
-inputs:
-  rev:
-    description: The exact commit a manual run checks; empty otherwise.
-    default: ''
-  mode:
-    description: Compile Rust, run an archive, or run Nix checks (compile, archive, nix).
-    default: compile
+name: Prepare the Rust build
+description: Make room for the workspace and install Nix for the pinned development shell.
 
 runs:
   using: composite
   steps:
-    - name: Verify the selected source commit
-      if: inputs.rev != ''
+    - name: Free disk space for the build
       shell: bash
-      env:
-        EXPECTED_REV: ${{ inputs.rev }}
-      run: |
-        actual=$(git rev-parse HEAD)
-        printf 'requested commit: %s\nchecked commit: %s\n' "$EXPECTED_REV" "$actual"
-        test "$actual" = "$EXPECTED_REV"
-        # A dispatch checks the tip of the branch it names, never another
-        # commit (a pull request's head run from master tests neither).
-        test "$actual" = "$GITHUB_SHA" || { echo "rev is not the tip of $GITHUB_REF_NAME; dispatch with --ref <its branch>" >&2; exit 1; }
-    - name: Free disk space for the test build
-      if: inputs.mode == 'compile'
-      shell: bash
-      run: |
-        sudo rm -rf /usr/share/dotnet /opt/ghc
-        sudo nohup rm -rf /usr/local/lib/android /opt/hostedtoolcache/CodeQL >/dev/null 2>&1 &
-    - name: Rust toolchain from rust-toolchain.toml
-      if: inputs.mode == 'compile'
-      shell: bash
-      run: rustup show active-toolchain || rustup toolchain install
-    - uses: cachix/install-nix-action@v31
-    - uses: cachix/cachix-action@v17
-      with:
-        name: sinity
-        skipPush: true
-    - name: Test tools from the flake
-      if: inputs.mode != 'nix'
-      shell: bash
-      run: |
-        tools=$(nix build --no-link --print-out-paths .#check-tools)
-        echo "$tools/bin" >> "$GITHUB_PATH"
-    # Keep hosted line tables in split files.
-    # The local compiler cache does not store those files. Link with mold,
-    # as the development shell does; every build sets the same flags, so
-    # master's saved build stays valid for all of them.
-    - name: Linker and hosted debug information
-      if: inputs.mode == 'compile'
-      shell: bash
-      run: |
-        echo "CARGO_PROFILE_DEV_SPLIT_DEBUGINFO=unpacked" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-    # Every event may reuse master's whole target directory, whose source
-    # commit is recorded alongside it. A fresh checkout makes source files
-    # newer than the saved build. Cargo uses file times, so sources are dated
-    # before the build and the files that differ from the saved commit are
-    # dated now: Cargo rebuilds the packages those files belong to and the
-    # ones depending on them, and reuses the rest.
-    - name: Restore master's build
-      if: inputs.mode == 'compile'
-      uses: actions/cache/restore@v4
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        # Older keys may hold partially rebuilt targets under either commit.
-        key: check-v2-${{ hashFiles('rust-toolchain.toml') }}-${{ github.sha }}
-        restore-keys: check-v2-${{ hashFiles('rust-toolchain.toml') }}-
-    - name: Date sources against the restored build
-      if: inputs.mode == 'compile'
-      shell: bash
-      run: |
-        [[ -d target ]] || exit 0
-        changed=$(mktemp)
-        trap 'rm -f -- "$changed"' EXIT
-        if ! built=$(cat target/source-commit 2>/dev/null) ||
-           ! [[ "$built" =~ ^[0-9a-f]{40}$ ]] ||
-           ! { git cat-file -e "$built^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$built"; } ||
-           ! git diff --no-renames --name-only -z "$built" HEAD -- > "$changed"; then
-          echo 'Could not verify the restored build. Discarding target and keeping Cargo dependencies.'
-          rm -rf -- target
-          exit 0
-        fi
-        git ls-files -z | xargs -0 -r touch -h -d '2000-01-01 00:00:00 UTC' --
-        xargs -0 -r touch -h -c -- < "$changed"
-        echo "restored build of $built"
+      run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
+    - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31

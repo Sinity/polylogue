@@ -1252,6 +1252,36 @@ fn a_fold_outrun_by_an_append_keeps_its_states_before_the_append() {
     assert_eq!((count, pending), (3_002, 0));
 }
 
+#[test]
+fn an_append_during_a_reparse_still_removes_the_old_pull_request_link() {
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        bash(
+            "s",
+            1,
+            1_000,
+            "gh pr create --fill",
+            true,
+            "https://github.com/owner/repo/pull/7",
+        ),
+    );
+    let links = "SELECT repo, number FROM pull_request_link";
+    assert_eq!(w.rows(links), [json!({"repo":"owner/repo", "number":7})]);
+
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.reparse_session_underived(
+        "input-s",
+        Session::new(sid("s"), SessionKind::Main),
+        prose("s", 2, 2_000, "a replacement without a link"),
+    );
+    pause.wait().unwrap();
+    w.write_underived("s", prose("s", 3, 3_000, "a later append"));
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert!(w.rows(links).is_empty());
+}
+
 /// Publication includes the new lines. A read never leaves its snapshot
 /// to wait for a pass that can only publish at a later position.
 #[test]
