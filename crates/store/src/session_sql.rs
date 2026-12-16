@@ -395,7 +395,7 @@ pub(crate) fn command_runs(condition: &str) -> String {
         "SELECT t.session_pk, coalesce(sess.repo_root, 'cwd:' || sess.cwd) AS repository,
               sess.repo, sess.cwd, sess.id AS session, t.command_norm AS command,
               t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
-              m.session_order, m.id AS message, b.position, t.call_id
+              m.session_order, m.id AS message, b.position, t.call_id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
          FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
          JOIN message m ON m.pk=b.message_pk JOIN session sess ON sess.pk=t.session_pk
          WHERE t.command_norm IS NOT NULL AND t.outcome IN ('ok','error')

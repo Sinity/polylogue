@@ -305,6 +305,9 @@ pub struct Retry {
     pub retry: RunRef,
     pub outcome: &'static str,
     pub elapsed_ms: Option<i64>,
+    pub parties: Option<Vec<super::time::PartyTime>>,
+    pub error_line: Option<String>,
+    pub matched_terms: usize,
     pub edits: Vec<(String, i64, Option<String>)>,
     pub model_cost_nusd: Option<i64>,
     pub unpriced_responses: u64,
@@ -312,7 +315,7 @@ pub struct Retry {
 
 /// Each edge of a failure chain. A pass ends the chain without implying
 /// which intervening action, if any, caused it.
-pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> {
+pub fn reruns(reader: &Reader<'_>, selection: &Selection, query: &str) -> Result<Vec<Retry>> {
     let (cond, params) = selection.condition();
     let runs = crate::session_sql::command_runs(&cond);
     let order = crate::session_sql::RUN_ORDER;
@@ -321,10 +324,10 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> 
         "WITH runs AS ({runs}), pairs AS (
           SELECT *, lag(outcome) OVER w AS prior, lag(session_order) OVER w AS first_order,
              lag(message) OVER w AS first_message,lag(position) OVER w AS first_position,
-             lag(call_id) OVER w AS first_call,lag(at) OVER w AS first_at
+             lag(ordinal) OVER w AS first_ordinal,lag(call_id) OVER w AS first_call,lag(at) OVER w AS first_at
           FROM runs WINDOW w AS (PARTITION BY session,command ORDER BY {order}))
          SELECT session,cwd,command,first_message,first_position,first_call,first_at,
-                message,position,call_id,at,outcome,session_pk,first_order,session_order
+                message,position,call_id,at,outcome,session_pk,first_order,session_order,first_ordinal
          FROM pairs WHERE prior='error' ORDER BY session,{order}"
     ))?;
     let mut edits = conn.prepare(
@@ -346,6 +349,12 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> 
         response = super::usage::own_responses()
     ))?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let terms = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut timeline = None;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let reference = |i: usize| -> rusqlite::Result<RunRef> {
@@ -361,6 +370,45 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> 
         let session_pk: i64 = row.get(12)?;
         let start: Vec<u8> = row.get(13)?;
         let end: Vec<u8> = row.get(14)?;
+        let command: String = row.get(2)?;
+        let mut error_line = None;
+        let mut matched_terms = 0;
+        if !terms.is_empty() {
+            let message = polylogue_model::MessageId::parse(&failed.message)
+                .map_err(|e| crate::StoreError::stored_data(e.to_string()))?;
+            let ordinal = row
+                .get::<_, String>(15)?
+                .parse()
+                .map_err(|_| crate::StoreError::stored_data("invalid call ordinal"))?;
+            error_line = reader
+                .message_tool_pair_header(&message, ordinal)?
+                .and_then(|pair| pair.error_line);
+            let text =
+                format!("{} {}", command, error_line.as_deref().unwrap_or_default()).to_lowercase();
+            let words = text
+                .split(|c: char| !c.is_alphanumeric())
+                .collect::<std::collections::BTreeSet<_>>();
+            matched_terms = terms
+                .iter()
+                .filter(|term| words.contains(term.as_str()))
+                .count();
+            if matched_terms == 0 || row.get::<_, String>(11)? != "ok" {
+                continue;
+            }
+        }
+        let parties = if let Some((a, b)) = failed.at.zip(retry.at).filter(|(a, b)| b >= a) {
+            let intervals = match &timeline {
+                Some((pk, intervals)) if *pk == session_pk => intervals,
+                _ => {
+                    &timeline
+                        .insert((session_pk, super::time::Timeline::read(conn, session_pk)?))
+                        .1
+                }
+            };
+            Some(intervals.between(a, b))
+        } else {
+            None
+        };
         let changes = edits
             .query_map(
                 rusqlite::params![
@@ -382,7 +430,10 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> 
         result.push(Retry {
             session: row.get(0)?,
             cwd: row.get(1)?,
-            command: row.get(2)?,
+            command,
+            parties,
+            error_line,
+            matched_terms,
             elapsed_ms: failed
                 .at
                 .zip(retry.at)
@@ -399,6 +450,9 @@ pub fn reruns(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<Retry>> 
             model_cost_nusd,
             unpriced_responses,
         });
+    }
+    if !terms.is_empty() {
+        result.sort_by_key(|r| std::cmp::Reverse((r.matched_terms, r.failed.at)));
     }
     Ok(result)
 }

@@ -186,9 +186,9 @@ pub static MEASURES: &[Measure] = &[
         help: "Failed commands and their next decided attempts, with edits, elapsed time and model charges",
         whole_archive: false,
         grain: Grain::Messages,
-        argument: None,
+        argument: Some("terms"),
         metrics: &[],
-        compute: MeasureCompute::Once(|r, x| json(tool_calls::reruns(r, x.selection))),
+        compute: MeasureCompute::Once(|r, x| json(tool_calls::reruns(r, x.selection, x.metric))),
         text: |data, _| text::json(data),
     },
     Measure {

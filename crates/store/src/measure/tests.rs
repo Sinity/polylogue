@@ -1192,7 +1192,7 @@ fn recorded_retries_survive_missing_and_equal_times() {
             .unwrap()
             .is_empty()
     );
-    let pairs = tool_calls::reruns(&r, &Selection::default()).unwrap();
+    let pairs = tool_calls::reruns(&r, &Selection::default(), "").unwrap();
     assert_eq!(pairs.len(), 2);
     assert_eq!(pairs[0].elapsed_ms, Some(0));
     assert_eq!(pairs[1].elapsed_ms, None);
