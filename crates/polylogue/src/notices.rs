@@ -1,8 +1,11 @@
 //! The common evaluator owns firing, occurrence consumption and host policy.
 //! This adapter owns archive transactions and deployment-selected effects.
 mod desktop;
+mod evaluate;
+mod outlets;
 
 use crate::daemon::service::Daemon;
+use crate::protocol::status::{HeldNotice, Notice, NoticeRule, NoticeRules, Notices, UnusableRule};
 use polylogue_model::{
     LockExt as _,
     annotation::{Annotation, AnnotationKind, values},
@@ -10,7 +13,6 @@ use polylogue_model::{
     notice::{Checkpoint, Commit, Event, PendingDelivery},
     user::UserWrite,
 };
-use serde_json::{Value, json};
 use shared_signals::{DayCalendar, Evaluator, HostPolicy, HostSettings, InterruptBudget};
 use std::sync::Arc;
 
@@ -48,13 +50,21 @@ pub fn duration(text: &str) -> Option<i64> {
 /// How many of the day's notices status shows.
 const LATEST_NOTICES: usize = 3;
 
-pub fn recent(reader: &polylogue_store::Reader<'_>, now: i64) -> Value {
-    match reader.notices_since(now.saturating_sub(86_400_000), LATEST_NOTICES) {
-        Ok((count, found)) => {
-            json!({"last_day":count,"latest":found.iter().map(|(row,text,outlets)|json!({"id":row.id,"at":row.at,"text":text,"events":row.events,"outlets":outlets.iter().map(|record|&record.event).collect::<Vec<_>>()})).collect::<Vec<_>>()})
-        }
-        Err(error) => json!({"error":error.to_string()}),
-    }
+pub fn recent(reader: &polylogue_store::Reader<'_>, now: i64) -> polylogue_store::Result<Notices> {
+    let (last_day, found) = reader.notices_since(now.saturating_sub(86_400_000), LATEST_NOTICES)?;
+    Ok(Notices::Measured {
+        last_day,
+        latest: found
+            .into_iter()
+            .map(|(row, text, outlets)| Notice {
+                id: row.id,
+                at: row.at,
+                text,
+                events: row.events,
+                outlets: outlets.into_iter().map(|record| record.event).collect(),
+            })
+            .collect(),
+    })
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -106,7 +116,13 @@ impl From<crate::daemon::Failure> for HeldNoticeBody {
     }
 }
 fn report(d: &Daemon, hold: &HeldNoticeBody) {
-    *d.notice_rules.locked() = json!({"held":[hold]});
+    *d.notice_rules.locked() = Some(NoticeRules::Held {
+        held: vec![HeldNotice {
+            id: None,
+            reason: hold.reason.clone(),
+            detail: hold.detail.as_deref().cloned(),
+        }],
+    });
     // `status` reports the rules: a caller waiting on it looks again.
     d.status.changed();
 }
@@ -138,7 +154,7 @@ fn initial(
         HostSettings {
             product: "polylogue".into(),
             quiet_hours: attention.quiet,
-            away_command: d.config.notices.notifications.away_command.is_some(),
+            away_command: d.config.notices.notifications().away_command.is_some(),
             ..HostSettings::default()
         },
         InterruptBudget {
@@ -157,8 +173,12 @@ fn initial(
 }
 
 /// A rule held back because nothing confirms its dependencies.
-fn held_rule(id: &str) -> Value {
-    json!({"id":id,"reason":"confirmed rule dependencies and whether the rule may run here are unknown"})
+fn held_rule(id: &str) -> HeldNotice {
+    HeldNotice {
+        id: Some(id.to_owned()),
+        reason: "confirmed rule dependencies and whether the rule may run here are unknown".into(),
+        detail: None,
+    }
 }
 
 /// The stored checkpoint with its identity, or the initial checkpoint when
@@ -210,54 +230,6 @@ fn persist(
         .invocation()
         .request(id, UserWrite::NoticeCommit(Box::new(commit)));
     writes.archive().user(request)?;
-    Ok(())
-}
-
-/// Report the held rules without making a new machine a checkpoint owner.
-/// The first real receipt initializes its state in the same commit.
-fn refresh_rules(
-    d: &Daemon,
-    context: Arc<polylogue_reading::operation::Context>,
-) -> Result<(), HeldNoticeBody> {
-    let reader = d.reads.reader()?;
-    let checkpoint = reader.notice_checkpoint(&context.invocation().machine)?;
-    if let Some(held) = &checkpoint
-        && context.clock.now.as_millisecond() < held.evaluator.now()
-    {
-        return Err("clock precedes the stored evaluator checkpoint".into());
-    }
-    let annotations =
-        crate::daemon::query::annotations::list(&reader, "kind:notice_rule", &context)
-            .map_err(|e| e.to_string())?;
-    let firings = reader.last_firings().map_err(|e| e.to_string())?;
-    let mut definitions = Vec::new();
-    let mut unusable = Vec::new();
-    let mut held_rules = Vec::new();
-    for annotation in annotations {
-        match definition(&annotation, &d.config.notices.rule_configuration()) {
-            Ok(definition) => {
-                let id = format!("authored:{}", definition.family);
-                held_rules.push(held_rule(&id));
-                definitions.push(json!({
-                    "id":id,"name":definition.rule.name,"query":definition.rule.query,
-                    "author":annotation.fact.author.to_string(),
-                    "last_fired":firings.get(&definition.rule.name).copied()
-                        .and_then(polylogue_model::Timestamp::from_unix_ms),
-                }));
-            }
-            Err(reason) => unusable.push(json!({"id":annotation.fact.id,"reason":reason})),
-        }
-    }
-    // A current-looking row set does not show the complete revision graph.
-    // In particular, an empty read cannot authorize withdrawal of kept work.
-    for kept in checkpoint.iter().flat_map(|c| &c.rules) {
-        if !held_rules.iter().any(|row| row["id"] == kept.version.id) {
-            held_rules.push(held_rule(&kept.version.id));
-        }
-    }
-    *d.notice_rules.locked() = json!({"rules":definitions,"unusable":unusable,"held":held_rules});
-    // `status` reports the rules: a caller waiting on it looks again.
-    d.status.changed();
     Ok(())
 }
 

@@ -23,12 +23,12 @@ assert files(sys.argv[1]) == {
         "day": {"zone": "Europe/Warsaw", "start": "03:00:00"},
     },
     "notices": {
-        "notifications": {
+        "outlets": {
             "away_command": {"program": "/bin/notify", "arguments": ["two words", "--"]},
             "deadline_ms": 1200,
+            "values": {"result": {"kind": "file", "path": "/var/lib/results/value"}},
+            "actions": {"open": {"program": "/bin/open", "arguments": ["a b"]}},
         },
-        "value_targets": {"result": {"path": "/var/lib/results/value"}},
-        "action_commands": {"open": {"program": "/bin/open", "arguments": ["a b"]}},
     },
 }
 assert files(sys.argv[2]) == {

@@ -219,6 +219,17 @@ pub(crate) fn start_with_synthetic_voyage(
     )
 }
 
+pub(crate) fn start_with_outlets(outlets: signal_delivery::outlets::Outlets) -> TestDaemon {
+    start_deployed(
+        "synthetic",
+        DEFAULT_WORKERS,
+        polylogue_model::WallClock::new(jiff::Timestamp::now),
+        None,
+        NO_SEED,
+        &|config| config.notices = outlets.clone(),
+    )
+}
+
 fn start_deployed(
     text: &str,
     workers: usize,

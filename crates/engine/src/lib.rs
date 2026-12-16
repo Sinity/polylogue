@@ -546,15 +546,25 @@ pub struct LoopStatus {
 /// `status` reports, so a client waits for the next change instead of
 /// polling. The loop counts its own changes; the daemon counts the others
 /// (a status snapshot read after a commit) with [`Self::changed`].
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SharedLoopStatus {
+    on_problem_change: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     state: Mutex<(LoopStatus, u64)>,
     signal: std::sync::Condvar,
+}
+
+impl std::fmt::Debug for SharedLoopStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedLoopStatus")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SharedLoopStatus {
     pub fn new(status: LoopStatus) -> Self {
         Self {
+            on_problem_change: Default::default(),
             state: Mutex::new((status, 0)),
             signal: std::sync::Condvar::new(),
         }
@@ -564,11 +574,25 @@ impl SharedLoopStatus {
         self.state.locked().0.clone()
     }
 
+    /// A new source problem may have no archive commit to wake observers.
+    pub fn on_problem_change(&self, notify: impl Fn() + Send + Sync + 'static) {
+        assert!(
+            self.on_problem_change.set(Box::new(notify)).is_ok(),
+            "problem observer already installed"
+        );
+    }
+
     /// Changes the loop's status and counts the change.
     pub fn update(&self, change: impl FnOnce(&mut LoopStatus)) {
         let mut state = self.state.locked();
+        let before = state.0.last_report.unreadable_roots.clone();
         change(&mut state.0);
+        let changed = before != state.0.last_report.unreadable_roots;
         state.1 += 1;
+        drop(state);
+        if changed && let Some(notify) = self.on_problem_change.get() {
+            notify()
+        }
         self.signal.notify_all();
     }
 

@@ -9,8 +9,14 @@ use tokio_util::sync::CancellationToken;
 
 async fn connect(d: &Daemon) -> Option<zbus::Connection> {
     let address = d.config.notification_bus_address.as_deref()?;
-    let builder = zbus::connection::Builder::address(address).ok()?;
-    builder.build().await.ok()
+    let connection = async { zbus::connection::Builder::address(address)?.build().await }.await;
+    match connection {
+        Ok(bus) => Some(bus),
+        Err(error) => {
+            polylogue_store::log!(warning, "desktop notice bus unavailable: {error}");
+            None
+        }
+    }
 }
 
 fn persist_update(d: &Daemon, update: &NotificationUpdate) -> Result<(), HeldNoticeBody> {
@@ -69,26 +75,18 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
     let writes = &d.writer();
     // The subscription precedes both startup snapshots. It carries wakeups,
     // not work counters or observation timestamps to rely on.
-    let commits = writes.completion_commits();
+    let commits = writes.content_and_authored_commits();
     let wake = commits.wake_handle();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = Arc::clone(&done);
     let (changed, mut changes) = mpsc::channel(1);
     let bridge = tokio::task::spawn_blocking(move || {
         while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-            let Ok(committed) = commits.recv() else {
+            let Ok(_) = commits.recv() else {
                 break;
             };
             if stopped.load(std::sync::atomic::Ordering::Acquire) {
                 break;
-            }
-            // Rule status reads the rule set and the stored
-            // checkpoint, all authored records. A rule's query reads
-            // content, but every rule is held until all its dependencies are confirmed
-            // (`signals::definition`), so while none runs, a commit of content
-            // or of a read's run record changes nothing a tick reads.
-            if !committed.authored {
-                continue;
             }
             let forwarded = changed.try_send(());
             if matches!(forwarded, Err(mpsc::error::TrySendError::Closed(()))) {
@@ -104,6 +102,18 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
         .await
         .map_err(|error| HeldNoticeBody::from(format!("signal commit bridge: {error}")));
     result.and(joined)
+}
+
+pub(super) async fn wait_until(due: Option<i64>, now: i64) {
+    match due {
+        None => std::future::pending::<()>().await,
+        Some(at) => {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                at.saturating_sub(now).max(0) as u64,
+            ))
+            .await
+        }
+    }
 }
 
 async fn drive(
@@ -149,10 +159,12 @@ async fn drive(
             _ = stop.cancelled() => return Ok(()),
             connection = connect(d) => connection,
         };
-        let deliverer = Deliverer::new(connection, d.config.notices.notification_config(), state);
+        let deliverer = Deliverer::new(connection, d.config.notices.notifications(), state);
         // The worker ends when the request channel closes; stopping drops it.
         tokio::spawn(signal_delivery::run(deliverer, receiver, updates))
     };
+    let mut evaluator = evaluate::Worker::default();
+    let mut due = None;
     let mut evaluate = true;
     let mut failure = None;
     let mut worker_ended = false;
@@ -172,10 +184,15 @@ async fn drive(
                 break;
             }
             let context = d.resolve_operation_context(d.invocation(&authorship));
-            match context
-                .map_err(HeldNoticeBody::from)
-                .and_then(|context| refresh_rules(d, context))
-            {
+            due = None;
+            let result = async {
+                let context = context?;
+                let (next, pending) = evaluator.refresh(d, Arc::clone(&context))?;
+                due = next;
+                outlets::deliver(d, &context, pending, &requests).await
+            }
+            .await;
+            match result {
                 Ok(()) => {}
                 Err(error) if error.during_stop(d) => break,
                 Err(error) => report(d, &error),
@@ -195,6 +212,7 @@ async fn drive(
                     Err(error)=>{failure=Some(error);break;}
                 }
             }
+            _=d.problem_changed.notified()=>evaluate=true,
             changed=changes.recv()=>{
                 if changed.is_none(){
                     if !stop.is_cancelled() && !d.is_stopping() {
@@ -204,7 +222,7 @@ async fn drive(
                 }
                 evaluate=true;
             }
-            _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
+            _=wait_until(due, d.config.requests.now().unix_ms())=>{
                 evaluate=true;
             }
             _=stop.cancelled()=>break,

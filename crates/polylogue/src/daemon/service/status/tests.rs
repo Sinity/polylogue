@@ -1073,6 +1073,23 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
             .as_array()
             .is_some_and(|paths| paths.iter().any(|path| path.as_str() == root.to_str()))
     });
+    let unreadable = || {
+        let reply = crate::test_daemon::Call::new(
+            "rows",
+            serde_json::json!({"selection":"problems where kind:source_unreadable"}),
+        )
+        .answer(d);
+        let crate::protocol::line::LineAnswer::Listing(rows) =
+            serde_json::from_value(reply.value().expect("problem rows").clone()).unwrap()
+        else {
+            panic!("expected problem rows")
+        };
+        serde_json::to_value(rows).unwrap()
+    };
+    let problem = unreadable();
+    assert_eq!(problem["count"], 1, "{problem}");
+    assert_eq!(problem["rows"][0]["subject"], root.display().to_string());
+    assert_eq!(problem["rows"][0]["reason"], "cannot be read");
     for n in 0..4 {
         let result = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(d);
         assert_eq!(result.exit_code(), 5, "{result:?}");
@@ -1118,6 +1135,7 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
             && status["last_report"]["unreadable_roots"] == serde_json::json!([])
     });
     let result = crate::test_daemon::Call::new("status", serde_json::json!({})).answer(d);
+    assert_eq!(unreadable()["count"], 0);
     assert_eq!(result.exit_code(), 0, "{result:?}");
 }
 

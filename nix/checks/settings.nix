@@ -27,7 +27,7 @@ let
       };
     };
     notices = {
-      notifications = {
+      outlets = {
         away_command = {
           program = "/bin/notify";
           arguments = [
@@ -37,8 +37,8 @@ let
         };
         deadline_ms = 1200;
       };
-      value_targets.result.path = "/var/lib/results/value";
-      action_commands.open = {
+      outlets.values.result.path = "/var/lib/results/value";
+      outlets.actions.open = {
         program = "/bin/open";
         arguments = [ "a b" ];
       };
@@ -68,7 +68,7 @@ assert lib.assertMsg (refused {
 }) "Authored settings must not become deployment options.";
 assert lib.assertMsg (refused {
   path = "/archive";
-  notices.notifications.deadline_ms = 0;
+  notices.outlets.deadline_ms = 0;
 }) "Notification deadlines must be positive.";
 assert lib.assertMsg (refused {
   path = "/archive";

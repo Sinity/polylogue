@@ -363,10 +363,26 @@ pub(crate) fn start_owned(
         captures_sources: settings.captures,
         started: Instant::now(),
         state_dir: settings.state_dir(),
-        notice_rules: Mutex::new(serde_json::Value::Null),
+        problem_changed: Default::default(),
+        notice_rules: Mutex::new(None),
         web: crate::web::Listening::default(),
         web_waiting: Mutex::default(),
     });
+    let subscriber = Arc::downgrade(&daemon);
+    daemon.status.on_problem_change(move || {
+        if let Some(daemon) = subscriber.upgrade() {
+            daemon.problem_changed.notify_one()
+        }
+    });
+    let owner = Arc::downgrade(&daemon);
+    daemon
+        .reads
+        .set_problem_source(move || {
+            owner
+                .upgrade()
+                .map_or_else(Vec::new, |d| super::status::problems(&d))
+        })
+        .map_err(std::io::Error::other)?;
     let acts_worker = {
         let daemon = Arc::clone(&daemon);
         let worker_events = worker_events.clone();
