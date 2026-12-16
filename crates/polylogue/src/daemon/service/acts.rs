@@ -424,6 +424,13 @@ fn recipients(
         return Ok(Recipients::Sessions(vec![session]));
     }
     let address = address(target);
+    if let Some(alias) = address.strip_prefix('@') {
+        let session = d
+            .reads
+            .reader()?
+            .member_session(alias, caller_session(invocation))?;
+        return Ok(Recipients::Sessions(vec![session]));
+    }
     if let Some(name) = address.strip_prefix("role:") {
         let role = role(d, invocation, name)?;
         return Ok(match role_instance(d, name, now)? {

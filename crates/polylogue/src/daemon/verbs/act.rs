@@ -29,7 +29,7 @@ impl Verb for Send {
     const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: SendStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let targets = recipients(selection)?;
-        send(&step, &targets, call).map(|answer| answer.map(StepAnswer::Sent).into())
+        send(&step, &targets, call, false).map(|answer| answer.map(StepAnswer::Sent).into())
     }
     fn would(step: &SendStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let targets = recipients(selection)?;
@@ -166,15 +166,16 @@ fn session_id(text: &str) -> Result<SessionId, Failure> {
 /// skipped with the line that sends to each alone, since resuming spends.
 /// Each target's act decides and records its own skip, so a repeat of the
 /// step repeats what each target got, whatever their states are now.
-fn send(
+pub(crate) fn send(
     step: &SendStep,
     targets: &[String],
     call: &Call<'_>,
+    running_only: bool,
 ) -> Result<Answered<SendReport>, Failure> {
     // Several targets are several even when the sender is among them: the
     // rest are sent to as a group (ended ones skipped), never as one named
     // alone, which would resume it.
-    let several = targets.len() > 1;
+    let several = running_only || targets.len() > 1;
     // The sender is never its own recipient: among several it is left out;
     // alone, its act refuses it.
     let me = match &call.invocation.authorship.author {
