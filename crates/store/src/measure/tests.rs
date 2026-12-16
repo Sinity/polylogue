@@ -184,6 +184,37 @@ fn session(id: &str) -> Session {
 }
 
 #[test]
+fn origins_share_the_rate_in_force_when_each_response_was_written() {
+    let root = tempfile::tempdir().unwrap();
+    let overrides = serde_json::from_value(json!({"synthetic-price": [
+        {"input": 1, "output": 2},
+        {"effective": "2026-01-01", "input": 3, "output": 4}
+    ]}))
+    .unwrap();
+    let catalog = polylogue_model::Catalog::builtin().with_overrides(overrides);
+    let mut w =
+        WriterArchive::priced_at(&root.path().join("archive"), std::sync::Arc::new(catalog));
+    let boundary = 1_767_225_600_000;
+    for (id, name) in [
+        ("claude-code:a", "synthetic-price"),
+        ("codex:b", "vendor/synthetic-price"),
+    ] {
+        let messages = [boundary - 1, boundary]
+            .into_iter()
+            .map(|at| model_message(id, &format!("{id}-{at}"), name, at, &tokens(10, 0, None, 2)))
+            .collect();
+        w.write_session(session(id), messages);
+    }
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for id in ["claude-code:a", "codex:b"] {
+        let report = usage(&reader, &only(&w, id)).unwrap();
+        // Ten input and two output tokens at each rate, per origin.
+        assert_eq!(report.api_cost.known, Some(Amount(14_000 + 38_000)));
+    }
+}
+
+#[test]
 fn measured_and_visible_web_usage_stay_separate() {
     let mut w = WriterArchive::new();
     for (id, metered) in [
