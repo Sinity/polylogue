@@ -500,10 +500,14 @@ fn explain_reads_the_line_back_in_words_without_the_daemon() {
     assert!(text.contains("line:       --all"), "{text}");
 }
 
+fn help_text(answer: &serde_json::Value, style: TextStyle) -> String {
+    crate::explain::print(&serde_json::from_value(answer.clone()).unwrap(), style)
+}
+
 #[test]
 fn help_without_a_topic_answers_without_the_daemon() {
     let answer = crate::explain::help(&serde_json::json!({}), None).unwrap();
-    let text = crate::explain::print(&answer, TextStyle::Plain);
+    let text = help_text(&answer, TextStyle::Plain);
     // The cheatsheet: one screen of at most 24 lines (docs/terminal.md#help).
     assert!(text.starts_with("polylogue 'QUERY' [VERB …]"), "{text}");
     assert!(text.lines().count() <= 24, "{text}");
@@ -531,7 +535,7 @@ fn help_without_a_topic_answers_without_the_daemon() {
     );
     let verb = crate::explain::help(&serde_json::json!({"topic": "tag"}), None).unwrap();
     assert!(
-        crate::explain::print(&verb, TextStyle::Plain).starts_with("tag(name)\n"),
+        help_text(&verb, TextStyle::Plain).starts_with("tag(name)\n"),
         "{verb}"
     );
 }
@@ -540,7 +544,7 @@ fn help_without_a_topic_answers_without_the_daemon() {
 fn help_for_a_command_and_for_views_answers_without_the_daemon() {
     for command in ["import", "install"] {
         let answer = crate::explain::help(&serde_json::json!({"topic": command}), None).unwrap();
-        let text = crate::explain::print(&answer, TextStyle::Plain);
+        let text = help_text(&answer, TextStyle::Plain);
         assert!(
             text.starts_with(&format!("polylogue {command}\n")),
             "{text}"
@@ -549,7 +553,7 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
     }
     let dev = crate::explain::help(&serde_json::json!({"topic": "dev"}), None).unwrap();
     assert!(
-        crate::explain::print(&dev, TextStyle::Plain).contains("polylogue dev sql\n"),
+        help_text(&dev, TextStyle::Plain).contains("polylogue dev sql\n"),
         "{dev}"
     );
     let views = crate::explain::help(&serde_json::json!({"topic": "views"}), None).unwrap();
@@ -560,16 +564,11 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
         .map(|entry| entry["view"].as_str().unwrap())
         .collect();
     assert_eq!(names, polylogue_model::read::View::NAMES);
-    let text = crate::explain::print(&views, TextStyle::Plain);
+    let text = help_text(&views, TextStyle::Plain);
     assert!(text.starts_with("transcript  ("), "{text}");
-    for topic in ["kinds", "keys", "saved"] {
-        let refused = crate::explain::help(&serde_json::json!({"topic": topic}), None).unwrap_err();
-        assert!(
-            refused.error.message.contains("docs/terminal.md#help"),
-            "{}",
-            refused.error.message
-        );
-    }
+    let unknown =
+        crate::explain::help(&serde_json::json!({"topic":"nonexistent"}), None).unwrap_err();
+    assert!(unknown.error.message.contains("no such topic"));
 }
 
 #[test]

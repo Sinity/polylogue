@@ -26,7 +26,6 @@ mod installation;
 mod live_acts;
 mod live_events;
 mod mailbox;
-mod manual;
 mod mcp;
 mod notices;
 mod operation;

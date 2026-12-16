@@ -355,7 +355,7 @@ impl ServerHandler for Server {
                 .build(),
         )
         .with_server_info(Implementation::new("polylogue", env!("CARGO_PKG_VERSION")))
-        .with_instructions(crate::manual::card())
+        .with_instructions(crate::explain::card())
     }
 
     async fn list_tools(

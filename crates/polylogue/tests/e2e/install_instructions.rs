@@ -50,7 +50,7 @@ fn normal_cli_instructions_use_captured_harness_homes_and_remove_exactly() {
             preview.stdout,
             format!(
                 "<!-- polylogue -->\n{}<!-- /polylogue -->\n",
-                include_str!("../../../../docs/agent-manual.md")
+                include_str!("../../src/explain/card.md")
             )
             .as_bytes()
         );

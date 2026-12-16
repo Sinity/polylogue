@@ -198,7 +198,7 @@ fn keys() -> &'static [Key] {
     })
 }
 
-fn footer(enter: &str) -> String {
+pub(crate) fn footer(enter: &str) -> String {
     keys()
         .iter()
         .filter(|key| !key.label.is_empty())

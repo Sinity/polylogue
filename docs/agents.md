@@ -106,7 +106,7 @@ The envelope stays nested rather than flattening the arguments into it, so envel
 
 ### The tools as they ship
 
-The server's instructions are [agent-manual.md](agent-manual.md), at most
+The server's instructions are [the agent card](../crates/polylogue/src/explain/card.md), at most
 800 bytes. Each tool's name, access hints, description and input schema are
 generated from the operation table, so the server's `tools/list` reply is
 the exact current list; `help capabilities` gives every operation's reply
