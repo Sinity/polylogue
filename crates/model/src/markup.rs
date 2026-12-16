@@ -57,7 +57,8 @@ pub fn extract(message: &Message) -> Vec<Marker> {
     markers
 }
 
-fn arguments(mut input: &str) -> Result<(Vec<(&str, String)>, &str), String> {
+type Arguments<'a> = Vec<(&'a str, String)>;
+fn arguments(mut input: &str) -> Result<(Arguments<'_>, &str), String> {
     let mut fields = Vec::new();
     if let Some(args) = input.strip_prefix('(') {
         input = args;

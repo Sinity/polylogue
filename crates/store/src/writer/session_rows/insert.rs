@@ -36,6 +36,7 @@ pub(in crate::writer) struct NewMessage {
     /// Its row ([`MESSAGE_COLUMNS`]), consumed by the insert.
     pub row: Vec<Value>,
     pub blocks: Vec<NewBlock>,
+    pub markers: Vec<polylogue_model::markup::Marker>,
 }
 
 /// What else must be composed after messages are written.
@@ -106,6 +107,7 @@ pub(in crate::writer) fn write_messages(
         return Ok(Vec::new());
     }
     let mut written = Vec::with_capacity(messages.len());
+    let mut markers = Vec::new();
     let mut next_message: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM message", [])?;
     let mut next_block: i64 = tx.scalar("SELECT coalesce(max(pk), 0) FROM block", [])?;
     let mut rows = Vec::with_capacity(messages.len());
@@ -134,6 +136,13 @@ pub(in crate::writer) fn write_messages(
             }
         };
         written.push(pk);
+        if message.pk.is_some() {
+            tx.prepare_cached("DELETE FROM message_marker WHERE message_pk=?1")?
+                .execute([pk])?;
+        }
+        for marker in &message.markers {
+            markers.push((pk, marker));
+        }
         for (position, block) in message.blocks.iter().enumerate() {
             next_block += 1;
             let call_id = block.facts.call_id.as_deref();
@@ -310,6 +319,20 @@ pub(in crate::writer) fn write_messages(
         MESSAGE_COLUMNS.len() + 2,
         &rows,
     )?;
+    if !markers.is_empty() {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO message_marker(message_pk,block,offset,id,problem) VALUES(?1,?2,?3,?4,?5)",
+        )?;
+        for (pk, marker) in markers {
+            insert.execute(rusqlite::params![
+                pk,
+                marker.block,
+                marker.offset,
+                marker.id,
+                marker.body.as_ref().err()
+            ])?;
+        }
+    }
     parses::insert_rows(
         tx,
         "INSERT INTO block(pk, message_pk, session_pk, position, kind, text_id, content_group,

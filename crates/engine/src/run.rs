@@ -192,6 +192,9 @@ impl Engine {
             && (!captures || self.capture.quiet())
             && self.catch_up.quiet()
             && self.catch_up.walked();
+        if waiting && self.new_index.is_none() {
+            self.apply_markers(report)?;
+        }
         if waiting && self.recomputing {
             self.recompute()?;
             // The next step follows at once.
@@ -331,7 +334,27 @@ impl Engine {
 
     /// Commits what the serving index's writer holds and counts it.
     pub(crate) fn flush(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        self.catch_up.commit(report)
+        self.catch_up.commit(report)?;
+        if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {
+            self.apply_markers(report)?;
+        }
+        Ok(())
+    }
+
+    fn apply_markers(&mut self, report: &mut Report) -> Result<(), EngineError> {
+        let reader = self.reads.reader()?;
+        let at = reader.read_position()?;
+        let position = (at.index_instance, at.index);
+        if self.catch_up.markers_through.as_ref() != Some(&position) {
+            let failures = reader.apply_markers(
+                self.catch_up.writer.archive(),
+                &self.config.machine,
+                self.config.clock.now().into(),
+            )?;
+            report.errors.extend(failures);
+            self.catch_up.markers_through = Some(position);
+        }
+        Ok(())
     }
 
     /// Commits what the writers hold, counts it, and has capture read the

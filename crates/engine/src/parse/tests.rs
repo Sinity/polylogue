@@ -1001,3 +1001,40 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     drop(reader);
     assert_eq!(home.texts("group"), ["valid prefix"]);
 }
+
+#[test]
+fn marker_written_when_message_parsed_and_reparse_writes_nothing_new() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &fragment("reply", "::finding: Reproduced the missing row."),
+    );
+    for _pass in 0..2 {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation WHERE via='markup' AND author='agent:claude-code:continuation' AND kind='finding' AND json_extract(value,'$')='Reproduced the missing row.'"),1);
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='origin' AND ref='message:claude-code:reply'"),1);
+    }
+}
+
+#[test]
+fn marker_heading_and_slot_write_page_structure() {
+    let home = ClaudeHome::new();
+    home.append("continuation.jsonl",&fragment("reply","::heading(page=plan, level=2): Evidence\n::slot(page=plan, section=Evidence): session:claude-code:continuation"));
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='page' AND key='plan'"
+        ),
+        1
+    );
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='slot' AND via='markup'"
+        ),
+        2
+    );
+}

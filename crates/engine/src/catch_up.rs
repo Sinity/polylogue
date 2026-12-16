@@ -78,6 +78,7 @@ enum Lease {
 
 pub(crate) struct CatchUp {
     pub(crate) writer: WriterSender,
+    pub(crate) markers_through: Option<(String, i64)>,
     pub(crate) reads: Arc<ReadPool>,
     pub(crate) wake: crossbeam_channel::Sender<()>,
     chunk: u64,
@@ -122,6 +123,7 @@ impl CatchUp {
         let through = writer.archive().committed_position();
         Ok(Self {
             reads: Arc::new(writer.read_pool(1, read_memory)?),
+            markers_through: None,
             writer,
             chunk,
             wake,
