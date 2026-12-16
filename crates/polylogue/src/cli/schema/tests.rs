@@ -207,3 +207,32 @@ fn artifact_diff_reports_type_changes_in_empty_tables() {
             .contains("private SQL body")
     );
 }
+
+#[test]
+fn artifact_diagnostics_keep_os_errors_and_locate_private_data_without_echoing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("artifact");
+    let path = artifact.to_str().unwrap();
+    let cause = File::open(&artifact).unwrap_err();
+    let Err(missing) = read_artifact("before", path) else {
+        panic!("a missing artifact should fail");
+    };
+    assert!(
+        missing.contains("before") && missing.contains(&cause.to_string()),
+        "{missing}"
+    );
+
+    std::fs::write(
+        &artifact,
+        "{\n  \"selection\": \"synthetic private content\"}",
+    )
+    .unwrap();
+    let Err(malformed) = read_artifact("after", path) else {
+        panic!("invalid selection should fail");
+    };
+    assert!(
+        malformed.contains("after") && malformed.contains("line 2"),
+        "{malformed}"
+    );
+    assert!(!malformed.contains("synthetic private content"));
+}

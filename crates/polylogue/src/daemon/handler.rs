@@ -621,7 +621,8 @@ fn respond<O: Operation>(
         query: &query,
     };
     permit.foreground(policy.class != ConnectionClass::Background);
-    let _doing = polylogue_store::activity::doing_on("answering a request", row.name);
+    let _doing: polylogue_store::activity::ActivityGuard =
+        polylogue_store::activity::doing_on("answering a request", row.name);
     let mut answer = within_limit(
         &limit,
         policy.bound != ReadTimeLimit::None,

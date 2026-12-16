@@ -222,7 +222,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
 
     let first_daemon = start_daemon_with(&first, managed(&first));
     // The explicitly selected copy cannot replace the installed endpoint.
-    let _copy_daemon = start_daemon_with(&copy, explicit(&copy));
+    let _copy_daemon: crate::cli::Daemon = start_daemon_with(&copy, explicit(&copy));
     let mut live_mcp = Mcp::start_command(managed(&first));
     let mut copy_mcp = Mcp::start_command(explicit(&first));
     assert_eq!(std::fs::read_link(&endpoint).unwrap(), first.socket());
@@ -240,7 +240,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
         status(&mut live_mcp).unwrap_err().code.as_deref(),
         Some("not_running")
     );
-    let _second_daemon = start_daemon_with(&second, managed(&second));
+    let _second_daemon: crate::cli::Daemon = start_daemon_with(&second, managed(&second));
     assert_eq!(std::fs::read_link(&endpoint).unwrap(), second.socket());
     assert_eq!(
         status(&mut live_mcp).unwrap()["archive"],
@@ -260,7 +260,7 @@ fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
         &dir.path().join("home"),
         &dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 0);
     let archive = polylogue_store::paths::HomePaths::of(env.archive());
     let reads = polylogue_store::ReadPool::observe(&archive).unwrap();
@@ -384,7 +384,7 @@ fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
     )
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
     let status = value(cli_answer(&env, "status")).unwrap();
     assert!(status["store"].is_object(), "{status}");
@@ -419,7 +419,7 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
     )
     .unwrap();
     let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
     let mut mcp = Mcp::start(&env);
     let text = "walrus similar:\"walrus migration\"";
@@ -461,7 +461,7 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let answer = |selection: &str, read: bool| {
         let mut arguments = vec!["--json", selection];
         if read {

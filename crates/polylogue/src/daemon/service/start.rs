@@ -1,6 +1,6 @@
 //! Opening the archive and owning application workers.
 use super::{Daemon, acts};
-use crate::daemon::lifecycle::{LifecycleStage, Progress};
+use crate::daemon::lifecycle::{LifecycleStage, Progress, join_worker};
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
 use polylogue_store::{Archive, ReadPool};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,11 +46,12 @@ impl Runtime {
         let daemon = Arc::clone(&self.daemon);
         let worker_events = self.worker_events.clone();
         let worker = polylogue_model::spawn_named("polylogue-notices", move || {
-            let _exit = crate::daemon::lifecycle::WorkerExit::new(
-                worker_events,
-                "signal worker terminated",
-                None,
-            );
+            let _exit: crate::daemon::lifecycle::WorkerExit =
+                crate::daemon::lifecycle::WorkerExit::new(
+                    worker_events,
+                    "signal worker terminated",
+                    None,
+                );
             let result = crate::notices::run(daemon, stopped);
             if let Err(error) = &result {
                 polylogue_store::log!(error, "signal worker: {error}");
@@ -76,9 +77,7 @@ impl Runtime {
             stop.cancel();
         }
         if let Some(worker) = self.notice_worker.take() {
-            worker
-                .join()
-                .map_err(|_| std::io::Error::other("signal worker panicked"))??;
+            join_worker(worker, "signal worker")??;
         }
         Ok(())
     }
@@ -154,13 +153,12 @@ impl Runtime {
         }
         self.status_worker.take();
         if let Some(stop) = self.live_events_stop.take() {
-            let _ = stop.send(());
+            // A closed receiver means the worker exited. Its join reports why.
+            stop.send(()).ok();
         }
         if let Some(worker) = self.live_events.take() {
             steps.next("live event worker");
-            let result = worker
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("live event worker panicked")));
+            let result = join_worker(worker, "live event worker").flatten();
             if let Err(error) = result {
                 failure.get_or_insert(error);
             }
@@ -174,9 +172,7 @@ impl Runtime {
         }
         if let Some(notice_worker) = self.notice_worker.take() {
             steps.next("signal worker");
-            let result = notice_worker
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("signal worker panicked")));
+            let result = join_worker(notice_worker, "signal worker").flatten();
             if let Err(error) = result {
                 failure.get_or_insert(error);
             }
@@ -375,11 +371,12 @@ pub(crate) fn start_owned(
         let daemon = Arc::clone(&daemon);
         let worker_events = worker_events.clone();
         polylogue_model::spawn_named("polylogue-acts", move || {
-            let _exit = crate::daemon::lifecycle::WorkerExit::new(
-                worker_events,
-                "acts worker terminated",
-                None,
-            );
+            let _exit: crate::daemon::lifecycle::WorkerExit =
+                crate::daemon::lifecycle::WorkerExit::new(
+                    worker_events,
+                    "acts worker terminated",
+                    None,
+                );
             acts::run_reports(daemon, act_reports_received)
         })?
     };
@@ -425,14 +422,15 @@ pub(crate) fn start_owned(
     let idle = Arc::clone(&runtime.idle);
     runtime.engine = Some(polylogue_model::spawn_named("polylogue-loop", move || {
         let expected = Arc::new(AtomicBool::new(false));
-        let _exit = crate::daemon::lifecycle::WorkerExit::new(
+        let _exit: crate::daemon::lifecycle::WorkerExit = crate::daemon::lifecycle::WorkerExit::new(
             worker_events,
             "engine worker terminated",
             Some(Arc::clone(&expected)),
         );
         let started = ready.clone();
         let result = engine.run(tx, rx, &status, lifetime, || {
-            let _ = started.send(Ok(()));
+            // The owner can abandon startup and join the engine during shutdown.
+            started.send(Ok(())).ok();
         });
         let result = match result {
             Ok(summary) => {
@@ -445,7 +443,8 @@ pub(crate) fn start_owned(
                 Ok(())
             }
             Err(error) => {
-                let _ = ready.try_send(Err(error.to_string()));
+                // Once ready, the join below the startup boundary owns this error.
+                ready.try_send(Err(error.to_string())).ok();
                 Err(std::io::Error::other(error.to_string()))
             }
         };
@@ -453,7 +452,9 @@ pub(crate) fn start_owned(
         (result, engine)
     })?);
     wait.recv()
-        .map_err(|_| std::io::Error::other("loop thread exited during startup"))?
+        .map_err(|std::sync::mpsc::RecvError| {
+            std::io::Error::other("loop thread exited during startup")
+        })?
         .map_err(std::io::Error::other)?;
     steps.next("starting the signal and live event workers");
     runtime.start_notices()?;
@@ -470,7 +471,7 @@ pub(crate) fn start_owned(
     };
     let clock = settings.clock.clone();
     runtime.live_events = Some(polylogue_model::spawn_named("polylogue-live", move || {
-        let _exit = crate::daemon::lifecycle::WorkerExit::new(
+        let _exit: crate::daemon::lifecycle::WorkerExit = crate::daemon::lifecycle::WorkerExit::new(
             worker_events,
             "live event worker terminated",
             None,
@@ -500,7 +501,8 @@ fn prepare_reads(daemon: &Daemon) {
             &daemon.config.embedding_credentials,
         )
     {
-        let _ = daemon.warm.vectors(&reader, &provider);
+        // Loading is speculative. A read that needs these vectors checks its own snapshot.
+        daemon.warm.vectors(&reader, &provider).ok();
     }
     crate::daemon::resident::run(daemon);
 }

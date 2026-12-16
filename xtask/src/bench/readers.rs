@@ -144,20 +144,25 @@ impl Served {
         self.stop()?;
         let mut pending = vec![self.client.archive.clone()];
         while let Some(directory) = pending.pop() {
-            let Ok(entries) = fs::read_dir(&directory) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+            let entries =
+                fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
                 let path = entry.path();
-                if path.is_dir() {
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_dir() {
                     pending.push(path);
-                } else {
+                } else if kind.is_file() {
                     // Reading nothing with `nocache` advises the kernel to
                     // drop the file's cached pages.
-                    let _ = Command::new("dd")
+                    let status = Command::new("dd")
                         .arg(format!("if={}", path.display()))
                         .args(["iflag=nocache", "count=0", "status=none"])
-                        .status();
+                        .status()
+                        .map_err(|e| format!("dd: {e}"))?;
+                    if !status.success() {
+                        return Err(format!("dd nocache {}: {status}", path.display()));
+                    }
                 }
             }
         }

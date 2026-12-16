@@ -336,7 +336,8 @@ pub fn verify(
     let mut found = Verification::default();
     let rows_started = Instant::now();
     let last_blob = {
-        let _checking = crate::activity::doing("checking archive rows");
+        let _checking: crate::activity::ActivityGuard =
+            crate::activity::doing("checking archive rows");
         pace(&|| ())?;
         rows(pool, &mut found)?
     };
@@ -500,7 +501,8 @@ fn schema_check(
     file: &crate::schema::ArchiveFile,
     found: &mut Verification,
 ) -> Result<()> {
-    let _checking = crate::activity::doing_on("checking archive file schema", file.schema.name());
+    let _checking: crate::activity::ActivityGuard =
+        crate::activity::doing_on("checking archive file schema", file.schema.name());
     if let Some(difference) = crate::schema::archive_file::check(conn, file)? {
         found.problem(
             ProblemKind::Schema,
@@ -520,7 +522,8 @@ fn quick_check(
     file: String,
     found: &mut Verification,
 ) -> Result<()> {
-    let _checking = crate::activity::doing_on("checking database pages", schema.clone());
+    let _checking: crate::activity::ActivityGuard =
+        crate::activity::doing_on("checking database pages", schema.clone());
     let started = Instant::now();
     let built;
     let statement = if attached == "main" {
@@ -566,7 +569,8 @@ fn blob_bytes(
     found: &mut Verification,
     pace: &mut PaceFn<'_>,
 ) -> Result<()> {
-    let _checking = crate::activity::doing("checking archive blobs");
+    let _checking: crate::activity::ActivityGuard =
+        crate::activity::doing("checking archive blobs");
     let segments = hashed_blobs::Reader::new(root);
     let Some(last_blob) = last_blob else {
         return Ok(());
@@ -660,7 +664,8 @@ fn write_manifest(
     found: &mut Verification,
     pace: &mut PaceFn<'_>,
 ) -> Result<ManifestSummary> {
-    let _hashing = crate::activity::doing("hashing archive revisions");
+    let _hashing: crate::activity::ActivityGuard =
+        crate::activity::doing("hashing archive revisions");
     let mut summary = ManifestSummary::default();
     let mut after = String::new();
     loop {
