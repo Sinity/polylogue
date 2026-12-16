@@ -159,9 +159,11 @@ thread_local! {static LIMIT: Cell<Duration>=const {Cell::new(crate::archive::BUS
 // Mirror SQLite's busy timeout schedule and include scheduling delay in measured sleep.
 fn busy(attempt: i32) -> bool {
     let delays = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100];
-    let n = usize::try_from(attempt).unwrap_or_default();
-    let used = delays.iter().take(n).sum::<u64>()
-        + u64::try_from(n.saturating_sub(delays.len())).unwrap_or_default() * 100;
+    let Ok(n) = usize::try_from(attempt) else {
+        crate::log!(warning, "invalid SQLite busy attempt {attempt}");
+        return false;
+    };
+    let used = delays.iter().take(n).sum::<u64>() + n.saturating_sub(delays.len()) as u64 * 100;
     let delay = Duration::from_millis(delays.get(n).copied().unwrap_or(100))
         .min(LIMIT.get().saturating_sub(Duration::from_millis(used)));
     if delay.is_zero() {
