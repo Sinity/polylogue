@@ -783,24 +783,25 @@ fn input_rows_at(
             rows.revision = Some(revision(next, RevisionKind::Appended, chain));
             (next, chain, offset)
         }
-        // A rewrite whose bytes are exactly an earlier chain's continues that
-        // chain: a revision of it with no new extent, instead of a second
-        // chain of the same bytes.
-        (Change::Rewritten, false, Some(_))
-            if !b.input.route.is_imported()
-                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)? =>
-        {
-            rows.revision = Some(revision(next, RevisionKind::Rewritten, earlier));
-            (next, earlier, None)
-        }
-        (change, _, _) => {
+        (change, _, latest) => {
             let produced = match (change, b.input.route.is_imported()) {
                 (_, true) => RevisionKind::Imported,
                 (Change::First, _) => RevisionKind::First,
                 _ => RevisionKind::Rewritten,
             };
-            rows.revision = Some(revision(next, produced, next));
-            (next, next, Some(0))
+            // A new location is a first observation, even when this input
+            // already has a chain containing the exact bytes.
+            if latest.is_some()
+                && matches!(change, Change::First | Change::Rewritten)
+                && !b.input.route.is_imported()
+                && let Some(earlier) = same_as_earlier_chain(tx, b, agreement)?
+            {
+                rows.revision = Some(revision(next, produced, earlier));
+                (next, earlier, None)
+            } else {
+                rows.revision = Some(revision(next, produced, next));
+                (next, next, Some(0))
+            }
         }
     };
     if let (Some(new_blob), Some(offset)) = (&b.new_blob, offset) {
@@ -867,6 +868,15 @@ fn same_as_earlier_chain(
     b: &Batch,
     agreement: Option<super::agreement::Agreement>,
 ) -> Result<Option<i64>> {
+    // Empty inputs share no positive prefix, so the agreement forest has
+    // no edge for them. Length alone establishes equality in this case.
+    if b.length == 0 {
+        return tx.scalar_optional(
+            "SELECT chain FROM inputs.revision WHERE input=?1
+             GROUP BY chain HAVING max(length)=0 ORDER BY chain DESC LIMIT 1",
+            [&b.input.id],
+        );
+    }
     let Some(super::agreement::Agreement {
         begins_like: Some(chain),
         agrees_to,
@@ -1132,35 +1142,70 @@ impl WriterThread {
             let recorded = agreement::recorded(conn, input)?;
             // Earlier bytes that cannot be read are known to agree on nothing:
             // no agreement is the lower bound that is always true.
-            let compared =
-                recorded.agreement(Some(latest), new_blob.size, &lengths, |chain, from| {
-                    let end = new_blob.size.min(lengths[&chain]);
-                    let new = PreparedReader {
-                        parts: new_blob.parts(),
-                        encodings: &encodings,
-                        skip: from,
-                        current: None,
+            let compare = |chain: i64, from: u64| {
+                let end = new_blob.size.min(lengths[&chain]);
+                let new = PreparedReader {
+                    parts: new_blob.parts(),
+                    encodings: &encodings,
+                    skip: from,
+                    current: None,
+                }
+                .take(end - from);
+                let stored =
+                    crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, from..end)?;
+                let found = agreement::first_difference(
+                    new,
+                    stored.reader_from(Arc::clone(store), from)?,
+                    from,
+                );
+                stored.release();
+                found
+            };
+            let compared = recorded
+                .agreement(Some(latest), new_blob.size, &lengths, compare)
+                .and_then(|prefix| {
+                    // New chains keep the newest longest prefix. A full read can
+                    // instead reuse a complete earlier chain hidden by a tie.
+                    if matches!(
+                        group[position].batch().change,
+                        Change::First | Change::Rewritten
+                    ) && prefix.agrees_to == new_blob.size
+                        && prefix
+                            .begins_like
+                            .is_some_and(|peer| lengths[&peer] > new_blob.size)
+                    {
+                        for (&chain, &length) in lengths.iter().rev() {
+                            if length != new_blob.size {
+                                continue;
+                            }
+                            let compared = match compare(chain, 0) {
+                                Ok(bytes) => bytes,
+                                Err(StoreError::Stopped) => return Err(StoreError::Stopped),
+                                Err(error) => {
+                                    crate::log!(
+                                        warning,
+                                        "capture: checking rewrite against chain {chain}: {error}"
+                                    );
+                                    continue;
+                                }
+                            };
+                            if compared == length {
+                                return Ok(Agreement {
+                                    begins_like: Some(chain),
+                                    agrees_to: length,
+                                });
+                            }
+                        }
                     }
-                    .take(end - from);
-                    let stored = crate::blobs::StoredChain::load_on(
-                        conn,
-                        &catalog,
-                        input,
-                        chain,
-                        from..end,
-                    )?;
-                    let found = agreement::first_difference(
-                        new,
-                        stored.reader_from(Arc::clone(store), from)?,
-                        from,
-                    );
-                    stored.release();
-                    found
+                    Ok(prefix)
                 });
             agreements[position] = Some(match compared {
                 Ok(agreement) => agreement,
                 Err(StoreError::Stopped) => return Err(StoreError::Stopped),
-                Err(_) => Agreement::NONE,
+                Err(error) => {
+                    crate::log!(warning, "capture: comparing earlier chain bytes: {error}");
+                    Agreement::NONE
+                }
             });
         }
         Ok(agreements)
