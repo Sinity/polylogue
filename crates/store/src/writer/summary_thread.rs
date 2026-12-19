@@ -234,11 +234,24 @@ impl Worker {
         large_requests: &Receiver<Vec<SummaryRequest>>,
     ) {
         let mut waiting_left = false;
+        let mut cache_warm = false;
         loop {
             let next = if waiting_left {
                 match requests.recv_timeout(crate::summary::QUIET_FOR) {
                     Ok(first) => Ok(first),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(SummaryWaiter::Nobody),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
+                }
+            } else if cache_warm {
+                match requests.recv_timeout(super::IDLE_AFTER) {
+                    Ok(first) => Ok(first),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(conn) = self.conn.as_ref() {
+                            crate::archive::shrink_memory(conn);
+                        }
+                        cache_warm = false;
+                        continue;
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
                 }
             } else {
@@ -265,9 +278,7 @@ impl Worker {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
-            if !waiting_left && let Some(conn) = self.conn.as_ref() {
-                crate::archive::shrink_memory(conn);
-            }
+            cache_warm = self.conn.is_some();
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {
