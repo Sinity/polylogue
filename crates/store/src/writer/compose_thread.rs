@@ -114,6 +114,9 @@ impl ComposeThread {
                 if gone {
                     break;
                 }
+                if !settling && let Some(conn) = worker.conn.as_ref() {
+                    crate::archive::shrink_memory(conn);
+                }
             }
         })?;
         Ok(Self {

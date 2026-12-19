@@ -36,4 +36,9 @@ fn the_process_allowance_uses_affinity_and_the_smallest_ancestor_limits() {
     write(&proc.join("meminfo"), "MemAvailable: 5242880 kB\n");
     assert_eq!(allowance().cores, Some(3));
     assert_eq!(allowance().memory_bytes, Some(5 << 30));
+
+    write(&cgroups.join("slice/build/memory.high"), "4294967296\n");
+    assert_eq!(allowance().memory_bytes, Some(4 << 30));
+    write(&cgroups.join("slice/build/memory.high"), "max\n");
+    assert_eq!(allowance().memory_bytes, Some(5 << 30));
 }

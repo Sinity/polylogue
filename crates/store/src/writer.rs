@@ -1699,6 +1699,7 @@ impl IndexWriterThread {
                         while self.merge_row_keys() {}
                         idle_truncated = true;
                         self.restart_logs();
+                        crate::archive::shrink_memory(&self.index);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,

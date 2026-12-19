@@ -265,6 +265,9 @@ impl Worker {
                 .conn
                 .as_ref()
                 .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
+            if !waiting_left && let Some(conn) = self.conn.as_ref() {
+                crate::archive::shrink_memory(conn);
+            }
             for waiting in waiting {
                 match waiting {
                     SummaryWaiter::Summarize(reply) => {

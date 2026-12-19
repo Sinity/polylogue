@@ -808,6 +808,13 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Releases unused clean pages from a connection's SQLite page cache back
+/// to the allocator. Called once a writer or helper thread goes idle after a
+/// burst or rebuild, so cold cache pages do not stay allocated or swapped out.
+pub(crate) fn shrink_memory(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+}
+
 /// The statement cache and page cache of a write connection.
 pub(crate) fn writer_settings(conn: &Connection, cache_mib: i64) -> Result<()> {
     // The writer runs a few hundred distinct statements per batch; rusqlite
