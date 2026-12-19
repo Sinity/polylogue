@@ -66,6 +66,7 @@ impl ComposeThread {
         };
         let handle = polylogue_model::spawn_named(THREAD, move || {
             let mut settling = false;
+            let mut cache_warm = false;
             loop {
                 // A round that left a component still receiving its
                 // statements composes it once no commit has marked
@@ -74,6 +75,18 @@ impl ComposeThread {
                     match woken.recv_timeout(SETTLE) {
                         Ok(first) => (first, false),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, true),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if cache_warm {
+                    match woken.recv_timeout(super::IDLE_AFTER) {
+                        Ok(first) => (first, false),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(conn) = worker.conn.as_ref() {
+                                crate::archive::shrink_memory(conn);
+                            }
+                            cache_warm = false;
+                            continue;
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 } else {
@@ -114,6 +127,7 @@ impl ComposeThread {
                 if gone {
                     break;
                 }
+                cache_warm = worker.conn.is_some();
             }
         })?;
         Ok(Self {

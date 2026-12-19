@@ -1403,6 +1403,9 @@ impl WriterThread {
             // by a later one.
             crate::log!(error, "archive writer: checkpoint: {error}");
         }
+        if limit == 0 {
+            crate::archive::shrink_memory(&self.conn);
+        }
     }
 }
 
