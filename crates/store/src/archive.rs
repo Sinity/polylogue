@@ -91,6 +91,13 @@ impl MemoryBudget {
             total: bytes.saturating_mul(3).saturating_div(4),
         }
     }
+    /// The share given to a replacement index writer running beside the
+    /// serving writer, so both stay within the single process allowance.
+    pub fn replacement(self) -> Self {
+        Self {
+            total: (self.total / 2).max(1),
+        }
+    }
     pub fn total(self) -> u64 {
         self.total
     }
