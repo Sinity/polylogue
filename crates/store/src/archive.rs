@@ -812,7 +812,9 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
 /// to the allocator. Called once a writer or helper thread goes idle after a
 /// burst or rebuild, so cold cache pages do not stay allocated or swapped out.
 pub(crate) fn shrink_memory(conn: &Connection) {
-    let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    if let Err(error) = conn.execute_batch("PRAGMA shrink_memory;") {
+        crate::log!(warning, "shrink memory: {error}");
+    }
 }
 
 /// The statement cache and page cache of a write connection.
