@@ -17,6 +17,7 @@ fn another_index_follows_the_existing_archive_writer() {
         fixture.archive.prepare_replacement().unwrap(),
         archive_sender.commit_reader(),
         crate::completion::CommitEvents::default(),
+        true,
     )
     .unwrap();
 
