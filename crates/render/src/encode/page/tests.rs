@@ -73,6 +73,8 @@ fn page() -> ReadDocument {
                 annotation: "annotation:n1@n2".into(),
                 annotation_kind: "finding".into(),
                 author: Author::Agent(None),
+                review: None,
+                accepted: None,
                 text: "It used `>=`.\n\n# A heading the author wrote".into(),
                 // A cited source shows how it stands; its words are archived
                 // text, escaped like any other.

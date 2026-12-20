@@ -24,7 +24,7 @@ use polylogue_model::page::{
 use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference};
 use polylogue_store::{Reader, annotations::StoredPage};
-pub(crate) use read::read;
+pub(crate) use read::{annotation as annotation_content, read};
 
 /// The page a line selects, when its selection is one `page:` reference.
 pub(crate) fn selected(selection: &Selection) -> Result<Option<&RevisionReference>, Failure> {

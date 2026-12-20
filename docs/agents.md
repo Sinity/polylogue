@@ -123,7 +123,7 @@ Resources cost no tool-list tokens: a client lists them once and reads one when 
 | `polylogue://manual` | the full reference, as `help --all` prints it |
 | `polylogue://session/<id>` | a session read as `read` reads it for a model, paged with the same continuation |
 | `polylogue://annotation/<id>` | an annotation with its links, judgments and current revision |
-| `polylogue://page/<root>/contents` (planned) | a page's table of contents with its open items, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
+| `polylogue://page/<root>/contents` | a page's table of contents with its open items, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
 | `polylogue://result/<id>` | a saved result's rows |
 
 A resource read is a read like any other: the caller identity, trust rendering and budgets are the same as for the `rows` call that reads the same thing.
@@ -175,7 +175,7 @@ Agents with a shell may use the CLI, which is the same grammar with equally inst
 
 An agent uses a page when the page is in its scope or named to it; how pages reach briefs is [agent-context.md](agent-context.md#pages-here), and the page model is [pages.md](pages.md).
 
-- **Reading.** `page:NAME read` over MCP pages at 4,000 tokens with `next`, like any reading. `view: "contents"` (or the resource `polylogue://page/<root>/contents`; both planned, not built) will be the cheap first read; `view: "changes"` with `from: "seen"` is the re-entry read.
+- **Reading.** `page:NAME read` over MCP pages at 4,000 tokens with `next`, like any reading. `view: "contents"` (or the resource `polylogue://page/<root>/contents`) is the cheap first read; `view: "changes"` with `from: "seen"` is the re-entry read.
 - **Writing with citations.** The flow the tool descriptions teach: `brief` of the topic, read the hits, `read` with `format: "citation"` on what the text will rest on, write prose whose every statement carries a footnote, then write it: `note` steps with `section` on the page, or a working copy written with the agent's file tools and checked in with `import` ([page-working-copy.md](page-working-copy.md#check-in)). A footnote may give a session and a quotation instead of a span; the write finds the exact span ([page-text.md](page-text.md#cite-by-quote)). The reply lists the citations pinned, the quotes refused (`this text is not in codex:01a20000-0005`) and the paragraphs left uncited ([page-text.md](page-text.md#grounding)). Nothing is blocked for lack of citations; the page shows each paragraph's grounding to the operator.
 - **Proposed until judged.** Text an agent writes on a page shows as proposed until the operator judges it, and an agent's revision of accepted text shows as a tracked change ([pages.md](pages.md#authorship-and-proposals)). The agent sees this in `read` and in its next brief: `your 6 paragraphs on page:flaky-ci: 4 accepted, 1 rejected, 1 proposed`.
 

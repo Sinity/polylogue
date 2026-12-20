@@ -175,11 +175,9 @@ impl Verb for Brief {
                             cursor: call.cursor.map(str::to_owned),
                         })
                     }
-                    Form::Other | Form::Directory => Err(crate::protocol::not_built(
-                        "brief of a page or other rows",
-                        "agent-context.md#brief",
-                    )
-                    .into()),
+                    Form::Directory => {
+                        Err(Failure::bad_request("a directory brief takes no selection"))
+                    }
                 }
             })?
         };
@@ -205,13 +203,6 @@ impl Verb for Brief {
             Form::Query(query) => format!("would brief the archive rows selected by {query:?}"),
             Form::Rows(references) => format!("would brief {} archive rows", references.len()),
             Form::Words(query) => format!("would recall what is known about {query:?}"),
-            Form::Other => {
-                return Err(crate::protocol::not_built(
-                    "brief of a page or other rows",
-                    "agent-context.md#brief",
-                )
-                .into());
-            }
         })
     }
 }
@@ -399,7 +390,6 @@ enum Form {
     Rows(Vec<Reference>),
     /// Only words and quoted phrases.
     Words(String),
-    Other,
 }
 
 fn form(selection: &Selection) -> Form {
@@ -426,7 +416,6 @@ fn subject_form(subject: &LineSubject) -> Form {
             }
         }
         LineSubject::References(references) => reference_form(references),
-        LineSubject::Reference(Reference::Page(_)) => Form::Other,
         LineSubject::Reference(reference) => Form::Rows(vec![reference.clone()]),
     }
 }
