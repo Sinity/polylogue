@@ -753,6 +753,10 @@ impl Engine {
     ) -> bool {
         match message {
             LoopMsg::Changed | LoopMsg::Stop => false,
+            LoopMsg::Instructions(paths) => {
+                self.capture.instructions(paths);
+                true
+            }
             LoopMsg::WalkAgain => {
                 self.catch_up.walk_again();
                 self.recomputing = true;
