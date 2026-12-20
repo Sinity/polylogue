@@ -64,7 +64,10 @@ let
               default = { };
               type = types.attrsOf (
                 types.submodule {
-                  options.kind = mkOption { type = types.enum [ "file" ]; default = "file"; };
+                  options.kind = mkOption {
+                    type = types.enum [ "file" ];
+                    default = "file";
+                  };
                   options.path = mkOption {
                     type = absolutePath;
                     description = "File the named notice outlet may update.";
