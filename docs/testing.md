@@ -86,7 +86,7 @@ Coverage-guided fuzz targets live in the workspace member `fuzz/` (`polylogue-fu
 - `reference`: text through the reference parser; a reference that parses prints and parses back to an equal one.
 - `line`: words (one per line, standard input after a NUL) through the command line's parser; a request it makes prints as its command line, which reads back to the same request.
 
-Seeds under `fuzz/seeds/<target>/` come from the neutral golden inputs and the parsers' tests; `seeds_replay_without_panic` replays them in the ordinary suite. `cargo xtask fuzz list` names the targets, `cargo xtask fuzz run TARGET --seconds N --memory-mb M --output DIR` runs one from its seeds through cargo-fuzz and keeps the corpus and any crash under `DIR`, and `cargo xtask fuzz replay TARGET INPUT --output DIR` runs one input. The nightly `fuzz` workflow runs each target for a fixed time and uploads a crashing input; a crash becomes a fix with its input as a seed.
+Seeds under `fuzz/seeds/<target>/` come from the neutral golden inputs and the parsers' tests; `seeds_replay_without_panic` replays them in the ordinary suite. `cargo xtask fuzz list` names the targets, `cargo xtask fuzz run TARGET --seconds N --memory-mb M --output DIR` runs one from its seeds through cargo-fuzz and keeps the corpus and any crash under `DIR`, and `cargo xtask fuzz replay TARGET INPUT --output DIR` runs one input. The scheduled `fuzz` workflow runs each target for a fixed time twice a day and uploads a crashing input; a crash becomes a fix with its input as a seed.
 
 ## Benchmarks
 
@@ -131,10 +131,11 @@ Besides these, the measured behaviour is interactive reads, the CLI latency clas
 
 The report times daemon startup separately and gives a cold archive up to two minutes to open its socket. The first scenario's first request measures the new process before deliberate warm-up. The report includes pre-start index residency so process startup is not mistaken for evicted file pages. Every later scenario primes its request before measuring 20 warm repetitions by default. A percentile requires the full set of verified replies; incomplete runs still show every attempt and failure. CLI and MCP compare the ordered typed content as well as the expected text. The headless Chrome run follows the rendered navigation and checks that the visible page contains it. Reports keep sample timings, outcomes, answer digests, misses, host load, and both executable revisions in native benchmark history. On Linux the report records daemon and status-worker I/O and CPU over each timed request and the arm as a whole. Those counters can include overlapping background work. The status log's completed slow statements give additional worker context. Run through the existing `measure` operation on isolated copies while leaving the live daemon undisturbed.
 
-The [landing queue](development.md#landing) runs `cargo xtask check` on the
-host before merge. The nightly GitHub workflow independently runs the same
-command on master and uploads available JUnit reports as `junit-test`.
-Use `gh run list --workflow check.yml` to find those runs.
+The [landing queue](development.md#landing) runs the merge check (lint,
+build and affected tests) on the host before merge. The scheduled `check`
+workflow runs the whole `cargo xtask check` on master four times a day and
+uploads available JUnit reports as `junit-test`. Use
+`gh run list --workflow check.yml` to find those runs.
 
 ### Measuring a stored archive
 

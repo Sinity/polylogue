@@ -1,10 +1,13 @@
-name: Nightly confirmation
+name: Full check
 
-# The host checks the exact commit before merge. This independent run
-# exercises the default branch with the tools pinned in flake.lock.
+# Before merge the host checks only what a change can affect. This run is
+# the whole check of the default branch with the tools pinned in
+# flake.lock, four times a day; a failure becomes a Beads issue on the
+# host and is fixed forward.
 on:
   schedule:
-    - cron: "37 0 * * *"
+    - cron: "37 0,6,12,18 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
