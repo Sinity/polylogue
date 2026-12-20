@@ -9,6 +9,12 @@
 arrival-orders = { max-threads = 2 }
 
 [profile.default]
+# Tests spawn full writers/daemons with ~25 OS threads each. Uncapped
+# nextest runs one test process per logical CPU (32 on a 16-core host),
+# oversubscribing the scheduler and SQLite tmpfs ~800 threads deep: the
+# 14 generated query tests all timed out at 120 s uncapped, and passed in
+# 10 s total with test-threads = 8.
+test-threads = 8
 # A test still running after two minutes is hung: report it at 30 s and
 # terminate it after four periods.
 slow-timeout = { period = "30s", terminate-after = 4 }
