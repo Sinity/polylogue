@@ -52,7 +52,7 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
 /// against other revisions remains the accepting transaction's job.
 pub fn check_statement(statement: &NewAnnotation) -> Result<()> {
     let mut prepared = statement.clone();
-    text_and_relations(&mut prepared)?;
+    text_and_relations(&mut prepared, &|reference, _| Ok(reference.clone()))?;
     shape(&prepared).map(|_| ())
 }
 
