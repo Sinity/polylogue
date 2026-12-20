@@ -6,19 +6,19 @@ fn authored(d: &TestDaemon, id: &str, text: &str) -> command_surface::Answer<Val
         json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":text}]}),
     )
     .id(id)
-    .caller(crate::operation::Caller::local(
-        command_surface::Via::Web,
-        Default::default(),
-    ))
+    .by_operator()
     .answer(&d.daemon)
 }
 
-fn deliveries(d: &TestDaemon) -> Vec<Value> {
-    let answer = crate::test_answers::ok(crate::test_answers::listing(test_daemon::call(
+fn listing(d: &TestDaemon) -> command_surface::Answer<Value> {
+    crate::test_answers::listing(test_daemon::call(
         &d.daemon,
         "rows",
         json!({"selection":"deliveries","fields":["id"]}),
-    )));
+    ))
+}
+fn deliveries(d: &TestDaemon) -> Vec<Value> {
+    let answer = crate::test_answers::ok(listing(d));
     answer["rows"].as_array().unwrap().clone()
 }
 
@@ -46,7 +46,7 @@ fn bare_alias_text_sends_nothing() {
         "@reviewer look here\n> @[claude-code:absent] quote\n\n    @[claude-code:absent] example\n\n```\n@[claude-code:absent] fenced\n```",
     );
     assert!(answer.value().is_some(), "{answer:?}");
-    assert!(deliveries(&d).is_empty());
+    assert_eq!(crate::test_answers::empty(listing(&d))["rows"], json!([]));
 }
 
 #[test]
@@ -89,10 +89,7 @@ fn editing_the_surrounding_prose_does_not_repeat_a_send() {
             json!({"selection":target,"steps":[{"verb":"edit","text":text}]}),
         )
         .id(id)
-        .caller(crate::operation::Caller::local(
-            command_surface::Via::Web,
-            Default::default(),
-        ))
+        .by_operator()
         .answer(&d.daemon)
     };
     let first = deliveries(&d);
@@ -163,13 +160,18 @@ fn member_address_prefers_shared_pages_then_global_and_lists_ambiguity() {
     bind("me", "author", &sender, Some("page:design"));
     bind("peer", "reviewer", &other, Some("page:design"));
     assert_eq!(resolve(None).unwrap(), other);
-    bind("elsewhere", "reviewer", &sender, Some("page:tests"));
+    bind(
+        "elsewhere",
+        "reviewer",
+        &SessionId::parse("claude-code:s3").unwrap(),
+        Some("page:tests"),
+    );
     let Err(polylogue_store::StoreError::Ambiguous { candidates, .. }) = resolve(None) else {
         panic!("expected two possible recipients")
     };
     assert_eq!(
         candidates,
-        ["session:claude-code:s1", "session:claude-code:s2"]
+        ["session:claude-code:s2", "session:claude-code:s3"]
     );
     bind("global", "reviewer", &sender, None);
     assert_eq!(resolve(None).unwrap(), sender);

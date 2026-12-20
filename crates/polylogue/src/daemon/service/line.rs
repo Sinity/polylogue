@@ -703,7 +703,10 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
     if rows.wait.is_some() && !rows.steps.is_empty() {
         return Err(Failure::bad_request("--wait needs a listing without verbs"));
     }
-    if matches!(given, LineSubject::Reference(Reference::Page(_))) && streams(rows) {
+    if matches!(given, LineSubject::Reference(Reference::Page(_)))
+        && streams(rows)
+        && !matches!(rows.steps.as_slice(), [Step::Read(read)] if !read.follow && read.delivery == polylogue_model::read::ReadDelivery::Bundle)
+    {
         return Err(crate::protocol::not_built(
             "a streamed or followed read of a page (it reads whole: redirect standard output)",
             "pages.md#reading",

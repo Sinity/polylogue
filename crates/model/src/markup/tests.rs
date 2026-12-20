@@ -11,7 +11,7 @@ fn message(text: &str) -> Message {
 #[test]
 fn marker_footnote_continuation_lines_become_definitions() {
     let markers = extract(&message(
-        "::finding(page=notes, section=\"A, B\"): A finding.[^s]\n  [^s]: [source](session:codex:01a20000-0005)",
+        "::finding(page=notes, section=\"A, B\"): A finding.[^s]\n  [^s]: [source](message:codex:msg_01a20000u2)",
     ));
     let MarkerBody::Page(append) = markers[0].body.as_ref().map_err(String::as_str).unwrap() else {
         panic!("expected placement")

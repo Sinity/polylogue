@@ -23,7 +23,7 @@ pub(in crate::writer) struct NewBlock {
     pub source_position: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::writer) struct MarkerLocation {
     pub block: usize,
     pub offset: usize,
@@ -339,19 +339,8 @@ pub(in crate::writer) fn write_messages(
         MESSAGE_COLUMNS.len() + 2,
         &rows,
     )?;
-    if !markers.is_empty() {
-        let mut insert = tx.prepare_cached(
-            "INSERT INTO message_marker(message_pk,block,offset,id,problem) VALUES(?1,?2,?3,?4,?5)",
-        )?;
-        for (pk, marker) in markers {
-            insert.execute(rusqlite::params![
-                pk,
-                marker.block,
-                marker.offset,
-                marker.id,
-                marker.problem
-            ])?;
-        }
+    for (pk, marker) in markers {
+        insert_marker(tx, pk, marker)?;
     }
     parses::insert_rows(
         tx,
@@ -425,4 +414,18 @@ pub(in crate::writer) fn write_messages(
         }
     }
     Ok(written)
+}
+
+pub(super) fn insert_marker(tx: &Connection, pk: i64, marker: &MarkerLocation) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO message_marker(message_pk,block,offset,id,problem) VALUES(?1,?2,?3,?4,?5)",
+    )?
+    .execute(rusqlite::params![
+        pk,
+        marker.block,
+        marker.offset,
+        marker.id,
+        marker.problem
+    ])?;
+    Ok(())
 }

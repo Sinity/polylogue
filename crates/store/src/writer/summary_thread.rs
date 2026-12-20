@@ -274,10 +274,18 @@ impl Worker {
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(every, large_requests)
             });
-            waiting_left = self
-                .conn
-                .as_ref()
-                .is_some_and(|conn| crate::summary::any_waiting(conn).unwrap_or(false));
+            waiting_left = self.conn.as_ref().is_some_and(|conn| {
+                // During a fill retry the initial quiet interval only until
+                // the first summaries are visible. The fill wakes us at its end.
+                crate::summary::any_waiting(conn).unwrap_or(false)
+                    && !(crate::index::file::IndexStart::recorded(conn)
+                        .is_ok_and(|start| start.is_some())
+                        && conn
+                            .query_row("SELECT EXISTS(SELECT 1 FROM summary_state)", [], |row| {
+                                row.get::<_, bool>(0)
+                            })
+                            .unwrap_or(false))
+            });
             cache_warm = self.conn.is_some();
             for waiting in waiting {
                 match waiting {

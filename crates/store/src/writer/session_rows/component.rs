@@ -405,6 +405,7 @@ pub(in crate::writer) struct ShownMessage {
     /// Field group and supplying statement, ordered.
     pub routes: Vec<(String, i64)>,
     pub blocks: Vec<ShownBlock>,
+    pub markers: Vec<insert::MarkerLocation>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -577,6 +578,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
                     copy_of: copy_of.clone(),
                     columns: message.row.into_iter().skip(1).collect(),
                     routes,
+                    markers: message.markers,
                     blocks,
                 },
             )?;
@@ -901,7 +903,11 @@ pub(in crate::writer) fn read_message(conn: &Connection, pk: i64) -> Result<Show
         .query_map([pk], |r| <(String, i64)>::try_from(r))?
         .collect::<rusqlite::Result<_>>()?;
 
+    let markers = conn.prepare_cached("SELECT block,offset,id,problem FROM message_marker WHERE message_pk=?1 ORDER BY block,offset")?
+        .query_map([pk],|r|Ok(insert::MarkerLocation{block:r.get(0)?,offset:r.get(1)?,id:r.get(2)?,problem:r.get(3)?}))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(ShownMessage {
+        markers,
         session,
         copy_of,
         columns,
@@ -1137,6 +1143,9 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
             }
             insert_blocks(tx, pk, session_pk, &shown.blocks)?;
             write_routes(tx, pk, &shown.routes)?;
+            for marker in &shown.markers {
+                insert::insert_marker(tx, pk, marker)?;
+            }
             shown_pks.insert(id, pk);
             continue;
         };
@@ -1185,6 +1194,13 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
         } else {
             clear_block_rows(tx, pk, &mut released_texts)?;
             insert_blocks(tx, pk, session_pk, &shown.blocks)?;
+        }
+        if old.markers != shown.markers {
+            tx.prepare_cached("DELETE FROM message_marker WHERE message_pk=?1")?
+                .execute([pk])?;
+            for marker in &shown.markers {
+                insert::insert_marker(tx, pk, marker)?;
+            }
         }
         if old.routes != shown.routes {
             tx.prepare_cached("DELETE FROM message_route WHERE message_pk=?1")?

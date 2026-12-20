@@ -208,6 +208,10 @@ fn the_command_line_and_mcp_build_the_same_page() {
              ## Findings\n\
              slot annotation:c-finding-1.1 · placed by {a}\n\
              \n\
+             proposed\n\
+             polylogue annotation:c-finding-1.2@c-finding-1.2 judge accept\n\
+             polylogue annotation:c-finding-1.2@c-finding-1.2 judge reject\n\
+             polylogue annotation:c-finding-1.2@c-finding-1.2 edit\n\
              Weekday arithmetic used `>=` where it needs `>`; see [the review]({SESSION}).\n\
              — finding by {a} · annotation:c-finding-1.2@c-finding-1.2\n\
              slot annotation:c-finding-1.3 · placed by {a}\n\

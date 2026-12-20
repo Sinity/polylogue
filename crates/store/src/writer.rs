@@ -600,13 +600,11 @@ impl Writer {
 }
 
 /// Read-only secondary indexes deferred until a private replacement index
-/// finishes filling, so row inserts skip maintaining ~7.4 GiB of random-keyed
-/// B-trees (plnext-sjuf.147). Zero writer or summary queries use these.
+/// finishes filling. Composition and summary queries still need the
+/// event order and kind indexes during the fill.
 const DEFERRED_ON_REPLACEMENT: &[&str] = &[
     "message_time",
     "message_period",
-    "event_session_order",
-    "event_kind",
     "event_time",
     "event_period",
 ];
@@ -713,6 +711,8 @@ impl IndexWriter {
             isolated: HashSet::new(),
             lost_batch: None,
             deferred_indexes,
+            first_serving_batch: !is_replacement
+                && !index.exists("SELECT EXISTS(SELECT 1 FROM summary_state)", [])?,
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
@@ -1140,6 +1140,7 @@ struct IndexWriterThread {
     archive_reads: Connection,
     index: Connection,
     deferred_indexes: Vec<(String, String)>,
+    first_serving_batch: bool,
     files: Arc<IndexFiles>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
@@ -1589,7 +1590,10 @@ impl IndexWriterThread {
         // a long session reaches many batches in no particular order, and
         // folding it after each one rewrites its transcript from an early
         // line every time.
-        if after.derived_from && !self.filling() {
+        // Publish the newest committed sessions once so that date-filtered
+        // readings work even when an older parse blocks the serving fill.
+        let first = after.messages > 0 && std::mem::take(&mut self.first_serving_batch);
+        if after.derived_from && (first || !self.filling()) {
             self.summaries
                 .request(summary_thread::SummaryWaiter::Nobody);
         }

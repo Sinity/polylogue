@@ -48,7 +48,7 @@
     "92acebf5b2e325829b05a23fbae4b3dcbfdb4f354196541a71ca2f8c418e12f2"
   ],
   "claude-code-side": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=6,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,native-documents=1,claude-code=6,claude-code-side-files=3,inline-bytes=1",
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
@@ -56,16 +56,16 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-rollout=3,hook-spool=2,inline-bytes=1",
-    "8ae25e8288fdbc4a8195b56adc109652fa680a0f8fe6869975fae1999553c437"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-rollout=4,hook-spool=2,inline-bytes=1",
+    "c755bbd827b9a7f01e3808842b875f7edac1411c62248af8b04cb7d5a8fc2dec"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex-cloud=1",
     "767cb3a07f133a813a21bff568ccf4bb6b0c6d2d4ca0be0dffe8e5ad85c016fd"
   ],
   "codex-database": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-database=2,hook-spool=2,row-dump=1,inline-bytes=1",
-    "216494f930aa51542df48f290173b83c01f6e19a6d99421a52acf80d98753629"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-database=3,hook-spool=2,row-dump=1,inline-bytes=1",
+    "f7879bf6f2e48ed924871fa9c4a9412243f407c5766300450dfdf0b516c010a9"
   ],
   "direct-llm-api": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=6,inline-bytes=1,openai-chat=3",

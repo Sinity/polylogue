@@ -298,16 +298,20 @@ fn online_rebuild_keeps_reads_and_writes_live_and_reopens_the_new_index() {
     fault::clear();
     let new_files = installed.canonicalize().unwrap();
     assert_ne!(new_files, old_files);
-    let next = d.daemon.reads.reader().unwrap();
-    assert_ne!(
-        next.read_position().unwrap().index_instance,
-        old_position.index_instance
-    );
+    // A separate client may wait for capacity while the old read stays pinned.
+    let daemon = Arc::clone(&d.daemon);
+    let instance = std::thread::spawn(move || {
+        let next = daemon.reads.reader().unwrap();
+        let second = polylogue_model::SessionId::parse("claude-code:during-replacement").unwrap();
+        assert_eq!(next.messages(&second, false).unwrap().len(), 1);
+        next.read_position().unwrap().index_instance
+    })
+    .join()
+    .unwrap();
+    assert_ne!(instance, old_position.index_instance);
     assert_eq!(old.read_position().unwrap(), old_position);
-    let second = polylogue_model::SessionId::parse("claude-code:during-replacement").unwrap();
-    assert_eq!(next.messages(&second, false).unwrap().len(), 1);
     assert!(old_files.exists());
-    drop((old, next));
+    drop(old);
     let query = |selection: &str| {
         test_daemon::Call::new("rows", serde_json::json!({"selection": selection}))
             .answer(&d.daemon)

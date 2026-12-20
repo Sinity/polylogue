@@ -157,6 +157,9 @@ impl MeasuredBlocks {
     fn strip(block: &mut Block) -> usize {
         let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::capacity);
         match block {
+            // Marker identities depend on the selected message ID, which is
+            // only known when binding the row. Charge candidate prose until then.
+            Block::Text { text } if text.contains("::") => text.capacity(),
             Block::Text { text } => {
                 *text = String::new();
                 0

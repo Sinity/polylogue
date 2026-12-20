@@ -52,6 +52,15 @@ impl Messages {
         self.bytes += size_of::<ShownMessage>()
             + payload(&row.columns)
             + row
+                .markers
+                .iter()
+                .map(|m| {
+                    size_of::<insert::MarkerLocation>()
+                        + m.id.len()
+                        + m.problem.as_ref().map_or(0, String::len)
+                })
+                .sum::<usize>()
+            + row
                 .blocks
                 .iter()
                 .map(|b| {
@@ -119,6 +128,7 @@ fn open(index: &Connection) -> Result<Connection> {
          CREATE TABLE block(pk INTEGER PRIMARY KEY,message_pk,session_pk,{BLOCK_COLUMNS});
          CREATE INDEX by_message ON block(message_pk,position);
          CREATE TABLE tool_call(session_pk,call_block_pk INTEGER PRIMARY KEY,{CALL_COLUMNS});
+         CREATE TABLE message_marker(message_pk,block,offset,id,problem,PRIMARY KEY(message_pk,block,offset)) WITHOUT ROWID;
          CREATE TABLE message_route(message_pk,field_group,statement_pk,
             PRIMARY KEY(message_pk,field_group,statement_pk)) WITHOUT ROWID;",
         MESSAGE_COLUMNS.join(",")
@@ -147,6 +157,9 @@ fn stage(db: &Connection, row: &ShownMessage) -> Result<i64> {
         |r| r.get(0),
     )?;
     insert_blocks(db, pk, session, &row.blocks)?;
+    for marker in &row.markers {
+        insert::insert_marker(db, pk, marker)?;
+    }
     write_routes(db, pk, &row.routes)?;
     Ok(pk)
 }

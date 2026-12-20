@@ -1041,7 +1041,11 @@ fn marker_written_when_message_parsed_and_reparse_writes_nothing_new() {
     let home = ClaudeHome::new();
     home.append(
         "continuation.jsonl",
-        &fragment("reply", "::finding: Reproduced the missing row."),
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            "::finding: Reproduced the missing row.",
+        ),
     );
     for rebuild in [false, true] {
         if rebuild {
@@ -1058,7 +1062,7 @@ fn marker_written_when_message_parsed_and_reparse_writes_nothing_new() {
 #[test]
 fn marker_heading_and_slot_write_page_structure() {
     let home = ClaudeHome::new();
-    home.append("continuation.jsonl",&fragment("reply","::heading(page=plan, level=2): Evidence\n::slot(page=plan, section=Evidence): session:claude-code:continuation"));
+    home.append("continuation.jsonl",&polylogue_testkit::claude_assistant("reply","continuation","::heading(page=plan, level=2): Evidence\n::slot(page=plan, section=Evidence): session:claude-code:continuation"));
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
@@ -1083,7 +1087,7 @@ fn marker_on_page_pins_its_footnote() {
         "continuation.jsonl",
         &claude_user("prompt", "continuation", "a missing row"),
     );
-    home.append("continuation.jsonl",&fragment("reply","::finding(page=plan, section=Evidence): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
+    home.append("continuation.jsonl",&polylogue_testkit::claude_assistant("reply","continuation","::finding(page=plan, section=Evidence): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
@@ -1095,7 +1099,11 @@ fn an_invalid_marker_is_counted_without_losing_the_next_note() {
     let home = ClaudeHome::new();
     home.append(
         "continuation.jsonl",
-        &fragment("reply", "::setting: forbidden\n::note: kept"),
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            "::setting: forbidden\n::note: kept",
+        ),
     );
     let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
     let report = engine.run_until_idle().unwrap();
@@ -1139,8 +1147,9 @@ fn finding_marker_in_reply_becomes_an_answer_annotation() {
     let question = format!("annotation:{id}@{id}");
     home.append(
         "continuation.jsonl",
-        &fragment(
+        &polylogue_testkit::claude_assistant(
             "reply",
+            "continuation",
             &format!("::finding(replies_to={question}): Reproduced."),
         ),
     );
@@ -1160,7 +1169,11 @@ fn marker_gone_leaves_results_without_erasing_its_history() {
         ("No directive here", 0),
         ("::note: Keep the trace", 1),
     ] {
-        std::fs::write(home.file(file), fragment("reply", text)).unwrap();
+        std::fs::write(
+            home.file(file),
+            polylogue_testkit::claude_assistant("reply", "continuation", text),
+        )
+        .unwrap();
         let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
         let report = engine.run_until_idle().unwrap();
         assert!(report.errors.is_empty(), "{report:?}");

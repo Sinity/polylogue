@@ -3700,7 +3700,7 @@ fn markup_query_send_reaches_running_only() {
     let note = |id: &str| {
         test_daemon::Call::new("rows",json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"@[sessions] progress update"}]}))
         .id(id)
-        .caller(crate::operation::Caller::local(command_surface::Via::Web,Default::default()))
+        .by_operator()
         .answer(&d.daemon)
     };
     let first = note("query-marker");
