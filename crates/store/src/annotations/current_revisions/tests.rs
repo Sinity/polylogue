@@ -760,3 +760,28 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn verb_title_beats_marker() {
+    let mut world = World::new();
+    let title = |text: &str| UserWrite::Assert {
+        annotations: vec![statement(AnnotationKind::Title, None, text.into())],
+    };
+    let first = world.write(title("Chosen title")).unwrap();
+    let later = world
+        .write_via(Channel::Markup, title("Generated title"))
+        .unwrap();
+    assert!(later.repeat);
+    assert_eq!(world.heads(&first.id), vec![first.id]);
+}
+
+#[test]
+fn latest_marker_wins_among_markers() {
+    let mut world = World::new();
+    let title = |text: &str| UserWrite::Assert {
+        annotations: vec![statement(AnnotationKind::Title, None, text.into())],
+    };
+    let first = world.write_via(Channel::Markup, title("Earlier")).unwrap();
+    let later = world.write_via(Channel::Markup, title("Later")).unwrap();
+    assert_eq!(world.heads(&first.id), vec![later.id]);
+}

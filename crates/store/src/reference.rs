@@ -1,5 +1,6 @@
 //! Original recorded text, before view filtering, masking or alternate. Source
 //! hashes stream these same chunks and never load a whole session at once.
+pub(crate) mod citation;
 mod source_text;
 
 use crate::ConnExt as _;

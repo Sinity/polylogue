@@ -172,12 +172,15 @@ fn query_values_and_session_citations_name_the_unbuilt_behavior() {
 }
 
 #[test]
-fn a_message_cited_by_quote_names_the_unbuilt_behavior() {
+fn a_message_citation_keeps_the_words_to_locate_at_write_time() {
     assert_eq!(
-        links("A source.[^one]\n\n[^one]: \"words\" <message:codex:m>"),
-        Err(TextError::NotBuilt {
-            what: "citing a message by quote",
-        }),
+        links("A source.[^one]\n\n[^one]: \"words\" <message:codex:m>").unwrap(),
+        [link(
+            LinkRole::Cites,
+            "message:codex:m",
+            Some("words"),
+            None
+        )],
     );
     // Without a quote a message is cited as written.
     assert_eq!(
@@ -291,6 +294,43 @@ fn text_without_a_slot_comment_is_new_and_a_bad_header_is_refused() {
         parse_working_copy("---\npage: x\nshape: y\n---\n"),
         Err(TextError::WorkingCopy { line: 3, .. })
     ));
+}
+
+#[test]
+fn marker_in_code_or_quote_ignored() {
+    let source = r#"    ::note: indented
+
+> ::note: quoted
+::note: lazy continuation of the quote
+
+~~~md
+::note: fenced
+~~~
+
+\::note: escaped
+
+`::note: inline`
+
+   ::finding: retained
+  second line
+
+@[codex:abcd] delivery
+::finding: retained
+"#;
+    let lines = marker_lines(source);
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.head, line.occurrence))
+            .collect::<Vec<_>>(),
+        [
+            ("::finding: retained", 0),
+            ("@[codex:abcd] delivery", 0),
+            ("::finding: retained", 1)
+        ]
+    );
+    assert_eq!(lines[0].continuation, "second line");
+    assert_eq!(lines[0].offset, source.find("::finding: retained").unwrap());
 }
 
 #[test]
