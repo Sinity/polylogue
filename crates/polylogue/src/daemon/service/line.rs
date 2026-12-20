@@ -23,6 +23,8 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub(crate) mod sends;
+
 pub(crate) struct Line;
 
 impl Operation for Line {
@@ -235,11 +237,24 @@ fn standalone_brief(rows: &Rows) -> bool {
         && matches!(rows.steps.as_slice(), [Step::Brief(_)])
 }
 
+fn member_alias(text: &str) -> Option<&str> {
+    text.trim()
+        .strip_prefix('@')
+        .filter(|alias| !alias.is_empty() && !alias.contains(char::is_whitespace))
+}
+
 fn expand_sessions(
     given: LineSubject,
     exact: bool,
     call: &Call<'_>,
 ) -> Result<LineSubject, Failure> {
+    if let LineSubject::Query(text) = &given
+        && let Some(alias) = member_alias(text)
+    {
+        return Ok(LineSubject::Reference(Reference::Session(
+            call.reader()?.member_session(alias, None)?,
+        )));
+    }
     let has_session = match &given {
         LineSubject::Reference(Reference::Session(_)) => true,
         LineSubject::References(refs) => refs.iter().any(|r| matches!(r, Reference::Session(_))),
@@ -260,8 +275,12 @@ pub(crate) fn brief_subject(
 ) -> Result<(LineSubject, Option<ResolvedRows>), Failure> {
     let subject = match given {
         LineSubject::Query(text) => {
-            let saved = saved_word(text, |word| Ok(reader.saved_query_named(word)?))?;
-            LineSubject::Query(saved.unwrap_or_else(|| text.clone()))
+            if let Some(alias) = member_alias(text) {
+                LineSubject::Reference(Reference::Session(reader.member_session(alias, None)?))
+            } else {
+                let saved = saved_word(text, |word| Ok(reader.saved_query_named(word)?))?;
+                LineSubject::Query(saved.unwrap_or_else(|| text.clone()))
+            }
         }
         other => expand_named(other.clone(), reader)?,
     };
@@ -396,7 +415,7 @@ fn saved_word(
 fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str> {
     match (&rows.selection, rows.references.is_empty()) {
         (Some(_), true) if saved.is_some() => saved,
-        (Some(text), true) if named(text).is_none() => Some(text),
+        (Some(text), true) if named(text).is_none() && member_alias(text).is_none() => Some(text),
         _ => None,
     }
 }
@@ -1273,7 +1292,7 @@ fn execute_steps(
                         .read(read, selection, &step_call)
                         .and_then(StepDone::checked)
                 }
-                _ => step.run(selection, &step_call),
+                _ => sends::run(step, selection, &step_call),
             }
         };
         // Each step inherits the original line deadline. A preceding writer

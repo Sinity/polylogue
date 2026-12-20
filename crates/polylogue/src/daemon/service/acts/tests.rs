@@ -3663,3 +3663,56 @@ fn an_answer_shown_by_a_replaced_host_reaches_nothing_on_its_replacement() {
 }
 
 mod role_launch;
+
+#[test]
+fn markup_query_send_reaches_running_only() {
+    let d = test_daemon::start_with_clock("running by hooks", at("2026-03-01T10:30:00Z"));
+    let now = d.daemon.config.requests.now().unix_ms();
+    let project = d.home.join(".claude/projects/-p");
+    std::fs::write(
+        project.join("ended.jsonl"),
+        polylogue_testkit::claude_user("u2", "ended", "long ago"),
+    )
+    .unwrap();
+    hook_events(
+        &d.config,
+        &[
+            (
+                "claude-code",
+                "s1",
+                "UserPromptSubmit",
+                "2026-03-01T10:25:00Z",
+            ),
+            ("claude-code", "ended", "SessionEnd", "2026-03-01T10:25:00Z"),
+        ],
+    );
+    d.wait_for(|_| {
+        let reader = d.daemon.reads.reader().unwrap();
+        reader
+            .live_state("claude-code:s1", now)
+            .unwrap()
+            .is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Working)
+            && reader
+                .live_state("claude-code:ended", now)
+                .unwrap()
+                .is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Ended)
+    });
+    let note = |id: &str| {
+        test_daemon::Call::new("rows",json!({"selection":"session:claude-code:s1","steps":[{"verb":"note","text":"@[sessions] progress update"}]}))
+        .id(id)
+        .caller(crate::operation::Caller::local(command_surface::Via::Web,Default::default()))
+        .answer(&d.daemon)
+    };
+    let first = note("query-marker");
+    assert_eq!(claim_ids(&d).len(), 1, "{first:?}");
+    let second = note("query-marker");
+    assert!(claim_ids(&d).is_empty(), "{second:?}");
+    let ended = test_daemon::Call::new(
+        "internal mail-claim",
+        json!({"session":"claude-code:ended"}),
+    )
+    .authorship(invocation(&d).authorship)
+    .channel(command_surface::Via::Hook)
+    .answer(&d.daemon);
+    assert_eq!(crate::test_answers::json(ended)["deliveries"], json!([]));
+}

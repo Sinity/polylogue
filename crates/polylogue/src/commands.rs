@@ -449,6 +449,11 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "rows",
+        argument_access: &[(
+            "steps",
+            ToolAccess::Act,
+            crate::daemon::service::line::sends::needs_act,
+        )],
         reason: "Acts on selected rows with verbs, in order, on every surface",
         // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,
