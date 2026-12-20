@@ -222,7 +222,7 @@ fn a_request_committed_by_an_earlier_model_is_read_not_refused() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(read, [id.clone()]);
+    assert_eq!(read, std::slice::from_ref(id));
     let mut changed = records[0].clone();
     changed.request.machine = "another-machine".into();
     assert!(matches!(
