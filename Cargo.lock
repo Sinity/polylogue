@@ -4317,13 +4317,17 @@ dependencies = [
  "blake3",
  "clap",
  "devkit",
+ "hashed-blobs",
  "libc",
  "notify",
  "polylogue-sandbox",
  "polylogue-testkit",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "workspace-hack",
+ "zip",
+ "zstd",
 ]
 
 [[package]]
