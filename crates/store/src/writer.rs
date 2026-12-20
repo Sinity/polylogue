@@ -531,11 +531,17 @@ impl WriterSender {
             .prepare_selection(self.index.files()?, replayed)
     }
 
-    /// Starts a private index writer using the same capture resources.
+    /// Starts a private index writer using the same capture resources,
+    /// with half the memory budget so it and the serving writer share the
+    /// process allowance.
     pub fn start_replacement(&self) -> Result<Writer> {
-        let archive = &self.index.location;
+        let archive = self
+            .index
+            .location
+            .clone()
+            .with_memory_budget(self.index.location.memory_budget().replacement());
         let index = IndexWriter::start(
-            archive,
+            &archive,
             archive.prepare_replacement()?,
             self.archive.commit_reader(),
             crate::completion::CommitEvents::default(),
