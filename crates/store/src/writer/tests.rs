@@ -31,7 +31,6 @@ mod arrival_orders;
 mod batches;
 mod build_upkeep;
 mod capture_commits;
-mod composition_pending;
 mod empty_source;
 mod event_statements;
 mod extent_checkpoint;
@@ -53,6 +52,7 @@ mod session_summaries;
 mod sparse_block_selection;
 mod status_totals;
 mod stopping;
+mod storage_failures;
 mod stored_replay;
 mod stored_values;
 mod summary_folds;
@@ -81,7 +81,7 @@ impl TestArchive {
         drop(writer);
         let root = archive.root.clone();
         let index = archive.paths.index_db();
-        let budget = archive.memory_budget();
+        let summary_work = archive.summary_work_kib();
         let log = archive.index_log_limit();
         let catalog = archive.state.prices.catalog.clone();
         drop(archive);
@@ -99,7 +99,9 @@ impl TestArchive {
         };
         Self::start(
             dir,
-            archive.with_memory_budget(budget).with_index_log_limit(log),
+            archive
+                .with_summary_work_kib(summary_work)
+                .with_index_log_limit(log),
             lock,
         )
     }

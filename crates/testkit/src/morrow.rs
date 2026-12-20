@@ -112,7 +112,6 @@ impl Morrow {
             clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
             roots: polylogue_engine::Roots::new(self.home.clone()),
             workers: 3,
-            memory_budget: Default::default(),
             reader_memory_bytes: 128 << 20,
             bytes_in_flight: 64 << 20,
             machine: "morrow-machine".into(),

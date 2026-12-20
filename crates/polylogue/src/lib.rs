@@ -70,33 +70,17 @@ pub fn main() -> ExitCode {
             polylogue_store::log!(progress, "  {line}");
         }
     });
-    let timing = std::env::var_os("POLYLOGUE_TIMING_WORKERS").is_some();
-    polylogue_store::timing::set_workers_enabled(timing);
+    // Before any connection opens: SQLite reads the same two variables when
+    // it starts and takes its error log only before then.
+    polylogue_store::write_failure::install(polylogue_store::write_failure::SqliteEnvironment {
+        sqlite_tmpdir: std::env::var_os("SQLITE_TMPDIR").map(Into::into),
+        tmpdir: std::env::var_os("TMPDIR").map(Into::into),
+    });
+    polylogue_store::timing::record_threads();
     polylogue_store::log::set_performance_enabled(
         std::env::var_os("POLYLOGUE_LOG_PERFORMANCE").as_deref() == Some(std::ffi::OsStr::new("1")),
     );
-    let result = run_with_writer_profile();
-    if timing {
-        eprintln!(
-            "{}",
-            serde_json::json!({
-                "pipeline_timings": polylogue_store::timing::stage_seconds().into_iter()
-                    .map(|(stage, seconds)| (stage.name(), seconds))
-                    .collect::<std::collections::BTreeMap<_, _>>(),
-                "workers": polylogue_store::timing::workers(),
-                "process_cpu_seconds": polylogue_store::timing::process_cpu_seconds(),
-                "sqlite_memory_peak_bytes": polylogue_store::timing::sqlite_memory_peak(),
-            })
-        );
-        // C codecs and SQLite use libc rather than Rust's global allocator.
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        #[allow(unsafe_code)]
-        // SAFETY: libc synchronizes its own allocator statistics and takes no pointers.
-        unsafe {
-            libc::malloc_stats();
-        }
-    }
-    result
+    run_with_writer_profile()
 }
 
 fn run_with_writer_profile() -> ExitCode {

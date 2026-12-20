@@ -65,96 +65,14 @@ fn raise_commit_number(tx: &Connection, schema: &str) -> Result<u64> {
     Ok(next)
 }
 
-/// One process allowance, split between the index writer's and readers'
-/// caches and the work in flight. The allowance is the memory available when
-/// the process starts, capped by its cgroup and ancestors. The budget is three
-/// quarters of it, leaving room for the program, the allocator's slack and
-/// the kernel. Nothing is capped at a fixed size: a machine with more memory
-/// gives every share more.
-#[derive(Debug, Clone, Copy)]
-pub struct MemoryBudget {
-    total: u64,
-}
-impl Default for MemoryBudget {
-    fn default() -> Self {
-        Self::from_allowance(4 << 30)
-    }
-}
-
-/// A parse worker's own memory, at least, from the third of the budget the
-/// workers share.
-const WORKER_MEMORY: u64 = 128 << 20;
-
-impl MemoryBudget {
-    pub fn from_allowance(bytes: u64) -> Self {
-        Self {
-            total: bytes.saturating_mul(3).saturating_div(4),
-        }
-    }
-    /// The share given to a replacement index writer running beside the
-    /// serving writer, so both stay within the single process allowance.
-    pub fn replacement(self) -> Self {
-        Self {
-            total: (self.total / 2).max(1),
-        }
-    }
-    pub fn total(self) -> u64 {
-        self.total
-    }
-    /// The index writer's page cache: half, so the pages of the indexes
-    /// keyed at random (message and text IDs) stay resident while the index
-    /// grows. Past the cache, every random insert and lookup reads a page
-    /// back, and a full reindex slows as the index grows.
-    pub fn writer_cache_mib(self) -> i64 {
-        ((self.total / 2) >> 20).max(1) as i64
-    }
-    /// The composed message values a writer batch keeps from its parses,
-    /// so composition need not read them back: a sixty-fourth.
-    pub fn prepared_bytes(self) -> usize {
-        usize::try_from(self.total / 64)
-            .unwrap_or(usize::MAX)
-            .max(32 << 20)
-    }
-    /// The page cache of each archive file's writer.
-    pub fn archive_cache_mib(self) -> i64 {
-        ((self.total / 32) >> 20).max(1) as i64
-    }
-    pub fn search_cache_mib(self) -> i64 {
-        ((self.total / 64) >> 20).max(1) as i64
-    }
-    /// The read pool's caches together, and the parsed work in flight: each
-    /// a sixteenth.
-    pub fn readers(self) -> u64 {
-        self.total / 16
-    }
-    pub fn in_flight(self) -> u64 {
-        self.total / 16
-    }
-    /// The most the daemon's resident set may hold: an eighth.
-    pub fn resident(self) -> u64 {
-        self.total / 8
-    }
-    /// The estimated share for summary work in flight. A KiB per input
-    /// row accounts for transcript entries, fold state and intermediate rows.
-    pub(crate) fn summary_work_kib(self) -> u64 {
-        (self.total / 16 / 1024).max(1)
-    }
-    /// Parse workers: one per core the process may use, as long as each has
-    /// at least [`WORKER_MEMORY`] of a third of the budget.
-    pub fn worker_count(self, cores: usize, requested: usize) -> usize {
-        cores
-            .min(requested)
-            .min((self.total / 3 / WORKER_MEMORY) as usize)
-            .max(1)
-    }
-}
-
 /// An opened archive directory (`$XDG_DATA_HOME/polylogue`). A directory
 /// Polylogue creates has copy-on-write turned off on btrfs; an existing one
 /// keeps its own setting. Blobs are checked with BLAKE3.
 #[derive(Debug, Clone)]
 pub struct Archive {
-    memory: MemoryBudget,
+    /// Summary work in flight, in KiB: [`crate::memory::SUMMARY_WORK`], or
+    /// less in a test whose sessions must take turns.
+    summary_work_kib: u64,
     index_log: std::sync::Arc<IndexLogLimit>,
     pub root: PathBuf,
     /// Every path under the archive home ([`crate::paths`]).
@@ -173,6 +91,8 @@ pub(crate) struct OpenState {
     pub(crate) scope: std::sync::Arc<crate::read::scope::ReadScopeState>,
     pub(crate) index: index_build::State,
     pub(crate) prices: std::sync::Arc<Prices>,
+    /// The budgeted components of this open and what they use now.
+    pub(crate) memory: crate::memory::Registry,
     owner: Mutex<Option<Arc<File>>>,
     /// Why an archive writer of this open stopped while the process went on.
     pub(crate) writer_exits: crate::writer_exit::WriterExits,
@@ -246,11 +166,12 @@ impl Archive {
         &self.state.prices.hash
     }
 
-    pub fn memory_budget(&self) -> MemoryBudget {
-        self.memory
+    pub(crate) fn summary_work_kib(&self) -> u64 {
+        self.summary_work_kib
     }
-    pub fn with_memory_budget(mut self, budget: MemoryBudget) -> Self {
-        self.memory = budget;
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn with_summary_work_kib(mut self, kib: u64) -> Self {
+        self.summary_work_kib = kib;
         self
     }
     pub fn index_log_limit(&self) -> IndexLogLimit {
@@ -333,7 +254,7 @@ impl Archive {
         catalog: std::sync::Arc<polylogue_model::Catalog>,
     ) -> Self {
         Self {
-            memory: MemoryBudget::default(),
+            summary_work_kib: crate::memory::SUMMARY_WORK >> 10,
             index_log: std::sync::Arc::default(),
             root: paths.home().to_path_buf(),
             paths,
@@ -343,6 +264,7 @@ impl Archive {
                 scope: Default::default(),
                 index: Default::default(),
                 prices: std::sync::Arc::new(Prices::new(catalog)),
+                memory: Default::default(),
                 owner: Mutex::default(),
                 writer_exits: Default::default(),
             }),
@@ -876,7 +798,7 @@ pub(crate) fn open_archive_writer(
     conn.pragma_update(
         Some(schema.name()),
         "cache_size",
-        -(archive.memory_budget().archive_cache_mib() * 1024),
+        -(crate::memory::mib(crate::memory::ARCHIVE_WRITER_CACHE) * 1024),
     )?;
     conn.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
     conn.pragma_update(None, "mmap_size", 0)?;

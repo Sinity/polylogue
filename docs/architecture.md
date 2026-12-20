@@ -246,10 +246,9 @@ Writes reach disk in one order:
 Three invariants hold at every commit. No row of the archive names bytes that
 are not yet synced to disk, and no store returns before `inputs.db` knows its blob. Every
 parse in the index is the parse of its chain's bytes up to the length its
-state names. A session's rows equal the composition of the parses present,
-or the session is marked pending in `compose_pending` and reads say so;
-either way every composed row names a statement present and content still
-stored ([composition](#composition)).
+state names. A session's rows equal the composition of the parses present:
+every composed row names a statement present and content still stored
+([composition](#composition)).
 
 A stop at any instant, a crash or a kill, leaves at most these states, and
 the normal start continues from each:
@@ -259,7 +258,7 @@ the normal start continues from each:
 | a segment tail past the last recorded blob | cuts it when the segment opens; a segment holding more than that tail past the length `inputs.db` names means `inputs.db` is older than its segment (put back from a copy), and the open stops, naming both lengths, without cutting anything ([operations](operations.md#restoring-one-archive-file)) |
 | a blob recorded that no extent cites yet | keeps it: the resumed store finds the blob and does not store it again |
 | the archive ahead of the index: a chain stored further than its parse, or archive rows the index has not taken in | catch-up parses on from where each parse ends; a parse is a function of the bytes, so the rows are those an uninterrupted run would have written |
-| sessions waiting for their composition, their session summary, or texts for their search entries | the composition thread composes the marked sessions from the start; the summary worker and the search writer continue, newest first |
+| sessions waiting for their session summary, or texts for their search entries | the summary worker and the search writer continue, newest first |
 | a source cursor behind its committed bytes | re-reads and finds the bytes already stored |
 | one step of a multi-file action done, the next not (a bundle's records partly restored, a query object no request cites yet) | the next start repeats the action; each step finds what it already wrote and writes nothing twice |
 | an export's parse between deliveries | the scan is repeated and deliveries continue after the last committed one |
@@ -474,38 +473,12 @@ store's module documentation, not of this page.
   whatever order they arrived: with every message composed from its
   statements, the same inputs give the same index, row for row
   ([testing](testing.md#properties)).
-- **Composed rows may trail the statements.** A transaction can commit its
-  statements without composing the session rows they change, a pending
-  contract like summaries and search. It then marks the sessions those rows
-  belong to in `compose_pending`, by stated and shown ID, including every
-  session reached through aliases, shared message IDs, links, copied
-  prefixes and call outcomes. It deletes only the composed rows that select
-  a statement it withdrew, so the deferred foreign keys from `message`,
-  `message_route` and `event` to their statements still hold at commit, and
-  it keeps the content groups withdrawn or replaced statements named in
-  `compose_released` until composition applies: a stale block never names
-  freed content, and a block row keeps its text. A read of one marked
-  session, its header, title, parents or reference text reports it pending
-  (`Composing`), not empty or missing; other replies list the sessions
-  being composed among what they are missing (`composition`), and status
-  counts them. A marked session
-  is composed with its component, every session its rows can read or move,
-  from the statements present at a read snapshot, without reading any
-  composed row; the writer then writes the difference from the stored
-  rows in one transaction with the session summaries, unless a mark of the
-  component moved since the snapshot (`marked_at`), in which case the
-  result is discarded and the marks stay. This gives the rows composing
-  each transaction in turn would have given. A composition thread beside
-  the writer does this: woken after each commit that leaves a mark, it
-  finds the marked components on one snapshot and composes them in the
-  parse workers lent to the writer, each on its own snapshot, and sends
-  the rows to the writer, which applies them between its batches. A
-  writer lent workers (an index being built) commits every batch with its
-  composition pending; other writers compose at once, incrementally, and
-  documents and events no session states are always composed at once. An
-  index being built is selected only once nothing is marked. At start the
-  thread composes what an earlier run left marked; a component whose
-  composition fails stays marked and is tried again once its marks move.
+- **Composition commits with its statements.** The writer composes the
+  session rows a transaction's statements change in that transaction,
+  incrementally from what changed, before it commits. No composed row
+  trails its statements, so no read reports a session as being composed.
+  The tables `compose_pending` and `compose_released` stay in the `parse`
+  group, unused, until its next change drops them.
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes
@@ -553,16 +526,15 @@ rules for what is pending and how sources are read.
   between parts, so a file being written now waits for at most the part in
   hand (with a single worker, for the task in hand). One part in nine goes
   to the task that has waited longest, so no task waits without bound.
-- **Memory is bounded.** The workers share a sixteenth of the memory
-  budget, at most 512 MiB, for the bytes in flight, chains being parsed
-  again, export scans and the rows kept by parses that stepped aside. A task
-  that does not fit waits, and a waiting re-parse never holds up a file
-  being written now. Memory does not grow with the number of chains,
-  sessions or texts: the largest single record, text or message is the
-  largest thing held whole. The memory budget is what the system has
-  available at start, at most the smallest memory limit of the process's
-  control groups; parse workers follow the usable physical cores, capped by
-  the CPU quota.
+- **Memory is bounded.** The workers share 512 MiB for the bytes in
+  flight, chains being parsed again, export scans and the rows kept by
+  parses that stepped aside. A task that does not fit waits, and a waiting
+  re-parse never holds up a file being written now. Memory does not grow
+  with the number of chains, sessions or texts: the largest single record,
+  text or message is the largest thing held whole. Every cache and buffer
+  has a fixed size, the same whatever memory the machine has
+  ([memory](operations.md#memory)); parse workers follow the usable
+  physical cores, capped by the CPU quota.
 - **Storing and parsing take turns.** Neither waits for the other to finish.
   On a first start the newest sessions are readable while older files are
   still being stored, and a file that keeps changing is parsed while it

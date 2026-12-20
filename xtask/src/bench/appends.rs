@@ -12,6 +12,15 @@
 //! recorded times (divided by `--speed`). A write counts as read at the
 //! first status poll after it that shows the daemon caught up at a later
 //! index position than it had before the write.
+//!
+//! With `--base` the trace is replayed on a full-size settled base instead
+//! of a sample converged for the run: the serving path's cost at the size
+//! the archive really has. A base is a run directory `bench appends
+//! --settle-only` kept: the archive it converged with the traced files cut
+//! to their sizes when the trace began, and its home. The archive names
+//! each file by its path, so the base's home is used where it lies (its
+//! traced files cut again before each run) and its archive is cloned by
+//! reflink for each run; the sample still gives the appended bytes.
 use super::cold::{self, Run};
 use super::daemon::{Accounting, Limits, Wrapper};
 use super::results::{self, Figures, Results};
@@ -74,6 +83,20 @@ pub struct AppendsArgs {
     pub timeout_seconds: u64,
     #[arg(long)]
     pub keep_archive: bool,
+    /// Replay on this base, a run directory `--settle-only` kept, instead
+    /// of converging the sample first. Its archive is cloned by reflink
+    /// (refused where the filesystem cannot clone); its home is used in
+    /// place, so one run at a time uses a base.
+    #[arg(long, conflicts_with_all = ["index_root", "settle_only"])]
+    pub base: Option<PathBuf>,
+    /// Converge on the sample with the traced files cut, keep the run
+    /// directory as a base for `--base`, and replay nothing.
+    #[arg(long)]
+    pub settle_only: bool,
+    /// Reads (a listing, a session read and a search, in turn) per minute
+    /// during the replay, timed as reads under load; 0 for none.
+    #[arg(long, default_value_t = 0)]
+    pub reads_per_minute: u32,
 }
 
 /// One recorded change of a file.
@@ -304,6 +327,129 @@ pub fn readable_after(writes: &[(f64, Marker)], polls: &[Poll]) -> Vec<Option<f6
         .collect()
 }
 
+/// A base's archive and home: the directories `--settle-only` kept.
+pub fn base_parts(base: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let (archive, home) = (base.join("archive"), base.join("home"));
+    if !archive.is_dir() || !home.is_dir() {
+        return Err(format!(
+            "{} is not a base: it needs the archive/ and home/ a `bench appends --settle-only` run keeps",
+            base.display()
+        ));
+    }
+    Ok((archive, home))
+}
+
+/// Cuts each traced file to its size when the trace began, in place: a
+/// base's file keeps its inode, as its archive recorded it.
+pub fn cut_to_start(home: &Path, plan: &Plan) -> Result<(), String> {
+    for (path, size) in &plan.start_sizes {
+        let file = home.join(path);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .and_then(|f| f.set_len(*size))
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(())
+}
+
+/// The bins of one append-cost figure, `[lowest, highest, batches]` each,
+/// by their lowest figure.
+fn bins(figure: &Value) -> BTreeMap<u64, (f64, f64, u64)> {
+    figure["bins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|bin| {
+            let low = bin[0].as_f64()?;
+            Some((low.to_bits(), (low, bin[1].as_f64()?, bin[2].as_u64()?)))
+        })
+        .collect()
+}
+
+/// The median of binned figures: the geometric middle (of one plus the
+/// figure) of the bin holding the middle batch, as status computes it.
+pub fn binned_median(bins: &[(f64, f64, u64)]) -> Option<f64> {
+    let count: u64 = bins.iter().map(|(_, _, n)| n).sum();
+    let middle = count.div_ceil(2);
+    let mut seen = 0;
+    for &(low, high, n) in bins {
+        seen += n;
+        if count > 0 && seen >= middle {
+            return Some(((1.0 + low) * (1.0 + high)).sqrt() - 1.0);
+        }
+    }
+    None
+}
+
+/// What appends cost the writer between two `status --details` replies, by
+/// the size of the session appended to (`counters.append_cost`): batches,
+/// messages, and per appended message the mean and median of VM steps,
+/// pages read and rows written, from the bins each reply holds.
+pub fn append_cost_figures(figures: &mut Figures, before: &Value, after: &Value) {
+    let cost = |status: &Value| status["counters"]["append_cost"].clone();
+    let (before, after) = (cost(before), cost(after));
+    let number = |value: &Value, name: &str| value[name].as_u64().unwrap_or(0);
+    for bucket in after["buckets"].as_array().into_iter().flatten() {
+        let Some(name) = bucket["session_messages"].as_str() else {
+            continue;
+        };
+        let earlier = before["buckets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["session_messages"] == name)
+            .cloned()
+            .unwrap_or(Value::Null);
+        let batches = number(bucket, "batches").saturating_sub(number(&earlier, "batches"));
+        if batches == 0 {
+            continue;
+        }
+        let messages = number(bucket, "messages").saturating_sub(number(&earlier, "messages"));
+        let prefix = format!("append_cost.{name}");
+        figures.work(format!("{prefix}.batches"), Some(batches as f64));
+        figures.work(format!("{prefix}.messages"), Some(messages as f64));
+        for figure in ["vm_steps", "pages_read", "rows_written"] {
+            let total =
+                number(&bucket[figure], "total").saturating_sub(number(&earlier[figure], "total"));
+            figures.work(
+                format!("{prefix}.{figure}_per_message"),
+                (messages > 0).then(|| total as f64 / messages as f64),
+            );
+            let then = bins(&earlier[figure]);
+            let gained: Vec<_> = bins(&bucket[figure])
+                .into_iter()
+                .filter_map(|(key, (low, high, n))| {
+                    let n = n.saturating_sub(then.get(&key).map_or(0, |b| b.2));
+                    (n > 0).then_some((low, high, n))
+                })
+                .collect();
+            figures.work(
+                format!("{prefix}.{figure}_per_message_median"),
+                binned_median(&gained),
+            );
+        }
+    }
+    for name in ["several_sessions", "new_sessions"] {
+        figures.work(
+            format!("append_cost.batches_to_{name}"),
+            Some(number(&after, name).saturating_sub(number(&before, name)) as f64),
+        );
+    }
+}
+
+/// The extents of a file, as `filefrag` counts them; none without it.
+fn extents(file: &Path) -> Option<u64> {
+    let output = std::process::Command::new("filefrag")
+        .arg(file)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (_, tail) = text.trim().rsplit_once(": ")?;
+    tail.split_whitespace().next()?.parse().ok()
+}
+
 pub fn run(
     args: &AppendsArgs,
     binary: &Path,
@@ -313,6 +459,7 @@ pub fn run(
     if !(args.speed.is_finite() && args.speed > 0.0) {
         return Err("--speed must be a positive number".into());
     }
+    let base = args.base.as_deref().map(base_parts).transpose()?;
     let sample = Sample::load(&args.sample)?;
     let plan = plan(&read_trace(&args.trace)?, &sample.sizes);
     if plan.events.is_empty() {
@@ -333,30 +480,30 @@ pub fn run(
     };
     let mut run = Run::prepare(
         "appends",
-        Some(&sample),
+        base.is_none().then_some(&sample),
         false,
         &out,
         binary,
         limits,
         wrapper,
     )?;
+    let mut clone_seconds = None;
+    if let Some((archive, home)) = &base {
+        let cloning = Instant::now();
+        cold::clone_archive(archive, &run.archive)?;
+        clone_seconds = Some(cloning.elapsed().as_secs_f64());
+        run.use_home(home)?;
+    }
     let external_index = args
         .index_root
         .as_ref()
         .map(|root| cold::place_index(&run.archive, root, &run.id))
         .transpose()?;
-    for (path, size) in &plan.start_sizes {
-        let file = run.home.join(path);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&file)
-            .and_then(|f| f.set_len(*size))
-            .map_err(|e| format!("{}: {e}", file.display()))?;
-    }
+    cut_to_start(&run.home, &plan)?;
     let binary_json = results::binary(&run.client.binary, true)?;
     let started = Instant::now();
     let unit = run.launch(&[])?;
-    let (first, _) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+    let (first, ready_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
     let pid = first["pid"].as_u64().map(|p| p as u32);
     let mut after = None;
     let (converged_seconds, before_append) = loop {
@@ -368,10 +515,33 @@ pub fn run(
             after = status["changes"].as_u64();
         }
         if !unit.running() || started.elapsed().as_secs() > args.timeout_seconds {
-            unit.finish(pid, Duration::from_secs(60));
+            unit.finish(pid, Duration::from_secs(600));
             return Err("the daemon did not converge on the sample before the replay".into());
         }
     };
+    if args.settle_only {
+        unit.finish(pid, Duration::from_secs(600));
+        let mut figures = Figures::default();
+        figures.time("initial_converged_seconds", Some(converged_seconds));
+        cold::counter_figures(&mut figures, &before_append);
+        let results = Results {
+            workload: "appends",
+            run: run.id.clone(),
+            binary: binary_json,
+            sample: sample.to_json(),
+            conditions: run.conditions(json!({
+                "trace_blake3": devkit::bench::hash_file(&args.trace).map_err(|e| e.to_string())?,
+                "settle_only": true, "index_root": args.index_root,
+            })),
+            outcome: "settled".into(),
+            quiet: None,
+            figures,
+            detail: json!({"base": run.dir, "changes_held_back": plan.events.len()}),
+        };
+        let path = results.write(&run.out)?;
+        run.keep_archive(external_index);
+        return Ok(path);
+    }
     // The load's dirty pages are written back before the counters are
     // read: a page the load dirtied and the kernel writes during the replay
     // would be counted as an append's I/O.
@@ -397,7 +567,13 @@ pub fn run(
             }
         })
     };
+    let (finish_reads, until) = std::sync::mpsc::channel();
+    let reader = (args.reads_per_minute > 0).then(|| {
+        let (client, per_minute) = (run.client.clone(), args.reads_per_minute);
+        thread::spawn(move || cold::read_load(client, per_minute, until))
+    });
     let replay_started = Instant::now();
+    let replay_at = started.elapsed().as_secs_f64();
     let mut writes = Vec::new();
     let mut appended = 0u64;
     let mut lag: f64 = 0.0;
@@ -431,12 +607,19 @@ pub fn run(
         thread::sleep(Duration::from_millis(args.poll_milliseconds));
     }
     let exited = !unit.running();
+    drop(finish_reads);
+    let timings = reader
+        .map(|reader| reader.join())
+        .transpose()
+        .map_err(|panic| format!("read load panicked: {panic:?}"))?
+        .unwrap_or_default();
     // What the replay dirtied is written back too, so it is counted here.
     written_back();
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
     let polling = poller.join();
     let after_append = run.client.status().unwrap_or_default();
+    let index_extents = extents(&run.archive.join("index/index.db"));
     unit.finish(pid, Duration::from_secs(600));
     if polling.is_err() {
         return Err("append status poller panicked".into());
@@ -454,11 +637,25 @@ pub fn run(
         per_appended(during.written_bytes),
     );
     figures.work("memory_peak_bytes", during.memory_peak.map(|b| b as f64));
+    let messages_before = before_append["store"]["messages"].as_f64();
+    let messages_after = after_append["store"]["messages"].as_f64();
+    figures.work("messages_before", messages_before);
+    figures.work("messages_after", messages_after);
+    // Messages made readable per second, from the first write to the
+    // last write read; unknown while any write was never read.
+    let last_read = writes
+        .iter()
+        .zip(&delays)
+        .map(|((written, _), delay)| delay.map(|d| written + d))
+        .collect::<Option<Vec<f64>>>()
+        .and_then(|ends| ends.into_iter().reduce(f64::max));
     figures.work(
-        "messages_before",
-        before_append["store"]["messages"].as_f64(),
+        "messages_per_second",
+        messages_before
+            .zip(messages_after)
+            .zip(last_read)
+            .map(|((before, after), end)| (after - before) / (end - replay_at).max(1e-9)),
     );
-    figures.work("messages_after", after_append["store"]["messages"].as_f64());
     let counters_before: BTreeMap<_, _> = cold::product_counters(&before_append["since_start"])
         .into_iter()
         .collect();
@@ -468,11 +665,16 @@ pub fn run(
             figures.work(format!("product.{name}"), Some(value - before));
         }
     }
+    append_cost_figures(&mut figures, &before_append, &after_append);
+    cold::counter_figures(&mut figures, &after_append);
+    let reads = cold::read_figures(&mut figures, &timings);
     let (p50, p95, max) = results::percentiles(&seen)
         .map_or((None, None, None), |(a, b, c)| (Some(a), Some(b), Some(c)));
     figures.time("append_to_readable.p50_seconds", p50);
     figures.time("append_to_readable.p95_seconds", p95);
     figures.time("append_to_readable.max_seconds", max);
+    figures.time("clone_seconds", clone_seconds);
+    figures.time("ready_seconds", Some(ready_seconds));
     figures.time("initial_converged_seconds", Some(converged_seconds));
     figures.time("wall_seconds", Some(replay_seconds));
     let results = Results {
@@ -483,7 +685,9 @@ pub fn run(
         conditions: run.conditions(json!({
             "trace_blake3": devkit::bench::hash_file(&args.trace).map_err(|e| e.to_string())?,
             "speed": args.speed, "poll_milliseconds": args.poll_milliseconds,
-            "index_root": args.index_root,
+            "index_root": args.index_root, "reads_per_minute": args.reads_per_minute,
+            "base": args.base, "archive_cloned": base.is_some(),
+            "index_extents_at_end": index_extents,
         })),
         outcome: if exited {
             "daemon_exited"
@@ -500,6 +704,8 @@ pub fn run(
             "run_directory": run.dir, "changes_replayed": plan.events.len(),
             "changes_left_out": plan.left_out, "never_read": delays.len() - seen.len(),
             "appended_bytes": appended, "most_behind_schedule_seconds": lag,
+            "reads": reads,
+            "append_cost_after": after_append["counters"]["append_cost"],
             "exports": "not imported: this workload measures watched files",
         }),
     };

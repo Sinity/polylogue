@@ -177,17 +177,14 @@ pub(crate) struct StatusSnapshot {
     read_end: std::sync::Mutex<Option<(std::time::Instant, std::time::Duration)>>,
 }
 
-/// A parsed file can still be waiting for composition to publish its
-/// session. Until then a missing session is not evidence that it ended.
+/// A stored file can still be waiting to be parsed. Until then a missing
+/// session is not evidence that it ended.
 fn shows_catch_up(missing: &[Missing]) -> bool {
     use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead
-                | MissingKind::FilesReadAgain
-                | MissingKind::IndexBuilding
-                | MissingKind::Composition
+            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
         )
     })
 }
@@ -616,6 +613,7 @@ fn compose(
     let web = d.web.locked().clone();
     let pending_writes = pending_writes(d);
     let cache = d.warm.summary();
+    let memory_use = details.then(|| memory(d, &cache));
     let mut status = crate::protocol::status::Answer {
         headline: headline::unset(),
         archive: Some(d.archive.root.clone()),
@@ -659,10 +657,12 @@ fn compose(
         notices: None,
         running: None,
         cache,
+        counters: details.then(crate::protocol::status::Counters::now),
         recent_log: recent_log(whole_log, details),
         threads: Vec::new(),
         slow_statements: Vec::new(),
         slow_reads: Vec::new(),
+        memory: memory_use,
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
@@ -981,6 +981,30 @@ fn newest_ended_of_each_name(
     }
     shown.reverse();
     shown
+}
+
+/// The archive's budgeted components with the daemon's prepared sessions,
+/// and the process's memory from the kernel's own files.
+fn memory(
+    d: &Daemon,
+    cache: &crate::protocol::status::CacheSummary,
+) -> crate::protocol::status::Memory {
+    let mut components = d.archive.memory();
+    components.push(polylogue_store::memory::Component {
+        name: "prepared sessions".into(),
+        limit_bytes: polylogue_store::memory::RESIDENT,
+        used_bytes: cache
+            .resident
+            .as_ref()
+            .map(|resident| resident.session_bytes + resident.group_bytes),
+    });
+    crate::protocol::status::Memory {
+        components,
+        process: polylogue_engine::resources::ProcessMemory::read(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+        ),
+    }
 }
 
 fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {

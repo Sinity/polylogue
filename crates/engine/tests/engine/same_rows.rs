@@ -181,7 +181,6 @@ fn generated_sessions_built_twice_hold_the_same_rows() {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         roots: polylogue_engine::Roots::new(home.clone()),
         workers,
-        memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,
         bytes_in_flight: 1 << 20,
         machine: "test-machine".into(),

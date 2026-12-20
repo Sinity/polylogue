@@ -199,7 +199,7 @@ pub fn index_entry(name: &str, pattern: &str) -> bool {
 /// The daemon sets +C on Btrfs when it creates its archive. A benchmark
 /// that creates it first must do the same before copying any databases.
 /// This also lets cp reflink files from a +C source on the same filesystem.
-fn database_directory(directory: &Path) {
+pub(super) fn database_directory(directory: &Path) {
     // Other filesystems may not support +C. Report the failure before
     // timing begins and let no_cow_flag record the actual file attributes.
     match Command::new("chattr")
@@ -402,19 +402,14 @@ impl Judged<'_> {
             && !missing_any(self.status, self.unread())
     }
 
-    /// Every parsed session's rows composed: search and summaries follow.
-    pub fn composed(&self) -> bool {
-        self.parsed() && self.status["store"]["composition_pending"] == 0
-    }
-
     pub fn searched(&self) -> bool {
-        self.composed()
+        self.parsed()
             && !missing_any(self.status, &["search_text"])
             && self.status["store"]["search_pending"] == 0
     }
 
     pub fn summarized(&self) -> bool {
-        self.composed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
+        self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
     }
 }
 
@@ -456,7 +451,6 @@ impl Observation {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Milestones {
     pub parsed: Option<f64>,
-    pub composition_complete: Option<f64>,
     pub search_complete: Option<f64>,
     pub summaries_complete: Option<f64>,
     /// The first poll that showed the daemon caught up.
@@ -516,7 +510,6 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
         );
         let judged = Judged { status, walked };
         first(&mut found.parsed, judged.parsed());
-        first(&mut found.composition_complete, judged.composed());
         first(&mut found.search_complete, judged.searched());
         first(&mut found.summaries_complete, judged.summarized());
         first(&mut found.converged, caught_up(status));
@@ -697,6 +690,53 @@ pub fn copy_archive(
     Ok(None)
 }
 
+/// Clones an archive with its index by reflink, following an index
+/// directory the archive links to, and refuses rather than copying when
+/// the filesystem cannot clone (or the destination is on another one): a
+/// full-size archive is too large to copy for each run.
+pub fn clone_archive(source: &Path, destination: &Path) -> Result<(), String> {
+    fn clone(source: &Path, destination: &Path) -> Result<(), String> {
+        let output = Command::new("cp")
+            .args(["-a", "--reflink=always", "--"])
+            .arg(source)
+            .arg(destination)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err(format!(
+                "cloning {} into {} failed; a base is cloned, never copied, so it and the run directory must share a filesystem that clones files (btrfs, XFS): {}",
+                source.display(),
+                destination.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
+    if !source.join("index").exists() {
+        return Err(format!(
+            "{} holds no index; a base is a settled archive with its index",
+            source.display()
+        ));
+    }
+    fs::create_dir(destination).map_err(|e| format!("{}: {e}", destination.display()))?;
+    // A clone needs both files' copy-on-write attribute to agree, and new
+    // files take theirs from the directory.
+    if no_cow_flag(source) == Some(true) {
+        database_directory(destination);
+    }
+    clone(&source.join("."), destination)?;
+    let index = destination.join("index");
+    if index.is_symlink() {
+        fs::remove_file(&index).map_err(|e| e.to_string())?;
+        let linked = source
+            .join("index")
+            .canonicalize()
+            .map_err(|e| e.to_string())?;
+        clone(&linked, &index)?;
+    }
+    Ok(())
+}
+
 pub(super) fn place_index(
     archive: &Path,
     root: &Path,
@@ -822,6 +862,22 @@ impl Run {
             segments: 0,
             copies,
         })
+    }
+
+    /// Runs the daemon on `home` where it lies instead of the run's own
+    /// copy, with its state inside it: the home of a base, whose archive
+    /// names its inputs by their paths there. The run never removes it.
+    pub fn use_home(&mut self, home: &Path) -> Result<(), String> {
+        let home = home
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", home.display()))?;
+        let state = home.join(".local/state");
+        let mut environment = daemon::environment(&self.dir, &home, &state)?;
+        self._runtime = daemon::short_runtime(&mut environment)?;
+        self.client.environment = environment;
+        self.home = home;
+        self.state = state;
+        Ok(())
     }
 
     /// Starts the next daemon of the run.
@@ -1126,7 +1182,7 @@ impl ReadTiming {
 
 /// Reads at a fixed rate: a listing, a read of its first session, a search
 /// for a title word (or "test" without one), in turn.
-fn read_load(client: Client, per_minute: u32, until: Receiver<()>) -> Vec<ReadTiming> {
+pub(super) fn read_load(client: Client, per_minute: u32, until: Receiver<()>) -> Vec<ReadTiming> {
     let mut timings = Vec::new();
     let interval = Duration::from_secs_f64(60.0 / f64::from(per_minute));
     let mut session: Option<(String, Option<String>)> = None;
@@ -1240,16 +1296,30 @@ pub fn memory_figures(figures: &mut Figures, events: MemoryEvents) {
     figures.work("memory.oom_kills", Some(events.oom_kill as f64));
 }
 
-/// Where the daemon's time went, from what it printed at exit: seconds per
-/// pipeline stage, and CPU seconds per kind of thread (the index writer is
-/// `writer`, the parse workers `parse`).
-pub fn exit_timing_figures(figures: &mut Figures, log: &str) {
-    let (stages, threads) = daemon::exit_timings(log);
+/// Where the daemon's time went and what it held, from its own counters in
+/// the last status: seconds per pipeline stage, CPU seconds per kind of
+/// thread (the index writer is `writer`, the parse workers `parse`), and
+/// the process's CPU and memory.
+pub fn counter_figures(figures: &mut Figures, status: &Value) {
+    let (stages, threads) = daemon::process_timings(status);
     for (stage, seconds) in stages {
         figures.time(format!("stage.{stage}_seconds"), Some(seconds));
     }
     for (thread, seconds) in threads {
         figures.work(format!("thread.{thread}_cpu_seconds"), Some(seconds));
+    }
+    figures.work(
+        "process.cpu_seconds",
+        status["counters"]["cpu_seconds"].as_f64(),
+    );
+    let memory = &status["memory"]["process"];
+    for name in [
+        "anonymous_bytes",
+        "file_bytes",
+        "swap_bytes",
+        "peak_resident_bytes",
+    ] {
+        figures.work(format!("process.{name}"), memory[name].as_f64());
     }
 }
 
@@ -1596,9 +1666,8 @@ pub fn run(
         missed = 0;
         failure = None;
         eprintln!(
-            "status {seconds:.1}s messages={} composition={} search={} summaries={}",
+            "status {seconds:.1}s messages={} search={} summaries={}",
             status["store"]["messages"],
-            status["store"]["composition_pending"],
             status["store"]["search_pending"],
             status["store"]["summaries_pending"]
         );
@@ -1752,7 +1821,7 @@ pub fn run(
     let log = fs::read(&run.log).unwrap_or_default();
     let since = |mark: u64| String::from_utf8_lossy(log.get(mark as usize..).unwrap_or_default());
     let last_process = since(last_launch);
-    exit_timing_figures(&mut figures, &last_process);
+    counter_figures(&mut figures, &last_status);
     let writer = daemon::writer_record(&last_process);
     for (name, value) in &writer {
         if name.starts_with("time.") {
@@ -1816,10 +1885,6 @@ pub fn run(
     }
     figures.time("first_status_seconds", Some(first_status_seconds));
     figures.time("parsed_seconds", found.parsed.filter(|_| covered));
-    figures.time(
-        "composition_complete_seconds",
-        found.composition_complete.filter(|_| covered),
-    );
     figures.time(
         "search_complete_seconds",
         found.search_complete.filter(|_| covered),
@@ -1972,7 +2037,7 @@ pub fn run(
         let store = &results.detail["final_status"]["store"];
         if !settled
             || store["messages"] != expected
-            || ["composition_pending", "summaries_pending", "search_pending"]
+            || ["summaries_pending", "search_pending"]
                 .iter()
                 .any(|key| store[*key] != 0)
         {

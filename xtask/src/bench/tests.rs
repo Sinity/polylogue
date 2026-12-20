@@ -343,9 +343,19 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
 }
 
 #[test]
-fn the_exit_timings_give_stage_seconds_and_cpu_by_kind_of_thread() {
-    let log = "<6>polylogue: stopped in 0.027 s\n{\"pipeline_timings\":{\"parse\":22.5,\"writer\":26.25},\"workers\":[{\"name\":\"polylogue-writer\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":23.5,\"run_queue_seconds\":0.5},{\"name\":\"polylogue-parse-0\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":4.75,\"run_queue_seconds\":null},{\"name\":\"polylogue-parse-11\",\"started\":0.1,\"seconds\":40.0,\"cpu_seconds\":1.25,\"run_queue_seconds\":null},{\"name\":\"polylogue-codex-status\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":0.5,\"run_queue_seconds\":null},{\"name\":\"polylogue-warm\",\"started\":0.1,\"seconds\":1.0,\"cpu_seconds\":null,\"run_queue_seconds\":null}]}\nArena 0:\n";
-    let (stages, threads) = daemon::exit_timings(log);
+fn status_counters_give_stage_seconds_and_cpu_by_kind_of_thread() {
+    let status = json!({"memory": {"components": [], "process": {"anonymous_bytes": 1024, "swap_bytes": 0, "peak_resident_bytes": 4096}}, "counters": {
+        "stage_seconds": {"parse": 22.5, "writer": 26.25},
+        "threads": [
+            {"kind": "polylogue-writer", "started": 1, "running": 1, "seconds": 40.0, "cpu_seconds": 23.5, "run_queue_seconds": 0.5},
+            {"kind": "polylogue-parse", "started": 12, "running": 12, "seconds": 480.0, "cpu_seconds": 6.0, "run_queue_seconds": null},
+            {"kind": "polylogue-codex-status", "started": 1, "running": 0, "seconds": 1.0, "cpu_seconds": 0.5, "run_queue_seconds": null},
+            {"kind": "polylogue-warm", "started": 1, "running": 0, "seconds": 1.0, "cpu_seconds": null, "run_queue_seconds": null}
+        ],
+        "cpu_seconds": 41.0,
+        "append_cost": {"buckets": [], "several_sessions": 0, "new_sessions": 0}
+    }});
+    let (stages, threads) = daemon::process_timings(&status);
     assert_eq!(
         stages,
         BTreeMap::from([("parse".to_owned(), 22.5), ("writer".to_owned(), 26.25)])
@@ -358,7 +368,14 @@ fn the_exit_timings_give_stage_seconds_and_cpu_by_kind_of_thread() {
             ("writer".to_owned(), 23.5),
         ])
     );
-    assert_eq!(daemon::exit_timings("no record"), Default::default());
+    assert_eq!(daemon::process_timings(&json!({})), Default::default());
+    let mut figures = results::Figures::default();
+    cold::counter_figures(&mut figures, &status);
+    assert_eq!(figures.get("process.cpu_seconds"), Some(41.0));
+    assert_eq!(figures.get("process.peak_resident_bytes"), Some(4096.0));
+    assert_eq!(figures.get("process.file_bytes"), None);
+    assert_eq!(figures.get("thread.parse_cpu_seconds"), Some(6.0));
+    assert_eq!(figures.get("stage.writer_seconds"), Some(26.25));
 }
 
 // The inventory.
@@ -968,7 +985,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
         "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
         "missing": missing,
-        "store": {"search_pending": pending, "summaries_pending": 0, "composition_pending": 0, "stored_bytes": 600, "messages": 40},
+        "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
 }
@@ -1330,6 +1347,133 @@ fn a_write_is_read_at_the_first_caught_up_poll_past_its_marker() {
     );
 }
 
+/// A serving run replays on a base or keeps one; it cannot do both, and
+/// a base's index is its own.
+#[test]
+fn a_base_replay_takes_its_own_options() {
+    use clap::Parser;
+    let parse = |extra: &[&str]| {
+        crate::Cli::try_parse_from(
+            [
+                "xtask", "bench", "appends", "--sample", "/s", "--trace", "/t",
+            ]
+            .iter()
+            .chain(extra),
+        )
+    };
+    let BenchCommand::Appends(args) =
+        bench_of(parse(&["--base", "/b", "--reads-per-minute", "30"]).unwrap()).command
+    else {
+        panic!("expected an append replay")
+    };
+    assert_eq!(args.base.as_deref(), Some(Path::new("/b")));
+    assert_eq!((args.reads_per_minute, args.settle_only), (30, false));
+    assert!(parse(&["--base", "/b", "--settle-only"]).is_err());
+    assert!(parse(&["--base", "/b", "--index-root", "/i"]).is_err());
+    let BenchCommand::Appends(args) = bench_of(parse(&["--settle-only"]).unwrap()).command else {
+        panic!("expected an append replay")
+    };
+    assert!(args.settle_only && args.base.is_none());
+}
+
+#[test]
+fn a_base_is_a_kept_archive_with_its_home() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(appends::base_parts(dir.path()).is_err());
+    fs::create_dir(dir.path().join("archive")).unwrap();
+    assert!(appends::base_parts(dir.path()).is_err());
+    fs::create_dir(dir.path().join("home")).unwrap();
+    assert_eq!(
+        appends::base_parts(dir.path()).unwrap(),
+        (dir.path().join("archive"), dir.path().join("home"))
+    );
+    // An archive without its index is no settled base.
+    let error =
+        cold::clone_archive(&dir.path().join("archive"), &dir.path().join("copy")).unwrap_err();
+    assert!(error.contains("no index"), "{error}");
+    assert!(!dir.path().join("copy").exists());
+}
+
+/// Before each replay a base's traced files go back to their sizes when
+/// the trace began, as the same files its archive recorded.
+#[cfg(unix)]
+#[test]
+fn traced_files_are_cut_in_place() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.jsonl");
+    fs::write(&file, b"0123456789").unwrap();
+    let inode = fs::metadata(&file).unwrap().ino();
+    let plan = appends::Plan {
+        start_sizes: [("a.jsonl".to_owned(), 4)].into(),
+        events: Vec::new(),
+        left_out: 0,
+    };
+    appends::cut_to_start(dir.path(), &plan).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"0123");
+    assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
+}
+
+/// The append cost of a replay is what the writer's record gained between
+/// the statuses before and after it, by session size: means from the
+/// totals, medians from the bins the replay added.
+#[test]
+fn append_cost_figures_are_the_replays_share_of_the_record() {
+    let status = |batches: u64, messages: u64, steps: u64, bins: Value, several: u64| {
+        json!({"counters": {"append_cost": {
+            "buckets": [{
+                "session_messages": "1k-10k", "batches": batches, "messages": messages,
+                "vm_steps": {"total": steps, "median": null, "bins": bins},
+                "pages_read": {"total": 0, "median": null, "bins": []},
+                "rows_written": {"total": 0, "median": null, "bins": []},
+            }],
+            "several_sessions": several, "new_sessions": 0,
+        }}})
+    };
+    let before = status(2, 3, 6_000, json!([[1000.0, 1090.0, 2]]), 1);
+    let after = status(
+        5,
+        9,
+        24_000,
+        json!([[1000.0, 1090.0, 3], [2900.0, 3100.0, 2]]),
+        4,
+    );
+    let mut figures = results::Figures::default();
+    appends::append_cost_figures(&mut figures, &before, &after);
+    assert_eq!(figures.get("append_cost.1k-10k.batches"), Some(3.0));
+    assert_eq!(figures.get("append_cost.1k-10k.messages"), Some(6.0));
+    assert_eq!(
+        figures.get("append_cost.1k-10k.vm_steps_per_message"),
+        Some(3_000.0)
+    );
+    // Of the three new batches, two are in the upper bin.
+    let median = figures
+        .get("append_cost.1k-10k.vm_steps_per_message_median")
+        .unwrap();
+    assert!((2_900.0..3_100.0).contains(&median), "{median}");
+    assert_eq!(
+        figures.get("append_cost.1k-10k.pages_read_per_message_median"),
+        None
+    );
+    assert_eq!(
+        figures.get("append_cost.batches_to_several_sessions"),
+        Some(3.0)
+    );
+    // A bucket nothing was added to gives no figures.
+    let mut unchanged = results::Figures::default();
+    appends::append_cost_figures(&mut unchanged, &after, &after);
+    assert_eq!(unchanged.get("append_cost.1k-10k.batches"), None);
+}
+
+#[test]
+fn the_binned_median_is_the_middle_batchs_bin() {
+    assert_eq!(appends::binned_median(&[]), None);
+    let median =
+        appends::binned_median(&[(0.0, 1.0, 1), (3.0, 15.0, 1), (99.0, 120.0, 5)]).unwrap();
+    assert!((99.0..120.0).contains(&median));
+    assert_eq!(appends::binned_median(&[(3.0, 15.0, 1)]), Some(7.0));
+}
+
 #[cfg(unix)]
 #[test]
 fn import_items_and_recorded_discovery_make_one_population() {
@@ -1482,7 +1626,7 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
             seconds,
             json!({
                 "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
-                "store":{"search_pending":0,"composition_pending":0}, "missing":missing,
+                "store":{"search_pending":0}, "missing":missing,
             }),
             &[],
             &[],
@@ -1963,20 +2107,6 @@ fn pending_summaries_keep_a_run_from_counting_as_summarized() {
         }
         .summarized()
     );
-}
-
-#[test]
-fn pending_composition_keeps_a_run_from_counting_as_composed_searched_or_summarized() {
-    let mut current = status(true, "complete", "complete", "complete", 0);
-    current["store"]["composition_pending"] = json!(4);
-    let judged = cold::Judged {
-        status: &current,
-        walked: true,
-    };
-    assert!(judged.parsed());
-    assert!(!judged.composed());
-    assert!(!judged.searched());
-    assert!(!judged.summarized());
 }
 
 #[test]

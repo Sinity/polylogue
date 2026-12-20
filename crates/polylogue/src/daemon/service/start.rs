@@ -282,15 +282,13 @@ pub(crate) fn start_owned(
         storage_events.send_replace(Some("the register failed a disk sync"));
     });
     let to_io = |e: &dyn std::fmt::Display| std::io::Error::other(e.to_string());
-    let budget = config.memory_budget;
-    let config = config.with_memory_budget(budget);
+    let config = config.fit_workers_to_readers();
     let settings = config.clone();
     // The open refuses an archive recorded in another mode, so it is left
     // as it was.
     let (archive, prepared) = lock
         .open(prepared_index, |what| steps.next(what))
         .map_err(std::io::Error::other)?;
-    let archive = archive.with_memory_budget(settings.memory_budget);
     // A writer that stops while the daemon runs leaves it unable to capture
     // or write: the daemon stops like any failed worker, and the service
     // manager starts it again from committed state.

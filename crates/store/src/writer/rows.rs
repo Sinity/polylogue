@@ -310,7 +310,6 @@ impl Pending {
         tx: &Connection,
         work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
-        defer: bool,
     ) -> Result<std::collections::BTreeSet<i64>> {
         let counter = self.names.counter;
         let context = super::session_rows::Context {
@@ -318,13 +317,8 @@ impl Pending {
             counter,
             changes: &self.changes,
         };
-        *work = if defer {
-            super::session_rows::defer(&context, self.names)?
-        } else {
-            super::session_rows::compose(&context, self.names)?
-        };
+        *work = super::session_rows::compose(&context, self.names)?;
         finish_summaries(tx, &self.changes, counter)?;
-        super::record::composition_pending(tx)?;
         crate::summary::settle(
             tx,
             &self.settling.settled,
@@ -333,54 +327,6 @@ impl Pending {
             foreground,
         )
     }
-}
-
-/// Frees the content groups deferred withdrawals released, when no
-/// composition is pending.
-pub(super) fn release_composed(index: &mut Connection) -> Result<()> {
-    let tx = index.transaction()?;
-    super::session_rows::component::release_unless_pending(&tx)?;
-    super::record::composition_pending(&tx)?;
-    Ok(tx.commit()?)
-}
-
-/// Applies components composed on read snapshots in one transaction of
-/// the writer `index`: whether each was applied, or discarded because a
-/// mark of it moved since its snapshot (its marks stay).
-pub(super) fn apply_composed(
-    index: &mut Connection,
-    composed: Vec<super::session_rows::component::RowSet>,
-) -> Result<(Vec<bool>, u64)> {
-    let messages: Vec<u64> = composed
-        .iter()
-        .map(|rows| rows.messages.len() as u64)
-        .collect();
-    // Like any unit, it writes the main database first, so it waits for the
-    // write lock where a transaction that has read cannot.
-    let tx = crate::unit::Unit::begin(index)?;
-    let counter = crate::archive::bump_counter(&tx)?;
-    let changes = ChangeSummary::default();
-    let context = super::session_rows::Context {
-        tx: &tx,
-        counter,
-        changes: &changes,
-    };
-    let applied = composed
-        .into_iter()
-        .map(|rows| super::session_rows::component::apply(&context, rows))
-        .collect::<Result<Vec<_>>>()?;
-    finish_summaries(&tx, &changes, counter)?;
-    super::record::composition_pending(&tx)?;
-    // The writer enforces references, so composed rows that name a row gone
-    // since their snapshot fail the commit, and the unit rolls back.
-    tx.commit()?;
-    let written = applied
-        .iter()
-        .zip(messages)
-        .filter(|(applied, _)| **applied)
-        .map(|(_, n)| n)
-        .sum();
-    Ok((applied, written))
 }
 
 /// Publish transcripts once after composition and leave the remaining

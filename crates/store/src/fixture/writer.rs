@@ -353,17 +353,18 @@ pub fn many_sessions(
 
 impl WriterArchive {
     pub fn new() -> Self {
-        Self::with_memory_budget(crate::archive::MemoryBudget::default())
+        Self::with_archive(|archive| archive)
     }
 
-    pub(crate) fn with_memory_budget(budget: crate::archive::MemoryBudget) -> Self {
+    /// A serving archive whose open `adjust` changes before the writer starts.
+    pub(crate) fn with_archive(adjust: impl FnOnce(Archive) -> Archive) -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
         let archive = Self::open(
             dir,
             &root,
             polylogue_model::Catalog::builtin_shared(),
-            budget,
+            adjust,
         );
         // A serving index, as after a daemon's first catch-up: it keeps
         // every derived column as each write changes it.
@@ -379,7 +380,7 @@ impl WriterArchive {
             tempfile::tempdir().expect("temporary directory"),
             root,
             polylogue_model::Catalog::builtin_shared(),
-            crate::archive::MemoryBudget::default(),
+            |archive| archive,
         )
     }
 
@@ -392,7 +393,7 @@ impl WriterArchive {
             tempfile::tempdir().expect("temporary directory"),
             root,
             catalog,
-            crate::archive::MemoryBudget::default(),
+            |archive| archive,
         )
     }
 
@@ -400,13 +401,13 @@ impl WriterArchive {
         dir: tempfile::TempDir,
         root: &std::path::Path,
         catalog: std::sync::Arc<polylogue_model::Catalog>,
-        budget: crate::archive::MemoryBudget,
+        adjust: impl FnOnce(Archive) -> Archive,
     ) -> Self {
         let (archive, lock, _) = Archive::open_with_prepared_index(root, None, catalog, |_| {})
             .expect("open the archive");
         // The archive's open created its empty index; the writer catches up
         // into it as the daemon's does.
-        Self::start(dir, archive.with_memory_budget(budget), lock)
+        Self::start(dir, adjust(archive), lock)
     }
 
     pub(crate) fn start(

@@ -11,7 +11,7 @@
 //! write fills part of a page the file system must read first. This thread
 //! does not truncate: starting the log over rewrites its header, and a
 //! connection that finds the header rewritten by another drops its whole
-//! page cache, the writer's quarter of the memory budget. A reader on the
+//! page cache, up to 2 GiB while the index fills. A reader on the
 //! log keeps it from being truncated; while it stays, the next batch
 //! appends.
 //! Work somebody waits for (a live capture, a flush) is written at once all
@@ -125,7 +125,10 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         match copy(conn, wait) {
             Ok(copied) => done.copied = Some(copied),
             // A failed copy loses nothing: the log stays for the next one.
-            Err(error) => crate::log!(warning, "copying the index log: {error}"),
+            Err(error) => {
+                crate::write_failure::observe(conn, "index log copier", "copy", &error);
+                crate::log!(warning, "copying the index log: {error}");
+            }
         }
     }
 }

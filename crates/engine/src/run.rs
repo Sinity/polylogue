@@ -397,8 +397,6 @@ impl Engine {
         let result = polylogue_store::cancellation::under(&stop, || {
             self.resume_bundle_imports(&mut report)?;
             self.drive(&mut report, None, Self::quiet)?;
-            // What catch-up left to compose is in this run's report.
-            self.writer.wait_for_composition()?;
             self.commit(&mut report);
             if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {
                 self.apply_markers(&mut report)?;
