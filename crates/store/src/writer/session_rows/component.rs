@@ -7,7 +7,7 @@
 //! move it must cover. [`compose_component`] composes the component whole
 //! from the statements present on a connection that may be a read
 //! snapshot: it reads only statements, their content and the parse facts,
-//! never a composed row, and writes nothing. [`apply`] writes the difference between the
+//! never a composed row, and writes only private scratch pages. [`apply`] writes the difference between the
 //! [`RowSet`] and the stored rows in the writer's transaction, unless a
 //! mark of the component moved since the snapshot.
 //!
@@ -122,6 +122,7 @@ impl<'c> ComposeInput<'c> {
 /// A closure can reach an earlier component that did not reach it (an
 /// event follows a message of another session); they are one component.
 pub(in crate::writer) fn marked_components(conn: &Connection) -> Result<Vec<BTreeSet<String>>> {
+    let _finding = crate::activity::doing("finding connected sessions");
     let marked: Vec<String> = conn
         .prepare_cached("SELECT session_id FROM compose_pending ORDER BY session_id")?
         .query_map([], |r| r.get(0))?
@@ -384,7 +385,7 @@ pub(in crate::writer) struct RowSet {
     /// Each session the component names, with whether it has a
     /// transcript; `None` when it shows no row.
     pub sessions: BTreeMap<String, Option<bool>>,
-    pub messages: BTreeMap<String, ShownMessage>,
+    pub messages: Messages,
     /// Each message statement of the component and the message it belongs to.
     pub members: BTreeMap<i64, Option<String>>,
     pub events: BTreeMap<String, ShownEvent>,
@@ -426,12 +427,14 @@ impl ShownEvent {
     }
 }
 
-/// A message composed, before its calls are paired.
+mod pages;
+use pages::Messages;
+
+/// Placement and origin needed after the message payload has been staged.
 struct Built {
     session: String,
     copy_of: Option<String>,
-    routes: Vec<(String, i64)>,
-    message: NewMessage,
+    order: Vec<u8>,
     /// The position its selected statement has in its input.
     statement_position: i64,
 }
@@ -466,7 +469,7 @@ fn call_columns(
     facts: &CallFacts,
     pairing: &Pairing,
 ) -> Vec<Value> {
-    vec![
+    let mut columns = vec![
         text(call_id),
         int(at),
         text(facts.tool.as_deref()),
@@ -475,6 +478,13 @@ fn call_columns(
         text(facts.path.as_deref()),
         Value::Integer(i64::from(facts.run_by_script)),
         text(facts.command_norm.as_deref()),
+    ];
+    columns.extend(pairing_columns(pairing));
+    columns
+}
+
+fn pairing_columns(pairing: &Pairing) -> Vec<Value> {
+    vec![
         Value::Text(pairing.outcome.clone()),
         text(pairing.reason.as_deref()),
         text(pairing.message()),
@@ -486,7 +496,7 @@ fn call_columns(
 }
 
 /// Composes the component whole from the statements `input`'s connection
-/// reads. Reads no composed row and writes nothing.
+/// reads. Reads no composed row and leaves the index unchanged.
 pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<RowSet> {
     let conn = input.conn;
     let changes = ChangeSummary::default();
@@ -513,9 +523,14 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
             shown_ids.insert(work.ids.named_in(&shown, &id)?);
         }
     }
+    let _composing = crate::activity::doing_on(
+        "composing messages",
+        format!("{} message IDs", shown_ids.len()),
+    );
     let mut built = BTreeMap::<String, Built>::new();
-    for shown in &shown_ids {
-        let selected = work.select_statements(shown)?;
+    let mut calls = Calls::default();
+    for shown in shown_ids {
+        let selected = work.select_statements(&shown)?;
         if selected.standing.is_empty() {
             continue;
         }
@@ -525,7 +540,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
             members,
             id,
             mut reduced,
-        } in work.conversation_rows(shown, &selected)?
+        } in work.conversation_rows(&shown, &selected)?
         {
             let message = work.bind_message(&id, &mut reduced, 0)?;
             let mut routes: Vec<(String, i64)> = reduced
@@ -534,13 +549,42 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
                 .map(|(group, source)| (group.as_str().to_owned(), source.pk))
                 .collect();
             routes.sort_unstable();
+            let session = reduced.session.clone();
+            let copy_of = conversation.as_ref().map(|_| shown.clone());
+            calls.observe(&id, &session, &message);
+            let blocks = message
+                .blocks
+                .iter()
+                .enumerate()
+                .map(|(position, block)| ShownBlock {
+                    columns: block_columns(position, block),
+                    call: block.call.as_ref().map(|facts| {
+                        call_columns(
+                            block.facts.call_id.as_deref(),
+                            message.at,
+                            facts,
+                            &Pairing::unpaired(),
+                        )
+                    }),
+                })
+                .collect();
+            rows.messages.insert(
+                conn,
+                id.clone(),
+                ShownMessage {
+                    session: session.clone(),
+                    copy_of: copy_of.clone(),
+                    columns: message.row.into_iter().skip(1).collect(),
+                    routes,
+                    blocks,
+                },
+            )?;
             built.insert(
                 id.clone(),
                 Built {
-                    session: reduced.session.clone(),
-                    copy_of: conversation.as_ref().map(|_| shown.clone()),
-                    routes,
-                    message,
+                    session,
+                    copy_of,
+                    order: message.order,
                     statement_position: reduced.content.position,
                 },
             );
@@ -551,7 +595,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
                 .insert(existing.pk, membership(&produced, i, selected.retracted[i]));
         }
     }
-    let pairings = pair_calls(&mut work, &built)?;
+    rows.messages.pairings = calls.pair(&mut work, &built)?;
     compose_events(&mut work, &input.names, &built, &mut rows)?;
     // Relations of the component's sessions, as shown.
     let mut keys = BTreeSet::new();
@@ -578,56 +622,15 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
             rows.relations.insert(key, relations);
         }
     }
-    for (id, built) in built {
-        let Built {
-            session,
-            copy_of,
-            routes,
-            message,
-            ..
-        } = built;
-        let blocks = message
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(position, block)| ShownBlock {
-                columns: block_columns(position, block),
-                call: block.call.as_ref().map(|facts| {
-                    let pairing = block
-                        .facts
-                        .call_id
-                        .as_ref()
-                        .and_then(|call| pairings.get(&(session.clone(), call.clone())));
-                    call_columns(
-                        block.facts.call_id.as_deref(),
-                        message.at,
-                        facts,
-                        pairing.unwrap_or(&Pairing::unpaired()),
-                    )
-                }),
-            })
-            .collect();
-        rows.messages.insert(
-            id,
-            ShownMessage {
-                session,
-                copy_of,
-                columns: message.row[1..].to_vec(),
-                routes,
-                blocks,
-            },
-        );
-    }
     // A session shows a row while a parse names it or one of its
     // conversation's own messages is shown in it.
     let mut sessions: BTreeSet<String> = input.names.clone();
-    sessions.extend(rows.messages.values().map(|m| m.session.clone()));
+    sessions.extend(built.values().map(|m| m.session.clone()));
     sessions.extend(rows.events.values().filter_map(|e| e.session.clone()));
     for session in sessions {
         let (mut own, mut stated_at_all) = work.session_statements(&session)?;
         if !own
-            && rows
-                .messages
+            && built
                 .values()
                 .any(|m| m.session == session && m.copy_of.is_some())
         {
@@ -636,8 +639,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
         }
         rows.sessions.insert(session, stated_at_all.then_some(own));
     }
-    for session in rows
-        .messages
+    for session in built
         .values()
         .map(|m| &m.session)
         .chain(rows.events.values().filter_map(|e| e.session.as_ref()))
@@ -651,77 +653,83 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
     Ok(rows)
 }
 
-/// Pairs each call of the composed messages with its result: the first
-/// tool_result block with its call ID in session order, in its own session
-/// before the sessions of the origins its copied messages name, and an
-/// outcome learned after the result, for a call run in the background.
-fn pair_calls(
-    work: &mut CompositionWork<'_, '_>,
-    built: &BTreeMap<String, Built>,
-) -> Result<BTreeMap<(String, String), Pairing>> {
-    type Answer<'b> = (
-        &'b [u8],
-        &'b str,
-        i64,
-        &'b Option<ResultOutcome>,
-        Option<i64>,
-    );
-    let mut calls = BTreeMap::<(String, String), BTreeSet<&str>>::new();
-    let mut results = BTreeMap::<(&str, &str), Answer<'_>>::new();
-    for (id, message) in built {
-        for (position, block) in message.message.blocks.iter().enumerate() {
-            let Some(call) = block.facts.call_id.as_deref() else {
+type Answer = (Vec<u8>, String, i64, Option<ResultOutcome>, Option<i64>);
+
+#[derive(Default)]
+struct Calls {
+    calls: BTreeMap<(String, String), BTreeSet<String>>,
+    results: BTreeMap<(String, String), Answer>,
+}
+
+impl Calls {
+    fn observe(&mut self, id: &str, session: &str, message: &NewMessage) {
+        for (position, block) in message.blocks.iter().enumerate() {
+            let Some(call) = &block.facts.call_id else {
                 continue;
             };
             if block.call.is_some() {
-                calls
-                    .entry((message.session.clone(), call.to_owned()))
+                self.calls
+                    .entry((session.to_owned(), call.clone()))
                     .or_default()
-                    .insert(id);
+                    .insert(id.to_owned());
             }
             if let Some(outcome) = &block.result {
-                let answer = (
-                    message.message.order.as_slice(),
-                    id.as_str(),
-                    position as i64,
-                    outcome,
-                    message.message.at,
-                );
-                let first = results
-                    .entry((message.session.as_str(), call))
-                    .or_insert(answer);
-                if (answer.0, answer.1, answer.2) < (first.0, first.1, first.2) {
-                    *first = answer;
+                let key = (session.to_owned(), call.clone());
+                if self.results.get(&key).is_none_or(|first| {
+                    (&message.order, id, position as i64) < (&first.0, first.1.as_str(), first.2)
+                }) {
+                    self.results.insert(
+                        key,
+                        (
+                            message.order.clone(),
+                            id.to_owned(),
+                            position as i64,
+                            outcome.clone(),
+                            message.at,
+                        ),
+                    );
                 }
             }
         }
     }
-    let mut pairings = BTreeMap::new();
-    for ((session, call), messages) in calls {
-        let mut result = results.get(&(session.as_str(), call.as_str())).copied();
-        if result.is_none() {
-            let origins: BTreeSet<&str> = messages
-                .iter()
-                .filter_map(|id| built[*id].copy_of.as_ref())
-                .filter_map(|origin| built.get(origin))
-                .map(|origin| origin.session.as_str())
-                .filter(|origin| *origin != session)
-                .collect();
-            result = origins
-                .into_iter()
-                .filter_map(|origin| results.get(&(origin, call.as_str())).copied())
-                .min_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+    /// Pairs each call of the composed messages with its result: the first
+    /// tool_result block with its call ID in session order, in its own session
+    /// before the sessions of the origins its copied messages name, and an
+    /// outcome learned after the result, for a call run in the background.
+    fn pair(
+        self,
+        work: &mut CompositionWork<'_, '_>,
+        built: &BTreeMap<String, Built>,
+    ) -> Result<BTreeMap<(String, String), Pairing>> {
+        let Self { calls, results } = self;
+        let mut pairings = BTreeMap::new();
+        for ((session, call), messages) in calls {
+            let mut result = results.get(&(session.clone(), call.clone()));
+            if result.is_none() {
+                let origins: BTreeSet<&str> = messages
+                    .iter()
+                    .filter_map(|id| built[id].copy_of.as_ref())
+                    .filter_map(|origin| built.get(origin))
+                    .map(|origin| origin.session.as_str())
+                    .filter(|origin| *origin != session)
+                    .collect();
+                result = origins
+                    .into_iter()
+                    .filter_map(|origin| results.get(&(origin.to_owned(), call.clone())))
+                    .min_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+            }
+            let background = work.background_outcome(&session, &call)?;
+            let pairing = Pairing::of(
+                result.map(|(_, message, position, outcome, at)| {
+                    (message.to_owned(), *position, outcome.clone(), *at)
+                }),
+                background.as_ref(),
+            );
+            pairings.insert((session, call), pairing);
         }
-        let background = work.background_outcome(&session, &call)?;
-        let pairing = Pairing::of(
-            result.map(|(_, message, position, outcome, at)| {
-                (message.to_owned(), position, outcome.clone(), at)
-            }),
-            background.as_ref(),
-        );
-        pairings.insert((session, call), pairing);
+        Ok(pairings)
     }
-    Ok(pairings)
 }
 
 /// Selects and places every event the component's statements state, by
@@ -805,7 +813,7 @@ fn compose_events(
             Ok(built.get(after).map_or((None, None), |message| {
                 (
                     Some(message.statement_position),
-                    Some(message.message.order.clone()),
+                    Some(message.order.clone()),
                 )
             }))
         })?;
@@ -833,12 +841,67 @@ fn compose_events(
 pub(in crate::writer) struct Stored {
     pub rows: RowSet,
     sessions: BTreeMap<String, i64>,
-    messages: BTreeMap<String, i64>,
+    pub messages: BTreeMap<String, i64>,
     events: BTreeMap<String, i64>,
 }
 
 fn values(r: &rusqlite::Row<'_>, from: usize, count: usize) -> rusqlite::Result<Vec<Value>> {
     (from..from + count).map(|n| r.get::<_, Value>(n)).collect()
+}
+
+pub(in crate::writer) fn read_message(conn: &Connection, pk: i64) -> Result<ShownMessage> {
+    static MESSAGE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT s.id,m.copy_of,{} FROM message m JOIN session s ON s.pk=m.session_pk
+         WHERE m.pk=?1",
+            MESSAGE_COLUMNS[1..]
+                .iter()
+                .map(|c| format!("m.{c}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    });
+    static BLOCK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT pk,{BLOCK_COLUMNS} FROM block WHERE message_pk=?1 ORDER BY position")
+    });
+    static CALL_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!("SELECT {CALL_COLUMNS} FROM tool_call WHERE call_block_pk=?1")
+    });
+
+    let (session, copy_of, columns) = conn.prepare_cached(&MESSAGE_SQL)?.query_row([pk], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            values(r, 2, MESSAGE_COLUMNS.len() - 1)?,
+        ))
+    })?;
+    let mut blocks = Vec::new();
+    let rows: Vec<(i64, Vec<Value>)> = conn
+        .prepare_cached(&BLOCK_SQL)?
+        .query_map([pk], |r| Ok((r.get(0)?, values(r, 1, BLOCK_COLUMN_COUNT)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (block, columns) in rows {
+        let call = conn
+            .prepare_cached(&CALL_SQL)?
+            .query_row([block], |r| values(r, 0, CALL_COLUMN_COUNT))
+            .optional()?;
+        blocks.push(ShownBlock { columns, call });
+    }
+    let routes = conn
+        .prepare_cached(
+            "SELECT field_group,statement_pk FROM message_route WHERE message_pk=?1
+                 ORDER BY field_group,statement_pk",
+        )?
+        .query_map([pk], |r| <(String, i64)>::try_from(r))?
+        .collect::<rusqlite::Result<_>>()?;
+
+    Ok(ShownMessage {
+        session,
+        copy_of,
+        columns,
+        routes,
+        blocks,
+    })
 }
 
 /// The rows stored now for what `composed` names: its sessions, the
@@ -884,7 +947,6 @@ pub(in crate::writer) fn stored(conn: &Connection, composed: &RowSet) -> Result<
     // A shown message the component decides wherever it is shown: one it
     // composes, and one whose selected statement or member statement is
     // the component's (its membership moves with the composition).
-    message_ids.extend(composed.messages.keys().cloned());
     for &statement in composed.members.keys() {
         for id in conn
             .prepare_cached(
@@ -896,63 +958,14 @@ pub(in crate::writer) fn stored(conn: &Connection, composed: &RowSet) -> Result<
             message_ids.insert(id?);
         }
     }
-    let message_sql = format!(
-        "SELECT m.pk,s.id,m.copy_of,{} FROM message m JOIN session s ON s.pk=m.session_pk
-         WHERE m.id=?1",
-        MESSAGE_COLUMNS[1..]
-            .iter()
-            .map(|c| format!("m.{c}"))
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let block_sql =
-        format!("SELECT pk,{BLOCK_COLUMNS} FROM block WHERE message_pk=?1 ORDER BY position");
-    let call_sql = format!("SELECT {CALL_COLUMNS} FROM tool_call WHERE call_block_pk=?1");
     for id in message_ids {
-        let Some((pk, session, copy_of, columns)) = conn
-            .prepare_cached(&message_sql)?
-            .query_row([&id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    values(r, 3, MESSAGE_COLUMNS.len() - 1)?,
-                ))
-            })
+        if let Some(pk) = conn
+            .prepare_cached("SELECT pk FROM message WHERE id=?1")?
+            .query_row([&id], |row| row.get(0))
             .optional()?
-        else {
-            continue;
-        };
-        let mut blocks = Vec::new();
-        let rows: Vec<(i64, Vec<Value>)> = conn
-            .prepare_cached(&block_sql)?
-            .query_map([pk], |r| Ok((r.get(0)?, values(r, 1, BLOCK_COLUMN_COUNT)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (block, columns) in rows {
-            let call = conn
-                .prepare_cached(&call_sql)?
-                .query_row([block], |r| values(r, 0, CALL_COLUMN_COUNT))
-                .optional()?;
-            blocks.push(ShownBlock { columns, call });
+        {
+            found.messages.insert(id, pk);
         }
-        let routes = conn
-            .prepare_cached(
-                "SELECT field_group,statement_pk FROM message_route WHERE message_pk=?1
-                 ORDER BY field_group,statement_pk",
-            )?
-            .query_map([pk], |r| <(String, i64)>::try_from(r))?
-            .collect::<rusqlite::Result<_>>()?;
-        found.messages.insert(id.clone(), pk);
-        found.rows.messages.insert(
-            id,
-            ShownMessage {
-                session,
-                copy_of,
-                columns,
-                routes,
-                blocks,
-            },
-        );
     }
     for &statement in composed.members.keys() {
         let member: Option<Option<String>> = conn
@@ -1053,6 +1066,10 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
     if marks_among(tx, &rows.names)? != rows.marks {
         return Ok(false);
     }
+    let _applying = crate::activity::doing_on(
+        "applying a component",
+        format!("{} messages", rows.messages.len()),
+    );
     let Stored {
         rows: before,
         sessions: mut session_pks,
@@ -1092,7 +1109,8 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
             remove_message_row(tx, pk, &mut released_texts)?;
         }
     }
-    for (id, shown) in &rows.messages {
+    for id in rows.messages.keys() {
+        let shown = rows.messages.get(id)?;
         let session_pk = session_pks[&shown.session];
         let mut columns = Vec::with_capacity(MESSAGE_COLUMNS.len() + 1);
         columns.push(Value::Integer(session_pk));
@@ -1116,7 +1134,7 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
             shown_pks.insert(id, pk);
             continue;
         };
-        let old = &before.messages[id];
+        let old = read_message(tx, pk)?;
         if old == shown {
             continue;
         }

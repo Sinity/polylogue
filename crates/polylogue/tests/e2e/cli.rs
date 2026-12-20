@@ -2376,3 +2376,50 @@ fn an_operator_only_setting_needs_the_operators_terminal() {
     let written = env.operator_output(&["--json", "set", "browser.actions", "on"]);
     assert!(written.status.success(), "{written:?}");
 }
+
+#[test]
+fn benchmark_wait_reads_the_running_daemons_detailed_status() {
+    use polylogue_testkit::daemon::{self, Client, Served};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut environment =
+        daemon::environment(root, &root.join("home"), &root.join("state")).unwrap();
+    let _runtime = daemon::short_runtime(&mut environment).unwrap();
+    let path = root.join("writer.json");
+    environment.push((
+        "POLYLOGUE_WRITER_PROFILE".into(),
+        path.clone().into_os_string(),
+    ));
+    let mut client = Client {
+        binary: crate::BIN.into(),
+        archive: root.join("archive"),
+        environment,
+    };
+    let daemon = Served::start(
+        &client,
+        &["--no-sources"],
+        &root.join("daemon.log"),
+        READY_DEADLINE,
+    )
+    .unwrap();
+    client.environment.pop();
+    let export = root.join("exports/.claude/projects/-p/bench.jsonl");
+    std::fs::create_dir_all(export.parent().unwrap()).unwrap();
+    std::fs::write(&export, line("example-id", "bench", "example body")).unwrap();
+    let reply = client.request(&["import", export.to_str().unwrap()]);
+    assert_eq!(reply.code, Some(0), "{}", reply.error);
+    let status = client.wait_status(READY_DEADLINE, None).unwrap();
+    assert_eq!(status["caught_up"], true);
+    assert_eq!(status["store"]["messages"], 1);
+    daemon.stop().unwrap();
+    let profile: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert!(profile["vm_steps"].as_u64().unwrap() > 0);
+    assert!(
+        profile["statements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["plan"].as_array().is_some_and(|plan| !plan.is_empty()))
+    );
+    assert!(!profile.to_string().contains("example body"));
+}

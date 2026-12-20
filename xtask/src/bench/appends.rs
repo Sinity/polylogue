@@ -326,6 +326,7 @@ pub fn run(
         .or_else(|| args.out.clone())
         .unwrap_or_else(|| args.sample.join("runs"));
     let limits = Limits {
+        inherited: false,
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),

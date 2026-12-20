@@ -52,6 +52,21 @@ pub struct ColdArgs {
     /// `bench inventory` directory.
     #[arg(long)]
     pub sample: PathBuf,
+    /// Read the stored originals at --sample in place of a sample manifest.
+    #[arg(long, conflicts_with = "population")]
+    pub stored: bool,
+    /// Run the daemon in this already isolated unit and record its resource use.
+    #[arg(long, conflicts_with_all = ["memory_max", "cpus"])]
+    pub within_unit: bool,
+    /// Record SQLite statement work and plans on the writer connection.
+    #[arg(long)]
+    pub writer_profile: bool,
+    /// Stop after a measured interval, without claiming convergence.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub window_seconds: Option<u64>,
+    /// Require a complete result with this many visible messages.
+    #[arg(long, requires = "writer_profile", conflicts_with = "window_seconds", value_parser = clap::value_parser!(u64).range(1..))]
+    pub expected_messages: Option<u64>,
     /// Read the whole inventoried population where it lies instead of a
     /// sample copy: no draw, caps or copies. Its home, which must be
     /// read-only (a read-only bind mount), is read in place; the daemon's
@@ -308,7 +323,7 @@ impl StopAt {
             StopAt::Seconds(n) => seconds >= *n,
             StopAt::Stored(fraction) => status["store"]["stored_bytes"]
                 .as_u64()
-                .is_some_and(|b| b as f64 >= fraction * input_bytes as f64),
+                .is_some_and(|b| input_bytes > 0 && b as f64 >= fraction * input_bytes as f64),
             StopAt::Messages(n) => status["store"]["messages"]
                 .as_u64()
                 .is_some_and(|m| m >= *n),
@@ -1301,7 +1316,27 @@ pub fn run(
     wrapper: Wrapper,
     out: Option<&Path>,
 ) -> Result<PathBuf, String> {
-    let sample = if args.population {
+    if args.stored {
+        if stops.iter().any(|stop| matches!(stop, StopAt::Stored(_))) {
+            return Err(
+                "stored:FRACTION needs a sample being captured, not an existing archive".into(),
+            );
+        }
+        let archive = match start {
+            Start::StoredRecord(from) => &from.archive,
+            Start::ParsedAgain(from) => &from.archive,
+            Start::Sample => return Err("--stored needs reindex or reparse".into()),
+        };
+        if *archive != args.sample {
+            return Err(
+                "--stored requires --sample and --archive to name the same directory".into(),
+            );
+        }
+    }
+    let timeout = Duration::from_secs(args.timeout_seconds);
+    let sample = if args.stored {
+        Sample::stored(&args.sample)?
+    } else if args.population {
         Sample::population(&args.sample)?
     } else {
         Sample::load(&args.sample)?
@@ -1311,6 +1346,7 @@ pub fn run(
         .or_else(|| args.out.clone())
         .unwrap_or_else(|| args.sample.join("runs"));
     let limits = Limits {
+        inherited: args.within_unit,
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),
@@ -1435,8 +1471,23 @@ pub fn run(
     let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
     let mut unit_pressure = daemon::Pressure::default();
     let started = Instant::now();
+    if args.writer_profile {
+        run.client.environment.push((
+            "POLYLOGUE_WRITER_PROFILE".into(),
+            run.dir.join("writer.json").into_os_string(),
+        ));
+    }
     let mut unit = run.launch(daemon_args)?;
-    let (first, first_status_seconds) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+    run.client
+        .environment
+        .retain(|(key, _)| key != "POLYLOGUE_WRITER_PROFILE");
+    let (first, first_status_seconds) = run.wait_ready(
+        &unit,
+        started,
+        timeout
+            .saturating_sub(started.elapsed())
+            .min(Duration::from_secs(600)),
+    )?;
     let mut pid = pid_of(&first);
     let affinity = pid
         .and_then(|pid| fs::read_to_string(format!("/proc/{pid}/status")).ok())
@@ -1485,7 +1536,14 @@ pub fn run(
     // Memory limit events of the daemons that ended, and of the running one.
     let (mut memory_ended, mut memory_now) = (MemoryEvents::default(), MemoryEvents::default());
     let poll = Duration::from_secs(args.poll_seconds);
+    let mut missed = 0;
+    let mut failure = None;
     let outcome = loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break "timeout";
+        }
+        let poll = poll.min(remaining);
         let imported = imports_done.lock().expect("import end").is_some();
         let status = if imported && pending.is_empty() {
             // Answers as soon as the daemon has caught up after the last
@@ -1494,7 +1552,14 @@ pub fn run(
                 .last()
                 .and_then(|o| o.status.as_ref())
                 .and_then(|status| status["changes"].as_u64());
-            run.client.wait_status(poll, after).ok()
+            match run.client.wait_status(poll, after) {
+                Ok(status) => Some(status),
+                Err(error) => {
+                    eprintln!("status request failed: {error}");
+                    failure.get_or_insert(error);
+                    None
+                }
+            }
         } else {
             thread::sleep(poll);
             run.client.status()
@@ -1515,6 +1580,43 @@ pub fn run(
         }
         let status = observation.status.clone().unwrap_or(Value::Null);
         observations.push(observation);
+        if started.elapsed() >= timeout {
+            break "timeout";
+        }
+        if !unit.running() {
+            break "daemon_exited";
+        }
+        if !status["caught_up"].is_boolean() {
+            missed += 1;
+            if missed == 3 {
+                break "missing_status";
+            }
+            continue;
+        }
+        missed = 0;
+        failure = None;
+        eprintln!(
+            "status {seconds:.1}s messages={} composition={} search={} summaries={}",
+            status["store"]["messages"],
+            status["store"]["composition_pending"],
+            status["store"]["search_pending"],
+            status["store"]["summaries_pending"]
+        );
+        if args.within_unit
+            && let Err(error) = super::profile::profile_process(&status, &run.dir, seconds)
+        {
+            failure = Some(error);
+            break "aborted";
+        }
+        if args
+            .window_seconds
+            .is_some_and(|limit| seconds >= limit as f64)
+            && imported
+            && pending.is_empty()
+            && !caught_up(&status)
+        {
+            break "window";
+        }
         if let Some(back) = &regain
             && back.observe(&mut restarts[back.index], &status, seconds, &unit)
         {
@@ -1532,7 +1634,13 @@ pub fn run(
             accounting = accounting + unit.finish(None, Duration::from_secs(5));
             let launched = started.elapsed().as_secs_f64();
             unit = run.launch(daemon_args)?;
-            let (after, ready) = run.wait_ready(&unit, started, Duration::from_secs(600))?;
+            let (after, ready) = run.wait_ready(
+                &unit,
+                started,
+                timeout
+                    .saturating_sub(started.elapsed())
+                    .min(Duration::from_secs(600)),
+            )?;
             pid = pid_of(&after);
             let mut restart = json!({
                 "at": at.to_string(), "killed_seconds": seconds,
@@ -1558,12 +1666,6 @@ pub fn run(
         if imported && pending.is_empty() && caught_up(&status) {
             break "completed";
         }
-        if seconds > args.timeout_seconds as f64 {
-            break "timeout";
-        }
-        if !unit.running() {
-            break "daemon_exited";
-        }
     };
     let end_seconds = started.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
@@ -1575,20 +1677,28 @@ pub fn run(
     let log_mark = daemon::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
     memory_now = unit.memory_events().unwrap_or(memory_now);
-    accounting = accounting + unit.finish(pid, Duration::from_secs(600));
+    accounting = accounting
+        + unit.finish(
+            pid,
+            Duration::from_secs(if outcome == "completed" { 600 } else { 5 }),
+        );
     let memory_events = memory_ended + memory_now;
     // What else ran over the run, from the host's totals less the unit's.
     let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
     let accounted_seconds = started.elapsed().as_secs_f64();
-    let others = host_after.others(host_before, accounting, accounted_seconds);
-    let quiet = daemon::quiet(&others);
-    if importer.is_some_and(|worker| worker.join().is_err()) {
-        return Err("archive import worker panicked".into());
+    // An inherited unit includes the driver and clients. Their share
+    // cannot be subtracted using the child process's counters alone.
+    let others =
+        (!args.within_unit).then(|| host_after.others(host_before, accounting, accounted_seconds));
+    let quiet = others.as_ref().map(daemon::quiet);
+    if let Some(worker) = importer {
+        worker
+            .join()
+            .map_err(|panic| format!("import worker panicked: {panic:?}"))?;
     }
-    let Ok(timings) = timings else {
-        return Err("read load panicked".into());
-    };
-    let timings = timings.unwrap_or_default();
+    let timings = timings
+        .map_err(|panic| format!("read load panicked: {panic:?}"))?
+        .unwrap_or_default();
     let load = load.finish()?;
     let imports_done = *imports_done.lock().expect("import end");
     let imports = imports.lock().expect("import log").clone();
@@ -1613,7 +1723,7 @@ pub fn run(
     };
     let found = milestones(&observations, imports_done);
     let covered = incomplete_imports == 0 && gaps.is_empty();
-    let converged = found.converged.filter(|_| covered);
+    let converged = found.converged.filter(|_| covered && settled);
     let mut figures = Figures::default();
     let input_bytes = if from_sample {
         Some(sample.bytes)
@@ -1768,14 +1878,62 @@ pub fn run(
     if let Some(reparse) = reparse {
         conditions["reparse"] = reparse;
     }
+    if let Some(seconds) = args.window_seconds {
+        conditions["window_seconds"] = json!(seconds);
+    }
+    if args.within_unit {
+        conditions["within_unit"] = json!(true);
+    }
+    if args.writer_profile {
+        conditions["writer_profile"] = json!(true);
+        let path = run.dir.join("writer.json");
+        if path.exists() {
+            let contents = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let sql: Value = serde_json::from_slice(&contents).map_err(|e| e.to_string())?;
+            let messages = store_number(&last_status, "messages").filter(|count| *count > 0);
+            for key in [
+                "vm_steps",
+                "full_scan_steps",
+                "busy_wait_us",
+                "busy_retries",
+                "wal_frames",
+            ] {
+                let value = sql[key].as_f64();
+                figures.work(format!("sqlite.{key}"), value);
+                if settled && matches!(start, Start::StoredRecord(_)) && key != "wal_frames" {
+                    figures.work(
+                        format!("sqlite.{key}_per_visible_message"),
+                        value.zip(messages).map(|(n, count)| n / count as f64),
+                    );
+                }
+            }
+            if args.expected_messages.is_some() && sql["vm_steps"].as_u64().unwrap_or_default() == 0
+            {
+                return Err("no measured writer statements".into());
+            }
+        } else if args.expected_messages.is_some() {
+            return Err("missing writer profile".into());
+        }
+    }
+    if let Some((seconds, sql)) = super::compare::slow_writer(&last_status) {
+        figures.time(
+            "sqlite.longest_statement_lower_bound_seconds",
+            Some(seconds),
+        );
+        eprintln!("slow writer statement took at least {seconds:.2}s across executions: {sql}");
+    }
     let results = Results {
         workload,
         run: run.id.clone(),
         binary: binary_json,
-        sample: sample.to_json(),
+        sample: if args.stored {
+            json!({"input_catalog_hash":sample.manifest_hash,"stored_bytes":input_bytes})
+        } else {
+            sample.to_json()
+        },
         conditions,
         outcome: outcome.into(),
-        quiet: Some(quiet),
+        quiet,
         figures,
         detail: json!({
             "run_directory": run.dir,
@@ -1786,7 +1944,7 @@ pub fn run(
             "input_basis": if from_sample { "sample files" } else { "stored originals" },
             "imports": imports,
             "chains_parsed_again": reparsed_chains,
-            "settled": settled,
+            "settled": settled, "failure": failure,
             "imports_returned_seconds": imports_done,
             "incomplete_imports": incomplete_imports,
             "source_gaps": gaps,
@@ -1810,8 +1968,30 @@ pub fn run(
         }),
     };
     let path = results.write(&run.out)?;
+    if let Some(expected) = args.expected_messages {
+        let store = &results.detail["final_status"]["store"];
+        if !settled
+            || store["messages"] != expected
+            || ["composition_pending", "summaries_pending", "search_pending"]
+                .iter()
+                .any(|key| store[*key] != 0)
+        {
+            return Err(format!(
+                "expected {expected} settled messages, observed {} (report {})",
+                store["messages"],
+                path.display()
+            ));
+        }
+    }
     if args.keep_archive {
         run.keep_archive(external_index);
+    }
+    if !matches!(outcome, "completed" | "window") || !covered {
+        return Err(format!(
+            "{workload} {outcome}: {} (report {})",
+            failure.as_deref().unwrap_or("incomplete work"),
+            path.display()
+        ));
     }
     Ok(path)
 }

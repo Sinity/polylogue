@@ -173,9 +173,7 @@ impl Client {
     /// changes (any, without it), or when `wait` has passed; see
     /// [`caught_up`].
     pub fn wait_status(&self, wait: Duration, after: Option<u64>) -> Result<Value, String> {
-        let mut command = self.command();
-        command.arg("--details");
-        caught_up(command, wait, after)
+        wait_for_status(self.command(), wait, after, true)
     }
 
     /// The number of visible sessions and their latest activity at one query snapshot.
@@ -201,15 +199,29 @@ impl Client {
 /// follows something the daemon did; nothing is polled. The status is
 /// returned either way; a reply that is not a status, or one whose exit
 /// code disagrees with its outcome, is an error.
-pub fn caught_up(
+pub fn caught_up(command: Command, wait: Duration, after: Option<u64>) -> Result<Value, String> {
+    wait_for_status(command, wait, after, false)
+}
+
+fn wait_for_status(
     mut command: Command,
     wait: Duration,
     after: Option<u64>,
+    details: bool,
 ) -> Result<Value, String> {
+    let deadline = if details {
+        wait.as_millis().saturating_add(2000).to_string()
+    } else {
+        "none".to_owned()
+    };
     let wait = format!("{}s", wait.as_secs().max(1));
-    // The wait sets its own bound, so a loaded host delays the answer
-    // instead of turning it into a timeout.
-    command.args(["--deadline", "none", "--json", "status", "--wait", &wait]);
+    // Detailed benchmark observations allow two seconds for the reply
+    // beyond the requested wait. Other callers rely on the wait alone.
+    command.args(["--deadline", &deadline, "--json", "status", "--wait", &wait]);
+    if details {
+        // Completed slow statements are included only with the retained log.
+        command.args(["--details", "--log"]);
+    }
     if let Some(after) = after {
         command.arg("--after-changes").arg(after.to_string());
     }
@@ -388,6 +400,8 @@ pub fn signal(pid: u32, signal: i32) {
 /// `AllowedCPUs`.
 #[derive(Debug, Clone, Default)]
 pub struct Limits {
+    /// Use the caller's existing isolation and resource limits.
+    pub inherited: bool,
     pub memory_max: Option<String>,
     pub cpus: Option<String>,
     pub priority: Priority,
@@ -542,6 +556,7 @@ pub struct Unit {
     pub log_start: u64,
     name: String,
     stopped: bool,
+    child: Option<std::cell::RefCell<std::process::Child>>,
 }
 
 impl Unit {
@@ -556,6 +571,32 @@ impl Unit {
         log: &Path,
         directory: &Path,
     ) -> Result<Unit, String> {
+        if limits.inherited {
+            if limits.memory_max.is_some() || limits.cpus.is_some() {
+                return Err("set resource limits on the enclosing unit".into());
+            }
+            let output = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .map_err(|e| e.to_string())?;
+            let mut cmd = Command::new(&program[0]);
+            cmd.args(&program[1..])
+                .current_dir(directory)
+                .env_clear()
+                .envs(environment.iter().map(|(k, v)| (k, v)))
+                .stdin(Stdio::null())
+                .stdout(output.try_clone().map_err(|e| e.to_string())?)
+                .stderr(output);
+            let log_start = log_length(log);
+            let child = polylogue_sandbox::spawn_daemon(&mut cmd).map_err(|e| e.to_string())?;
+            return Ok(Unit {
+                name: name.into(),
+                log_start,
+                stopped: false,
+                child: Some(std::cell::RefCell::new(child)),
+            });
+        }
         systemctl(&["show-environment"])
             .map_err(|e| format!("a benchmark daemon runs in a systemd user unit: {e}"))?;
         let mut command = Command::new("systemd-run");
@@ -615,12 +656,16 @@ impl Unit {
             log_start,
             name: name.to_owned(),
             stopped: false,
+            child: None,
         })
     }
 
     /// The unit's own pressure stall totals so far (its cgroup's
     /// `cpu.pressure`, `io.pressure` and `memory.pressure`).
     pub fn pressure(&self) -> Option<Pressure> {
+        if self.child.is_some() {
+            return None;
+        }
         let group = systemctl(&["show", &self.name, "-p", "ControlGroup", "--value"]).ok()?;
         (!group.is_empty()).then(|| {
             Pressure::read(&Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/')))
@@ -630,6 +675,9 @@ impl Unit {
     /// How often the unit's memory reached its limits so far (its cgroup's
     /// `memory.events`); `None` once the cgroup is gone.
     pub fn memory_events(&self) -> Option<MemoryEvents> {
+        if self.child.is_some() {
+            return None;
+        }
         let group = systemctl(&["show", &self.name, "-p", "ControlGroup", "--value"]).ok()?;
         let path = Path::new("/sys/fs/cgroup")
             .join(group.trim_start_matches('/'))
@@ -652,6 +700,9 @@ impl Unit {
     }
 
     pub fn accounting(&self) -> Accounting {
+        if self.child.is_some() {
+            return Accounting::default();
+        }
         let shown = self.show();
         let number = |key: &str| shown.get(key).and_then(|v| unit_number(v));
         Accounting {
@@ -664,11 +715,33 @@ impl Unit {
 
     /// Whether the unit's main process still runs.
     pub fn running(&self) -> bool {
+        if let Some(child) = &self.child {
+            return match child.borrow_mut().try_wait() {
+                Ok(status) => status.is_none(),
+                Err(error) => {
+                    eprintln!("checking the benchmark daemon: {error}");
+                    false
+                }
+            };
+        }
         self.show().get("SubState").is_some_and(|s| s == "running")
     }
 
     /// Sends `signal` (`SIGKILL`, `SIGTERM`) to every process of the unit.
     pub fn kill(&self, signal: &str) {
+        if let Some(child) = &self.child {
+            if self.running() {
+                self::signal(
+                    child.borrow().id(),
+                    if signal == "SIGTERM" {
+                        libc::SIGTERM
+                    } else {
+                        libc::SIGKILL
+                    },
+                );
+            }
+            return;
+        }
         if let Err(error) = systemctl(&["kill", &format!("--signal={signal}"), &self.name])
             && self.running()
         {
@@ -709,6 +782,12 @@ impl Unit {
     }
 
     fn unload(&mut self) {
+        if let Some(child) = self.child.take() {
+            if let Err(error) = child.into_inner().wait() {
+                eprintln!("waiting for the benchmark daemon: {error}");
+            }
+            self.stopped = true;
+        }
         if !self.stopped {
             if let Err(error) = systemctl(&["stop", &self.name]) {
                 eprintln!("cannot stop test unit: {error}");
