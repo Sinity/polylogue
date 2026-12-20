@@ -69,7 +69,7 @@ Each unit declares, once, its rows, key and identity, default filters, default o
 | `links` | every reference a current annotation makes to a target, with its role ([page-text.md](page-text.md#backlinks)) |
 | `queries`, `runs`, `results` | queries and saved queries, runs and saved results ([saved-queries.md](saved-queries.md#query-objects)) |
 | `import_jobs`, `chat_actions` | what the browser extension was asked to do: provider imports and turns drafted or sent in web chats ([extension.md](extension.md)) |
-| `prices` | not built: the price catalog's rows: model, effective date, rates and source ([measures.md](measures.md#the-price-catalog)) |
+| `prices` | model, effective date, rates and source for each price catalog row ([measures.md](measures.md#the-price-catalog)) |
 | `live_intervals` | the intervals of each session's activity, wait and stall, with the event that closed each ([live-sessions.md](live-sessions.md)) |
 | `processes` | harness processes |
 | `commits` | not built: commit and pull-request links |
@@ -86,7 +86,7 @@ Field rules:
 - **String matching** is case-insensitive in every script (`Écho` matches `écho`), page names included. `title`, `path`, `command` and `input` match substrings; `output` and `thinking` match words; `cwd` and `checkout` match subtrees (whole path components, case-sensitive, `_` and `%` literal, a trailing slash ignored, `/` matching every absolute path); everything else matches whole values.
 - **Session tree fields** on `sessions`: `parent:X` (the sessions X links to as children), `root:X` and `depth` (the explicit lineage), `link:` (the kind or reason of an incoming link), `connected:X` (every session linked to X, in any direction) and `family:X` (X's parent and the parent's other children, never X; a mention is not a child). Each is a structure field and lifts the merging into logical sessions. From a subagent, `polylogue 'family:self'` lists its parent and its siblings.
 - **Two models in one session** match either; `group by model` counts the session under each.
-- **Counts and content fields** include `project`, `has:code` and `code_lang`, per-role counts (`human_words`, `model_words`, `thinking_messages`), `since_session:<ref>`, and `time_quality` and `precision` on every time.
+- **Counts and content fields** include `project` (`project:morrow` matches the same session tags as `tag:project:morrow`), `has:code` and `code_lang`, per-role counts (`human_words`, `model_words`, `thinking_messages`), `since_session:<ref>`, and `time_quality` and `precision` on every time.
 - **Live and open fields on sessions:** `running`, `waiting`, `live_rank`, `live_since` and `last_event_at` ([session-control.md](session-control.md)); `ends_open` (an unanswered prompt, an unfinished tool call, an open todo or handoff, a partial outcome); `triage_score` ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
 - **Triage contributions:** `unrecovered_failures`, `failure_streak`, `outlier`, `corrections` and `open_items` expose the facts summed by `triage_score`; `unrecovered_failures` counts commands whose latest run failed, a command being recovered only by a later run of it that passed. `corrections` and `open_items` count annotations about the session or anything inside it: a message, a block, a tool call, or a span of a message or block. The outlier comparison uses the same repository's preceding 30 days, excluding future sessions. A `triaged` tag suppresses the score only while it is newer than the session's activity.
 - **Cost fields:** every assistant message carries its cost and its tokens per token kind; sessions carry `cost` (their own responses) and `cost_with_parents` (what the session shows, inherited responses included) ([measures.md](measures.md#cost-and-usage)). A day's usage or one model's responses are queries over these: `polylogue 'messages where role:assistant model:gpt-5 since:today'`.
@@ -235,12 +235,16 @@ Every surface returns the shared typed reply: `outcome`, a `value` on success or
   "unit": "sessions", "shape": "rows",
   "columns": [{"name": "id", "kind": "text", "reference": "session"}],
   "rows": [], "count": 3, "offset": 0, "previous": null, "next": null, "ranked": true,
-  "query": "query:9f2c…", "run": "run:…", "result": null, "pre_registered": false,
+  "result": null,
   "definitions": [], "read_as": "…", "why": null,
   "notes": [], "missing": [],
   "unknown": {"similar": 0, "cost": 2, "unparsed_inputs": 0},
   "read_position": {"index_instance": "…", "index": 1234, "inputs": 87, "authored": 12, "queries": 40, "cursor": "…"},
-  "resolved": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240},
+  "resolved": {
+    "query": "query:9f2c…", "run": "run:…",
+    "registration": {"question": "query:9f2c…", "registered_by": null},
+    "context": {"ran_at": "…Z", "clock": {"now": "…Z", "zone": "Europe/Lisbon", "day_start_minutes": 240}}
+  },
   "positions": null
 }
 ```

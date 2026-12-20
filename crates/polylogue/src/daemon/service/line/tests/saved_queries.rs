@@ -30,6 +30,7 @@ fn save(d: &TestDaemon, id: &str, selection: &str, name: Option<&str>, watch: bo
         d,
         id,
         json!({
+            "all":true,
             "selection":selection,
             "steps":[{"verb":"save","name":name,"watch":watch}]
         }),
@@ -149,13 +150,30 @@ fn changing_a_saved_question_moves_its_existing_watch_to_the_exact_new_revision(
         Some("watched"),
         true,
     );
-    let second = save(
-        &d,
-        "watched-second",
-        "sessions where id:claude-code:s2",
-        Some("watched"),
-        false,
-    );
+    let cut = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .authored;
+    let answer = Call::new(
+        "rows",
+        json!({
+            "selection":"sessions where id:claude-code:s2",
+            "steps":[{"verb":"save","name":"watched"}]
+        }),
+    )
+    .id("watched-second")
+    .authorship(Authorship {
+        author: Author::Operator,
+        via: Channel::Cli,
+    })
+    .answer(&d.daemon);
+    let StepAnswer::Saved(second) = crate::test_answers::step(answer) else {
+        panic!("save failed")
+    };
     let first_watch = first.watch.as_ref().unwrap();
     let second_watch = second.watch.as_ref().unwrap();
     assert!(first_watch.new_rule && second_watch.new_rule);
@@ -163,19 +181,43 @@ fn changing_a_saved_question_moves_its_existing_watch_to_the_exact_new_revision(
     assert!(second.saved.as_ref().unwrap().new_revision);
     assert_eq!(second.saved.as_ref().unwrap().revision, 2);
     let reader = d.daemon.reads.reader().unwrap();
-    for (id, expected) in [
-        (&first_watch.id, "query:watched@1"),
-        (&second_watch.id, "query:watched@2"),
+    for (at, id, expected, author, via) in [
+        (
+            Some(polylogue_model::read::AnnotationAt::Position(cut)),
+            &first_watch.id,
+            "query:watched@1",
+            Author::AgentOrigin(Origin::new("codex").unwrap()),
+            Channel::Mcp,
+        ),
+        (
+            None,
+            &second_watch.id,
+            "query:watched@2",
+            Author::Operator,
+            Channel::Cli,
+        ),
     ] {
-        let fact = reader
-            .annotation(&RevisionReference::exact(
-                first_watch.id.clone(),
-                id.clone(),
-            ))
-            .unwrap()
-            .unwrap()
-            .fact;
-        assert_eq!(fact.value.as_ref().unwrap()["query"], expected);
+        let current = |root: &str| {
+            reader
+                .annotation_at(
+                    &RevisionReference {
+                        root: root.into(),
+                        revision: None,
+                    },
+                    at,
+                )
+                .unwrap()
+                .unwrap()
+                .fact
+        };
+        let rule = current(&first_watch.id);
+        assert_eq!(&rule.id, id);
+        assert_eq!(rule.value.as_ref().unwrap()["query"], expected);
+        let definition = current(&first.saved.as_ref().unwrap().id);
+        for fact in [rule, definition] {
+            assert_eq!(fact.author, author);
+            assert_eq!(fact.via, via);
+        }
     }
     drop(reader);
     assert_eq!(
@@ -399,4 +441,93 @@ fn recreating_a_withdrawn_figure_keeps_its_watch_on_the_new_family_and_denominat
             .map(|hash| format!("query:{hash}")),
         old_value.denominator
     );
+}
+
+#[test]
+fn save_after_first_run_is_not_pre_registration() {
+    let d = two_sessions();
+    let first = rows(&d, "before", "sessions");
+    let kept = save(&d, "save-late", "sessions", Some("late"), false);
+    let again = rows(&d, "after", "sessions");
+    let expected = &first["resolved"]["query"];
+    assert!(expected.is_string());
+    for reply in [first.clone(), again] {
+        let registration = &reply["resolved"]["registration"];
+        assert_eq!(&registration["question"], expected);
+        assert!(registration["registered_by"].is_null());
+    }
+    let summary = kept.saved_rows.registration.unwrap();
+    assert!(!summary.pre_registered());
+    let history = d
+        .daemon
+        .reads
+        .reader()
+        .unwrap()
+        .saved_query_record("late")
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.saved_rows[0].registration.as_ref(), Some(&summary));
+}
+
+#[test]
+fn forecast_check_names_hash_and_reports_pre_registration() {
+    let hash = rows(&two_sessions(), "discover", "sessions")["resolved"]["query"].clone();
+    assert!(hash.is_string());
+    let d = two_sessions();
+    let write = |id: &str, step: Value, at: i64| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":"session:claude-code:s1","steps":[step]}),
+        )
+        .id(id)
+        .at(polylogue_model::Timestamp::from_unix_ms(at).unwrap())
+        .answer(&d.daemon);
+        let StepAnswer::WroteEach(written) = crate::test_answers::step(answer) else {
+            panic!("expected note")
+        };
+        written.id.unwrap()
+    };
+    let forecast = write(
+        "prediction",
+        json!({"verb":"note","as":"forecast","key":"review","text":r#"{"probability":0.8,"horizon":"2027-01-01T00:00:00Z","resolves_by":"published count"}"#,"check":hash}),
+        1,
+    );
+    let prediction = crate::test_answers::read(line(
+        &d,
+        "before-claim",
+        json!({"selection":format!("annotation:{forecast}"),"steps":[{"verb":"read"}]}),
+    ));
+    let polylogue_model::read::ItemKind::Other { data, .. } = &prediction.document.items[0].kind
+    else {
+        panic!("expected forecast")
+    };
+    let standalone = &data["registrations"][&forecast];
+    assert_eq!(standalone["question"], hash);
+    assert!(standalone["registered_by"].is_null());
+    let claim = write(
+        "question",
+        json!({"verb":"note","as":"claim","text":"There are sessions","check":hash,"expect":"rows"}),
+        2,
+    );
+    let run = rows(&d, "first-run", "sessions");
+    let evidence = &run["resolved"]["registration"];
+    assert_eq!(
+        evidence["registered_by"],
+        format!("annotation:{claim}@{claim}")
+    );
+    for id in [&forecast, &claim] {
+        let answer = line(
+            &d,
+            &format!("read-{id}"),
+            json!({"selection":format!("annotation:{id}"),"steps":[{"verb":"read"}]}),
+        );
+        let StepAnswer::Read(page) = crate::test_answers::step(answer) else {
+            panic!("expected read")
+        };
+        let polylogue_model::read::ItemKind::Other { data, .. } = &page.document.items[0].kind
+        else {
+            panic!("expected annotation")
+        };
+        assert_eq!(&data["registrations"][id], evidence);
+    }
 }

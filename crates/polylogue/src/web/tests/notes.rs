@@ -350,12 +350,21 @@ fn edits_and_judgments_keep_earlier_revisions() {
         agent_assert(&f, "agent", "proposal");
         for (id, key, reason) in [
             ("accept", "accepted", "checked"),
+            ("defer", "deferred", "waiting for a source"),
             ("reject", "rejected", "reconsidered"),
         ] {
             operator_line(
                 &f,
                 id,
-                json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":if key == "accepted" {"accept"} else {"reject"},"reason":reason}]}),
+                json!({"selection":"annotation:agent-1@agent-1","steps":[{"verb":"judge","verdict":id,"reason":reason}]}),
+            );
+            let judged = query(&f, &format!("annotations where id:agent-1 judged:{key}")).await;
+            assert_eq!(judged["count"], 1, "{judged}");
+            let judgment = stored(&f, "accept-1", &format!("{id}-1")).await;
+            assert_eq!(judgment.fact.key.as_deref(), Some(key));
+            assert_eq!(
+                judgment.fact.about().next().unwrap().to_string(),
+                "annotation:agent-1@agent-1"
             );
         }
         // Judging the revision again revises the operator's judgment of it.
@@ -372,7 +381,7 @@ fn edits_and_judgments_keep_earlier_revisions() {
                 "annotations where kind:judgment current:* about:\"annotation:agent-1@agent-1\""
             )
             .await["count"],
-            2
+            3
         );
         agent_write(
             &f,
@@ -393,7 +402,7 @@ fn edits_and_judgments_keep_earlier_revisions() {
                 "annotations where kind:judgment current:* about:\"annotation:agent-1@agent-1\""
             )
             .await["count"],
-            2
+            3
         );
         operator_write(
             &f,

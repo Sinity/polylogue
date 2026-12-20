@@ -605,13 +605,6 @@ pub(crate) fn browser_refusal<T>(refused: crate::browser::actions::ChatActionRef
     error(refused.0, refused.message())
 }
 
-pub(crate) fn ok(data: impl serde::Serialize) -> Answer<Value> {
-    match serde_json::to_value(data) {
-        Ok(data) => Answer::ok(data),
-        Err(cause) => error(polylogue_model::Code::Internal, cause),
-    }
-}
-
 /// The immutable accepted intent, whether confirmed locally or pending in
 /// primary mode. The same ID with another intent remains a conflict.
 pub(crate) fn accepted_write(

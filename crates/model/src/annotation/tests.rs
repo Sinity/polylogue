@@ -83,13 +83,13 @@ fn annotation_text_keeps_declared_fields_and_empty_strings() {
         (
             AnnotationKind::Judgment,
             Some("accepted"),
-            serde_json::json!({"reason":"","blind":null}),
+            serde_json::json!({"reason":""}),
             Some(""),
         ),
         (
             AnnotationKind::Judgment,
             Some("accepted"),
-            serde_json::json!({"reason":null,"blind":null}),
+            serde_json::json!({"reason":null}),
             None,
         ),
         (

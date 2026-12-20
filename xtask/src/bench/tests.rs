@@ -93,6 +93,36 @@ fn a_pair_needs_two_labelled_builds() {
 }
 
 #[test]
+fn paired_hooks_require_a_positive_sample() {
+    use clap::Parser;
+    let parse = |count| {
+        crate::Cli::try_parse_from([
+            "xtask",
+            "bench",
+            "pair",
+            "--before",
+            "a=/a",
+            "--after",
+            "b=/b",
+            "--out",
+            "/o",
+            "hook",
+            "--repetitions",
+            count,
+        ])
+    };
+    assert!(parse("0").is_err());
+    let BenchCommand::Pair {
+        workload: Workload::Hook(args),
+        ..
+    } = bench_of(parse("7").unwrap()).command
+    else {
+        panic!("expected paired hooks")
+    };
+    assert_eq!(args.repetitions.get(), 7);
+}
+
+#[test]
 fn pairs_alternate_which_build_runs_first() {
     let orders: Vec<bool> = (0..4).map(|i| base_first("pair-x", i)).collect();
     assert_eq!(orders, [orders[0], !orders[0], orders[0], !orders[0]]);

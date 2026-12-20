@@ -606,6 +606,7 @@ impl SessionReading {
             &self.runs,
             entry,
             options,
+            &self.request.alternates,
             operation.invocation().at,
             cache,
             self.request.start.uses_seen(),
@@ -774,6 +775,22 @@ pub(super) fn stream(
     if let Some((_, RequestAttribution::Recorded(request))) = attribution {
         // The source records can follow the selected response in the
         // transcript, so the ordinary context membership need not include them.
+        if let polylogue_store::requests::History::Reconstructed { messages, .. } = request.history
+        {
+            for message in messages {
+                if let Some(id) = message.reference.strip_prefix("event:")
+                    && emitted.insert(message.reference.clone())
+                {
+                    let event = reader
+                        .event_record(id)?
+                        .ok_or_else(|| Error::not_found(format!("no event {id}")))?;
+                    stream.record(&ReadRecord::Original {
+                        record: Box::new(Record::Event(event)),
+                        parts: vec![],
+                    })?;
+                }
+            }
+        }
         let shape = match request.shape {
             ShapeEvidence::Recorded(shape) => Some(*shape),
             _ => None,

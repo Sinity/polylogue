@@ -2,18 +2,49 @@
 //! a session's text, thinking and tool-result blocks in session order. A
 //! block's body and structured value are a piece of its message's stored
 //! content ([`crate::content`]); its text is in `text`.
-use crate::Result;
 use crate::content::{ContentPiece, ContentRange, Reader};
 use crate::encoding::restore_text;
+use crate::row::{Rows as _, row};
+use crate::{Result, StoreError};
 use polylogue_model::Block;
 use rusqlite::Connection;
 use std::ops::ControlFlow;
 
-/// The columns [`decode`] reads, from `block b` joined with [`TEXT_JOIN`].
-pub(crate) const COLUMNS: &str =
-    "b.content_group,b.content_start,b.content_length,b.data_length,t.group_id,t.start,t.length";
-/// A block's text, joined to `block b`.
-pub(crate) const TEXT_JOIN: &str = "LEFT JOIN text t ON t.id=b.text_id";
+macro_rules! block_rows {
+    ($source:literal, $filter:literal) => {
+        concat!(
+            "SELECT b.content_group,b.content_start,b.content_length,b.data_length,
+            t.group_id,t.start,t.length FROM ",
+            $source,
+            " LEFT JOIN text t ON t.id=b.text_id WHERE ",
+            $filter
+        )
+    };
+}
+
+row! {
+    struct BlockRow {
+        content_group: i64,
+        content_start: i64,
+        content_length: i64,
+        data_length: Option<i64>,
+        group_id: Option<i64>,
+        start: Option<i64>,
+        length: Option<i64>,
+    }
+    statements {
+        const SESSION_TEXT = block_rows!("message m JOIN block b ON b.message_pk=m.pk",
+            "m.session_pk=?1 AND m.duplicate_of IS NULL AND b.kind IN ('text','thinking','tool_result')
+             ORDER BY m.session_order,m.id,b.position");
+        const ONE = block_rows!("block b", "b.pk=?1");
+        const MESSAGE = block_rows!("block b", "b.message_pk=?1 ORDER BY b.position");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<BlockRow>();
+}
 
 /// Rows at an original block ordinal. Bind its decimal text as parameter 2
 /// and its signed integer, if it fits SQLite's range, as parameter 3.
@@ -81,18 +112,11 @@ pub(crate) fn visit_text(
     session: i64,
     mut visit: impl FnMut(Block) -> Result<ControlFlow<()>>,
 ) -> Result<()> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM message m JOIN block b ON b.message_pk=m.pk {TEXT_JOIN}
-         WHERE m.session_pk=?1 AND m.duplicate_of IS NULL AND b.kind IN ('text','thinking','tool_result')
-         ORDER BY m.session_order,m.id,b.position"
-    ))?;
-    let mut rows = statement.query([session])?;
     let mut reader = Reader::default();
-    while let Some(row) = rows.next()? {
-        if visit(decode(connection, &mut reader, row, 0, false)?)?.is_break() {
-            break;
-        }
-    }
+    // The caller's `visit` decided whether to stop; it needs no report back.
+    let _flow = connection.each(&BlockRow::SESSION_TEXT, [session], |row| {
+        visit(decode(connection, &mut reader, row, false)?)
+    })?;
     Ok(())
 }
 
@@ -103,12 +127,8 @@ pub(crate) fn one(connection: &Connection, block: i64) -> Result<Block> {
 
 /// One block, decoded with its text; with its structured value when `data`.
 pub(crate) fn one_with(connection: &Connection, block: i64, data: bool) -> Result<Block> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM block b {TEXT_JOIN} WHERE b.pk = ?1"
-    ))?;
-    let mut rows = statement.query([block])?;
-    let row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    decode(connection, &mut Reader::default(), row, 0, data)
+    let row = connection.one(&BlockRow::ONE, [block])?;
+    decode(connection, &mut Reader::default(), row, data)
 }
 
 /// A message's blocks in order; without `structured`, tool results lack
@@ -127,36 +147,39 @@ pub(crate) fn message(
     structured: bool,
     reader: &mut Reader,
 ) -> Result<Vec<Block>> {
-    let mut statement = connection.prepare_cached(&format!(
-        "SELECT {COLUMNS} FROM block b {TEXT_JOIN} WHERE b.message_pk=?1 ORDER BY b.position"
-    ))?;
-    let mut rows = statement.query([message_pk])?;
     let mut blocks = Vec::new();
-    while let Some(row) = rows.next()? {
-        blocks.push(decode(connection, reader, row, 0, structured)?);
-    }
+    // The visit keeps every block of the message; it never stops early.
+    let _flow = connection.each(&BlockRow::MESSAGE, [message_pk], |row| {
+        blocks.push(decode(connection, reader, row, structured)?);
+        Ok(ControlFlow::Continue(()))
+    })?;
     Ok(blocks)
 }
 
-/// A block from the [`COLUMNS`] of `row` starting at `at`: its piece, then
-/// its text's group key, start and length; with its structured value when
-/// `data`.
-pub(crate) fn decode(
+fn decode(
     connection: &Connection,
     reader: &mut Reader,
-    row: &rusqlite::Row<'_>,
-    at: usize,
+    row: BlockRow,
     data: bool,
 ) -> Result<Block> {
-    let piece = ContentPiece::of(row, at)?;
+    let piece = ContentPiece {
+        group: row.content_group,
+        start: row.content_start,
+        length: row.content_length,
+        data_length: row.data_length,
+    };
     let mut block = body(connection, reader, piece, data)?;
-    if let Some(group) = row.get(at + 4)? {
-        let text = ContentRange {
-            group,
-            start: row.get(at + 5)?,
-            length: row.get(at + 6)?,
-        };
-        restore_text(&mut block, reader.text(connection, text)?);
+    match (row.group_id, row.start, row.length) {
+        (Some(group), Some(start), Some(length)) => {
+            let text = ContentRange {
+                group,
+                start,
+                length,
+            };
+            restore_text(&mut block, reader.text(connection, text)?);
+        }
+        (None, None, None) => {}
+        _ => return Err(StoreError::stored_data("incomplete block text range")),
     }
     Ok(block)
 }

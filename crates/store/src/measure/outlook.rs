@@ -60,6 +60,7 @@ pub struct Segment {
     pub subscription_share: Option<f64>,
     /// The same with the projected API-equivalent cost.
     pub projected_subscription_share: Option<f64>,
+    pub observed_credits_used: Option<f64>,
     pub responses: BTreeMap<String, Projection>,
     pub recorded_reports: BTreeMap<String, Projection>,
     pub unknown_boundary_items: u64,
@@ -127,7 +128,7 @@ pub fn outlook(
     now: i64,
     options: &str,
 ) -> Result<Outlook> {
-    selection.session_condition("s.pk")?;
+    selection.member_condition("s.pk")?;
     let (provider, method) = options.split_once(':').unwrap_or((options, "linear"));
     validate_method(method)?;
     let mut answer = Outlook {
@@ -201,6 +202,7 @@ pub fn outlook(
             subscription_price_share_nusd: price,
             subscription_share: None,
             projected_subscription_share: None,
+            observed_credits_used: None,
             responses: BTreeMap::new(),
             recorded_reports: BTreeMap::new(),
             unknown_boundary_items: 0,
@@ -211,6 +213,45 @@ pub fn outlook(
             BTreeMap::<String, Amounts>::new(),
             BTreeMap::<String, Amounts>::new(),
         ));
+    }
+    let mut selected = selection.clone();
+    selected.since = Some(window.start);
+    selected.until = Some(now);
+    let mut balances = vec![BTreeMap::new(); answer.segments.len()];
+    super::quota::visit_samples(reader, &selected, |origin, recorded, _, sample| {
+        let (Some(at), Some(raw)) = (recorded, &sample.credits) else {
+            return;
+        };
+        let i = answer.segments.partition_point(|s| s.until <= at);
+        let Some(span) = answer.segments.get(i) else {
+            return;
+        };
+        if span.from > at || span.plan.origin != origin {
+            return;
+        }
+        let value = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        // Copies agree. Conflicting simultaneous readings have no known order.
+        balances[i]
+            .entry(at)
+            .and_modify(|prior| {
+                if *prior != value {
+                    *prior = None;
+                }
+            })
+            .or_insert(value);
+    })?;
+    for (segment, readings) in answer.segments.iter_mut().zip(balances) {
+        let mut previous = None;
+        for balance in readings.into_values() {
+            if let (Some(before), Some(after)) = (previous, balance) {
+                let drop: f64 = before - after;
+                *segment.observed_credits_used.get_or_insert(0.0) += drop.max(0.0);
+            }
+            previous = balance;
+        }
     }
     let scopes:Vec<_>=answer.segments.iter().enumerate().map(|(i,s)|serde_json::json!({"id":i,"from":s.from,"until":s.until,"origin":s.plan.origin})).collect();
     let (condition, mut values) = selection.condition();

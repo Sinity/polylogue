@@ -453,7 +453,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
     let temp = tempfile::tempdir().unwrap();
     let info = Peer::start(&HomePaths::of(temp.path())).request(initialize());
     let text = info["result"]["instructions"].as_str().unwrap();
-    assert_eq!(text, crate::manual::card());
+    assert_eq!(text, crate::explain::card());
     for tool in [ToolAccess::Read, ToolAccess::Write, ToolAccess::Act] {
         assert!(text.contains(tool.name()), "{}", tool.name());
     }
@@ -465,7 +465,7 @@ fn server_instructions_are_the_card_naming_every_tool() {
 fn manual_query_examples_compile_through_the_public_command() {
     let w = test_daemon::start("manual query examples");
     let archive = HomePaths::of(&w.daemon.archive.root);
-    let manual = crate::manual::text();
+    let manual = crate::explain::text();
     let mut queries: Vec<&str> = manual
         .split('`')
         .filter(|text| text.starts_with("sessions where ") || text.starts_with("messages where "))
@@ -950,7 +950,7 @@ fn tool_descriptions_name_only_built_options() {
 /// within 800 bytes.
 #[test]
 fn the_server_instructions_fit_their_budget() {
-    let card = crate::manual::card().len();
+    let card = crate::explain::card().len();
     assert!(card <= 800, "the instructions are {card} bytes");
 }
 
@@ -1129,4 +1129,70 @@ fn broken_mcp_output_leaves_the_same_cursorless_read_unseen() {
     assert_eq!(seen.value().unwrap()["reply"]["count"], 0, "{seen:?}");
     let retry = Peer::initialized(d.daemon.archive.paths()).request(request);
     check_body(&retry);
+}
+
+#[test]
+fn resources_list_and_read_manual_session_annotation_result() {
+    let w = test_daemon::start("resource witness");
+    let archive = w.daemon.archive.paths();
+    let mut peer = Peer::initialized(archive);
+    let mut ask = |method: &str, params: Value| {
+        peer.request(json!({"jsonrpc":"2.0","id":42,"method":method,"params":params}))
+    };
+    let list = ask("resources/list", json!({}));
+    assert_eq!(list["result"]["resources"][0]["uri"], "polylogue://manual");
+    let templates = ask("resources/templates/list", json!({}));
+    for kind in ["session", "annotation", "result"] {
+        assert!(
+            templates["result"]["resourceTemplates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["uriTemplate"] == format!("polylogue://{kind}/{{id}}"))
+        );
+    }
+    let manual = ask("resources/read", json!({"uri":"polylogue://manual"}));
+    assert_eq!(
+        manual["result"]["contents"][0]["text"],
+        crate::explain::text()
+    );
+    for (id, step) in [
+        (
+            "resource-note",
+            json!({"verb":"note","text":"annotated witness"}),
+        ),
+        ("resource-save", json!({"verb":"save"})),
+    ] {
+        let answer = structured_call_as(
+            archive,
+            "rows",
+            args(json!({"selection":"session:claude-code:s1","steps":[step]})),
+            id,
+        );
+        assert!(!answer.is_error(), "{answer:?}");
+    }
+    for (path, expected) in [
+        ("session/claude-code%3As1", "resource witness"),
+        ("annotation/resource-note-1", "annotated witness"),
+        ("result/resource-save-1", "s1"),
+    ] {
+        let uri = format!("polylogue://{path}");
+        let reply = ask("resources/read", json!({"uri":uri}));
+        let content = &reply["result"]["contents"][0];
+        assert_eq!(content["uri"], uri, "{reply}");
+        assert!(
+            content["text"].as_str().unwrap().contains(expected),
+            "{reply}"
+        );
+        assert!(reply["result"].get("_meta").is_none());
+    }
+    for uri in [
+        "polylogue://manual/extra",
+        "polylogue://result/",
+        "polylogue://unknown/1",
+        "polylogue://session/claude-code:s1?extra",
+    ] {
+        let reply = ask("resources/read", json!({"uri":uri}));
+        assert_eq!(reply["error"]["code"], -32002, "{reply}");
+    }
 }

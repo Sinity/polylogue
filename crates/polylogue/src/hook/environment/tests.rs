@@ -571,10 +571,9 @@ fn repo_state_deadline_records_reason() {
         &paths(dir.path()),
         Instant::now(),
     );
-    assert!(captured.get("repo_state").is_none());
     assert_eq!(
-        captured["unstated"],
-        json!(["repository state: git did not answer before the deadline"])
+        captured["repo_state"]["unavailable"],
+        "repository state: git did not answer before the deadline"
     );
 }
 

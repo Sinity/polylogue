@@ -31,7 +31,7 @@ fn refused(e: &StoreError) -> Failure {
                 )
                 .into();
             };
-            Failure::new(code, code.as_str())
+            Failure::new(code, actions::ChatActionRefusal(code).message())
         }
         other => Failure::store(other),
     }

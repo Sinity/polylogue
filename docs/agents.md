@@ -106,7 +106,7 @@ The envelope stays nested rather than flattening the arguments into it, so envel
 
 ### The tools as they ship
 
-The server's instructions are [agent-manual.md](agent-manual.md), at most
+The server's instructions are [the agent card](../crates/polylogue/src/explain/card.md) from the help renderer, at most
 800 bytes. Each tool's name, access hints, description and input schema are
 generated from the operation table, so the server's `tools/list` reply is
 the exact current list; `help capabilities` gives every operation's reply
@@ -114,7 +114,7 @@ schema. The table above gives what each tool holds.
 
 ### Resources
 
-Planned, not built: the server publishes no `polylogue://` resources yet; read the same things through `polylogue_read`.
+List the manual with `resources/list` and the three reference templates with `resources/templates/list`. Supply the part after the reference kind as one URI-encoded path segment. Use the returned next call to continue a reading.
 
 Resources cost no tool-list tokens: a client lists them once and reads one when it needs it.
 
@@ -123,7 +123,7 @@ Resources cost no tool-list tokens: a client lists them once and reads one when 
 | `polylogue://manual` | the full reference, as `help --all` prints it |
 | `polylogue://session/<id>` | a session read as `read` reads it for a model, paged with the same continuation |
 | `polylogue://annotation/<id>` | an annotation with its links, judgments and current revision |
-| `polylogue://page/<root>/contents` | a page's table of contents with its open items, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
+| `polylogue://page/<root>/contents` (planned) | a page's table of contents with its open items, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
 | `polylogue://result/<id>` | a saved result's rows |
 
 A resource read is a read like any other: the caller identity, trust rendering and budgets are the same as for the `rows` call that reads the same thing.

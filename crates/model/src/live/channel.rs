@@ -8,8 +8,7 @@
 //! What each harness offers is declared once, in [`HARNESSES`]: the hook
 //! events that accept context, the synchronous permission hook, the
 //! headless resume and the control protocol a hosted session runs on. The
-//! hook command and the act handlers read these declarations, and a test
-//! keeps the channel table in `docs/live-sessions.md` equal to them.
+//! hook command and the act handlers and `help channels` read these declarations.
 
 use super::LiveState;
 use serde::{Deserialize, Serialize};
@@ -580,5 +579,22 @@ pub fn host_protocol(harness: &str) -> Result<HostProtocol, Refusal> {
             "unsupported",
             format!("{harness} is not a harness Polylogue starts"),
         ),
+    }
+}
+
+/// The probe of a session Polylogue observes through the harness's
+/// declarations, its hook installed: what the channel table's observed
+/// rows show.
+pub fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
+    Probe {
+        harness: harness.name.to_owned(),
+        hosted,
+        hooks: !harness.mail_events.is_empty(),
+        permission_hook: harness.permission_hook.is_some(),
+        headless_resume: harness.headless_resume.is_some(),
+        subagent: false,
+        settled: true,
+        inbox: false,
+        idle: None,
     }
 }

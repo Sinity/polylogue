@@ -12,8 +12,7 @@ use crate::protocol::acts::Start;
 use crate::protocol::browser::ChatAnswer;
 use command_surface::Answer;
 use polylogue_model::SessionId;
-use polylogue_model::authorship::Author;
-use polylogue_model::user::{ChatStatus, UserWrite};
+use polylogue_model::user::UserWrite;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -112,7 +111,7 @@ fn queue(
             call.request_id,
             &request,
             stored,
-            &call.invocation.authorship.author,
+            &call.invocation.authorship,
         ) {
             Ok(new) => chat::chat_then_view(
                 call.daemon,
@@ -228,9 +227,7 @@ fn check_answer(call: &Call<'_>, value: &str) -> Result<bool, Failure> {
             )));
         }
     };
-    if call.caller.channel() == polylogue_model::authorship::Channel::Mcp
-        || call.invocation.authorship.author != Author::Operator
-    {
+    if !call.invocation.authorship.may_approve_chat() {
         return Err(Failure::refused(
             "a held web chat turn is the operator's to answer: approve it in the browser or terminal",
         ));
@@ -250,18 +247,7 @@ pub(crate) fn answer_action(
     reason: Option<String>,
 ) -> Result<Answer<ChatAnswer>, Failure> {
     let approve = check_answer(call, value)?;
-    let now = call.invocation.at.unix_ms();
-    let Some(action) = call.reader()?.chat_action(id)? else {
-        return Ok(super::super::browser_refusal(actions::ChatActionRefusal(
-            polylogue_model::Code::UnknownChatAction,
-        )));
-    };
-    if !matches!(
-        action.status(now).0,
-        ChatStatus::AwaitingApproval | ChatStatus::Blocked | ChatStatus::Failed
-    ) {
-        return Err(Failure::conflict(action.answer_conflict()));
-    }
+    // The writer recognizes a retry before checking whether another answer won.
     Ok(chat::chat_then_view(
         call.daemon,
         call.invocation,

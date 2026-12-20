@@ -75,6 +75,7 @@ pub enum About {
     OptionalOne,
     Span,
     Session,
+    SessionOrReply,
     ExactAnnotation,
     Several,
     None,
@@ -106,7 +107,7 @@ annotation_kinds! {
     Tag => ("tag",Tag,TAG,Anything,Required),
     Highlight => ("highlight",OptionalText,MANY,Span,Required),
     Title => ("title",Text,ONE_PER_ABOUT,Session,None),
-    Outcome => ("outcome",Outcome,ONE_PER_ABOUT,Session,None),
+    Outcome => ("outcome",Outcome,ONE_PER_ABOUT,SessionOrReply,None),
     Hidden => ("hidden",OptionalText,ONE_PER_ABOUT,Session,None),
     Claim => ("claim",Claim,MANY,Anything,Optional),
     Finding => ("finding",Finding,MANY,Anything,Optional),
@@ -413,6 +414,9 @@ impl AnnotationFact {
             return Err(AssertionError::QuoteWithoutSpan);
         }
         let value = values::decode(self.kind, self.key.as_deref(), self.value.as_ref())?;
+        if let values::Value::Comparison(comparison) = &value {
+            comparison.validate_items(self.about())?;
+        }
         if let values::Value::Setting(setting) = &value {
             let key = self.key.as_deref().expect("setting key checked by policy");
             setting

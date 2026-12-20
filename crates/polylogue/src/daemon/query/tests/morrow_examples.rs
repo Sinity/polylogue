@@ -533,3 +533,30 @@ fn a_query_on_an_absent_id_answers_empty() {
     server.shutdown().unwrap();
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn morrow_completion_counts_tagged_sessions_and_mcp_calls() {
+    let main = archive_with_notes();
+    let pool = main.reads();
+    let reader = pool.reader().unwrap();
+    // One annotation links five sessions. The ordinary listing folds #6 into #5.
+    let projects = reader.completion_values("project", "mor").unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].value, "morrow");
+    assert_eq!(projects[0].count, 5);
+    let selected = run(&reader, ask("project:morrow")).unwrap();
+    assert_eq!(rows(&selected).len(), 4);
+    assert_eq!(
+        rows(&selected),
+        rows(&run(&reader, ask("tag:project:morrow")).unwrap())
+    );
+
+    // The annotation input has five calls, toolu_3001 through toolu_3005.
+    let annotated = Morrow::build(MorrowSet::Annotation);
+    let pool = annotated.reads();
+    let reader = pool.reader().unwrap();
+    let servers = reader.completion_values("mcp_server", "poly").unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0].value, "polylogue");
+    assert_eq!(servers[0].count, 5);
+}

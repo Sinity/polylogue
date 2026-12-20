@@ -73,10 +73,19 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
     let old = |w: &ClaudeHome| {
         w.count("SELECT count(*) AS n FROM session WHERE id LIKE 'claude-code:old%'")
     };
+    let live = SessionId::parse("claude-code:live").unwrap();
     wait_until("the live change", || {
-        w.texts("live")
-            .iter()
-            .any(|text| text == "written during catch-up")
+        match w
+            .reads()
+            .reader()
+            .and_then(|reader| reader.messages(&live, false))
+        {
+            Ok(messages) => messages
+                .iter()
+                .any(|message| message.text() == "written during catch-up"),
+            Err(polylogue_store::StoreError::Composing(id)) if id == live.to_string() => false,
+            Err(error) => panic!("reading the live session: {error}"),
+        }
     });
     let read_by_then = old(&w);
     assert!(

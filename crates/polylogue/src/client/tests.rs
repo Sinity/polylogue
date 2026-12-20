@@ -266,3 +266,75 @@ fn an_expired_parent_prevents_sending_even_to_a_ready_socket() {
         io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn brief_picker_candidates_and_writes_keep_their_bounds_on_every_channel() {
+    use command_surface::{Deadline, LatencyClass, RunnableRequest};
+    use polylogue_model::authorship::Channel;
+    use serde_json::json;
+    for (name, arguments, class, read_ms, wait_ms) in [
+        (
+            "rows",
+            json!({"steps":[{"verb":"brief"}]}),
+            LatencyClass::Brief,
+            Some(2000),
+            Some(2050),
+        ),
+        (
+            "rows",
+            json!({"selection":"sessions where parser", "steps":[{"verb":"pick"}]}),
+            LatencyClass::Search,
+            Some(2000),
+            Some(2050),
+        ),
+        (
+            "rows",
+            json!({"references":["session:claude-code:s1"], "steps":[{"verb":"pick"}]}),
+            LatencyClass::Read,
+            Some(2000),
+            Some(2050),
+        ),
+        (
+            "rows",
+            json!({"references":["session:claude-code:s1"], "steps":[{"verb":"tag","name":"test"}]}),
+            LatencyClass::Read,
+            Some(2000),
+            None,
+        ),
+        (
+            "set",
+            json!({"key":"browser.actions","value":"on"}),
+            LatencyClass::Write,
+            None,
+            None,
+        ),
+    ] {
+        let row = crate::commands::command(name).unwrap();
+        let mut request = RunnableRequest::new(name, arguments, "bounds");
+        for channel in [Channel::Cli, Channel::Mcp, Channel::Web] {
+            let policy = crate::daemon::handler::policy(row, &request.arguments, channel).unwrap();
+            assert_eq!(policy.latency(row), class);
+            for (deadline, expected_read, expected_wait) in [
+                (Deadline::Default, read_ms, wait_ms),
+                (
+                    Deadline::Milliseconds(17),
+                    read_ms.map(|_| 17),
+                    wait_ms.map(|_| 67),
+                ),
+                (Deadline::None, None, None),
+            ] {
+                request.deadline = deadline;
+                assert_eq!(
+                    policy.read_duration(deadline, class),
+                    expected_read.map(Duration::from_millis),
+                    "{channel:?} {request:?}"
+                );
+                assert_eq!(
+                    budget(&request, Some(policy), None),
+                    expected_wait.map(Duration::from_millis),
+                    "{channel:?} {request:?}"
+                );
+            }
+        }
+    }
+}

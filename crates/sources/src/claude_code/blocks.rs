@@ -8,6 +8,43 @@ use polylogue_model::{
     UnknownReason,
 };
 
+/// A successful Bash command and its plain stdout. Other harnesses
+/// can add timing and token counts that change the output's line numbers.
+pub fn bash_stdout<'a>(call: &'a Block, result: &'a Block) -> Option<(&'a str, &'a str)> {
+    let Block::ToolCall {
+        tool: Some(tool),
+        command: Some(command),
+        run_by_script: false,
+        ..
+    } = call
+    else {
+        return None;
+    };
+    let Block::ToolResult {
+        outcome: ToolOutcome::Ok,
+        output: Some(text),
+        data,
+        attachments,
+        ..
+    } = result
+    else {
+        return None;
+    };
+    if tool != "Bash" || !attachments.is_empty() {
+        return None;
+    }
+    let stdout = match data {
+        None => text.as_str(),
+        Some(value) => ["/content/stdout", "/toolUseResult/stdout", "/stdout"]
+            .into_iter()
+            .find_map(|key| value.pointer(key).and_then(Json::as_str))?,
+    };
+    if stdout.contains("<persisted-output>") || stdout.contains("<output-truncated>") {
+        return None;
+    }
+    Some((command, stdout))
+}
+
 /// The blocks of `message.content`, which is a string or an array of
 /// blocks. A content of another shape, and an array member that is not a
 /// block object, is kept whole as a block of its own, never dropped.

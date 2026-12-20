@@ -96,6 +96,7 @@ fn notes_are_listed_by_their_current_revision_and_withdrawals_leave_them_out() {
                 ..Default::default()
             },
             patches: Vec::new(),
+            additions: Vec::new(),
         },
     );
     let agent = Author::Agent(Some(SessionId::parse("codex:x").unwrap()));

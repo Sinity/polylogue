@@ -21,6 +21,7 @@ fn sessionless_units_keep_explicit_association_or_independence() {
                     | Unit::Queries
                     | Unit::Runs
                     | Unit::Results
+                    | Unit::Prices
                     | Unit::ImportJobs
                     | Unit::ChatActions
                     | Unit::Pages

@@ -56,13 +56,13 @@ It opens only when standard input and a display output are terminals and no mach
 - **Filtering.** The picker opens on the listing already returned. A blank filter follows ordinary page calls. The first nonblank filter gathers compact candidates from one read into a private temporary file. Later edits rank those same candidates by title, first prompt and repository, ignoring case and breaking ties by original position. An incomplete transfer cannot produce a ranking. `Ctrl-e` switches to query mode, where changing the query replaces the listing. On a line with writes or acts, or after earlier steps, the picker receives the fixed population and filters within it. Backtracking uses private temporary storage for older cursors. Closing the picker releases its temporary files.
 - **Marks.** Tab marks individual occurrences, including repeated appearances of the same target. Enter needs a loaded page and a visible highlight. A failed page clears marks.
 - **A page on its way** shows `loading` where the count goes and no rows, and Enter waits for it; a page with no rows shows its count, `0 rows`. A page that could not be read shows `failed` there and the reason on the line above the footer. The highlight starts on a new page's first row, or on its last row when the page was reached by moving up.
-- **The footer always shows the keys**, generated from one key table. Enter runs the line's next verb with its words, shown in the footer (`Enter tag reviewed`; `Enter read` for `polylogue read`). When nothing follows `pick`, Enter prints the chosen references, one per line, which is what Alt-p inserts. `Ctrl-r` reads the highlighted row in the pager and returns to the picker.
+- **The footer shows the available keys**, generated from one key table. Judgment keys appear only over exact annotation revisions. Enter runs the line's next verb with its words, shown in the footer (`Enter tag reviewed`; `Enter read` for `polylogue read`). When nothing follows `pick`, Enter prints the chosen references, one per line, which is what Alt-p inserts. `Ctrl-r` reads the highlighted row in the pager and returns to the picker.
 - **The preview** shows the highlighted row as `read --view overview` would, at the pane's width; a reply for a row no longer highlighted is never drawn. Archived text is shown with control characters escaped.
 - **Off a terminal or with `--json`**, a line that needs the picker is refused `ambiguous` with the candidates (short ID, time, title) and ready lines (`polylogue SESSION resume`, `polylogue @N read` on a terminal); it never dumps every candidate into a pipe. With `--json` the shared error reply carries kind `ambiguous`, the candidates and the ready lines.
 
 ### Keys
 
-The picker and the web use the same letter for the same act wherever both offer it, except marking (`Tab` in the picker, `x` on the web) and rejecting a judged annotation (`Ctrl-x` in the picker, `r` on the web's review card), whose picker letters are taken by the prompt's reading and mark keys. Movement and copying take their letters from the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)'s key table; the picker's own table adds its reading, printing, mode and preview keys and drives both dispatch and the footer. Polylogue's web bindings are in [web.md](web.md#keys). The picker uses Ctrl forms for letters that would otherwise type into its prompt.
+The picker and the web use the same letter for the same act wherever both offer it, except marking (`Tab` in the picker, `x` on the web) and rejecting a judged annotation (`Ctrl-x` in the picker, `r` on the web's review card), whose picker letters are taken by the prompt's reading and mark keys. Movement and copying take their letters from the common [`web-shell`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)'s key table; the picker's own table adds its reading, printing, mode, preview and judgment keys and drives both dispatch and the footer. Polylogue's web bindings are in [web.md](web.md#keys). The picker uses Ctrl forms for letters that would otherwise type into its prompt.
 
 | Act | Key |
 |---|---|
@@ -75,7 +75,7 @@ The picker and the web use the same letter for the same act wherever both offer 
 | toggle the preview | `Ctrl-/` |
 | cancel | `Esc` |
 
-Planned, not built: over annotations, three more keys will make the one-key judging loop: each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
+Over exact annotation revisions, three more keys are available. Each records a judgment of the highlighted annotation at its shown revision and moves to the next row; moving past a row writes nothing, and each judgment prints its undo line when the picker closes ([judging.md](judging.md)).
 
 | Act, over annotations | Key |
 |---|---|
@@ -83,7 +83,7 @@ Planned, not built: over annotations, three more keys will make the one-key judg
 | reject | `Ctrl-x` |
 | defer | `Ctrl-d` |
 
-These keys are not bound yet. Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
+Accept and defer are the web's `a` and `d` with Ctrl; reject is `Ctrl-x` because `Ctrl-r` reads. Every other write is typed on the line: `polylogue review pick judge accept` judges the chosen annotations.
 
 ## The editor
 
@@ -192,7 +192,7 @@ more      polylogue help VERB · help query · help fields · help views · help
 
 - The `queries`, `saved` and `try` lines show the Morrow values.
 - **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
-- **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` are designed and not built, and answer `not_built` naming this section. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
+- **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` list annotation kinds, picker keys and built-in queries. `help origins`, `help settings`, `help channels` and `help derived` show source locations, setting defaults, harness actions and derived products from their declarations. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
 - **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (planned, not built; or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
 

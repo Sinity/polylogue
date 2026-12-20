@@ -157,35 +157,20 @@ fn budget(
     policy: Option<crate::daemon::handler::Policy>,
     parent_deadline_ms: Option<i64>,
 ) -> Option<Duration> {
-    use crate::daemon::handler::ReadTimeLimit;
     let command = crate::commands::command(&request.operation);
     let class = match (command, &policy) {
         (Some(command), Some(policy)) => policy.latency(command),
         (Some(command), None) => command.latency,
         (None, _) => command_surface::LatencyClass::Local,
     };
-    let deadline = match policy {
-        // A request that reads and then writes may wait on the writer after its
-        // read finished; the write is the user's, so the client waits for the
-        // daemon's answer, which reports a read that overran its deadline itself.
-        Some(policy) if policy.changes_archive => command_surface::Deadline::None,
-        Some(policy)
-            if policy.bound == ReadTimeLimit::CallerOnly
-                && request.deadline == command_surface::Deadline::Default =>
-        {
-            command_surface::Deadline::None
-        }
-        Some(_)
-            if request.deadline == command_surface::Deadline::Default
-                && crate::commands::deadlines().get(class).is_none() =>
-        {
-            command_surface::Deadline::Milliseconds(
-                crate::daemon::execution::DEFAULT_READ_DEADLINE_MS,
-            )
-        }
-        _ => request.deadline,
+    let budget = match policy {
+        Some(policy) if policy.changes_archive => None,
+        Some(policy) => command_surface::Deadline::Default
+            .connection_timeout(policy.read_duration(request.deadline, class)),
+        None => request
+            .deadline
+            .connection_timeout(crate::commands::deadlines().get(class)),
     };
-    let budget = deadline.connection_timeout(crate::commands::deadlines().get(class));
     match (
         budget,
         parent_deadline_ms.map(crate::daemon::execution::remaining),

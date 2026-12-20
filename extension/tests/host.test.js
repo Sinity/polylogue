@@ -143,6 +143,14 @@ it("forwards a selection's request ID and the popup's answer by operation name",
     arguments: { body: note.body, quote: note.quote, ...source }, request_id: "note-id" })));
   expect(await handlers["polylogue.answer"]({ id: "a/1", value: "deny" })).toEqual({ action: { status: "denied" } });
   expect(chrome.calls[2]).toMatchObject({ operation: "internal chat answer", arguments: { id: "a/1", value: "deny" } });
+  // Lose the response, then retry after the worker has restarted.
+  const restarted = start(chrome, { indexedDB: new IDBFactory() });
+  const answer = restarted.handlers["polylogue.answer"];
+  await answer({ id: "a/1", value: "deny" });
+  expect(chrome.calls[3]).toEqual(chrome.calls[2]);
+  await answer({ id: "a/1", value: "allow" });
+  await answer({ id: "a/2", value: "deny" });
+  expect(new Set(chrome.calls.slice(3).map((call) => call.request_id)).size).toBe(3);
 });
 
 it("opens the reader address returned by the daemon", async () => {

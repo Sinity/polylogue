@@ -467,3 +467,227 @@ fn recorded_request_labels_historical_time_candidates_and_exposes_ties() {
     let latest = read(d, &format!("session:claude-code:{SESSION}"));
     assert_eq!(omission(&latest), omission(&tied));
 }
+
+#[test]
+fn recorded_request_keeps_only_the_named_prefix_when_clocks_tie() {
+    let home = ClaudeHome::new();
+    let blob = |hash: &str, text: &str| {
+        json!({
+            "type":"api-request-blob","sessionId":SESSION,"hash":hash,
+            "message":{"role":"user","content":text}
+        })
+    };
+    let first = blob(
+        "526f8903db2144b3c6987a571a2595d44b6ea723d6137e9abc2feefa0042eab9",
+        "Retained",
+    );
+    let last = blob(
+        "ea7a31c5b2c7b8fa7c8838c5603d6fb360b407e7d867420e8cd30ef54d5417c2",
+        "Replacement",
+    );
+    let shape_hash = "8a76dede2322cf82694e92cf9132071a294b547c8203f6e1d8c203fe2ff590b3";
+    let mut a = request(SESSION, "q1", shape_hash, "model-a", TIED);
+    a["tail"] = json!([
+        "526f8903db2144b3c6987a571a2595d44b6ea723d6137e9abc2feefa0042eab9",
+        "d34a9bfa98a4d6a4854b90d3e4cbb8936dd4899f0c4bd593fc8c5c2ff10b89d9"
+    ]);
+    a["requestDigest"] = json!("5f1aba0074df2ff10c4ac25b2e11876344a92b9cadb3ab5e98dce9537a86fe15");
+    let mut b = request(SESSION, "q2", shape_hash, "model-a", TIED);
+    b["base"] = json!("q1");
+    b["keep"] = json!(1);
+    b["tail"] = json!(["ea7a31c5b2c7b8fa7c8838c5603d6fb360b407e7d867420e8cd30ef54d5417c2"]);
+    b["cacheControl"] = json!([{"path":["system",0],"value":{"type":"ephemeral"}}]);
+    b["requestDigest"] = json!("0c8fb9198982f0a7ceea3d5e45c818fd6cc9c52568c462414924172c2724ec16");
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            shape(SESSION, shape_hash, "System A", "tool_a"),
+            first.clone(),
+            blob(
+                "d34a9bfa98a4d6a4854b90d3e4cbb8936dd4899f0c4bd593fc8c5c2ff10b89d9",
+                "Discarded",
+            ),
+            a,
+            response(
+                "earlier",
+                "prompt-a",
+                "earlier-provider",
+                Some("q1"),
+                Some(TIED),
+            ),
+            request(SESSION, "unrelated", shape_hash, "model-a", TIED),
+            last.clone(),
+            b,
+            response("answer", "earlier", "provider", Some("q2"), Some(LATE)),
+        ],
+    );
+    let runtime = captured(&home, 1 << 16);
+    let earlier = read(&runtime.daemon, &message("earlier"));
+    item_with_text(
+        &earlier,
+        "Recorded request digest matches the reconstructed context.",
+    );
+    item_with_text(&earlier, "Request message 2 (user): Discarded");
+    let page = read(&runtime.daemon, &message("answer"));
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    item_with_text(
+        &page,
+        "Recorded request digest matches the reconstructed context.",
+    );
+    evidence(
+        &reader,
+        item_with_text(&page, "Request message 1 (user): Retained"),
+        &first,
+    );
+    evidence(
+        &reader,
+        item_with_text(&page, "Request message 2 (user): Replacement"),
+        &last,
+    );
+    assert!(
+        !page
+            .iter()
+            .any(|item| matches!(&item.kind,ItemKind::Text{text} if text.contains("Discarded")))
+    );
+}
+
+#[test]
+fn recorded_request_restores_repeated_assistant_messages_by_block_index() {
+    let home = ClaudeHome::new();
+    let shape_hash = "8a76dede2322cf82694e92cf9132071a294b547c8203f6e1d8c203fe2ff590b3";
+    let mut late = response("late-block", "prompt-a", "prior", None, Some(EARLY));
+    late["apiBlockIndex"] = json!(1);
+    let mut early = response("early-block", "late-block", "prior", None, Some(EARLY));
+    early["apiBlockIndex"] = json!(0);
+    let member = "e5e944a94c955d813d16959188a146e09a42fc042599d7cdf9bb94ad06670aee";
+    let mut a = request(SESSION, "q1", shape_hash, "model-a", TIED);
+    a["tail"] = json!([member, member]);
+    a["requestDigest"] = json!("a8183be9a85cebc54db36416618ec07c6081a1aea03f16d77e5ba4f7dea724f3");
+    let mut b = a.clone();
+    b["id"] = json!("q2");
+    b["params"]["model"] = json!("other");
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            late,
+            early,
+            shape(SESSION, shape_hash, "System A", "tool_a"),
+            a,
+            response("answer", "early-block", "provider", Some("q1"), Some(LATE)),
+            b,
+            response("changed", "answer", "provider-b", Some("q2"), Some(LATE)),
+        ],
+    );
+    let runtime = captured(&home, 1 << 16);
+    let page = read(&runtime.daemon, &message("answer"));
+    item_with_text(
+        &page,
+        "Recorded request digest matches the reconstructed context.",
+    );
+    let changed = read(&runtime.daemon, &message("changed"));
+    item_with_text(
+        &changed,
+        "Recorded request digest differs from the reconstructed context.",
+    );
+}
+
+#[test]
+fn recorded_request_cites_the_included_file_after_an_edit_and_streams_its_blob_once() {
+    use sha2::{Digest, Sha256};
+    let home = ClaudeHome::new();
+    let path = home.file("memory/file.md");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "Original").unwrap();
+    let reminder = format!(
+        "<system-reminder>\nContext\n\nContents of {} (project):\n\nOriginal\n</system-reminder>",
+        path.display()
+    );
+    let body = json!({"content":[{"text":reminder,"type":"text"}],"role":"user"});
+    let hash = |mut value: Value| {
+        value.sort_all_objects();
+        format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()))
+    };
+    let blob = json!({"type":"api-request-blob","sessionId":SESSION,"hash":hash(body.clone()),"message":body});
+    let mut a = request(
+        SESSION,
+        "q1",
+        "8a76dede2322cf82694e92cf9132071a294b547c8203f6e1d8c203fe2ff590b3",
+        "model-a",
+        TIED,
+    );
+    a["tail"] = json!([blob["hash"]]);
+    a["requestDigest"] = json!(hash(
+        json!({"messages":[body],"model":"model-a","system":[{"text":"System A","type":"text"}],"tools":[{"name":"tool_a"}]})
+    ));
+    append(
+        &home,
+        FILE,
+        &[
+            prompt("prompt-a", "", EARLY),
+            shape(
+                SESSION,
+                a["shapeHash"].as_str().unwrap(),
+                "System A",
+                "tool_a",
+            ),
+            a,
+            response("answer", "prompt-a", "provider", Some("q1"), Some(LATE)),
+            blob.clone(),
+        ],
+    );
+    let target = message("answer");
+    let citation = |d: &Daemon| {
+        read(d, &target)
+            .into_iter()
+            .find_map(|item| match item.kind {
+                ItemKind::Text { text }
+                    if text.contains("matches input ") && text.contains("(project)") =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .expect("matching revision")
+    };
+    let before = {
+        let runtime = captured(&home, 1 << 16);
+        citation(&runtime.daemon)
+    };
+    std::fs::write(&path, "Replaced").unwrap();
+    let runtime = captured(&home, 1 << 16);
+    let pool = home.reads();
+    let reader = pool.reader().unwrap();
+    let file = reader
+        .known_watched_input_at("test-machine", path.as_os_str().as_encoded_bytes())
+        .unwrap()
+        .unwrap();
+    let head = reader.latest_stored_chain(&file.input_id).unwrap().unwrap();
+    assert_eq!(
+        reader
+            .stored_range(
+                &file.input_id,
+                head.chain,
+                0,
+                head.stored,
+                &reader.blob_reader().unwrap()
+            )
+            .unwrap(),
+        b"Replaced"
+    );
+    assert_eq!(citation(&runtime.daemon), before);
+    let mut request = context_request(&target);
+    request.delivery = ReadDelivery::Stream;
+    let records = stream_records(&runtime.daemon, at_capture(request));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(r.record(),Some(Record::Event(e)) if e.event.data==blob))
+            .count(),
+        1
+    );
+}

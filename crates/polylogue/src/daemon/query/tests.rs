@@ -853,6 +853,13 @@ fn native_hydration_preserves_logical_and_physical_activity_at_the_same_address(
         assert_eq!(row["id"], "codex:work-root", "{text}");
         assert_eq!(row["last_active"], activity, "{text}");
     }
+    let fields = ["+logical_last_active".to_owned()];
+    let mut request = ask("sessions where physical:true cwd:/w/a");
+    request.fields = &fields;
+    let saved = save_rows(&reader, request).unwrap();
+    let root = &saved["rows"][0];
+    assert_eq!(root["last_active"], "2026-10-01T10:00:00Z");
+    assert_eq!(root["logical_last_active"], "2026-10-05T10:00:00Z");
 }
 
 #[test]

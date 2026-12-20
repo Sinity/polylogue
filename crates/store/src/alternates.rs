@@ -19,15 +19,6 @@ use polylogue_model::{
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 
-/// Derive the stable preference key used by `reading.alternates`.
-#[cfg(any(test, feature = "fixture"))]
-pub fn key(alternate: &Alternate) -> String {
-    match &alternate.to_lang {
-        Some(lang) => format!("{}:{lang}", alternate.kind.as_str()),
-        None => alternate.kind.as_str().into(),
-    }
-}
-
 pub(crate) fn heads(conn: &Connection, root: &str) -> Result<Vec<Alternate>> {
     current_revisions::head_ids(conn, Entity::Alternate, root)?
         .into_iter()
@@ -202,9 +193,59 @@ impl Reader<'_> {
         rows::get(self.conn()?, id)
     }
 
+    /// Resolve a preferred revision only for sources with alternates. A session
+    /// hash streams all its messages, so reuse it within this pinned read.
+    pub fn reading_alternate(
+        &self,
+        source: &polylogue_model::Reference,
+        keys: &[String],
+        allow_stale: bool,
+    ) -> Result<Option<(Alternate, bool)>> {
+        let name = source.to_string();
+        let conn = self.conn()?;
+        if !conn
+            .prepare_cached("SELECT 1 FROM authored.alternate WHERE source=?1")?
+            .exists([&name])?
+        {
+            return Ok(None);
+        }
+        let hash = if let polylogue_model::Reference::Session(session) = source {
+            let cached = self.alternate_session.borrow().clone();
+            if let Some((id, hash)) = cached
+                && &id == session
+            {
+                hash
+            } else {
+                let hash = self.reference_hash(source)?;
+                self.alternate_session
+                    .replace(Some((session.clone(), hash)));
+                hash
+            }
+        } else {
+            self.reference_hash(source)?
+        };
+        let Some(hash) = hash else { return Ok(None) };
+        Ok(self
+            .selected_alternate(&name, hash, keys, allow_stale)?
+            .map(|alternate| {
+                let stale = alternate.source_hash != hash;
+                (alternate, stale)
+            }))
+    }
+
+    /// Read just the parts for one body, in the order the author gave them.
+    pub fn alternate_parts_for(&self, id: &str, source: &str) -> Result<Vec<AlternatePart>> {
+        let mut statement = self.conn()?.prepare_cached("SELECT alternate,position,source,source_hash,relation,body FROM authored.alternate_part WHERE alternate=?1 AND source=?2 ORDER BY position")?;
+        let mut rows = statement.query(params![id, source])?;
+        let mut parts = Vec::new();
+        while let Some(row) = rows.next()? {
+            parts.push(rows::part(row)?);
+        }
+        Ok(parts)
+    }
+
     /// An explicit read may show an earlier source revision. Fresh matches
     /// take precedence within each key; clocks never break an ambiguity.
-    #[cfg(any(test, feature = "fixture"))]
     pub fn selected_alternate(
         &self,
         source: &str,
@@ -228,12 +269,12 @@ impl Reader<'_> {
         for preference in keys {
             let mut matched: Vec<_> = candidates
                 .iter()
-                .filter(|v| key(v) == *preference && v.source_hash == source_hash)
+                .filter(|v| v.key() == *preference && v.source_hash == source_hash)
                 .collect();
             if matched.is_empty() && allow_stale {
                 matched = candidates
                     .iter()
-                    .filter(|v| key(v) == *preference)
+                    .filter(|v| v.key() == *preference)
                     .collect();
             }
             if matched.len() > 1 {

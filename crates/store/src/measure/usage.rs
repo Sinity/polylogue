@@ -58,6 +58,22 @@ pub struct ModelUsage {
     pub api_cost: Money,
 }
 
+/// Visible text only. No hidden instructions, repeated context or tool
+/// overhead are inferred from an exported conversation.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EstimatedUsage {
+    pub validity: &'static str,
+    pub method: &'static str,
+    pub sessions: u64,
+    pub input: u64,
+    pub output: u64,
+    pub api_cost: Option<Amount>,
+    pub unpriced_responses: u64,
+    pub unknown_boundary_items: u64,
+    pub population: &'static str,
+    pub cost_complete: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct UsageMeasure {
     /// Recorded usage records, with known response rows and independent observations apart.
@@ -73,6 +89,9 @@ pub struct UsageMeasure {
     /// Stored assistant contributions written by a model, not API requests.
     pub recorded_model_items: u64,
     pub recorded_usage: RecordedUsage,
+    pub estimated: Option<EstimatedUsage>,
+    /// Responses whose cache write lifetime was not specified.
+    pub assumed_cache_lifetime: u64,
     pub tokens: TokensByKind,
     /// What the responses would have cost at API list prices, from the price
     /// catalog. Subscription credit is never added to it.
@@ -90,6 +109,109 @@ pub struct UsageMeasure {
 pub(crate) use crate::session_sql::{
     cost_of, own_responses, own_responses_sum, response_rows, unpriced_in,
 };
+
+fn visible_usage(reader: &Reader<'_>, selection: &Selection<'_>) -> Result<Option<EstimatedUsage>> {
+    use polylogue_model::{
+        Usage,
+        read::{TOKEN_ESTIMATOR, estimate_tokens},
+    };
+    let mut total = EstimatedUsage {
+        validity: "estimated",
+        method: TOKEN_ESTIMATOR,
+        sessions: 0,
+        input: 0,
+        output: 0,
+        api_cost: None,
+        unpriced_responses: 0,
+        unknown_boundary_items: 0,
+        population: "visible_own_text",
+        cost_complete: false,
+    };
+    let (cond, mut params) = selection.condition();
+    let conn = reader.conn()?;
+    let mut origins = Vec::new();
+    let mut names = conn.prepare_cached("SELECT DISTINCT origin FROM session")?;
+    for origin in names.query_map([], |row| row.get::<_, String>("origin"))? {
+        let origin = origin?;
+        if polylogue_sources::origin::by_name(&origin).is_some_and(|o| o.web.is_some()) {
+            params.push(origin.into());
+            origins.push(format!("?{}", params.len()));
+        }
+    }
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    // A time cut through an otherwise metered session must not turn it
+    // into an unmetered conversation.
+    let mut sql = conn.prepare(&format!(
+        "WITH candidates AS (
+             SELECT DISTINCT m.session_pk AS pk FROM message m JOIN session s ON s.pk=m.session_pk
+              WHERE {cond} AND s.origin IN ({}) AND m.written_by IN ('human','model')
+         ), unmetered AS MATERIALIZED (
+           SELECT s.pk FROM candidates s
+             WHERE NOT EXISTS (SELECT 1 FROM message x WHERE x.session_pk=s.pk AND
+                (x.input_tokens IS NOT NULL OR x.output_tokens IS NOT NULL OR x.reasoning_tokens IS NOT NULL
+                 OR x.cache_read_tokens IS NOT NULL OR x.cache_write_tokens IS NOT NULL OR x.provider_cost_nusd IS NOT NULL))
+             AND NOT EXISTS (SELECT 1 FROM event e WHERE e.session_pk=s.pk AND e.kind='usage_report')
+         )
+         SELECT m.id,m.session_pk,m.written_by,m.model,m.at, ({}) AS unknown_boundary FROM unmetered s JOIN message m ON m.session_pk=s.pk
+          WHERE {cond} AND {} AND m.written_by IN ('human','model')
+          ORDER BY m.session_pk,m.session_order,m.id",origins.join(","), crate::session_sql::response_boundary_unknown("m"), crate::session_sql::own_messages("m", None)))?;
+    let mut rows = sql.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut previous = None;
+    let mut pending = 0;
+    while let Some(row) = rows.next()? {
+        reader.check()?;
+        let session: i64 = row.get("session_pk")?;
+        let id: String = row.get("id")?;
+        let human = row.get::<_, String>("written_by")? == "human";
+        let Some(text) = reader.message_text(&id)?.filter(|text| !text.is_empty()) else {
+            if !human {
+                pending = 0;
+            }
+            continue;
+        };
+        if previous != Some(session) {
+            previous = Some(session);
+            total.sessions += 1;
+            pending = 0;
+        }
+        let n = estimate_tokens(&text) as u64;
+        if human {
+            total.input += n;
+            pending += n;
+            continue;
+        }
+        total.output += n;
+        if row.get::<_, bool>("unknown_boundary")? {
+            total.unknown_boundary_items += 1;
+            pending = 0;
+            continue;
+        }
+        let tokens = Usage {
+            input: Some(std::mem::take(&mut pending)),
+            output: Some(n),
+            ..Usage::default()
+        };
+        let model: Option<String> = row.get("model")?;
+        if let Some(cost) =
+            reader
+                .archive()
+                .price_catalog()
+                .cost_nusd(model.as_deref(), row.get("at")?, &tokens)
+        {
+            let sum = total
+                .api_cost
+                .map_or(0, |amount| amount.0)
+                .checked_add(cost)
+                .ok_or_else(|| crate::StoreError::stored_data("estimated cost overflow"))?;
+            total.api_cost = Some(Amount(sum));
+        } else {
+            total.unpriced_responses += 1;
+        }
+    }
+    Ok((total.sessions > 0).then_some(total))
+}
 
 /// The same bounded own responses as usage, optionally narrowed by model.
 pub(super) fn responses_query(
@@ -137,7 +259,9 @@ static TOKEN_SUMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     coalesce(sum(m.cache_write_tokens), 0), sum(m.cache_write_tokens IS NULL),
     coalesce(sum(m.output_tokens), 0), sum(m.output_tokens IS NULL),
     coalesce(sum(m.reasoning_tokens), 0), sum(m.reasoning_tokens IS NULL),
-    sum({cost}), count({cost}), NULL,
+    sum({cost}), count({cost}),
+    count(*) FILTER (WHERE m.cache_write_tokens>0 AND m.cache_write_long_tokens IS NULL
+        AND m.cache_write_5m_tokens IS NULL) AS assumed_cache_lifetime,
     sum(m.provider_cost_nusd), sum(m.provider_cost_nusd IS NOT NULL),
     sum(m.provider_cost_nusd IS NULL)",
         cost = crate::cost::COST
@@ -150,6 +274,7 @@ const SESSION_TIMES: &str =
     "(SELECT session_pk,at FROM message UNION ALL SELECT session_pk,at FROM event)";
 
 struct Row {
+    assumed_cache_lifetime: u64,
     messages: u64,
     tokens: TokensByKind,
     api: Money,
@@ -177,6 +302,7 @@ fn row(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Row> {
         })
     };
     Ok(Row {
+        assumed_cache_lifetime: r.get("assumed_cache_lifetime")?,
         messages: u(0)?,
         tokens: TokensByKind {
             input: token_count(2)?,
@@ -249,6 +375,8 @@ pub fn usage(reader: &Reader<'_>, selection: &Selection) -> Result<UsageMeasure>
         unknown_boundary_items,
         recorded_model_items: total.messages + unknown_boundary_items,
         recorded_usage,
+        estimated: visible_usage(reader, selection)?,
+        assumed_cache_lifetime: total.assumed_cache_lifetime,
         tokens: total.tokens,
         api_cost: total.api,
         reported_cost: total.reported,
@@ -395,7 +523,7 @@ pub struct Totals {
 
 /// Usage of each session in the selection (by session key), at both grains.
 pub fn sessions(reader: &Reader<'_>, selection: &Selection) -> Result<Vec<SessionUsage>> {
-    let (cond, params) = selection.session_condition("s.pk")?;
+    let (cond, params) = selection.member_condition("s.pk")?;
     let conn = reader.conn()?;
     let mut stmt = conn.prepare(&format!(
         "SELECT s.pk, s.id, {} FROM session s WHERE {cond} ORDER BY s.started_at, s.id",

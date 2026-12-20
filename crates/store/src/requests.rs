@@ -11,6 +11,9 @@ use serde_json::value::RawValue;
 use std::io::BufReader;
 use std::sync::Arc;
 
+mod history;
+pub use history::{DigestMatch, History, Instruction, InstructionRevision, RequestMessage};
+
 const CLAUDE_CODE: &str = polylogue_sources::claude_code::ORIGIN;
 
 #[derive(Debug)]
@@ -87,6 +90,7 @@ enum Membership {
 pub struct RecordedRequest {
     pub request: InputEventRecord,
     pub shape: ShapeEvidence,
+    pub history: History,
     pub attribution: RequestMatch,
 }
 
@@ -210,7 +214,7 @@ impl Reader<'_> {
             (None, Some(at)) if original.user_side => (Lookup::Before(at), RequestMatch::Time),
             _ => return Ok(NotRecorded),
         };
-        let request = match self.select_request_record(original.session_pk, lookup)? {
+        let event_id = match self.select_request_record(original.session_pk, lookup)? {
             Selection::Missing => {
                 return Ok(request_ref.map_or(NotRecorded, |request_ref| Missing { request_ref }));
             }
@@ -220,8 +224,9 @@ impl Reader<'_> {
                     conflicting,
                 });
             }
-            Selection::Found(event) => self.request_record(&event)?,
+            Selection::Found(event) => event,
         };
+        let request = self.request_record(&event_id)?;
         let shape = match request.event.data["shapeHash"].as_str() {
             Some(hash) => {
                 match self.select_request_record(original.session_pk, Lookup::Shape(hash))? {
@@ -235,6 +240,7 @@ impl Reader<'_> {
             None => ShapeEvidence::Missing,
         };
         Ok(Recorded(Box::new(RecordedRequest {
+            history: self.request_history(&event_id, &request.event.data, &shape)?,
             request,
             shape,
             attribution,

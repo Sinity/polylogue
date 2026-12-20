@@ -76,6 +76,8 @@ impl EnvSnapshot {
             "POLYLOGUE_TLS_CERT",
             "POLYLOGUE_TLS_KEY",
             "PAGER",
+            "VISUAL",
+            "EDITOR",
             "ZDOTDIR",
             "NO_COLOR",
             "TERM",
@@ -373,6 +375,7 @@ pub struct Client {
     pub output: OutputConfig,
     /// The pager a terminal read is shown through: `$PAGER`, else `less -FRX`.
     pub pager: String,
+    pub editor: Option<String>,
     /// Zsh reads its startup files here when ZDOTDIR is set.
     pub zsh_directory: PathBuf,
     /// The deployment's logical day, or why it cannot be resolved; a
@@ -638,6 +641,15 @@ impl Client {
             mcp_relaunch: crate::mcp::relaunch(&process.environment, &overrides),
             clock: process.clock.clone(),
             output: process.output,
+            editor: process
+                .environment
+                .text("VISUAL")?
+                .filter(|s| !s.trim().is_empty())
+                .or(process
+                    .environment
+                    .text("EDITOR")?
+                    .filter(|s| !s.trim().is_empty()))
+                .map(str::to_owned),
             pager: process
                 .environment
                 .text("PAGER")?
@@ -981,6 +993,7 @@ impl Client {
             clock,
             output: OutputConfig::new(false, false, true, None),
             pager: "cat".into(),
+            editor: None,
             zsh_directory: config.paths.home.clone(),
             day: Ok(config
                 .standalone_day

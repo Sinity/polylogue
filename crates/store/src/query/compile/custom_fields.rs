@@ -583,7 +583,7 @@ pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Strin
 
 /// A pull request as `N`, `owner/name#N` or its GitHub URL: the repository
 /// when named, and the number.
-pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
+pub(super) fn parse_forge_ref(v: &str, kind: &str) -> Option<(Option<String>, i64)> {
     if let Ok(n) = v.parse::<i64>() {
         return Some((None, n));
     }
@@ -591,7 +591,7 @@ pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
     if let Some((_, rest)) = v.split_once("github.com/") {
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
         let parts: Vec<&str> = path.split('/').collect();
-        if parts.len() >= 4 && parts[2] == "pull" {
+        if parts.len() >= 4 && parts[2] == kind {
             return Some((
                 Some(format!("{}/{}", parts[0], parts[1])),
                 parts[3].parse().ok()?,
@@ -604,11 +604,25 @@ pub(super) fn parse_pr(v: &str) -> Option<(Option<String>, i64)> {
 }
 
 pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    forge_link(c, x, "pull", "pull_request_link", "pr")
+}
+
+pub(crate) fn issue(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    forge_link(c, x, "issues", "issue_link", "issue")
+}
+
+fn forge_link(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    kind: &str,
+    table: &str,
+    field: &str,
+) -> Result<String, QueryError> {
     let v = x.value()?;
-    let Some((repo, number)) = parse_pr(&v) else {
+    let Some((repo, number)) = parse_forge_ref(&v, kind) else {
         return Err(x.bad(
             v,
-            "pr takes a number, owner/name#N, or a pull request URL".into(),
+            format!("{field} takes a number, owner/name#N, or a GitHub {kind} URL"),
         ));
     };
     let s = x.s();
@@ -617,11 +631,11 @@ pub(crate) fn pr(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, Q
         Some(repo) => {
             let p = c.text_param(&repo.to_lowercase());
             format!(
-                "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
+                "EXISTS (SELECT 1 FROM {table} pl WHERE pl.session_pk = {s}.pk AND pl.number = {n} AND pl_lower(pl.repo) = {p})"
             )
         }
         None => format!(
-            "EXISTS (SELECT 1 FROM pull_request_link pl WHERE pl.session_pk = {s}.pk AND pl.number = {n})"
+            "EXISTS (SELECT 1 FROM {table} pl WHERE pl.session_pk = {s}.pk AND pl.number = {n})"
         ),
     })
 }
@@ -730,11 +744,23 @@ pub(crate) fn tool_call_outcome(
     }
 }
 
+pub(crate) fn project(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    tag_with_prefix(c, x, "project:")
+}
+
 pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    tag_with_prefix(c, x, "")
+}
+
+fn tag_with_prefix(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    prefix: &str,
+) -> Result<String, QueryError> {
     let s = x.s();
     let mut parts = vec![];
     for v in x.values() {
-        let p = c.text_param(&v.to_lowercase());
+        let p = c.text_param(&format!("{prefix}{v}").to_lowercase());
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
@@ -948,10 +974,10 @@ pub(crate) fn mcp_server(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
     if vs.is_empty() {
         return Err(x.need_value());
     }
+    let name = crate::query::fields::mcp_server_name(&format!("{}.tool", x.scope.a.t));
     Ok(format!(
-        "({t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 AND pl_lower(substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1)) IN ({}))",
-        vs.join(", "),
-        t = x.scope.a.t
+        "coalesce(pl_lower({name}) IN ({}), 0)",
+        vs.join(", ")
     ))
 }
 
@@ -1235,4 +1261,67 @@ pub(crate) fn run_outcome(
         parts.push(format!("json_extract({}.outcome,'$.state')={p}", x.row()));
     }
     any_of(x, parts)
+}
+
+pub(super) fn method_scope(
+    c: &mut Compiler<'_>,
+    scope: &RowContext,
+    source: &str,
+) -> Result<String, QueryError> {
+    let span = Span { start: 0, end: 0 };
+    c.session_alias(scope, span)?;
+    let (name, text) = match source {
+        "here" => ("here", "here".to_owned()),
+        value => match polylogue_model::Reference::parse(value) {
+            Ok(polylogue_model::Reference::Repo(name)) => ("repo", name),
+            Ok(polylogue_model::Reference::Cwd(path)) => ("cwd", path),
+            _ => {
+                return Err(QueryError::Invalid {
+                    message: "expected here, repo:NAME or cwd:PATH".into(),
+                    position: 0,
+                });
+            }
+        },
+    };
+    let call = Call {
+        unit: scope.unit,
+        name,
+        test: &Test::Special(SpecialCondition::One { text, quoted: true }),
+        scope,
+        span,
+        cx: LoweringContext::plain(false),
+    };
+    match name {
+        "repo" => repo(c, &call),
+        "cwd" => cwd(c, &call),
+        _ => here(c, &call, false),
+    }
+}
+
+pub(crate) fn applies(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let target = x.value()?;
+    if target != "here"
+        && !matches!(
+            polylogue_model::Reference::parse(&target),
+            Ok(polylogue_model::Reference::Repo(_) | polylogue_model::Reference::Cwd(_))
+        )
+    {
+        return Err(x.bad(target, "expected here, repo:NAME or cwd:PATH".into()));
+    }
+    let Methods::Read(reader) = c.methods else {
+        return Err(QueryError::Unavailable {
+            reason: "applies needs an archive and cannot itself be a method condition".into(),
+        });
+    };
+    let answers =
+        reader
+            .method_states(&target, c.opts)
+            .map_err(|error| QueryError::Unavailable {
+                reason: error.to_string(),
+            })?;
+    let states = c.text_param(&answers);
+    Ok(format!(
+        "(SELECT m.value FROM json_each({states}) m WHERE m.key={}.id)",
+        x.row()
+    ))
 }

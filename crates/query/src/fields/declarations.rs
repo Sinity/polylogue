@@ -197,6 +197,16 @@ macro_rules! polylogue_field_declarations {
             LinksUntil = sp(Links,"until","Time of this row") => Rule::NONE.custom(custom::until),
             LinksMonthDay = f(Links,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({r}a.created_at)"),
+            PricesName = f(Prices,"name",Match,"the catalog model name") => Rule::NONE.sql("{r}.name"),
+            PricesEffective = f(Prices,"effective",Match,"first day at this price, absent for a timeless rate") => Rule::NONE.sql("{r}.effective"),
+            PricesSource = f(Prices,"source",Match,"builtin or prices.toml") => Rule::NONE.sql("{r}.source"),
+            PricesInput = f(Prices,"input",Number,"input USD per million tokens") => Rule::NONE.sql("{r}.input"),
+            PricesCachedInput = f(Prices,"cached_input",Number,"cached input USD per million tokens") => Rule::NONE.sql("{r}.cached_input"),
+            PricesCacheWrite = f(Prices,"cache_write",Number,"default cache writes USD per million tokens") => Rule::NONE.sql("{r}.cache_write"),
+            PricesCacheWriteLong = f(Prices,"cache_write_long",Number,"longer cache writes USD per million tokens") => Rule::NONE.sql("{r}.cache_write_long"),
+            PricesOutput = f(Prices,"output",Number,"output USD per million tokens") => Rule::NONE.sql("{r}.output"),
+            PricesLong = f(Prices,"long",Match,"long context threshold and rates") => Rule::NONE.sql("{r}.long"),
+            PricesTiers = f(Prices,"tiers",Match,"service tier multipliers") => Rule::NONE.sql("{r}.tiers"),
             ImportJobsId = f(ImportJobs,"id",Prefix,"import job ID") => Rule::NONE.sql("{r}.id"),
             ImportJobsProvider = f(ImportJobs,"provider",Match,"the web chat, by the extension's name for it")
                 => Rule::NONE.sql("{r}.provider"),
@@ -528,6 +538,8 @@ macro_rules! polylogue_field_declarations {
                     "a commit recorded or linked (prefix, 7+ hex digits)",
                 )
                 => Rule::NONE.custom(custom::commit),
+            SessionsIssue = sp(Sessions,"issue","a GitHub issue URL witnessed in tool output")
+                => Rule::NONE.custom(custom::issue),
             SessionsPr = sp(Sessions, "pr", "a pull request linked to the session")
                 => Rule::NONE.custom(custom::pr),
             SessionsOutcome = v(
@@ -682,6 +694,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::model).sql(
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
+            SessionsProject = sp(Sessions, "project", "the name in a project:NAME session tag")
+                => Rule::NONE.custom(custom::project),
             SessionsTag = sp(
                     Sessions,
                     "tag",
@@ -762,6 +776,8 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::seen_by),
             SessionsLastActive = f(Sessions, "last_active", Time, "last own message or event")
                 => Rule::NONE.sql("{s}.last_active_at"),
+            SessionsLogicalLastActive = f(Sessions, "logical_last_active", Time, "latest activity across the logical session, recorded on its root")
+                => Rule::NONE.sql("{s}.logical_active_at"),
             SessionsSince = sp(Sessions, "since", "active on or after the time")
                 => Rule::NONE.custom(custom::since),
             SessionsUntil = sp(
@@ -1035,9 +1051,7 @@ macro_rules! polylogue_field_declarations {
                     "mcp_server",
                     "for MCP tools, the server part of the name",
                 )
-                => Rule::NONE.custom(custom::mcp_server).sql(
-                        "CASE WHEN {t}.tool LIKE 'mcp\\_\\_%' ESCAPE '\\' AND instr(substr({t}.tool, 6), '__') > 0 THEN substr({t}.tool, 6, instr(substr({t}.tool, 6), '__') - 1) END",
-                    ),
+                => Rule::NONE.custom(custom::mcp_server).sql_fn(|a| mcp_server_name(&format!("{}.tool", a.t))),
             ToolCallsAction = v(
                     ToolCalls,
                     "action",
@@ -1247,6 +1261,10 @@ macro_rules! polylogue_field_declarations {
                     "tag, note, title, decision, claim, …",
                 )
                 => Rule::NONE.sql("{r}.kind"),
+            AnnotationsOn = f(Annotations,"on",Match,"dimension of a comparison")
+                => Rule::NONE.sql("CASE WHEN {r}.kind='comparison' THEN {r}.key END"),
+            AnnotationsRubricRun = f(Annotations,"rubric_run",Match,"run that produced a rubric value")
+                => Rule::NONE.sql("(SELECT a.id FROM authored.annotation_link l JOIN authored.annotation a ON l.ref=pl_reference('annotation',a.root,a.id) WHERE l.annotation={r}.id AND l.role='origin' AND a.kind='rubric_run')"),
             AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
             AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
             AnnotationsAuthor = f(
@@ -1267,6 +1285,8 @@ macro_rules! polylogue_field_declarations {
                     "the operator's judgment of this revision: accepted, rejected, deferred or conflict",
                 ).stored_unknown("unknown")
                 => Rule::NONE.sql_fn(notes_judged),
+            AnnotationsApplies = sp(Annotations,"applies","method conditions hold in here, repo:NAME or cwd:PATH").reference_argument()
+                => Rule::NONE.custom(custom::applies),
             AnnotationsAbout = sp(
                     Annotations,
                     "about",

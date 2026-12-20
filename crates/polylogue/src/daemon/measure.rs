@@ -80,6 +80,32 @@ fn json<T: Serialize>(r: polylogue_store::Result<T>) -> polylogue_store::Result<
 
 pub static MEASURES: &[Measure] = &[
     Measure {
+        name: "ranking",
+        help: "Rank current comparisons per dimension and connected group, with uncertain neighbours",
+        whole_archive: false,
+        grain: Grain::Annotations,
+        argument: None,
+        metrics: &[],
+        compute: MeasureCompute::Once(ranking),
+        text: |data, _| text::json(data),
+    },
+    Measure {
+        name: "agreement",
+        help: "Agreement of current rubric values with a reference judge, by field and overall",
+        whole_archive: false,
+        grain: Grain::Annotations,
+        argument: Some("judge"),
+        metrics: &[],
+        compute: MeasureCompute::Once(|reader, input| {
+            json(measure::judging::agreement(
+                reader,
+                input.selection,
+                input.metric,
+            ))
+        }),
+        text: |data, _| text::json(data),
+    },
+    Measure {
         name: "facets",
         help: "Paged read-time session counts by family and value, with global counts, IDF and lift; basic, deep or one family",
         whole_archive: false,
@@ -182,6 +208,16 @@ pub static MEASURES: &[Measure] = &[
         text: |data, _| text::json(data),
     },
     Measure {
+        name: "reruns",
+        help: "Failed commands and their next decided attempts, with edits, elapsed time and model charges",
+        whole_archive: false,
+        grain: Grain::Messages,
+        argument: Some("terms"),
+        metrics: &[],
+        compute: MeasureCompute::Once(|r, x| json(tool_calls::reruns(r, x.selection, x.metric))),
+        text: |data, _| text::json(data),
+    },
+    Measure {
         name: "failing",
         help: "Per repository, the commands whose most recent run failed",
         whole_archive: false,
@@ -269,6 +305,18 @@ pub fn find(what: &str) -> Option<(&'static Measure, &str)> {
 pub fn run(reader: &Reader<'_>, program: &Program, page: Page<'_>) -> Result<Output, Failure> {
     let measure = program.measure.as_ref().expect("terminal measure");
     let (m, metric) = find_checked(&measure.what)?;
+    let expected = if m.grain == Grain::Annotations {
+        polylogue_query::ast::Unit::Annotations
+    } else {
+        polylogue_query::ast::Unit::Sessions
+    };
+    if program.unit != expected {
+        return Err(Failure::bad_request(format!(
+            "{} measures {}",
+            m.name,
+            expected.name()
+        )));
+    }
     if m.whole_archive && !measure.everything {
         return Err(Failure::bad_request(format!(
             "{0} covers every session; measure it without conditions (`sessions | measure {0}`)",
@@ -419,3 +467,29 @@ pub(crate) fn quota_limits() -> Vec<(&'static str, &'static [polylogue_model::Qu
 
 #[cfg(test)]
 mod tests;
+
+fn ranking(reader: &Reader<'_>, input: &MeasureInput<'_>) -> polylogue_store::Result<Value> {
+    let dimensions = measure::judging::ranking(reader, input.selection)?;
+    let mut result = serde_json::to_value(&dimensions)?;
+    for (i, dimension) in dimensions.iter().enumerate() {
+        for (j, group) in dimension.groups.iter().enumerate() {
+            for (k, pair) in group.uncertain.iter().enumerate() {
+                let mut lines = Vec::new();
+                for choice in ["@1", "@2", "tie"] {
+                    let request = command_surface::RunnableRequest::new(
+                        "rows",
+                        json!({"references":pair.references,"steps":[{"verb":"judge","verdict":choice,"on":dimension.dimension}]}),
+                        polylogue_reading::operation::new_run_id().to_string(),
+                    );
+                    lines.push(
+                        crate::commands::declarations()
+                            .cli_command(&request)
+                            .map_err(polylogue_store::StoreError::internal)?,
+                    );
+                }
+                result[i]["groups"][j]["uncertain"][k]["judge"] = json!(lines);
+            }
+        }
+    }
+    Ok(json!({"dimensions":result}))
+}

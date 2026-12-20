@@ -205,6 +205,9 @@ fn kept_options(
             .iter()
             .map(|alternate| ("alternate", alternate.clone())),
     );
+    if options.beside {
+        kept.push(("beside", "true".to_owned()));
+    }
     if options.physical {
         kept.push(("physical", "true".to_owned()));
     }

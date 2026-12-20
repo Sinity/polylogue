@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 pub(crate) mod current_revisions;
+mod methods;
+pub(crate) mod rubrics;
 mod saved;
 pub(crate) mod sql;
 pub(crate) use saved::{
@@ -34,6 +36,7 @@ pub(crate) mod seen;
 pub(crate) mod settings;
 pub(crate) mod standing_at;
 mod write;
+pub use write::check_statement;
 pub(crate) use write::{WriteContext, revise_preparing, write_parts_preparing, write_preparing};
 
 row! {
@@ -190,7 +193,7 @@ pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
 
 /// The exact rubric revision an annotation was derived from: the one
 /// `derived_from` link to a stored rubric.
-fn rubric_of<'a>(
+pub(crate) fn rubric_of<'a>(
     conn: &Connection,
     links: impl IntoIterator<Item = (LinkRole, &'a Reference)>,
 ) -> Result<Option<Reference>> {
@@ -832,4 +835,5 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<SlotHolderRow>();
 
     saved::declared_rows(check);
+    rubrics::declared_rows(check);
 }

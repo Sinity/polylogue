@@ -27,5 +27,5 @@ Preparation and first-query times are separate measurements.
 
 [FACTS.md](FACTS.md) owns message identities, counting rules and cost
 interpretation. Current query answers use the shipped price catalog, rather
-than `prices.toml`; the tour presents those answers and does not assert the
+than the parents test’s synthetic catalog in `prices.json`; the tour presents those answers and does not assert the
 historical example total.

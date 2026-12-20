@@ -4034,7 +4034,9 @@ fn alternate_indicator_names_partial_omission_and_stale_state() {
     );
     assert_eq!(
         indicators(vec![Translates], true),
-        ["[alternate en · translates · alternate:synthetic@revision · stale]"]
+        [
+            "[alternate en · translates · alternate:synthetic@revision · alternate of an earlier text]"
+        ]
     );
 }
 #[test]
@@ -4094,6 +4096,7 @@ fn saved_query_times_print_in_the_reading_zone() {
     let zone = jiff::tz::TimeZone::get("Europe/Warsaw").unwrap();
     let at = polylogue_model::Timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap();
     let kept = SavedQueryItem::SavedResult(polylogue_model::saved_queries::SavedResultSummary {
+        registration: None,
         result: "result:one".into(),
         rows: 3,
         at,

@@ -281,7 +281,13 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       await local.set({ settings: next });
       return next;
     },
-    "polylogue.answer": async (message) => host.call("internal chat answer", { id: message.id, value: message.value === "allow" ? "allow" : "deny" }),
+    "polylogue.answer": async (message) => {
+      const id = message.id;
+      const value = message.value === "allow" ? "allow" : "deny";
+      // A held turn can be decided once. Reopening the popup or restarting
+      // the worker must still repeat the same decision after a lost reply.
+      return host.call("internal chat answer", { id, value }, `chat-answer/${id}/${value}`);
+    },
     "polylogue.reader": async () => {
       try {
         const { url } = await host.call("internal reader-url");

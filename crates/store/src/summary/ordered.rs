@@ -293,6 +293,10 @@ pub(crate) struct Context<'c> {
 }
 
 impl Context<'_> {
+    pub(crate) fn text(&self, at: crate::content::ContentRange) -> Result<String> {
+        self.reader.borrow_mut().text(self.conn, at)
+    }
+
     pub(crate) fn json<T: DeserializeOwned>(&self, at: crate::content::ContentRange) -> Result<T> {
         self.reader.borrow_mut().json(self.conn, at)
     }

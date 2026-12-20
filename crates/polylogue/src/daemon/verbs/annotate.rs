@@ -16,6 +16,10 @@ use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
+mod lines;
+mod rubric;
+pub(crate) use lines::ImportLines;
+
 pub(crate) struct Note;
 impl Verb for Note {
     type Step = NoteStep;
@@ -27,6 +31,9 @@ impl Verb for Note {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        if step.kind.as_deref() == Some("rubric_run") {
+            return rubric::start(&step, selection, call);
+        }
         match on_page(&step, selection)? {
             OnPage::Record(page) => super::page::write_record(&step, page, call),
             OnPage::Heading(page) => super::page::write_heading(&step, page, call),
@@ -37,6 +44,10 @@ impl Verb for Note {
         }
     }
     fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+        if step.kind.as_deref() == Some("rubric_run") {
+            let result = rubric::population(step, selection)?;
+            return Ok(format!("would start rubric {} on {result}", step.text));
+        }
         Ok(match on_page(step, selection)? {
             OnPage::Record(_) => format!("would write the page record {}", selection.described()),
             OnPage::Heading(_) => format!(
@@ -71,6 +82,13 @@ enum OnPage<'a> {
 fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a>, Failure> {
     let page = super::page::selected(selection)?;
     let kind = step.kind.as_deref();
+    if (step.check.is_some() || step.expect.is_some())
+        && !matches!(kind, Some("claim" | "finding" | "forecast"))
+    {
+        return Err(Failure::bad_value(
+            "use --check with --expect for a claim or finding, or --check alone for a forecast",
+        ));
+    }
     match (page, kind, step.section.as_deref()) {
         (Some(page), Some("page"), _) => Ok(OnPage::Record(page)),
         (Some(page), Some("heading"), _) => Ok(OnPage::Heading(page)),
@@ -99,6 +117,8 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         text,
         kind,
         key,
+        check,
+        expect,
         evidence,
         replies_to,
         supports,
@@ -147,7 +167,50 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
     Ok(NewAnnotation {
         kind,
         key: key.clone(),
-        value: Some(Value::String(text.clone())),
+        value: Some(if kind == AnnotationKind::Forecast {
+            let mut value: Value = serde_json::from_str(text).map_err(|e| {
+                Failure::bad_value(format!(
+                    "forecast expects probability, horizon and resolution as JSON: {e}"
+                ))
+            })?;
+            if expect.is_some() {
+                return Err(Failure::bad_value(
+                    "forecast uses --check query:HASH without --expect",
+                ));
+            }
+            if let Some(query) = check {
+                let fields = value
+                    .as_object_mut()
+                    .ok_or_else(|| Failure::bad_value("forecast needs a JSON object"))?;
+                if fields
+                    .insert("check".into(), serde_json::json!({"query":query}))
+                    .is_some()
+                {
+                    return Err(Failure::bad_value("give the forecast check only once"));
+                }
+            }
+            value
+        } else {
+            match (check, expect) {
+                (None, None) if kind == AnnotationKind::Method => {
+                    serde_json::from_str(text).map_err(Failure::bad_value)?
+                }
+                (None, None) => Value::String(text.clone()),
+                (Some(query), Some(expect)) => {
+                    let check = polylogue_model::annotation::values::Check {
+                        query: query.clone(),
+                        expect: expect.clone(),
+                    };
+                    check.validate().map_err(Failure::bad_value)?;
+                    serde_json::json!({"text":text,"check":check})
+                }
+                _ => {
+                    return Err(Failure::bad_value(
+                        "give --check QUERY and --expect together",
+                    ));
+                }
+            }
+        }),
         valid_until,
         links,
     })
@@ -207,7 +270,7 @@ impl Verb for Tag {
 }
 
 /// A tag's key and value split at the first `:`.
-fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
+pub(super) fn tag(step: &TagStep) -> Result<NewAnnotation, Failure> {
     let (key, value) = match step.name.split_once(':') {
         Some((key, value)) => (key, Some(serde_json::json!({"value": value}))),
         None => (step.name.as_str(), None),
@@ -248,14 +311,14 @@ fn each(
             resolved,
         } = &receipt.request.write
         else {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         };
         if !receipt.bound
             && (query != *stored_query
                 || annotation != *stored
                 || !super::page::recorded_references_match(&reader, selected, resolved)?)
         {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         }
         return query_annotation_reply(
             call,
@@ -329,13 +392,15 @@ impl Verb for Edit {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        write_once(call, |reader, previous| {
+        validate_replacements(&step, selection)?;
+        let missing = std::cell::Cell::new(0);
+        let mut done = write_once(call, |reader, previous| {
             let recorded = match previous {
                 Some(PreviousWrite {
                     write: UserWrite::ReviseAnnotations { bases, .. },
                     written,
                 }) => Some((bases.as_slice(), written)),
-                Some(_) => return Err(unproved_receipt(call)),
+                Some(_) => return Err(unproven_retry(call)),
                 None => None,
             };
             if let Some(page) = super::page::selected(selection)?
@@ -344,17 +409,19 @@ impl Verb for Edit {
                     .as_deref()
                     .filter(|text| text.starts_with("---\n"))
             {
-                return super::page::check_in(copy, page, reader);
+                let (write, count) = super::page::check_in(copy, page, reader, call.request_id)?;
+                missing.set(count);
+                return Ok(write);
             }
             if let Some(page) = super::page::selected(selection)? {
                 if let Some(([base], written)) = recorded
                     && !reader.historical_annotation_base_is_unique(base, written)?
                 {
-                    return Err(unproved_receipt(call));
+                    return Err(unproven_retry(call));
                 }
                 return super::page::edit(&step, page, reader, recorded.map(|(bases, _)| bases));
             }
-            let text = text(&step, selection)?;
+            let text = texts(&step, selection)?;
             let mut annotations = annotations("edit", selection)?;
             if let Some((bases, written)) = recorded {
                 if annotations.len() != bases.len()
@@ -364,13 +431,13 @@ impl Verb for Edit {
                             && (selected.revision.is_none() || selected == base)
                     })
                 {
-                    return Err(unproved_receipt(call));
+                    return Err(unproven_retry(call));
                 }
                 for (selected, base) in annotations.iter().zip(bases) {
                     if selected.revision.is_none()
                         && !reader.historical_annotation_base_is_unique(base, written)?
                     {
-                        return Err(unproved_receipt(call));
+                        return Err(unproven_retry(call));
                     }
                 }
                 annotations.clone_from_slice(bases);
@@ -382,7 +449,14 @@ impl Verb for Edit {
                 reader,
                 &call.invocation.authorship,
             )
-        })
+        })?;
+        if missing.get() > 0 {
+            done.answer
+                .envelope
+                .notes
+                .push(super::page::missing_slots(missing.get()));
+        }
+        Ok(done)
     }
     fn would(step: &EditStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
         if super::page::selected(selection)?.is_some() {
@@ -391,7 +465,8 @@ impl Verb for Edit {
                 selection.described()
             ));
         }
-        text(step, selection)?;
+        validate_replacements(step, selection)?;
+        texts(step, selection)?;
         annotations("edit", selection)?;
         Ok(format!(
             "would write a new revision of {}",
@@ -403,7 +478,7 @@ impl Verb for Edit {
 fn edit_write(
     mut references: Vec<RevisionReference>,
     key: Option<String>,
-    text: &str,
+    text: &[String],
     reader: &polylogue_store::Reader<'_>,
     authorship: &polylogue_model::authorship::Authorship,
 ) -> Result<UserWrite, Failure> {
@@ -411,35 +486,42 @@ fn edit_write(
         return Err(Failure::bad_request("bases must not be empty"));
     }
     let key = key.map_or(Change::Keep, Change::Set);
-    let mut edited = None;
-    for reference in &mut references {
+    let mut patches = Vec::with_capacity(references.len());
+    for (index, reference) in references.iter_mut().enumerate() {
         let fact = stored_annotation(reader, reference)?.fact;
         if fact.kind == AnnotationKind::Setting
             && let Some(key) = fact.key.as_deref()
         {
             polylogue_model::settings::authorize_change(key, &authorship.author)?;
         }
-        let value = edited_value(&fact, text)?;
-        if edited.as_ref().is_some_and(|previous| previous != &value) {
-            return Err(Failure::bad_value(
-                "edit cannot merge bases with different authored fields",
-            ));
-        }
-        edited = Some(value);
+        patches.push(AnnotationPatch {
+            key: key.clone(),
+            value: Change::Set(edited_value(
+                &fact,
+                &text[if text.len() == 1 { 0 } else { index }],
+            )?),
+            ..AnnotationPatch::default()
+        });
         *reference = RevisionReference::exact(fact.root, fact.id);
     }
+    // Preserve the shared patch for identical edits, including explicit
+    // conflict resolution across heads in the same uniqueness slot.
+    let patch = if patches.iter().all(|patch| patch == &patches[0]) {
+        let patch = patches.swap_remove(0);
+        patches.clear();
+        patch
+    } else {
+        AnnotationPatch::default()
+    };
     Ok(UserWrite::ReviseAnnotations {
         bases: references,
-        patch: AnnotationPatch {
-            key,
-            value: Change::Set(edited.expect("the selection has at least one base")),
-            ..AnnotationPatch::default()
-        },
-        patches: Vec::new(),
+        patch,
+        patches,
+        additions: Vec::new(),
     })
 }
 
-pub(super) fn unproved_receipt(call: &Call<'_>) -> Failure {
+pub(super) fn unproven_retry(call: &Call<'_>) -> Failure {
     polylogue_store::StoreError::Conflict(call.request_id.into()).into()
 }
 
@@ -477,15 +559,16 @@ pub(super) fn write_once<W: Into<StepWrite>>(
             }),
         )?;
         let StepWrite::Ready(expected) = expected.into() else {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         };
         if expected.intent() != previous.intent() {
-            return Err(unproved_receipt(call));
+            return Err(unproven_retry(call));
         }
         Ok(Some(receipt.committed))
     };
     let reply = |receipt| written_step(command_surface::Answer::ok(receipt), call);
     if let Some(receipt) = committed(&reader)? {
+        drop(reader);
         return reply(receipt);
     }
     let write = prepare(&reader, None)?;
@@ -493,7 +576,8 @@ pub(super) fn write_once<W: Into<StepWrite>>(
     match wrote(write.into(), call, Some(scope)) {
         Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
             // Equal lines can prepare in parallel; whichever commits first owns the result.
-            match committed(&call.reader()?)? {
+            let raced = committed(&call.reader()?)?;
+            match raced {
                 Some(receipt) => reply(receipt),
                 None => Err(failure),
             }
@@ -546,8 +630,27 @@ fn stored_annotation(
 
 /// The new text. Without it the daemon has no editor to open, so the
 /// refusal gives the lines that do the same by hand (docs/annotations.md).
-fn text(step: &EditStep, selection: &Selection) -> Result<String, Failure> {
-    step.text.clone().ok_or_else(|| {
+fn validate_replacements(step: &EditStep, selection: &Selection) -> Result<(), Failure> {
+    if !step.replacements.is_empty()
+        && (step.text.is_some()
+            || step.replacements.len() != selection.references()?.len()
+            || !selection
+                .references()?
+                .iter()
+                .all(|r| matches!(r, Reference::Annotation(base) if base.revision.is_some())))
+    {
+        return Err(Failure::bad_request(
+            "edit needs one replacement per exact annotation revision and no common text",
+        ));
+    }
+    Ok(())
+}
+
+fn texts(step: &EditStep, selection: &Selection) -> Result<Vec<String>, Failure> {
+    if !step.replacements.is_empty() {
+        return Ok(step.replacements.clone());
+    }
+    step.text.clone().map(|text|vec![text]).ok_or_else(|| {
         let target = selection
             .query_text()
             .map(|text| polylogue_render::shell_quote(&text))
@@ -597,6 +700,7 @@ fn written_step(
     if let command_surface::Outcome::Ok(committed) | command_surface::Outcome::Empty(committed) =
         &answer.outcome
         && let Some(unrevised) = &committed.outcome.unrevised
+        && !unrevised.is_empty()
     {
         let reader = call.reader()?;
         for base in unrevised {
@@ -643,11 +747,11 @@ impl Verb for Withdraw {
             let targets = match previous.map(|previous| previous.write) {
                 Some(UserWrite::WithdrawAnnotations { targets, .. }) => {
                     if !super::page::withdrawal_matches(reader, &selected, targets)? {
-                        return Err(unproved_receipt(call));
+                        return Err(unproven_retry(call));
                     }
                     targets.clone()
                 }
-                Some(_) => return Err(unproved_receipt(call)),
+                Some(_) => return Err(unproven_retry(call)),
                 None => super::page::withdrawn(selected, reader)?,
             };
             if targets.is_empty() {
@@ -705,76 +809,93 @@ impl Verb for Judge {
     const ROWS: RowRule = RowRule::Things;
     const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        let (note, accepted) = verdict(&step, selection)?;
-        let Reference::Annotation(reference) = note else {
-            unreachable!("verdict checks the selection")
-        };
+        if step.on.is_some() || step.seed.is_some() {
+            let comparison = super::compare::judgment(&step, selection)?;
+            return write_once(call, |_, _| {
+                Ok(UserWrite::Assert {
+                    annotations: vec![comparison.clone()],
+                })
+            });
+        }
+        let (notes, key) = verdict(&step, selection)?;
         write_once(call, |reader, previous| {
-            if previous.is_some() && reference.revision.is_none() {
-                return Err(unproved_receipt(call));
+            let mut annotations = Vec::with_capacity(notes.len());
+            for note in notes {
+                let Reference::Annotation(reference) = note else {
+                    unreachable!("verdict checks the selection")
+                };
+                if previous.is_some() && reference.revision.is_none() {
+                    return Err(unproven_retry(call));
+                }
+                let found = stored_annotation(reader, reference)?;
+                if !found.fact.author.is_agent() {
+                    return Err(Failure::bad_request(
+                        "only annotations agents wrote are judged; revise or withdraw the operator's own",
+                    ));
+                }
+                let judgment = NewAnnotation {
+                    kind: AnnotationKind::Judgment,
+                    key: Some(key.into()),
+                    value: step.reason.clone().map(Value::String),
+                    links: vec![NewAnnotationLink {
+                        role: LinkRole::About,
+                        reference: Reference::Annotation(RevisionReference::exact(
+                            found.fact.root,
+                            found.fact.id,
+                        )),
+                    }],
+                    valid_until: None,
+                };
+                annotations.push(judgment);
             }
-            let found = stored_annotation(reader, reference)?;
-            if !found.fact.author.is_agent() {
-                return Err(Failure::bad_request(
-                    "only annotations agents wrote are accepted or rejected; revise or withdraw the operator's own",
-                ));
-            }
-            let judgment = NewAnnotation {
-                kind: AnnotationKind::Judgment,
-                key: Some(if accepted { "accepted" } else { "rejected" }.into()),
-                value: step.reason.clone().map(Value::String),
-                links: vec![NewAnnotationLink {
-                    role: LinkRole::About,
-                    reference: Reference::Annotation(RevisionReference::exact(
-                        found.fact.root,
-                        found.fact.id,
-                    )),
-                }],
-                valid_until: None,
-            };
-            Ok(UserWrite::Assert {
-                annotations: vec![judgment],
-            })
+            Ok(UserWrite::Assert { annotations })
         })
     }
     fn would(step: &JudgeStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        let (note, accepted) = verdict(step, selection)?;
+        if step.on.is_some() || step.seed.is_some() {
+            let comparison = super::compare::judgment(step, selection)?;
+            return Ok(format!("would compare {} rows", comparison.links.len()));
+        }
+        let (notes, _) = verdict(step, selection)?;
         Ok(format!(
-            "would {} {note}",
-            if accepted { "accept" } else { "reject" }
+            "would {} {}",
+            step.verdict,
+            notes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
         ))
     }
 }
 
-/// The one annotation judged and whether it is accepted.
 fn verdict<'s>(
     step: &JudgeStep,
     selection: &'s Selection,
-) -> Result<(&'s Reference, bool), Failure> {
+) -> Result<(&'s [Reference], &'static str), Failure> {
     let references = selection.references()?;
-    let [note] = references else {
-        return Err(not_built(
-            "judge over several rows",
-            "judging.md#the-better-of-several-rows",
-        )
-        .into());
+    if references.is_empty() {
+        return Err(Failure::bad_request(
+            "judge needs an annotation or rows to compare",
+        ));
     };
-    let accepted = match step.verdict.as_str() {
-        "accept" => true,
-        "reject" => false,
-        "defer" => {
-            return Err(not_built("judge defer", "judging.md#verdicts-on-annotations").into());
-        }
+    let key = match step.verdict.as_str() {
+        "accept" => "accepted",
+        "reject" => "rejected",
+        "defer" => "deferred",
         other => {
             return Err(Failure::bad_value(format!(
-                "judge {other:?}: an annotation is judged accept or reject"
+                "judge {other:?}: an annotation is judged accept, reject or defer"
             )));
         }
     };
-    match note {
-        Reference::Annotation(_) => Ok((note, accepted)),
-        other => Err(Failure::bad_request(format!(
-            "judge accepts or rejects annotations; {other} is not one"
-        ))),
+    if let Some(other) = references
+        .iter()
+        .find(|r| !matches!(r, Reference::Annotation(_)))
+    {
+        return Err(Failure::bad_request(format!(
+            "judge acts on annotations; {other} is not one. Use --on DIMENSION to compare rows"
+        )));
     }
+    Ok((references, key))
 }

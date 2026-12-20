@@ -13,7 +13,7 @@ Tests use synthetic data only: the Morrow archive and hand-written golden cases.
 Morrow is a synthetic archive: a week of work (2026-10-01 to 10-07) on a fictional Rust library, in Claude Code, Codex, ChatGPT and claude.ai, plus a Claude-Code-only parents set, a live set, hook spools and an annotation session. It lives in `examples/morrow/`; `FACTS.md` there owns its message identities, counting rules and cost interpretation, and `expected/` holds the query examples with their expected replies. Paths inside it use the synthetic home `/home/op`.
 
 - `polylogue-testkit` lays Morrow out in a temporary home where each tool writes, runs the real engine over it and imports its exports, so tests read an archive built by the real parsers and writer: `Morrow::build(Set::Main)`, with `view()` and `stored_bytes()` giving what tests compare.
-- `parents_set_lineage_matches_morrow_facts` builds `Morrow::build(Set::Parents)` and checks the parents set's sessions, copied messages and provider links against `FACTS.md` and the input records. Every own cost must be known and complete; exact tree costs sum the hand-listed spawn descendants as [measures.md](measures.md#catalog) specifies. Dollar figures await a loadable example price table.
+- `parents_set_lineage_matches_morrow_facts` builds `Morrow::build(Set::Parents)` and checks the parents set's sessions, copied messages and provider links against `FACTS.md` and the input records. The reader loads `examples/morrow/prices.json` and checks complete own, spawn-tree and subagent costs in nano-USD against the independent totals in `FACTS.md`.
 - The files are edited directly; nothing regenerates them. A new behaviour that Morrow cannot show is added to Morrow, with its facts in `FACTS.md`, rather than to a one-off fixture.
 - The same archive is what `polylogue demo DIR` builds ([installing.md#demo](installing.md#demo)); the lines it prints and the examples in the [README](../README.md) are checked against it by a public CLI test.
 
@@ -171,3 +171,15 @@ a structural change that needs it.
 ## Row dictionary
 
 `crates/store/src/encoding/rows.dict` compresses index rows. It is generated only from the synthetic samples in `crates/store/examples/row_dictionary/samples.rs`, and `row_dictionary_rebuilds_from_its_samples` confirms that it reproduces from them; `cargo run -p polylogue-store --example row_dictionary PATH` regenerates it. Changing it is an index format change. Archive records never depend on it.
+
+## Disposable Codex connection
+
+To check reuse and recovery with the native app-server, set `native` to the
+absolute path of a Codex executable supporting `app-server --listen unix://`.
+Use the executable itself so no package launcher tries to install software in
+the empty home. The test starts no turn and uses no account.
+
+```sh
+agentctl job start --project "$PWD" exec -- env POLYLOGUE_TEST_CODEX="$native" \
+  cargo xtask test -p polylogue --lib --run-ignored all -E 'test(a_disposable_codex_app_server)'
+```
