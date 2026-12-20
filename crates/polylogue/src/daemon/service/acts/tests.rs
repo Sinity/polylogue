@@ -2591,11 +2591,12 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
     assert!(turns(fixture.path()).is_empty(), "no session was started");
 }
 
-/// The inbox is chosen on the harness's own live word, never the archive's
-/// lagging state: a session the archive reads as ended whose live record
-/// says idle takes its inbox and is not resumed; one whose record says it
-/// is in a turn and whose process has run Polylogue's hook (the hook spool)
-/// takes its hook, even before the archive shows any hook event.
+/// The inbox is chosen on the harness's own live record, never the
+/// archive's lagging state: a session the archive reads as ended whose live
+/// record is found takes its inbox and is not resumed. Claude Code's inbox
+/// also reaches a running turn, so a record saying the session is in a turn
+/// (a word that can stay stale across turns) whose process has run
+/// Polylogue's hook still takes the inbox, not the hook.
 #[test]
 fn the_harnesss_live_record_chooses_the_inbox() {
     let d = test_daemon::start_with_clock("live word", at("2026-03-01T10:20:00Z"));
@@ -2647,9 +2648,12 @@ fn the_harnesss_live_record_chooses_the_inbox() {
     let in_turn = send("to-busy");
     assert_eq!(
         (in_turn["channel"].clone(), in_turn["outcome"].clone()),
-        (json!("hook"), json!("prepared")),
+        (json!("inbox"), json!("unknown")),
         "{in_turn}"
     );
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
 }
 
 /// A message the inbox of a session without a hook took is recorded

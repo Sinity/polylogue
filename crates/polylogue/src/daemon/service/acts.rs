@@ -778,13 +778,11 @@ fn inbox_send(
         invocation.check_parent_lifetime()?;
         Ok(())
     };
-    let needs_idle = crate::hook::ran_in(&d.acts.spool, &inbox.process);
     match crate::inbox::send(
         &inbox,
         &d.acts.claude_sessions(),
         session,
         &d.acts.inbox_host(),
-        needs_idle,
         pack,
         begin,
     ) {
@@ -881,7 +879,10 @@ const QUEUE_TAKEN: std::time::Duration = std::time::Duration::from_secs(2);
 /// `userMessage` item whose `clientId` is the delivery) starting on the
 /// thread. With no such report within a moment, or a connection that closes
 /// while waiting, the reply is `unknown` as recorded, as a repeat of the
-/// request reports it. A refusal is `not_sent`; an answer lost after the
+/// request reports it; the thread's rollout is then watched from its end
+/// before the submission, and the user message item Codex completes there
+/// for this client ID moves the delivery `in_conversation` whenever a turn
+/// takes it (true when that watch is registered). A refusal is `not_sent`; an answer lost after the
 /// request was written is `unknown`. Codex does not deduplicate client
 /// message IDs, so nothing is submitted again for this delivery.
 fn codex_queue_send(
@@ -890,7 +891,7 @@ fn codex_queue_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     use crate::live_events::{CodexConnection, CodexRefusal, WaitOutcome};
     let channel = Some(Channel::Inbox);
     let record = |outcome, detail| {
@@ -908,6 +909,7 @@ fn codex_queue_send(
             delivery,
             DeliveryFacts::not_sent(NotSentReason::Failed { message }, channel),
         )
+        .map(|()| false)
     };
     let thread = session.native().as_str();
     let subscribed = d
@@ -915,17 +917,24 @@ fn codex_queue_send(
         .codex_for_act()
         .and_then(|socket| CodexConnection::open_experimental(&socket))
         .and_then(|mut connection| {
-            connection.call("thread/resume", json!({"threadId": thread}))?;
-            Ok(connection)
+            let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
+            Ok((connection, resumed))
         });
-    let mut connection = match subscribed {
-        Ok(connection) => connection,
+    let (mut connection, resumed) = match subscribed {
+        Ok(subscribed) => subscribed,
         Err(error) => {
             return not_sent(format!(
                 "Codex's app-server could not be reached or subscribed to the thread: {error}"
             ));
         }
     };
+    // The rollout's end before the submission: the item Codex completes
+    // when a turn takes it lands after this.
+    let pinned = resumed
+        .pointer("/thread/path")
+        .and_then(Value::as_str)
+        .map(std::path::Path::new)
+        .and_then(|path| transcript_offset(d, session, path));
     let added = connection.call(
         "thread/queue/add",
         json!({
@@ -949,13 +958,30 @@ fn codex_queue_send(
         }
         Err(error) => {
             let detail = format!("the thread queue's answer was lost: {error}");
-            return record(DeliveryOutcome::Unknown, detail);
+            return record(DeliveryOutcome::Unknown, detail).map(|()| false);
         }
     };
     let queued = format!(
         "queued on the thread by Codex's app-server as submission {submission}; a queued submission can still be dropped, so it is not yet delivered"
     );
     record(DeliveryOutcome::Unknown, queued.clone())?;
+    // A turn may take the submission long after this reply: the rollout
+    // records it, and the transcript observer settles the delivery then.
+    let watched = match pinned {
+        Some(anchor) => {
+            let data = anchor.encode().map_err(Failure::io)?;
+            record(DeliveryOutcome::Tracking, data)?;
+            register(
+                d,
+                session,
+                Channel::Inbox,
+                anchor,
+                vec![delivery.to_owned()],
+            );
+            true
+        }
+        None => false,
+    };
     let taken = |message: &Value| started_user_message(message, thread, delivery);
     let mut started = connection.take_pending().iter().any(taken);
     let until = std::time::Instant::now() + QUEUE_TAKEN;
@@ -978,17 +1004,18 @@ fn codex_queue_send(
     closed |= !started && !connection.is_running();
     if !started {
         if closed {
-            return record(
+            record(
                 DeliveryOutcome::Unknown,
                 format!("{queued}; the app-server's connection closed before any turn took it"),
-            );
+            )?;
         }
-        return Ok(());
+        return Ok(watched);
     }
     record(
         DeliveryOutcome::Delivered,
         format!("a turn on the thread took submission {submission}"),
-    )
+    )?;
+    Ok(watched)
 }
 
 /// Whether `message` is the app-server reporting, on `thread`, the user
@@ -1459,7 +1486,9 @@ pub(crate) fn send(
                 protocol_send(d, invocation, session, &delivery, &pack, hosted_before)?
             }
             Ok(Channel::Inbox) if session.origin().as_str() == "codex" => {
-                codex_queue_send(d, invocation, session, &delivery, &pack)?;
+                if codex_queue_send(d, invocation, session, &delivery, &pack)? {
+                    watches.push((session.clone(), delivery.clone()));
+                }
                 Waiting::Nowhere
             }
             Ok(Channel::Inbox) => {
@@ -1606,7 +1635,10 @@ fn transcript_offset(
     path: &std::path::Path,
 ) -> Option<TranscriptOffset> {
     TranscriptOffset::before(session, path)
-        .map_err(|error| d.acts.mailbox_failed("pin Claude transcript", error))
+        .map_err(|error| {
+            d.acts
+                .mailbox_failed("pin the recipient's transcript", error)
+        })
         .ok()
 }
 
@@ -3219,7 +3251,7 @@ fn act_state(record: &DeliveryRecord, waiting: Waiting) -> Result<ActState, Fail
         Some(DeliveryOutcome::Unknown) => {
             out.note = match (detail, inbox) {
                 (Some(detail), true) => Some(format!(
-                    "{detail}; it starts a turn in an idle session whose inbound setting accepts it, and is recorded in_conversation once the session's transcript shows it"
+                    "{detail}; the harness gives it to the session (an idle one starts a turn) as its inbound setting allows, and it is recorded in_conversation once the session's transcript shows it"
                 )),
                 (detail, _) => detail,
             };

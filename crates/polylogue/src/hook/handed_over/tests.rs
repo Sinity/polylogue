@@ -310,3 +310,102 @@ fn a_large_record_continues_across_reads_and_respects_each_floor() {
     }
     assert_eq!(hits, ["d1"]);
 }
+
+/// A peer message that reached a running Claude Code turn is the
+/// queued-command attachment the harness adds at the turn's next tool
+/// result, from a verified peer; one from an unverified origin shows
+/// nothing.
+#[test]
+fn a_running_turn_shows_an_inbox_message_as_its_attachment() {
+    let ids = vec!["d1".to_owned()];
+    let message = "Message from operator (delivery:d1, annotation:a1):\nrebase";
+    let attachment = |origin: Value| {
+        line(
+            json!({"type": "attachment", "isSidechain": false, "sessionId": "s1",
+            "attachment": {"type": "queued_command", "prompt": message,
+                "commandMode": "prompt", "origin": origin}}),
+        )
+    };
+    let verified = attachment(json!({"kind": "peer", "verifiedPeerPid": 4242, "body": message}));
+    assert_eq!(shown(&verified, &ids), ["d1"]);
+    let typed = attachment(json!({"kind": "human"}));
+    assert!(shown(&typed, &ids).is_empty());
+    let unverified = attachment(json!({"kind": "peer", "body": message}));
+    assert!(shown(&unverified, &ids).is_empty());
+}
+
+/// A Codex thread took a queued submission when its rollout records the
+/// completed user message item carrying the delivery as its client ID, on
+/// that thread. The message text in a response item, or an item of another
+/// thread, is no such evidence.
+#[test]
+fn a_codex_rollout_shows_the_queued_submission_a_turn_took() {
+    let dir = tempfile::tempdir().unwrap();
+    let thread = "01a00000-0000-7000-8000-000000000001";
+    let session = SessionId::parse(&format!("codex:{thread}")).unwrap();
+    let path = dir
+        .path()
+        .join(format!("rollout-2026-01-01T00-00-00-{thread}.jsonl"));
+    append(
+        &path,
+        line(json!({"type": "session_meta", "payload": {"id": thread}})).as_bytes(),
+    );
+    let anchor = TranscriptOffset::before(&session, &path).unwrap();
+    assert!(
+        TranscriptOffset::before(&session, &dir.path().join("rollout-elsewhere.jsonl")).is_err()
+    );
+    let mut open = std::collections::BTreeMap::from([(
+        "d1".to_owned(),
+        Watch {
+            anchor,
+            channel: Channel::Inbox,
+            stopped_since: None,
+        },
+    )]);
+    let message = message_header("operator", "d1", "annotation:a1");
+    let completed = |thread_id: &str| {
+        line(
+            json!({"type": "event_msg", "payload": {"type": "item_completed",
+            "thread_id": thread_id, "turn_id": "t1",
+            "item": {"type": "UserMessage", "id": "i1", "client_id": "d1",
+                "content": [{"type": "text", "text": message}]}}}),
+        )
+    };
+    append(
+        &path,
+        line(
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": message}]}}),
+        )
+        .as_bytes(),
+    );
+    append(
+        &path,
+        completed("01a00000-0000-7000-8000-000000000002").as_bytes(),
+    );
+    let mut scans = Transcripts::default();
+    let mut seen = Vec::new();
+    scans.observe(
+        &session,
+        &mut open,
+        |_, _, _| true,
+        |id, offset| {
+            seen.push((id.to_owned(), offset));
+            true
+        },
+    );
+    assert!(seen.is_empty(), "{seen:?}");
+    let at = std::fs::metadata(&path).unwrap().len();
+    append(&path, completed(thread).as_bytes());
+    let progress = scans.observe(
+        &session,
+        &mut open,
+        |_, _, _| true,
+        |id, offset| {
+            seen.push((id.to_owned(), offset));
+            true
+        },
+    );
+    assert_eq!(seen, [("d1".to_owned(), at)]);
+    assert!(progress["d1"] == Progress::Seen);
+}

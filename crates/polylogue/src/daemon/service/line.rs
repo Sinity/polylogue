@@ -44,14 +44,18 @@ impl Operation for Line {
         Some(paged)
     }
     /// A line changes the archive when a step writes or acts (a brief writes nothing: a hook's brief becomes a
-    /// delivery with its receipt); a line with a streamed read takes only a
-    /// deadline its caller names.
+    /// delivery with its receipt); a line with a streamed read, or one that
+    /// writes or acts, takes only a deadline its caller names.
     fn policy(rows: &Rows, _: Channel) -> Result<Policy, Failure> {
+        let changes_archive = rows.access() > ToolAccess::Read;
         Ok(Policy {
-            changes_archive: rows.access() > ToolAccess::Read,
+            changes_archive,
             // A waiting listing is bounded by its wait, like a stream by
             // its caller: the default read deadline would end it early.
-            bound: if streams_read(rows) || rows.wait.is_some() {
+            // The interactive read deadline would end a write or an act
+            // under load before it is decided, and a retry must then repeat
+            // its exact text under the same request ID.
+            bound: if streams_read(rows) || rows.wait.is_some() || changes_archive {
                 ReadTimeLimit::CallerOnly
             } else {
                 ReadTimeLimit::Whole

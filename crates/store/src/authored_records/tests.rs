@@ -194,6 +194,43 @@ fn same_id_with_other_content_is_a_reported_conflict() {
     assert!(restore(&tx, &records[0], 3).unwrap().repeat);
 }
 
+/// A stored request stays readable when decoding its body with this build
+/// no longer reproduces the identity hash committed with it (a later model
+/// fills fields the original intent did not carry): reading the history
+/// is no conflict, and a request with the same ID is judged against the
+/// committed identity.
+#[test]
+fn a_request_committed_by_an_earlier_model_is_read_not_refused() {
+    let records = accepted();
+    let mut conn = test_db::archive();
+    let tx = conn.transaction().unwrap();
+    restore(&tx, &records[0], 1).unwrap();
+    tx.commit().unwrap();
+    let id = &records[0].request.id;
+    conn.execute(
+        "UPDATE authored.request SET content_hash=?2 WHERE id=?1",
+        rusqlite::params![id, &[7u8; 32][..]],
+    )
+    .unwrap();
+    assert_eq!(
+        stored_request(&conn, id).unwrap().as_ref(),
+        Some(&records[0])
+    );
+    let mut read = Vec::new();
+    visit(&conn, &mut |prepared| {
+        read.push(prepared.request.id.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(read, [id.clone()]);
+    let mut changed = records[0].clone();
+    changed.request.machine = "another-machine".into();
+    assert!(matches!(
+        known_request(&conn, &changed.request),
+        Err(StoreError::Conflict(conflict)) if &conflict == id
+    ));
+}
+
 #[test]
 fn historical_import_receipt_preserves_the_original_request_and_cursor() {
     let mut records = accepted();
