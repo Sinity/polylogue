@@ -37,16 +37,29 @@ A Nix-only diff under either option skips Clippy and Rust tests.
 
 ## Landing
 
-Leave pull requests in draft until review passes. The queue checks each
-head in a clean copy of the commit inside the locked Nix environment. The
-host verifies the signed result before reporting `local-check`. Nightly
-hosted checks are advisory.
+Leave pull requests in draft until review passes. The queue runs the
+host's merge check of each head in a clean copy of the commit inside the
+locked Nix environment: `cargo xtask check` with every test step narrowed to
+the tests the change can affect since its merge base with master. Nextest
+retries a failed test once; tests that still fail run again, alone, at the
+merge base, and a test that fails there too does not count against the
+change. The host verifies the signed result before reporting
+`local-check`.
 
-The queue verifies the proposed merge tree. For one pull request it uses
-a protected squash merge and compares the resulting tree. For several it
-fast-forwards master once to the signed, tested commit, then closes the
-included pull requests with a link to that commit. A failed check is
-attributed to a change only after the base passes.
+The queue checks the proposed merge tree the same way. For one pull request
+it uses a protected squash merge and compares the resulting tree. For
+several it fast-forwards master once to the signed, tested commit, then
+closes the included pull requests with a link to that commit.
+
+The scheduled workflows on master (the full `check`, `fuzz`, `properties`
+and `package` on push) are the thorough checks. A failing one becomes a
+Beads issue (external reference `ci:Sinity/polylogue/<workflow file>`),
+noted again on each later failure and closed when it passes; fix it
+forward.
+
+After a failure rerun only what failed: `cargo xtask history failures`
+names the failed tests of the checkout's last run; pass them to `focused`
+with `-E`, or point `DEVKIT_TEST_RERUN` at the run's JUnit report.
 
 Use `cargo xtask land --verify NUMBER` to check a draft without merging.
 To repeat a failed check, use `cargo xtask reproduce TASK_NUMBER/JOB_ID`

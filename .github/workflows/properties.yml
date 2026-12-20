@@ -1,14 +1,14 @@
 name: properties
 
 # The suite's property tests draw from the fixed seed in .cargo/config.toml,
-# so the gate is reproducible. Each night this run explores new cases: it
+# so the suite is reproducible. Twice a day this run explores new cases: it
 # runs the packages that hold property tests with a fresh seed, printed in
 # the log and the job summary. A failure reproduces locally with
 # `PROPTEST_RNG_SEED=<seed> cargo xtask test -p <package> -E 'test(<name>)'`;
 # its minimal case then becomes a named example test.
 on:
   schedule:
-    - cron: "41 2 * * *"
+    - cron: "41 3,15 * * *"
   workflow_dispatch:
     inputs:
       seed:
