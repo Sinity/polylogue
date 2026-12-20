@@ -2,6 +2,61 @@
 
 Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
 
+## Getting started
+
+Install the package by one of three paths. Each puts a `polylogue` command on `PATH`:
+
+- **Cargo**, from a checkout: `cargo install --locked --path crates/polylogue`. It installs into `~/.cargo/bin`.
+- **Nix**: `nix profile install github:Sinity/polylogue`.
+- **Home Manager**: import the flake's `homeModules.polylogue` and set `services.polylogue.enable = true` ([Deployment](#deployment)). The module also runs the daemon, so the next section is not needed.
+
+The two published GitHub releases (v0.2.0 and v0.3.0, Python wheels) are of the earlier Python Polylogue, not this one.
+
+Then build the demo archive and walk through it, see what wiring Claude Code would write, and wire it:
+
+```sh
+polylogue demo ~/morrow
+polylogue install claude-code --dry-run
+polylogue install claude-code
+```
+
+The demo prints ten command lines against its own archive in `~/morrow` ([Demo](#demo)). The preview prints each file the install writes, with its content, and writes nothing. The install then writes exactly those files ([Installing](#installing)).
+
+### Running the daemon without Nix
+
+The daemon captures and serves the archive. Without the Home Manager module, run it as a systemd user unit. Save this as `~/.config/systemd/user/polylogue.service`. Its values are the ones the module sets, and `ExecStart` names the Cargo install:
+
+```ini
+[Unit]
+Description=Polylogue daemon
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+ExecStart=%h/.cargo/bin/polylogue daemon
+Restart=always
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=2min
+RestartPreventExitStatus=74 78
+TimeoutStopSec=15min
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+Then load and start it:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now polylogue.service
+```
+
+`polylogue status` answers once the daemon is ready. Exit 78 (an archive format this release refuses) and 74 (a failed disk sync) are not restarted ([Upgrades](#upgrades)). `KillMode=process` lets hosted sessions keep running across a restart.
+
 ## Installing
 
 `polylogue install TARGET [--remove] [--dry-run] [--instructions] [--extension-id ID] [--program NAME]` wires Polylogue into something once:
@@ -16,8 +71,8 @@ Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells a
 Every target follows the same rules:
 
 - **It says what it changes.** `install` prints every file and entry it will change before writing, writes a backup beside each file it edits (`settings.json.polylogue-backup`), marks its entries as Polylogue's, and keeps other tools' entries byte for byte.
-- **`--dry-run` prints what it would write** and writes nothing: the Chrome host manifest, the completion script itself, or the Drive consent address with the scopes it asks for. Packagers and deployment modules generate their files this way (`polylogue install zsh --dry-run` is the script the package installs), so a managed configuration holds exactly what `install` would have written. For harness targets (`claude-code`, `codex`, `gemini-cli`, `hermes`) `--dry-run`, which would print the settings fragment (JSON; YAML for Hermes), is planned, not built: it is refused as not built.
-- **Managed files are left to their manager.** A target file that is a symlink (a file a deployment manages) is refused (the harness `--dry-run` that would print the fragment for that deployment is planned, not built).
+- **`--dry-run` prints what it would write** and writes nothing: the Chrome host manifest, the completion script itself, or the Drive consent address with the scopes it asks for. Packagers and deployment modules generate their files this way (`polylogue install zsh --dry-run` is the script the package installs), so a managed configuration holds exactly what `install` would have written. For a harness target (`claude-code`, `codex`, `gemini-cli`, `hermes`), `--dry-run` prints each file it would write (the hook settings, the MCP server entry and the skill) after a line naming its path and role. With `--json` it prints them as `{"dry_run": true, "files": [{"path", "role", "content"}]}`. With `--remove` it names the files the removal would change. Previews need no machine identity, so a package build can run them.
+- **Managed files are left to their manager.** A target file that is a symlink (a file a deployment manages) is refused. `--dry-run` prints Polylogue's part for that deployment's source.
 - **`--remove` takes back exactly Polylogue's entries**, with any event or `hooks` object only they filled; when the file is still exactly what the install wrote, it gets the backup's bytes back and the backup is removed. Removing a harness's hooks is how a person turns its briefs off.
 - **Running it again** changes nothing when the entries are current, and replaces Polylogue's own entries when they are not.
 
@@ -25,9 +80,9 @@ Every target follows the same rules:
 
 **Instructions.** `polylogue install claude-code --instructions` also appends the same short guidance the MCP server supplies, enclosed by `<!-- polylogue -->` and `<!-- /polylogue -->`, to the harness's global instructions. Claude Code uses `$CLAUDE_CONFIG_DIR/CLAUDE.md` (default `~/.claude/CLAUDE.md`), Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), and Gemini CLI uses `~/.gemini/GEMINI.md`. A `--settings` override changes only the hook settings path. Hermes refuses this flag with its `config.yaml` hint.
 
-The block is printed before writing. Installation preserves the original bytes and permissions in the same adjacent backup used by the other installers, updates only the marked block, and leaves text outside it byte for byte. Repeating installation makes no further edit. `--instructions --dry-run` is planned, not built, like every harness `--dry-run`. `--instructions --remove` removes both the block and Polylogue's hooks, restoring original bytes when the rest is unchanged (`--remove --dry-run` is planned, not built). Incomplete or repeated block markers are refused before hooks change. Without `--instructions` no instructions file is touched.
+The block is printed before writing. Installation preserves the original bytes and permissions in the same adjacent backup used by the other installers, updates only the marked block, and leaves text outside it byte for byte. Repeating installation makes no further edit. `--instructions --dry-run` prints the block and the file it goes into. `--instructions --remove` removes both the block and Polylogue's hooks, restoring original bytes when the rest is unchanged; with `--dry-run` it names the files it would change. Incomplete or repeated block markers are refused before hooks change. Without `--instructions` no instructions file is touched.
 
-**Hooks.** Polylogue owns one hook declaration: per harness, each event with its mode (recording or context), timeout, whether its output is injected, and the harness's measured inline cap. `install HARNESS` writes it (`install HARNESS --dry-run` to print it is planned, not built), and the measure `hooks` reports it against what arrived (`polylogue 'sessions | measure hooks'`): per harness and event, declared, seen in the last 7 days, last seen, and the share of sessions with a `SessionStart` line ([measures.md](measures.md#catalog)). An event counts as missing only when an opportunity for it existed. Recording entries run asynchronously where the harness supports it (Claude Code's `async` field; the Codex and Gemini CLI entries are written without one); context entries (session start, prompt submission, advisories, permission requests) are synchronous because the harness injects or acts on their output. What a recording entry stores is [capture.md#hooks](capture.md#hooks).
+**Hooks.** Polylogue owns one hook declaration: per harness, each event with its mode (recording or context), timeout, whether its output is injected, and the harness's measured inline cap. `install HARNESS` writes it (`install HARNESS --dry-run` prints it), and the measure `hooks` reports it against what arrived (`polylogue 'sessions | measure hooks'`): per harness and event, declared, seen in the last 7 days, last seen, and the share of sessions with a `SessionStart` line ([measures.md](measures.md#catalog)). An event counts as missing only when an opportunity for it existed. Recording entries run asynchronously where the harness supports it (Claude Code's `async` field; the Codex and Gemini CLI entries are written without one); context entries (session start, prompt submission, advisories, permission requests) are synchronous because the harness injects or acts on their output. What a recording entry stores is [capture.md#hooks](capture.md#hooks).
 
 **Shells.** `install zsh`, `install bash` and `install fish` write the completion script into the user's completion directory: `$XDG_DATA_HOME/zsh/site-functions/_NAME`, `$XDG_DATA_HOME/bash-completion/completions/NAME` or `$XDG_CONFIG_HOME/fish/completions/NAME.fish`. The XDG defaults apply. `--program NAME` installs for a wrapper such as `plg` or one bound to another archive. The generated script calls that same program.
 

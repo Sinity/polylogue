@@ -83,8 +83,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
     }
     let config = Config {
         clock: startup.client.clock.clone(),
-        home,
-        tool_dirs: Default::default(),
+        roots: polylogue_engine::Roots::new(home),
         workers: 2,
         memory_budget: Default::default(),
         reader_memory_bytes: 64 << 20,
@@ -108,6 +107,7 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         deployment,
         config,
         polylogue_engine::Lifetime::UntilStopped,
+        startup.client.programs.clone(),
         &Default::default(),
     )
     .map_err(|e| e.to_string())?;

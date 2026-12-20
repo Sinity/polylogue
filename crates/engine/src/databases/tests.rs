@@ -7,15 +7,18 @@ fn initial_database_capture_takes_one_snapshot_per_origin_before_the_next() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut config = crate::test_config();
-    config.home = dir.path().join("home");
+    config.roots.home = dir.path().join("home");
     let samples = [
         (
-            config.home.join(".codex/state_5.sqlite"),
+            config.roots.home.join(".codex/state_5.sqlite"),
             "first_codex_snapshot",
         ),
-        (config.home.join(".hermes/state.db"), "hermes_snapshot"),
         (
-            config.home.join(".codex/state_6.sqlite"),
+            config.roots.home.join(".hermes/state.db"),
+            "hermes_snapshot",
+        ),
+        (
+            config.roots.home.join(".codex/state_6.sqlite"),
             "second_codex_snapshot",
         ),
     ];
@@ -216,8 +219,7 @@ fn capture_continues_the_input_at_the_observed_path() {
         stored.chain
     };
     let mut config = crate::test_config();
-    config.home = home;
-    config.tool_dirs.clear();
+    config.roots = crate::Roots::new(home);
     config.machine = "test-machine".into();
     config.host = "test".into();
     config.workers = 1;

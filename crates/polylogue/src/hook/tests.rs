@@ -14,8 +14,7 @@ pub(super) fn merge_hooks(
 
 pub(super) fn startup() -> Startup {
     let engine = polylogue_engine::Config::new(
-        PathBuf::from("/synthetic/home"),
-        Default::default(),
+        polylogue_engine::Roots::new(PathBuf::from("/synthetic/home")),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,
@@ -303,7 +302,7 @@ fn a_hermes_turn_keeps_its_event_without_the_conversation() {
 #[test]
 fn hermes_session_uses_the_resolved_source_profile_and_machine() {
     let mut startup = startup();
-    startup.engine.tool_dirs.insert(
+    startup.engine.roots.tool_dirs.insert(
         "HERMES_HOME".into(),
         PathBuf::from("/synthetic/hermes/profiles/work"),
     );
@@ -1142,12 +1141,14 @@ fn prompt_without_a_path_needs_no_advisory_exchange() {
 #[test]
 fn the_hook_spool_lives_under_the_state_directory() {
     let engine = polylogue_engine::Config::new(
-        PathBuf::from("/synthetic/home"),
-        [(
-            "XDG_STATE_HOME".to_owned(),
-            PathBuf::from("/synthetic/state"),
-        )]
-        .into(),
+        polylogue_engine::Roots {
+            home: PathBuf::from("/synthetic/home"),
+            tool_dirs: [(
+                "XDG_STATE_HOME".to_owned(),
+                PathBuf::from("/synthetic/state"),
+            )]
+            .into(),
+        },
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,

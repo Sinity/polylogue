@@ -230,10 +230,10 @@ fn install(startup: &Startup, driver: &auth::Drive, extra: &[&str]) -> (ExitCode
     args.extend_from_slice(extra);
     let (_, parsed) = crate::cli::parse(&args).unwrap();
     let mut output = vec![];
-    let exit = super::super::install_with_output(
+    let exit = super::super::authorize_drive(
         &parsed,
-        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         startup,
+        &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
         true,
         &mut output,
         driver,

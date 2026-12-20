@@ -24,15 +24,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - uses: DeterminateSystems/magic-nix-cache-action@v8
+      # The corpus and any crash are kept outside the checkout: the run
+      # fails when the checkout changes underneath it.
       - name: Fuzz ${{ matrix.target }} from its seeds
         run: >-
           nix develop --command cargo xtask fuzz run ${{ matrix.target }}
           --seconds ${{ inputs.seconds || '1200' }} --memory-mb 4096
-          --output fuzz-output/${{ matrix.target }}
+          --output ${{ runner.temp }}/fuzz-output/${{ matrix.target }}
       - name: Keep any crashing input
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-${{ matrix.target }}
-          path: fuzz-output/${{ matrix.target }}/artifacts/
+          path: ${{ runner.temp }}/fuzz-output/${{ matrix.target }}/artifacts/
           if-no-files-found: ignore

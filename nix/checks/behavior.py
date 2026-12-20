@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory(prefix="polylogue-package-") as raw:
             assert answer["outcome"] == "ok", answer
             assert answer["value"] == {"provider": "chatgpt", "conversations": [{
                 "id": "not-captured", "session": "chatgpt:not-captured", "messages": None,
-                "downloading": None, "last_captured_at": None}]}, answer
+                "downloading": None, "files_missing": None, "last_captured_at": None}]}, answer
         finally:
             daemon.terminate()
             try:
