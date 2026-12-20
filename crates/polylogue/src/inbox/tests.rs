@@ -214,8 +214,9 @@ fn the_newest_live_record_names_the_inbox_and_a_zombie_none() {
 
 /// A message is written only to a socket whose peer is the session's
 /// process and user, while the process and its record are still the ones
-/// found and, when asked, the session is still idle; otherwise nothing is
-/// written and it is known not sent.
+/// found; otherwise nothing is written and it is known not sent. Whether
+/// the session is in a turn does not matter: the harness takes the message
+/// either way.
 #[test]
 fn a_message_goes_only_to_the_sessions_own_process() {
     use std::io::Read as _;
@@ -245,7 +246,6 @@ fn a_message_goes_only_to_the_sessions_own_process() {
         &f.registry(),
         &session("s1"),
         &host,
-        true,
         "rebase first",
         || Ok(()),
     )
@@ -263,7 +263,6 @@ fn a_message_goes_only_to_the_sessions_own_process() {
             &f.registry(),
             &session("s1"),
             &host,
-            true,
             "must not arrive",
             || Err(crate::daemon::Failure::internal("claim failed"))
         ),
@@ -272,38 +271,16 @@ fn a_message_goes_only_to_the_sessions_own_process() {
     // The process switched session after the inbox was found.
     f.record(f.me.pid, f.live_record("s2", &socket, "idle"));
     not_sent(
-        send(
-            &inbox,
-            &f.registry(),
-            &session("s1"),
-            &host,
-            false,
-            "x",
-            || Ok(()),
-        ),
+        send(&inbox, &f.registry(), &session("s1"), &host, "x", || Ok(())),
         "changed while connecting",
     );
-    // The session started a turn: a write that needs it idle is refused,
-    // one that does not goes through.
+    // The session started a turn: the message still goes through.
     f.record(f.me.pid, f.live_record("s1", &socket, "busy"));
-    not_sent(
-        send(
-            &inbox,
-            &f.registry(),
-            &session("s1"),
-            &host,
-            true,
-            "x",
-            || Ok(()),
-        ),
-        "no longer idle",
-    );
     send(
         &inbox,
         &f.registry(),
         &session("s1"),
         &host,
-        false,
         "between tools",
         || Ok(()),
     )
@@ -332,15 +309,9 @@ fn a_message_goes_only_to_the_sessions_own_process() {
         ..inbox
     };
     not_sent(
-        send(
-            &impostor,
-            &f.registry(),
-            &session("s1"),
-            &host,
-            false,
-            "x",
-            || Ok(()),
-        ),
+        send(&impostor, &f.registry(), &session("s1"), &host, "x", || {
+            Ok(())
+        }),
         "not the session's process",
     );
 }
@@ -371,7 +342,7 @@ fn a_connection_nobody_accepts_is_given_up() {
         assert!(held.len() < 64, "the queue never filled");
     }
     assert!(matches!(
-        send(&inbox, &f.registry(), &session("s1"), &host, false, "x", ||Ok(())),
+        send(&inbox, &f.registry(), &session("s1"), &host, "x", ||Ok(())),
         Err(SendError::NotSent(message)) if message.contains("accepted no connection")
     ));
 }

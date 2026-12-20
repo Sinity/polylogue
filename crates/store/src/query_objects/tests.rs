@@ -867,3 +867,40 @@ fn question_saved_before_first_run_is_pre_registered() {
             .pre_registered()
     );
 }
+
+/// A question first stored by a build whose catalog described a saved
+/// source differently (a field's help reworded, as a later build may) is
+/// the same question: storing it again keeps the first record and is no
+/// conflict, so a later build can run it.
+#[test]
+fn a_question_stored_under_an_earlier_catalog_is_asked_again() {
+    let mut bindings = polylogue_query::Bindings::default();
+    let saved = polylogue_query::plan::prepare("sessions where title:focus", &bindings, |_| Ok(()))
+        .unwrap();
+    bindings
+        .add_saved("focus", &saved, "revision", "root")
+        .unwrap();
+    let current = polylogue_query::plan::prepare("query:focus | limit 5", &bindings, |_| Ok(()))
+        .unwrap()
+        .query_object()
+        .unwrap();
+    assert!(!current.source_outputs.is_empty());
+    let mut earlier = current.clone();
+    for output in &mut earlier.source_outputs {
+        for field in &mut output.schema.fields {
+            field.help = format!("{} (as an earlier build put it)", field.help);
+        }
+    }
+    let conn = crate::authored_records::test_db::archive();
+    assert_eq!(apply_object(&conn, &earlier, 1).unwrap(), None);
+    assert_eq!(apply_object(&conn, &current, 2).unwrap(), None);
+    let stored: Vec<u8> = conn
+        .query_row(
+            "SELECT definition FROM queries.query WHERE hash=?1",
+            [current.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: QueryObject = crate::encoding::unpack_json(&stored).unwrap();
+    assert_eq!(stored, earlier);
+}

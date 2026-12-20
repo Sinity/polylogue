@@ -225,16 +225,17 @@ pub(crate) enum SendError {
 /// process on the other end of the socket must be the harness process the
 /// record named, of this user, and once connected that process must still
 /// have the start time recorded and its record must still name the session
-/// (a reused pid, or a process that switched session, is caught); with
-/// `needs_idle`, its record must also still say the session is idle, read
-/// right before writing. `Ok` means the socket took the bytes; the harness
-/// may still hold or refuse the message without saying so.
+/// (a reused pid, or a process that switched session, is caught). The
+/// harness takes the message whether or not a turn runs: an idle session
+/// starts a turn with it, a running turn gets it at its next tool result,
+/// or as the next prompt when the turn ends first. `Ok` means the socket
+/// took the bytes; the harness may still hold or refuse the message without
+/// saying so.
 pub(crate) fn send(
     inbox: &Inbox,
     registry: &Path,
     session: &SessionId,
     host: &Host<'_>,
-    needs_idle: bool,
     text: &str,
     begin: impl FnOnce() -> Result<(), crate::daemon::Failure>,
 ) -> Result<(), SendError> {
@@ -268,11 +269,6 @@ pub(crate) fn send(
     {
         return Err(SendError::NotSent(
             "the inbox endpoint changed while the message was accepted".into(),
-        ));
-    }
-    if needs_idle && now.value["status"] != "idle" {
-        return Err(SendError::NotSent(
-            "the session is no longer idle by its harness's record".into(),
         ));
     }
     stream

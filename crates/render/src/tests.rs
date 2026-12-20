@@ -4162,6 +4162,58 @@ fn an_encrypted_agent_message_body_says_it_is_encrypted() {
     assert!(!text.contains("gAAAA"), "{text}");
 }
 
+/// A Codex message between agents shows its routing once, as a heading,
+/// instead of the harness's framing lines with an empty payload; a payload
+/// that is present is its text.
+#[test]
+fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
+    let envelope = |payload: &str| {
+        message(vec![
+            Block::Other {
+                type_name: "agent_message".into(),
+                data: json!({"author": "/root", "recipient": "/root/worker"}),
+            },
+            Block::Text {
+                text: format!(
+                    "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n{payload}"
+                ),
+            },
+            Block::Other {
+                type_name: "encrypted_agent_message".into(),
+                data: json!({"ciphertext": "gAAAAsynthetic"}),
+            },
+        ])
+    };
+    let encrypted = encode(
+        &document(layout(
+            envelope(""),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Terminal,
+    );
+    assert!(
+        encrypted.contains("agent message MESSAGE from /root to /root/worker"),
+        "{encrypted}"
+    );
+    assert!(!encrypted.contains("Payload:"), "{encrypted}");
+    assert!(!encrypted.contains("Task name:"), "{encrypted}");
+    assert!(
+        encrypted.contains("… 1 message body: encrypted by the harness"),
+        "{encrypted}"
+    );
+    let plain = encode(
+        &document(layout(
+            envelope("run the narrow test"),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Terminal,
+    );
+    assert!(plain.contains("run the narrow test"), "{plain}");
+    assert!(!plain.contains("Sender:"), "{plain}");
+}
+
 #[test]
 fn a_saved_result_link_quotes_the_opaque_key_for_the_query_reader() {
     let uri = crate::html::reference_url("result:kept%23source.matches#2").unwrap();
