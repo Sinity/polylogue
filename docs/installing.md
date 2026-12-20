@@ -2,6 +2,61 @@
 
 Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells and Google Drive, configuration and `set`, embedding with `embed`, the `demo` archive, several archives and machines, deployment, upgrades and moving to a new layout, and backup and restore. Running the daemon, `status`, notices and the change feed are [operations.md](operations.md); the command forms are [interfaces.md](interfaces.md#commands) and exit codes [interfaces.md#exit-codes](interfaces.md#exit-codes).
 
+## Getting started
+
+Install the package by one of three paths. Each puts a `polylogue` command on `PATH`:
+
+- **Cargo**, from a checkout: `cargo install --locked --path crates/polylogue`. It installs into `~/.cargo/bin`.
+- **Nix**: `nix profile install github:Sinity/polylogue`.
+- **Home Manager**: import the flake's `homeModules.polylogue` and set `services.polylogue.enable = true` ([Deployment](#deployment)). The module also runs the daemon, so the next section is not needed.
+
+The two published GitHub releases (v0.2.0 and v0.3.0, Python wheels) are of the earlier Python Polylogue, not this one.
+
+Then build the demo archive and walk through it, see what wiring Claude Code would write, and wire it:
+
+```sh
+polylogue demo ~/morrow
+polylogue install claude-code --dry-run
+polylogue install claude-code
+```
+
+The demo prints ten command lines against its own archive in `~/morrow` ([Demo](#demo)). The preview prints each file the install writes, with its content, and writes nothing. The install then writes exactly those files ([Installing](#installing)).
+
+### Running the daemon without Nix
+
+The daemon captures and serves the archive. Without the Home Manager module, run it as a systemd user unit. Save this as `~/.config/systemd/user/polylogue.service`. Its values are the ones the module sets, and `ExecStart` names the Cargo install:
+
+```ini
+[Unit]
+Description=Polylogue daemon
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+ExecStart=%h/.cargo/bin/polylogue daemon
+Restart=always
+RestartSec=1s
+RestartSteps=6
+RestartMaxDelaySec=2min
+RestartPreventExitStatus=74 78
+TimeoutStopSec=15min
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+Then load and start it:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now polylogue.service
+```
+
+`polylogue status` answers once the daemon is ready. Exit 78 (an archive format this release refuses) and 74 (a failed disk sync) are not restarted ([Upgrades](#upgrades)). `KillMode=process` lets hosted sessions keep running across a restart.
+
 ## Installing
 
 `polylogue install TARGET [--remove] [--dry-run] [--instructions] [--extension-id ID] [--program NAME]` wires Polylogue into something once:
@@ -16,8 +71,8 @@ Setting Polylogue up and keeping it: installing into harnesses, Chrome, shells a
 Every target follows the same rules:
 
 - **It says what it changes.** `install` prints every file and entry it will change before writing, writes a backup beside each file it edits (`settings.json.polylogue-backup`), marks its entries as Polylogue's, and keeps other tools' entries byte for byte.
-- **`--dry-run` prints what it would write** and writes nothing: the Chrome host manifest, the completion script itself, or the Drive consent address with the scopes it asks for. Packagers and deployment modules generate their files this way (`polylogue install zsh --dry-run` is the script the package installs), so a managed configuration holds exactly what `install` would have written. For harness targets (`claude-code`, `codex`, `gemini-cli`, `hermes`) `--dry-run`, which would print the settings fragment (JSON; YAML for Hermes), is planned, not built: it is refused as not built.
-- **Managed files are left to their manager.** A target file that is a symlink (a file a deployment manages) is refused (the harness `--dry-run` that would print the fragment for that deployment is planned, not built).
+- **`--dry-run` prints what it would write** and writes nothing: the Chrome host manifest, the completion script itself, or the Drive consent address with the scopes it asks for. Packagers and deployment modules generate their files this way (`polylogue install zsh --dry-run` is the script the package installs), so a managed configuration holds exactly what `install` would have written. For a harness target (`claude-code`, `codex`, `gemini-cli`, `hermes`), `--dry-run` prints each file it would write (the hook settings, the MCP server entry and the skill) after a line naming its path and role. With `--json` it prints them as `{"dry_run": true, "files": [{"path", "role", "content"}]}`. With `--remove` it names the files the removal would change. Previews need no machine identity, so a package build can run them.
+- **Managed files are left to their manager.** A target file that is a symlink (a file a deployment manages) is refused. `--dry-run` prints Polylogue's part for that deployment's source.
 - **`--remove` takes back exactly Polylogue's entries**, with any event or `hooks` object only they filled; when the file is still exactly what the install wrote, it gets the backup's bytes back and the backup is removed. Removing a harness's hooks is how a person turns its briefs off.
 - **Running it again** changes nothing when the entries are current, and replaces Polylogue's own entries when they are not.
 
@@ -25,9 +80,9 @@ Every target follows the same rules:
 
 **Instructions.** `polylogue install claude-code --instructions` also appends the same short guidance the MCP server supplies, enclosed by `<!-- polylogue -->` and `<!-- /polylogue -->`, to the harness's global instructions. Claude Code uses `$CLAUDE_CONFIG_DIR/CLAUDE.md` (default `~/.claude/CLAUDE.md`), Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), and Gemini CLI uses `~/.gemini/GEMINI.md`. A `--settings` override changes only the hook settings path. Hermes refuses this flag with its `config.yaml` hint.
 
-The block is printed before writing. Installation preserves the original bytes and permissions in the same adjacent backup used by the other installers, updates only the marked block, and leaves text outside it byte for byte. Repeating installation makes no further edit. `--instructions --dry-run` is planned, not built, like every harness `--dry-run`. `--instructions --remove` removes both the block and Polylogue's hooks, restoring original bytes when the rest is unchanged (`--remove --dry-run` is planned, not built). Incomplete or repeated block markers are refused before hooks change. Without `--instructions` no instructions file is touched.
+The block is printed before writing. Installation preserves the original bytes and permissions in the same adjacent backup used by the other installers, updates only the marked block, and leaves text outside it byte for byte. Repeating installation makes no further edit. `--instructions --dry-run` prints the block and the file it goes into. `--instructions --remove` removes both the block and Polylogue's hooks, restoring original bytes when the rest is unchanged; with `--dry-run` it names the files it would change. Incomplete or repeated block markers are refused before hooks change. Without `--instructions` no instructions file is touched.
 
-**Hooks.** Polylogue owns one hook declaration: per harness, each event with its mode (recording or context), timeout, whether its output is injected, and the harness's measured inline cap. `install HARNESS` writes it (`install HARNESS --dry-run` to print it is planned, not built), and the measure `hooks` reports it against what arrived (`polylogue 'sessions | measure hooks'`): per harness and event, declared, seen in the last 7 days, last seen, and the share of sessions with a `SessionStart` line ([measures.md](measures.md#catalog)). An event counts as missing only when an opportunity for it existed. Recording entries run asynchronously where the harness supports it (Claude Code's `async` field; the Codex and Gemini CLI entries are written without one); context entries (session start, prompt submission, advisories, permission requests) are synchronous because the harness injects or acts on their output. What a recording entry stores is [capture.md#hooks](capture.md#hooks).
+**Hooks.** Polylogue owns one hook declaration: per harness, each event with its mode (recording or context), timeout, whether its output is injected, and the harness's measured inline cap. `install HARNESS` writes it (`install HARNESS --dry-run` prints it), and the measure `hooks` reports it against what arrived (`polylogue 'sessions | measure hooks'`): per harness and event, declared, seen in the last 7 days, last seen, and the share of sessions with a `SessionStart` line ([measures.md](measures.md#catalog)). An event counts as missing only when an opportunity for it existed. Recording entries run asynchronously where the harness supports it (Claude Code's `async` field; the Codex and Gemini CLI entries are written without one); context entries (session start, prompt submission, advisories, permission requests) are synchronous because the harness injects or acts on their output. What a recording entry stores is [capture.md#hooks](capture.md#hooks).
 
 **Shells.** `install zsh`, `install bash` and `install fish` write the completion script into the user's completion directory: `$XDG_DATA_HOME/zsh/site-functions/_NAME`, `$XDG_DATA_HOME/bash-completion/completions/NAME` or `$XDG_CONFIG_HOME/fish/completions/NAME.fish`. The XDG defaults apply. `--program NAME` installs for a wrapper such as `plg` or one bound to another archive. The generated script calls that same program.
 
@@ -62,9 +117,9 @@ Configuration exists only where the operator's choice is genuinely open. Deploym
 | the Drive client ID and secret (`drive.client_id`, `drive.client_secret`) | `set` | a credential only the operator can register |
 | the resident set's memory (`daemon.resident_memory`, host-scoped, default `1GiB`) | `set` | how much memory the machine gives to keeping likely reads ready; the process allowance caps it ([the daemon's cache](operations.md#the-daemons-cache)) |
 
-`polylogue.toml` holds `archive`, `state_home`, `[http]` (`listen`, `auth_token_file`, `tls_cert`, `tls_key`) and, standalone, `[day]` (`zone`, `start`). It and `notices.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `notices.toml` beside it are read with it. A `--config FILE` that cannot be read, or does not exist, is refused by its path before any archive is opened or created; only the conventional `$XDG_CONFIG_HOME/polylogue/polylogue.toml` may be absent. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `state_home`, `auth_token_file`, `tls_cert`, `tls_key`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--state-home`, `--listen`, `--auth-token-file`, `--tls-cert` and `--tls-key` override the file, and `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`, `POLYLOGUE_TLS_CERT` and `POLYLOGUE_TLS_KEY` override the flags. `tls_cert` (the PEM certificate chain) and `tls_key` (its PEM private key) come together or not at all; one without the other is refused by name, and a pair that does not load refuses start-up. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token and TLS files, the machine identity, `sinex.toml` and `notices.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
+`polylogue.toml` holds `archive`, `state_home`, `[http]` (`listen`, `auth_token_file`, `tls_cert`, `tls_key`) and, standalone, `[day]` (`zone`, `start`). It and `notices.toml` default to `$XDG_CONFIG_HOME/polylogue/`; `sinex.toml` belongs to the selected archive directory. `--config FILE` selects an explicit `polylogue.toml`, and the `sinex.toml` and `notices.toml` beside it are read with it. A `--config FILE` that cannot be read, or does not exist, is refused by its path before any archive is opened or created; only the conventional `$XDG_CONFIG_HOME/polylogue/polylogue.toml` may be absent. Deployment modules generate one such configuration per declared archive. Their path options (`path`, `state_home`, `auth_token_file`, `tls_cert`, `tls_key`, and a command's `program` or a value target's `path`) take absolute paths only: the generated files live in the Nix store, where a relative path would resolve to nothing the deployment owns. `--archive`, `--state-home`, `--listen`, `--auth-token-file`, `--tls-cert` and `--tls-key` override the file, and `POLYLOGUE_LISTEN`, `POLYLOGUE_AUTH_TOKEN_FILE`, `POLYLOGUE_TLS_CERT` and `POLYLOGUE_TLS_KEY` override the flags. `tls_cert` (the PEM certificate chain) and `tls_key` (its PEM private key) come together or not at all; one without the other is refused by name, and a pair that does not load refuses start-up. These are options of the calling process, accepted before the first word on every line, as `--archive DIR` or `--archive=DIR`. A client reads only `polylogue.toml`, for the archive and the logical day's zone it shows times in; the listen address, the token and TLS files, the machine identity, `sinex.toml` and `notices.toml` are read by the daemon and by the commands that run its engine in the calling process (`demo`, `install`, the hook and the browser host). Except for outlets, relative paths in a file resolve against that file; relative flags against the working directory. Standalone, `[day]` may name either value or neither: the zone defaults to the host's named zone (`TZ`, then `/etc/localtime`) and the start to `04:00:00`, so Polylogue and Sinex on one host share one logical day. An invalid zone, or a host zone without an IANA name, refuses start-up. In primary mode a local `[day]` is refused, because the day is Sinex's.
 
-`notices.toml` holds `[notifications]` (`deadline_ms`, and an optional `away_command = { program = "...", arguments = ["..."] }` that receives each notice the route function sends away, as JSON on standard input, and an optional `open_command` of the same shape that opens a reference opened from a notification, given as its last argument with the activation token in `XDG_ACTIVATION_TOKEN`), `[value_targets.NAME]` (`path`) and `[action_commands.NAME]` (`program`, `arguments`). Programs and arguments are separate values, never a shell string, and relative paths resolve against the file.
+`notices.toml` holds `[outlets]` (`deadline_ms`, and an optional `away_command = { program = "...", arguments = ["..."] }` that receives each notice the route function sends away, as JSON on standard input, and an optional `open_command` of the same shape that opens a reference opened from a notification, given as its last argument with the activation token in `XDG_ACTIVATION_TOKEN`), `[outlets.values.NAME]` (`kind = "file"`, `path`) and `[outlets.actions.NAME]` (`program`, `arguments`). Outlet paths and programs must be absolute. Programs and arguments are separate values. Agent launchers and loopback targets are refused.
 
 ### Settings
 

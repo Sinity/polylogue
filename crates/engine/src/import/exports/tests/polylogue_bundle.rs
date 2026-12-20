@@ -99,8 +99,7 @@ fn authored_crash_child() {
     let (archive, _lock) = Archive::open_or_create(&base.join("archive")).unwrap();
     let config = Config {
         clock: polylogue_model::WallClock::fixed("2026-01-01T00:00:00Z".parse().unwrap()),
-        home: base.join("home"),
-        tool_dirs: Default::default(),
+        roots: crate::Roots::new(base.join("home")),
         workers: 1,
         memory_budget: Default::default(),
         reader_memory_bytes: 8 << 20,
@@ -240,4 +239,37 @@ fn import_actors(engine: &Engine) -> Vec<String> {
     engine.reads.reader().unwrap().query(
         "SELECT DISTINCT json_extract(details_json,'$.import.authorship.author') AS actor FROM inputs.observation WHERE kind='imported' ORDER BY actor", &[]
     ).unwrap().into_iter().map(|row| row["actor"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn import_collision_reported_and_rest_restored() {
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("first.jsonl");
+    let original = String::from_utf8(authored_bundle()).unwrap();
+    fs::write(&path, &original).unwrap();
+    let (mut engine, _lock) = engine(&w, 64);
+    assert_eq!(engine.import(&[path]).unwrap().user_state.applied, 1);
+    let mut lines = original.lines();
+    let mut manifest: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    manifest["data"]["counts"]["authored"] = json!(2);
+    let session = lines.next().unwrap();
+    let setting = lines.next().unwrap();
+    let conflicting = setting.replace("exported-machine", "other-machine");
+    let later = setting
+        .replace("setting-request", "independent-setting")
+        .replace("\"commit\":2", "\"commit\":3");
+    let path = w.dir.path().join("second.jsonl");
+    fs::write(
+        &path,
+        format!("{manifest}\n{session}\n{conflicting}\n{later}\n"),
+    )
+    .unwrap();
+    let report = engine.import(&[path]).unwrap();
+    assert_eq!(report.work.errors.len(), 1, "{report:?}");
+    let failure = &report.work.errors[0];
+    assert_eq!(failure.code, polylogue_model::Code::Conflict);
+    assert_eq!(failure.subject, "setting-request");
+    assert_eq!(report.user_state.applied, 1);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 2);
+    assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND machine='exported-machine'"),1);
 }

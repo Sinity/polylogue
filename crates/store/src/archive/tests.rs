@@ -751,3 +751,10 @@ fn failed_database_open_keeps_exclusive_ownership_until_release() {
     drop(lock);
     Archive::open_or_create(root).unwrap();
 }
+
+#[test]
+fn replacement_memory_budget_halves_the_allowance_without_going_below_one() {
+    let full = MemoryBudget::from_allowance(16 << 30);
+    assert_eq!(full.replacement().total(), full.total() / 2);
+    assert_eq!(MemoryBudget::from_allowance(0).replacement().total(), 1);
+}

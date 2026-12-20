@@ -253,6 +253,7 @@ fn view_help(view: polylogue_model::read::View) -> (&'static str, &'static str) 
             "messages, sessions, documents",
             "the stored input records of the selected messages as the provider wrote them",
         ),
+        View::Contents => ("page", "list slots without running embedded queries"),
         View::Compare => ("sessions or messages", "align answers by prompt"),
         View::Trace => ("a message, span, block or tool call", "where it came from"),
     }

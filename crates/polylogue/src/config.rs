@@ -5,10 +5,10 @@
 //! process extend it into a `Startup` (identity, the token and TLS files,
 //! `sinex.toml`, `notices.toml`).
 pub mod notices;
-pub use notices::NoticeDeployment;
 use polylogue_model::WallClock;
 use query_language::time::DaySetting;
 use serde::Deserialize;
+use signal_delivery::outlets::Outlets;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -309,7 +309,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
-    pub notices: NoticeDeployment,
+    pub notices: Outlets,
     /// Effective deployment catalog, or the diagnostic shown in status when
     /// an invalid `prices.toml` causes fallback to the built-in catalog.
     pub prices: Result<Arc<polylogue_model::Catalog>, String>,
@@ -318,10 +318,6 @@ pub struct Config {
     /// Whether the daemon runs the background embedding fill. A fixture
     /// daemon takes its turns from the test instead.
     pub embeds_in_background: bool,
-    /// The directories a harness program is looked up in, in order: the
-    /// `PATH` the process was started with. A fixture names none, so no
-    /// installed harness is run.
-    pub programs: Vec<PathBuf>,
     standalone_day: Option<DaySetting>,
 }
 impl Config {
@@ -355,7 +351,7 @@ impl Config {
             token: None,
             tls: None,
         };
-        config.notices = NoticeDeployment::default();
+        config.notices = Outlets::default();
         config.notification_bus_address = None;
         config.embedding_credentials = crate::embeddings::Credentials::new(None);
         Ok(Arc::new(config))
@@ -365,6 +361,11 @@ impl Config {
 /// per-user directories are, and how output is shown.
 #[derive(Debug, Clone)]
 pub struct Client {
+    pub roots: polylogue_engine::Roots,
+    /// The directories a harness program is looked up in, in order: the
+    /// `PATH` the process was started with. A fixture names none, so no
+    /// installed harness is run.
+    pub programs: Vec<PathBuf>,
     pub paths: Paths,
     pub archive: PathBuf,
     pub(crate) mcp_socket: Option<PathBuf>,
@@ -401,8 +402,6 @@ struct DeploymentFile {
     /// and its neighbouring files resolve.
     base: PathBuf,
     http: HttpFile,
-    /// A configured or default capture home, if it belongs to the selected archive.
-    state_home: Option<PathBuf>,
 }
 /// A client's configuration extended with what only the daemon and the
 /// commands that run the engine here need.
@@ -562,9 +561,8 @@ fn deployment_file(
 }
 impl Client {
     /// Loads the configuration: the deployment file, then the flags, then
-    /// the environment where it is meaningful. This reads `polylogue.toml`
-    /// and nothing else; `Startup::extend` adds the daemon's part from the
-    /// same file.
+    /// the environment where it is meaningful. Tool roots can also depend on the
+    /// tools' own configuration files.
     pub fn load(process: &ProcessInputs, overrides: Overrides) -> Result<Self, Error> {
         let cwd = process.cwd.clone().ok_or(Error::WorkingDirectory)?;
         let paths = Paths::resolve(&process.environment)?;
@@ -629,7 +627,41 @@ impl Client {
                 .and_then(|zone| DaySetting::new(zone, start).map_err(|error| error.to_string())),
             None => DaySetting::system(start).map_err(|error| error.to_string()),
         };
+        let state_root = polylogue_sources::origin::Root::STATE;
+        let state_variable = state_root.env.expect("the state root has a variable");
+        let mut tool_dirs: BTreeMap<String, PathBuf> = polylogue_sources::origin::variable_roots()
+            .into_iter()
+            .filter(|(_, root)| *root != state_root)
+            .filter_map(|(name, _)| {
+                process
+                    .environment
+                    .get_os(name)
+                    .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
+            })
+            .collect();
+        // Roots a tool's own configuration file moves (Codex's
+        // `sqlite_home`), resolved as the tool resolves them.
+        for setting in polylogue_sources::origin::ROOT_SETTINGS {
+            let Some(variable) = setting.root.env else {
+                continue;
+            };
+            let dir = setting.resolve(&paths.home, &tool_dirs, tool_setting);
+            tool_dirs.insert(variable.to_string(), dir);
+        }
+        tool_dirs.insert(
+            state_variable.to_owned(),
+            state_home.unwrap_or_else(|| paths.archive_state_home(&archive)),
+        );
         Ok(Self {
+            roots: polylogue_engine::Roots {
+                home: paths.home.clone(),
+                tool_dirs,
+            },
+            programs: process
+                .environment
+                .get_os("PATH")
+                .map(|path| std::env::split_paths(path).collect())
+                .unwrap_or_default(),
             zsh_directory: process
                 .environment
                 .get_os("ZDOTDIR")
@@ -662,7 +694,6 @@ impl Client {
                 cwd,
                 base,
                 http: file.http.unwrap_or_default(),
-                state_home,
             },
         })
     }
@@ -743,7 +774,6 @@ impl Startup {
             cwd,
             base,
             http,
-            state_home,
         } = client.deployment.clone();
         let listen = process
             .environment
@@ -826,41 +856,14 @@ impl Startup {
         };
         let mode_refusal = mode_refusal(&mode_path);
         let standalone = mode_refusal.is_none();
-        let state_root = polylogue_sources::origin::Root::STATE;
-        let state_variable = state_root.env.expect("the state root has a variable");
-        let mut tool_dirs: std::collections::BTreeMap<String, PathBuf> =
-            polylogue_sources::origin::variable_roots()
-                .into_iter()
-                .filter(|(_, root)| *root != state_root)
-                .filter_map(|(name, _)| {
-                    process
-                        .environment
-                        .get_os(name)
-                        .map(|value| (name.to_string(), absolute(value.into(), &cwd)))
-                })
-                .collect();
-        // Roots a tool's own configuration file moves (Codex's
-        // `sqlite_home`), resolved as the tool resolves them.
-        for setting in polylogue_sources::origin::ROOT_SETTINGS {
-            let Some(variable) = setting.root.env else {
-                continue;
-            };
-            let dir = setting.resolve(&client.paths.home, &tool_dirs, tool_setting);
-            tool_dirs.insert(variable.to_string(), dir);
-        }
-        tool_dirs.insert(
-            state_variable.to_owned(),
-            state_home.unwrap_or_else(|| client.paths.archive_state_home(&client.archive)),
-        );
-        let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
+        let notices = notices::read(&base.join("notices.toml"))?;
         let prices = read_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
             .text("DBUS_SESSION_BUS_ADDRESS")?
             .map(str::to_string);
         let engine = polylogue_engine::Config::new(
-            client.paths.home.clone(),
-            tool_dirs,
+            client.roots.clone(),
             identity.machine.clone(),
             identity.host.clone(),
             workers,
@@ -887,11 +890,6 @@ impl Startup {
                     .map(str::to_string),
             ),
             embeds_in_background: true,
-            programs: process
-                .environment
-                .get_os("PATH")
-                .map(|path| std::env::split_paths(path).collect())
-                .unwrap_or_default(),
             standalone_day: standalone
                 .then(|| client.day.clone().map_err(Error::Invalid))
                 .transpose()?,
@@ -940,13 +938,13 @@ impl Config {
     /// A fixture configuration from explicit engine inputs. It never captures
     /// environment, opens deployment files or connects a notification bus.
     pub(crate) fn for_test(engine: &polylogue_engine::Config, archive: &Path) -> Arc<Self> {
-        assert!(engine.home.is_absolute() && archive.is_absolute());
+        assert!(engine.roots.home.is_absolute() && archive.is_absolute());
         let paths = Paths {
-            home: engine.home.clone(),
-            config: engine.home.join(".config"),
-            data: engine.home.join(".local/share"),
-            state: engine.home.join(".local/state"),
-            cache: engine.home.join(".cache"),
+            home: engine.roots.home.clone(),
+            config: engine.roots.home.join(".config"),
+            data: engine.roots.home.join(".local/share"),
+            state: engine.roots.home.join(".local/state"),
+            cache: engine.roots.home.join(".cache"),
             runtime: test_runtime(archive),
         };
         Arc::new(Self {
@@ -965,12 +963,11 @@ impl Config {
                 engine.machine.clone(),
                 engine.clock.clone(),
             ),
-            notices: NoticeDeployment::default(),
+            notices: Outlets::default(),
             prices: Ok(polylogue_model::Catalog::builtin_shared()),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
             embeds_in_background: false,
-            programs: Vec::new(),
             standalone_day: Some(
                 DaySetting::new(
                     jiff::tz::TimeZone::UTC,
@@ -984,13 +981,15 @@ impl Config {
 #[cfg(test)]
 impl Client {
     /// The client part of `Config::for_test`'s fixture.
-    pub(crate) fn for_test(config: &Config, clock: WallClock) -> Self {
+    pub(crate) fn for_test(config: &Config, engine: &polylogue_engine::Config) -> Self {
         Self {
             paths: config.paths.clone(),
             archive: config.archive.clone(),
             mcp_socket: None,
             mcp_relaunch: mcp_relaunch::Relaunch::default(),
-            clock,
+            roots: engine.roots.clone(),
+            programs: Vec::new(),
+            clock: engine.clock.clone(),
             output: OutputConfig::new(false, false, true, None),
             pager: "cat".into(),
             editor: None,
@@ -1004,7 +1003,6 @@ impl Client {
                 cwd: config.paths.home.clone(),
                 base: config.paths.config.join("polylogue"),
                 http: HttpFile::default(),
-                state_home: None,
             },
         }
     }
@@ -1014,7 +1012,7 @@ impl Startup {
     pub(crate) fn for_test(engine: polylogue_engine::Config, archive: &Path) -> Self {
         let config = Config::for_test(&engine, archive);
         Self {
-            client: Client::for_test(&config, engine.clock.clone()),
+            client: Client::for_test(&config, &engine),
             config,
             engine,
             mode_refusal: None,

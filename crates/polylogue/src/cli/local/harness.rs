@@ -2,7 +2,7 @@
 //! skill file. Every write goes through the installation file owner, which
 //! keeps the original bytes beside the file; `--dry-run` computes the same
 //! bytes and writes nothing.
-use crate::{config::Startup, hook::Harness, installation::File};
+use crate::{config::Client, hook::Harness, installation::File};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -67,13 +67,16 @@ fn codex_block() -> String {
     )
 }
 
-fn targets(startup: &Startup, harness: Harness, settings: Option<&str>) -> io::Result<Vec<Target>> {
-    let engine = &startup.engine;
+fn targets(
+    roots: &polylogue_engine::Roots,
+    harness: Harness,
+    settings: Option<&str>,
+) -> io::Result<Vec<Target>> {
     let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
     let hooks = || -> io::Result<PathBuf> {
         match settings {
             Some(path) => Ok(PathBuf::from(path)),
-            None => crate::hook::settings_path(harness, engine).map_err(invalid),
+            None => crate::hook::settings_path(harness, roots).map_err(invalid),
         }
     };
     let skill_in = |root: PathBuf| Target {
@@ -82,13 +85,13 @@ fn targets(startup: &Startup, harness: Harness, settings: Option<&str>) -> io::R
     };
     Ok(match harness {
         Harness::ClaudeCode => {
-            let root = engine.root(polylogue_sources::claude_code::ROOT);
+            let root = roots.root(polylogue_sources::claude_code::ROOT);
             // Claude Code keeps its user MCP servers in `.claude.json`: in
             // CLAUDE_CONFIG_DIR when set, otherwise in the home directory.
-            let servers = if engine.tool_dirs.contains_key("CLAUDE_CONFIG_DIR") {
+            let servers = if roots.tool_dirs.contains_key("CLAUDE_CONFIG_DIR") {
                 root.join(".claude.json")
             } else {
-                engine.home.join(".claude.json")
+                roots.home.join(".claude.json")
             };
             vec![
                 Target {
@@ -103,7 +106,7 @@ fn targets(startup: &Startup, harness: Harness, settings: Option<&str>) -> io::R
             ]
         }
         Harness::Codex => {
-            let root = engine.root(polylogue_sources::codex::ROOT);
+            let root = roots.root(polylogue_sources::codex::ROOT);
             vec![
                 Target {
                     path: hooks()?,
@@ -121,13 +124,13 @@ fn targets(startup: &Startup, harness: Harness, settings: Option<&str>) -> io::R
                 path: hooks()?,
                 role: Role::HooksAndMcp,
             },
-            skill_in(engine.home.join(".gemini")),
+            skill_in(roots.home.join(".gemini")),
         ],
         Harness::Hermes => {
-            let root = engine.root(polylogue_sources::locations::HERMES_ROOT);
+            let root = roots.root(polylogue_sources::locations::HERMES_ROOT);
             vec![
                 Target {
-                    path: crate::hook::hermes_config_path(engine),
+                    path: crate::hook::hermes_config_path(roots),
                     role: Role::Config,
                 },
                 skill_in(root),
@@ -255,19 +258,19 @@ fn previewed_current(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub(super) fn install(
-    startup: &Startup,
+    client: &Client,
     arguments: &super::arguments::Install,
     harness: Harness,
     json: bool,
     output: &mut dyn io::Write,
 ) -> io::Result<()> {
     let install = !arguments.remove;
-    let targets = targets(startup, harness, arguments.settings.as_deref())?;
+    let targets = targets(&client.roots, harness, arguments.settings.as_deref())?;
     // The harness runs at most once, and only for settings that are valid.
     let probed = std::cell::OnceCell::new();
     let version = || {
         probed
-            .get_or_init(|| crate::hook::probe_version(harness, &startup.config.programs))
+            .get_or_init(|| crate::hook::probe_version(harness, &client.programs))
             .clone()
     };
     if arguments.dry_run && install {
@@ -304,7 +307,7 @@ pub(super) fn install(
     if harness == Harness::Hermes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            crate::hook::settings_path(harness, &startup.engine)
+            crate::hook::settings_path(harness, &client.roots)
                 .expect_err("Hermes has no settings file Polylogue edits"),
         ));
     }

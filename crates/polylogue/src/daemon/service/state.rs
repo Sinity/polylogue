@@ -44,6 +44,19 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    pub(crate) fn capture_instructions(
+        &self,
+        files: std::collections::BTreeSet<std::path::PathBuf>,
+    ) {
+        let sender = self
+            .loop_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(error) = sender.try_send(LoopMsg::Instructions(files)) {
+            polylogue_store::log!(warning, "offering instruction files to capture: {error}");
+        }
+    }
+
     pub(crate) fn writer(&self) -> WriterSender {
         self.serving_writer
             .read()

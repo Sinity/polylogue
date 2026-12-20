@@ -1261,6 +1261,7 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
             "recent sessions",
             "repository scope",
             "open Beads",
+            "pages",
             "method checks",
             "command durations",
             "notices",

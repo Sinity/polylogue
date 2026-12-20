@@ -118,6 +118,7 @@ impl Results {
 /// A results file as `bench compare` reads it.
 #[derive(Debug, Clone)]
 pub struct BenchResults {
+    pub final_status: Value,
     pub path: PathBuf,
     pub workload: String,
     pub sample: Value,
@@ -147,6 +148,7 @@ pub fn read(path: &Path) -> Result<BenchResults, String> {
         }
     }
     Ok(BenchResults {
+        final_status: value["detail"]["final_status"].clone(),
         path: path.to_owned(),
         workload: value["workload"].as_str().unwrap_or_default().to_owned(),
         sample: value["sample"].clone(),

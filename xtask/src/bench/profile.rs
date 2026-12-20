@@ -278,3 +278,64 @@ pub fn hottest(stacks: &BTreeMap<String, u64>, top: usize) -> Value {
         })).collect::<Vec<_>>(),
     })
 }
+
+pub(super) fn profile_process(status: &Value, dir: &Path, seconds: f64) -> Result<f64, String> {
+    let pid = status["pid"].as_u64().ok_or("status without daemon pid")?;
+    let root = PathBuf::from(format!("/proc/{pid}"));
+    let stat = |name: &str| fs::read_to_string(root.join(name)).map_err(|e| format!("{name}: {e}"));
+    let mut tasks = Vec::new();
+    for task in fs::read_dir(root.join("task")).map_err(|e| e.to_string())? {
+        let path = task.map_err(|e| e.to_string())?.path();
+        let read = |name| fs::read_to_string(path.join(name));
+        let sample = || -> std::io::Result<Value> {
+            Ok(json!({"tid":path.file_name().and_then(|id|id.to_str()),
+                "scheduler":read("schedstat")?.trim(),
+                "wait_channel":read("wchan")?.trim(),
+                "name":read("comm")?.trim()}))
+        };
+        match sample() {
+            Ok(task) => tasks.push(task),
+            // A worker can exit between listing the task and reading it.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    if tasks.is_empty() {
+        return Err("no scheduler samples".into());
+    }
+    let memory = stat("status")?;
+    let peak = memory
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("VmHWM:")?
+                .split_whitespace()
+                .next()?
+                .parse::<f64>()
+                .ok()
+        })
+        .ok_or("missing peak RSS")?
+        * 1024.;
+    let group = stat("cgroup")?;
+    let group = group
+        .lines()
+        .find_map(|s| s.strip_prefix("0::/"))
+        .ok_or("missing process cgroup")?;
+    let cg = Path::new("/sys/fs/cgroup").join(group);
+    let read_stat = |key: &str| fs::read_to_string(cg.join(key)).map_err(|e| format!("{key}: {e}"));
+    let sample = json!({"seconds":seconds,"threads":tasks,"peak_rss":peak,
+        "unit_memory":read_stat("memory.stat")?,"unit_peak":read_stat("memory.peak")?,
+        "unit_io":read_stat("io.stat")?,"unit_cpu":read_stat("cpu.stat")?,
+        "memory":stat("smaps_rollup")?,"io":stat("io")?,"cpu":stat("stat")?});
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("resources.jsonl"))
+        .map_err(|e| e.to_string())?;
+    writeln!(file, "{sample}").map_err(|e| e.to_string())?;
+    Ok(peak)
+}

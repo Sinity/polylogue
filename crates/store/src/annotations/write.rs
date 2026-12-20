@@ -14,6 +14,7 @@ use polylogue_model::{
 use std::collections::HashMap;
 
 type Hash<'a> = dyn Fn(&Reference) -> Result<Option<BlobHash>> + 'a;
+type Pin<'a> = dyn Fn(&Reference, &str) -> Result<Reference> + 'a;
 type QuoteOf<'a> = dyn Fn(&Reference) -> Result<Option<Quote>> + 'a;
 type ReadingOf<'a> = dyn Fn(&Reference) -> Result<Option<String>> + 'a;
 
@@ -21,6 +22,7 @@ pub(crate) struct WriteContext<'a> {
     pub request: &'a UserRequest,
     pub counter: i64,
     pub hash: &'a Hash<'a>,
+    pub pin: &'a Pin<'a>,
     pub quote: &'a QuoteOf<'a>,
     /// The parser version of a cited message's text now.
     pub reading: &'a ReadingOf<'a>,
@@ -50,7 +52,7 @@ fn exact_fact(conn: &Connection, reference: &Reference) -> Result<AnnotationFact
 /// against other revisions remains the accepting transaction's job.
 pub fn check_statement(statement: &NewAnnotation) -> Result<()> {
     let mut prepared = statement.clone();
-    text_and_relations(&mut prepared)?;
+    text_and_relations(&mut prepared, &|reference, _| Ok(reference.clone()))?;
     shape(&prepared).map(|_| ())
 }
 
@@ -215,11 +217,9 @@ fn validate_rubric(
             return Err(refused("a rationale").into());
         }
         let mut rubric_run_found = false;
-        for origin in statement
-            .links
-            .iter()
-            .filter(|link| link.role == LinkRole::Origin)
-        {
+        for origin in statement.links.iter().filter(|link| {
+            link.role == LinkRole::Origin && matches!(link.reference, Reference::Annotation(_))
+        }) {
             let rubric_run = exact_fact(conn, &origin.reference)?;
             if rubric_run.kind != AnnotationKind::RubricRun || &rubric_run.author != author {
                 return Err(Reason::RubricRunNotByAuthor {}.into());
@@ -348,7 +348,10 @@ pub(crate) fn write_parts_preparing(
     accept(conn, statements, true, Stale::Refuse, context, saved).map(|(_, parts)| parts)
 }
 
-fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference, Vec<String>>> {
+fn text_and_relations(
+    statement: &mut NewAnnotation,
+    pin: &Pin<'_>,
+) -> Result<HashMap<Reference, Vec<String>>> {
     let text_links = statement
         .text()
         .map(polylogue_model::markdown::links)
@@ -372,6 +375,29 @@ fn text_and_relations(statement: &mut NewAnnotation) -> Result<HashMap<Reference
     });
     let mut span_quotes = HashMap::<Reference, Vec<String>>::new();
     for link in text_links {
+        if matches!(
+            link.reference,
+            Reference::Message(_)
+                | Reference::Block { .. }
+                | Reference::Document(_)
+                | Reference::ToolCall(..)
+        ) && !link.quotes.is_empty()
+        {
+            for written in &link.quotes {
+                let reference = pin(&link.reference, written)?;
+                if !statement
+                    .links
+                    .iter()
+                    .any(|existing| existing.role == link.role && existing.reference == reference)
+                {
+                    statement.links.push(NewAnnotationLink {
+                        role: link.role,
+                        reference,
+                    });
+                }
+            }
+            continue;
+        }
         if matches!(link.reference, Reference::Span { .. }) && !link.quotes.is_empty() {
             span_quotes
                 .entry(link.reference.clone())
@@ -444,6 +470,7 @@ fn accept(
         request,
         counter,
         hash,
+        pin,
         quote,
         reading,
         mode,
@@ -481,7 +508,7 @@ fn accept(
             continue;
         }
         let mut statement = original.clone();
-        let span_quotes = text_and_relations(&mut statement)?;
+        let span_quotes = text_and_relations(&mut statement, pin)?;
         if !dirty.is_empty() && needs_current(&statement) {
             current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
         }
@@ -536,6 +563,25 @@ fn accept(
             }
             result => result?,
         };
+        // A captured suggestion must never displace an explicit choice,
+        // including a verb committed after the marker reader took its snapshot.
+        if request.authorship.via == Channel::Markup
+            && statement.kind.spec().single_valued_mark()
+            && let Some(record) = planned.records.first()
+        {
+            let mut chosen = None;
+            for base in &record.header.revises {
+                let held = native(&base.rev);
+                if get(conn, &held)?.is_some_and(|row| row.fact.via != Channel::Markup) {
+                    chosen = Some(held.into_owned());
+                    break;
+                }
+            }
+            if let Some(id) = chosen {
+                parts.push(UserOutcome { id, repeat: true });
+                continue;
+            }
+        }
         match placed {
             Placed::Already { heads } => {
                 let head = heads.first().expect("an occupied slot has a holder");

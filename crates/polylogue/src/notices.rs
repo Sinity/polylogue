@@ -1,6 +1,8 @@
 //! The common evaluator owns firing, occurrence consumption and host policy.
 //! This adapter owns archive transactions and deployment-selected effects.
 mod desktop;
+mod evaluate;
+mod outlets;
 
 use crate::daemon::service::Daemon;
 use crate::protocol::status::{HeldNotice, Notice, NoticeRule, NoticeRules, Notices, UnusableRule};
@@ -152,7 +154,7 @@ fn initial(
         HostSettings {
             product: "polylogue".into(),
             quiet_hours: attention.quiet,
-            away_command: d.config.notices.notifications.away_command.is_some(),
+            away_command: d.config.notices.notifications().away_command.is_some(),
             ..HostSettings::default()
         },
         InterruptBudget {
@@ -228,68 +230,6 @@ fn persist(
         .invocation()
         .request(id, UserWrite::NoticeCommit(Box::new(commit)));
     writes.archive().user(request)?;
-    Ok(())
-}
-
-/// Report the held rules without making a new machine a checkpoint owner.
-/// The first real receipt initializes its state in the same commit.
-fn refresh_rules(
-    d: &Daemon,
-    context: Arc<polylogue_reading::operation::Context>,
-) -> Result<(), HeldNoticeBody> {
-    let reader = d.reads.reader()?;
-    let checkpoint = reader.notice_checkpoint(&context.invocation().machine)?;
-    if let Some(held) = &checkpoint
-        && context.clock.now.as_millisecond() < held.evaluator.now()
-    {
-        return Err("clock precedes the stored evaluator checkpoint".into());
-    }
-    let annotations =
-        crate::daemon::query::annotations::list(&reader, "kind:notice_rule", &context)
-            .map_err(|e| e.to_string())?;
-    let firings = reader.last_firings().map_err(|e| e.to_string())?;
-    let mut definitions = Vec::new();
-    let mut unusable = Vec::new();
-    let mut held_rules = Vec::new();
-    for annotation in annotations {
-        match definition(&annotation, &d.config.notices.rule_configuration()) {
-            Ok(definition) => {
-                let id = format!("authored:{}", definition.family);
-                held_rules.push(held_rule(&id));
-                definitions.push(NoticeRule {
-                    id,
-                    author: annotation.fact.author.to_string(),
-                    last_fired: firings
-                        .get(&definition.rule.name)
-                        .copied()
-                        .and_then(polylogue_model::Timestamp::from_unix_ms),
-                    name: definition.rule.name,
-                    query: definition.rule.query,
-                });
-            }
-            Err(reason) => unusable.push(UnusableRule {
-                id: annotation.fact.id,
-                reason,
-            }),
-        }
-    }
-    // A current-looking row set does not show the complete revision graph.
-    // In particular, an empty read cannot authorize withdrawal of kept work.
-    for kept in checkpoint.iter().flat_map(|c| &c.rules) {
-        if !held_rules
-            .iter()
-            .any(|row| row.id.as_ref() == Some(&kept.version.id))
-        {
-            held_rules.push(held_rule(&kept.version.id));
-        }
-    }
-    *d.notice_rules.locked() = Some(NoticeRules::Observed {
-        rules: definitions,
-        unusable,
-        held: held_rules,
-    });
-    // `status` reports the rules: a caller waiting on it looks again.
-    d.status.changed();
     Ok(())
 }
 

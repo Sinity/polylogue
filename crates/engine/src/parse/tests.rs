@@ -102,11 +102,49 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
 }
 
 #[test]
+fn native_memory_edits_keep_both_citable_versions_after_reopen() {
+    let home = ClaudeHome::new();
+    let paths = [
+        home.file("memory/MEMORY.md"),
+        home.home.join(".codex/memories/MEMORY.md"),
+    ];
+    for text in ["Orchard", "Orchard path", "Meadow"] {
+        for path in &paths {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        let pass = engine.run_until_idle().unwrap();
+        assert!(pass.errors.is_empty(), "{pass:?}");
+    }
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    assert_eq!(engine.run_until_idle().unwrap().bytes_stored, 0);
+    let reader = engine.reads.reader().unwrap();
+    for path in paths {
+        let input = engine.capture.location_id(&path);
+        let rows=reader.query("SELECT d.id FROM document d JOIN input_key i ON i.pk=d.input_pk WHERE i.id=?1 ORDER BY d.source_chain",&[polylogue_store::read::SqlValue::Text(input)]).unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for (row, text) in rows.iter().zip(["Orchard", "Orchard path", "Meadow"]) {
+            let doc = reader
+                .document(&polylogue_model::DocumentId::parse(row["id"].as_str().unwrap()).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(doc.purpose, polylogue_model::DocumentPurpose::Memory);
+            assert_eq!(doc.authorship, polylogue_model::DocumentAuthorship::Unknown);
+            assert_eq!(
+                doc.blocks,
+                vec![polylogue_model::Block::Text { text: text.into() }]
+            );
+        }
+    }
+}
+
+#[test]
 fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing_them_again() {
     let home = ClaudeHome::new();
-    let dir = home.home.join(".codex/memories");
+    let dir = home.home.join(".codex/shell_snapshots");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("note.md");
+    let path = dir.join("snapshot.sh");
     let bytes = b"{\"id\":\"synthetic-native\",\"content\":\"captured raw\"}\n";
     std::fs::write(&path, bytes).unwrap();
     for attempt in 0..3 {
@@ -132,11 +170,7 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing
             "{missing:?}"
         );
         let files = reader.file_counts(&contracts).unwrap();
-        assert_eq!(
-            files.total(polylogue_store::read::FileState::Side)
-                + files.total(polylogue_store::read::FileState::NoReader),
-            1
-        );
+        assert_eq!(files.total(polylogue_store::read::FileState::Side), 1);
     }
 }
 
@@ -160,7 +194,7 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         contracts
             .iter()
             .find(|contract| contract.origin() == "tool-context"),
-        Some(ParserContract::RawOnly { .. })
+        Some(ParserContract::Expected { .. })
     ));
     assert!(matches!(
         contracts.iter().find(|contract| contract.origin() == "pi"),
@@ -1000,4 +1034,229 @@ fn publication_refused_callback_group_keeps_only_the_accepted_prefix() {
     assert!(result.chain.checkpoint().current(&reader).unwrap());
     drop(reader);
     assert_eq!(home.texts("group"), ["valid prefix"]);
+}
+
+#[test]
+fn marker_written_when_message_parsed_and_reparse_writes_nothing_new() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            "::finding: Reproduced the missing row.",
+        ),
+    );
+    for rebuild in [false, true] {
+        if rebuild {
+            polylogue_testkit::delete_index(&home.root);
+        }
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation WHERE via='markup' AND author='agent:claude-code:continuation' AND kind='finding' AND json_extract(value,'$')='Reproduced the missing row.'"),1);
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='origin' AND ref='message:claude-code:reply'"),1);
+    }
+}
+
+#[test]
+fn marker_heading_and_slot_write_page_structure() {
+    let home = ClaudeHome::new();
+    home.append("continuation.jsonl",&polylogue_testkit::claude_assistant("reply","continuation","::heading(page=plan, level=2): Evidence\n::slot(page=plan, section=Evidence): session:claude-code:continuation"));
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='page' AND key='plan'"
+        ),
+        1
+    );
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='slot' AND via='markup'"
+        ),
+        2
+    );
+}
+
+#[test]
+fn marker_on_page_pins_its_footnote() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &claude_user("prompt", "continuation", "a missing row"),
+    );
+    home.append("continuation.jsonl",&polylogue_testkit::claude_assistant("reply","continuation","::finding(page=plan, section=Evidence): Reproduced.[^1]\n  [^1]: \"missing row\" <message:claude-code:prompt>"));
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation_link WHERE role='cites' AND ref='span:message:claude-code:prompt#b=2-13'"),1);
+}
+
+#[test]
+fn an_invalid_marker_is_counted_without_losing_the_next_note() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            "::setting: forbidden\n::note: kept",
+        ),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.to_string().contains("unsupported marker setting")),
+        "{report:?}"
+    );
+    assert_eq!(home.read(|reader| reader.status(&[])).unapplied_markers, 1);
+    assert_eq!(
+        home.count(
+            "SELECT count(*) AS n FROM authored.annotation WHERE kind='note' AND via='markup'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn finding_marker_in_reply_becomes_an_answer_annotation() {
+    let home = ClaudeHome::new();
+    home.append(
+        "continuation.jsonl",
+        &claude_user(
+            "prompt",
+            "continuation",
+            "::question: Can you reproduce it?",
+        ),
+    );
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let questions = home.read(|reader| {
+        reader.query(
+            "SELECT id FROM authored.annotation WHERE kind='question' AND author='operator'",
+            &[],
+        )
+    });
+    let id = questions[0]["id"].as_str().unwrap();
+    let question = format!("annotation:{id}@{id}");
+    home.append(
+        "continuation.jsonl",
+        &polylogue_testkit::claude_assistant(
+            "reply",
+            "continuation",
+            &format!("::finding(replies_to={question}): Reproduced."),
+        ),
+    );
+    let report = engine.run_until_idle().unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    let answers=home.read(|reader|reader.query("SELECT l.ref AS target FROM authored.annotation a JOIN authored.annotation_link l ON a.id=l.annotation WHERE a.kind='finding' AND l.role='replies_to'",&[]));
+    assert_eq!(answers, vec![serde_json::json!({"target":question})]);
+}
+
+#[test]
+fn marker_gone_leaves_results_without_erasing_its_history() {
+    let home = ClaudeHome::new();
+    let file = "continuation.jsonl";
+    // The same provider message can be selected again with a changed body.
+    for (text, expected) in [
+        ("::note: Keep the trace", 1),
+        ("No directive here", 0),
+        ("::note: Keep the trace", 1),
+    ] {
+        std::fs::write(
+            home.file(file),
+            polylogue_testkit::claude_assistant("reply", "continuation", text),
+        )
+        .unwrap();
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 4096);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(home.count("SELECT count(*) AS n FROM authored.annotation a JOIN authored.revision_standing s ON s.kind='annotation' AND s.id=a.id WHERE a.kind='note' AND s.state='current'"),expected);
+        assert_eq!(
+            home.count("SELECT count(*) AS n FROM authored.annotation WHERE kind='note'"),
+            1
+        );
+    }
+}
+
+#[test]
+fn two_instruction_paths_share_one_captured_input_and_keep_both_observations() {
+    let home = ClaudeHome::new();
+    let root = home.home.join(".codex");
+    std::fs::create_dir_all(&root).unwrap();
+    let target = root.join("AGENTS.override.md");
+    let alias = root.join("AGENTS.md");
+    std::fs::write(&target, "Check the build").unwrap();
+    std::os::unix::fs::symlink("AGENTS.override.md", &alias).unwrap();
+    for pass in 0..2 {
+        let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        if pass == 1 {
+            assert_eq!(report.bytes_stored, 0);
+        }
+        let reader = engine.reads.reader().unwrap();
+        let input = |path: &std::path::Path| {
+            reader
+                .known_watched_input_at(&engine.config.machine, path.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap()
+                .input_id
+        };
+        let id = input(&target);
+        assert_eq!(input(&alias), id);
+        let rows = reader
+            .query(
+                "SELECT d.id FROM document d JOIN input_key i ON i.pk=d.input_pk WHERE i.id=?1",
+                &[polylogue_store::read::SqlValue::Text(id)],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let doc = reader
+            .document(&polylogue_model::DocumentId::parse(rows[0]["id"].as_str().unwrap()).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.purpose, polylogue_model::DocumentPurpose::Instruction);
+        assert_eq!(doc.authorship, polylogue_model::DocumentAuthorship::Unknown);
+    }
+}
+
+#[test]
+fn reparse_tool_context_replaces_only_projected_documents() {
+    use polylogue_store::writer::Again;
+    let home = ClaudeHome::new();
+    let root = home.home.join(".codex");
+    std::fs::create_dir_all(root.join("shell_snapshots")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "Check the orchard.").unwrap();
+    std::fs::write(root.join("shell_snapshots/example.sh"), "echo orchard").unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(
+        engine
+            .writer
+            .again(Again::Origin("tool-context".into()))
+            .unwrap(),
+        1
+    );
+    assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    assert_eq!(
+        engine
+            .writer
+            .again(Again::OriginWaiting("tool-context".into()))
+            .unwrap(),
+        0
+    );
+    let rows = engine
+        .reads
+        .reader()
+        .unwrap()
+        .query("SELECT count(*) AS n FROM document", &[])
+        .unwrap();
+    assert_eq!(rows[0]["n"], 1);
 }

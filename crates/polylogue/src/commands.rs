@@ -442,13 +442,18 @@ pub static COMMANDS: &[Command] = &[
         help: "Install harness hooks, Chrome or shell integration, or authorize Google Drive; --dry-run prints what it would write and writes nothing",
         examples: &["polylogue install zsh --dry-run"],
         ..cli(CommandRunner::Local(&Local::ByCall {
-            client_only: local::installs_shell,
-            client: local::install_shell,
-            deployment: local::install,
+            client_only: local::installs_on_client,
+            client: local::install,
+            deployment: local::install_drive,
         }))
     },
     Command {
         name: "rows",
+        argument_access: &[(
+            "steps",
+            ToolAccess::Act,
+            crate::daemon::service::line::sends::needs_act,
+        )],
         reason: "Acts on selected rows with verbs, in order, on every surface",
         // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,

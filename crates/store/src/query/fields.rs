@@ -908,6 +908,9 @@ pub(crate) fn message_alternate_match(alternate: &str, part: &str, message: &str
         "({alternate}.source=pl_reference('message',{message}.id) OR pl_reference_message({part}.source)={message}.id)"
     )
 }
+fn unapplied_marker(a: &Aliases) -> String {
+    format!("{}.pk IN ({})", a.m, crate::annotations::markers::UNAPPLIED)
+}
 fn message_alternate(a: &Aliases) -> String {
     format!(
         "EXISTS(SELECT 1 FROM authored.alternate_part vp JOIN authored.alternate v ON v.id=vp.alternate WHERE {} AND {})",

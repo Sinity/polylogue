@@ -11,8 +11,9 @@ use polylogue_model::annotation::values::{self, SlotForm, SlotMode};
 use polylogue_model::annotation::{Annotation, AnnotationLink, LinkRole, TargetState};
 use polylogue_model::page::{PlacedSlot, SlotBody, reading_order};
 use polylogue_model::read::{
-    AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, ReadHeader, ReadItem, ReadOptions,
-    SelectionKey, SlotContent, SlotItem, Source, TimeValue, ValueState, View,
+    AcceptedText, AnnotationAt, Card, Citation, Figure, HeaderKind, ItemKind, PageReview,
+    ReadHeader, ReadItem, ReadOptions, SelectionKey, SlotContent, SlotItem, Source, TimeValue,
+    ValueState, View,
 };
 use polylogue_model::{BlobHash, Code, Reference, RevisionReference, WrittenBy};
 use polylogue_reading::operation::Context;
@@ -33,7 +34,7 @@ fn figure(name: &str, value: impl Into<serde_json::Value>) -> Figure {
 
 fn check(step: &ReadStep) -> Result<(), Failure> {
     match step.options.view {
-        View::Transcript => {}
+        View::Transcript | View::Contents => {}
         View::Changes => {
             return Err(not_built(
                 "read --view changes of a page",
@@ -208,6 +209,7 @@ fn render(
             .map_err(Failure::internal)?,
         address: printed(&shown),
     };
+    let contents = request.options.view == View::Contents;
     super::super::presentation::render(
         request,
         &reader,
@@ -216,7 +218,7 @@ fn render(
         listing,
         |index, evaluation| {
             if let Some(slot) = slots.get(index) {
-                item(&reader, evaluation, call.limit, slot, as_of)
+                item(&reader, evaluation, call.limit, slot, as_of, contents)
             } else {
                 let (slot, error) = &unreadable[index - slots.len()];
                 Ok(unreadable_item(slot, error))
@@ -265,6 +267,7 @@ fn item(
     limit: &ReadLimit,
     slot: &PlacedSlot,
     as_of: Option<AnnotationAt>,
+    contents: bool,
 ) -> Result<ReadItem, Failure> {
     let fact = &slot.annotation.fact;
     let value = &slot.slot;
@@ -278,6 +281,7 @@ fn item(
         .and_then(|body| body.target())
         .map_or_else(|| own.clone(), ToString::to_string);
     let shown = match body {
+        Ok(body) if contents => summary(reader, slot, body, as_of),
         Ok(body) => shows(reader, context, limit, slot, body, as_of),
         Err(error) => Ok(SlotContent::Unsupported {
             reason: error.to_string(),
@@ -325,6 +329,76 @@ fn ends_the_read(failure: &Failure) -> bool {
     ]
     .iter()
     .any(|code| code.as_str() == failure.code())
+}
+
+/// Contents never runs a question or loads a saved table.
+fn summary(
+    reader: &Reader<'_>,
+    slot: &PlacedSlot,
+    body: SlotBody<'_>,
+    as_of: Option<AnnotationAt>,
+) -> Result<SlotContent, Failure> {
+    let mut figures = Vec::new();
+    let title = match body {
+        SlotBody::Heading(h) => {
+            return Ok(SlotContent::Heading {
+                text: h.text.clone(),
+                level: h.level,
+            });
+        }
+        SlotBody::Live(query) => format!("query {}", query.lines().next().unwrap_or_default()),
+        SlotBody::Empty => {
+            return Ok(SlotContent::Absent {
+                state: TargetState::Missing,
+                reason: Some("empty slot".into()),
+            });
+        }
+        SlotBody::Referent(Reference::Annotation(revision)) => {
+            match annotation(reader, revision, false, as_of)? {
+                SlotContent::Text {
+                    annotation,
+                    annotation_kind,
+                    author,
+                    text,
+                    citations,
+                    review,
+                    ..
+                } => {
+                    if let Some(state) = review {
+                        figures.push(figure("review", state.label()));
+                    }
+                    figures.push(figure("read", format!("polylogue {annotation} read")));
+                    figures.push(figure("citations", citations.len()));
+                    figures.push(figure(
+                        "changed",
+                        citations
+                            .iter()
+                            .filter(|c| c.state == TargetState::Changed)
+                            .count(),
+                    ));
+                    format!(
+                        "{annotation_kind} by {author} · {}",
+                        if review == Some(PageReview::Rejected) {
+                            "rejected"
+                        } else {
+                            text.lines().next().unwrap_or_default()
+                        }
+                    )
+                }
+                other => return Ok(other),
+            }
+        }
+        SlotBody::Kept(target) | SlotBody::Referent(target) => {
+            figures.push(figure("read", format!("polylogue {target} read")));
+            slot.slot
+                .caption
+                .clone()
+                .unwrap_or_else(|| target.to_string())
+        }
+    };
+    Ok(SlotContent::Card {
+        card: Box::new(Card::Fields { title, figures }),
+    })
 }
 
 /// What the slot shows now.
@@ -405,8 +479,106 @@ fn shows(
     }
 }
 
+fn review(
+    reader: &Reader<'_>,
+    fact: &polylogue_model::annotation::AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Option<PageReview>, Failure> {
+    use polylogue_model::{Author, annotation::AnnotationKind};
+    if fact.author == Author::Operator {
+        return Ok(None);
+    }
+    let mut state = None;
+    let flow = reader.visit_annotation_references_linked_at(
+        &fact.reference(),
+        &[LinkRole::About],
+        as_of,
+        |revision| {
+            if let Some(found) = reader.annotation_at(&revision, as_of)?
+                && found.fact.kind == AnnotationKind::Judgment
+                && found.fact.author == Author::Operator
+            {
+                let decision = match found.fact.key.as_deref() {
+                    Some("accepted") => PageReview::Accepted,
+                    Some("rejected") => PageReview::Rejected,
+                    Some("deferred") => PageReview::Deferred,
+                    _ => return Ok(ControlFlow::Continue(())),
+                };
+                state = Some(if state.is_some_and(|other| other != decision) {
+                    PageReview::Conflict
+                } else {
+                    decision
+                });
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    debug_assert!(flow.is_continue());
+    Ok(Some(state.unwrap_or(PageReview::Proposed)))
+}
+
+fn citations(
+    reader: &Reader<'_>,
+    fact: &polylogue_model::annotation::AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Vec<Citation>, Failure> {
+    fact.links
+        .iter()
+        .filter(|link| link.role == LinkRole::Cites)
+        .map(|link| citation(reader, link, as_of))
+        .collect()
+}
+
+/// A merge with distinct accepted ancestors has no single baseline.
+fn accepted_text(
+    reader: &Reader<'_>,
+    fact: &polylogue_model::annotation::AnnotationFact,
+    as_of: Option<AnnotationAt>,
+) -> Result<Option<Box<AcceptedText>>, Failure> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending = vec![fact.clone()];
+    let mut baseline = None;
+    while let Some(current) = pending.pop() {
+        for link in current
+            .links
+            .into_iter()
+            .filter(|link| link.role == LinkRole::Revises)
+        {
+            let Reference::Annotation(base) = link.reference else {
+                continue;
+            };
+            if base.revision.is_none() || base.root != fact.root || !seen.insert(base.to_string()) {
+                continue;
+            }
+            let Some(earlier) = reader.annotation_at(&base, as_of)? else {
+                continue;
+            };
+            let prior = earlier.fact;
+            if matches!(
+                review(reader, &prior, as_of)?,
+                None | Some(PageReview::Accepted)
+            ) {
+                if baseline.is_some() {
+                    return Ok(None);
+                }
+                if let Some(text) = prior.text() {
+                    baseline = Some(Box::new(AcceptedText {
+                        annotation: prior.reference().to_string(),
+                        text: text.into(),
+                        citations: citations(reader, &prior, as_of)?,
+                        author: prior.author,
+                    }));
+                }
+            } else {
+                pending.push(prior);
+            }
+        }
+    }
+    Ok(baseline)
+}
+
 /// An authored annotation's text; a card names its kind and author too.
-fn annotation(
+pub(crate) fn annotation(
     reader: &Reader<'_>,
     revision: &RevisionReference,
     card: bool,
@@ -446,17 +618,19 @@ fn annotation(
             }),
         }
     } else {
+        let review = review(reader, &fact, as_of)?;
         SlotContent::Text {
+            accepted: if matches!(review, None | Some(PageReview::Accepted)) {
+                None
+            } else {
+                accepted_text(reader, &fact, as_of)?
+            },
+            review,
+            citations: citations(reader, &fact, as_of)?,
             annotation: reference,
             annotation_kind: fact.kind.as_str().into(),
             author: fact.author,
             text,
-            citations: fact
-                .links
-                .iter()
-                .filter(|link| link.role == LinkRole::Cites)
-                .map(|link| citation(reader, link, as_of))
-                .collect::<Result<_, _>>()?,
         }
     })
 }

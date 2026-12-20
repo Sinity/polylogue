@@ -215,6 +215,14 @@ pub fn validate_links<'a>(
             }
             _ => Some("one session or the exact annotation revision it answers"),
         },
+        About::Sessions
+            if about.is_empty()
+                || about
+                    .iter()
+                    .any(|target| !matches!(target, Reference::Session(_))) =>
+        {
+            Some("one or more sessions")
+        }
         About::Session if !matches!(about.as_slice(), [Reference::Session(_)]) => {
             Some("exactly one session")
         }

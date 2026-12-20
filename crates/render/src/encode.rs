@@ -79,6 +79,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             // Model-facing reads keep the archive notice and the reading
             // form; a working copy is the file and nothing else.
             working_copy: format == Format::Markdown
+                && header.view == polylogue_model::read::View::Transcript
                 && !options.model_facing
                 && matches!(&header.kind, HeaderKind::Record { record_type } if record_type == "page"),
         };

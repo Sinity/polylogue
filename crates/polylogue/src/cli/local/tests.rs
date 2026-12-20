@@ -20,12 +20,10 @@ fn install_zsh_dry_run_prints_completion_script() {
     let mut output = Vec::new();
     assert_eq!(
         install_with_output(
-            &parsed,
             &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-            &startup,
+            &startup.client,
             false,
             &mut output,
-            &crate::auth::Drive::default()
         ),
         ExitCode::SUCCESS
     );
@@ -41,16 +39,20 @@ fn install_zsh_dry_run_prints_completion_script() {
 /// A package build prints the shell integration where there is no machine
 /// identity (`/etc/machine-id`), so the preview loads only the client.
 #[test]
-fn a_shell_install_preview_loads_no_deployment() {
+fn an_install_preview_loads_no_deployment_and_drive_does() {
+    use crate::commands::{CommandRunner, Prepared};
     let directory = tempfile::tempdir().unwrap();
     let startup = crate::config::Startup::for_test(
         crate::test_daemon::engine_config(directory.path().join("home")),
         &directory.path().join("archive"),
     );
-    for shell in ["zsh", "bash", "fish"] {
-        let words: Vec<String> = ["install", shell, "--dry-run", "--program", "archive-view"]
-            .map(String::from)
-            .to_vec();
+    // What a package build runs where there is no machine identity.
+    let previews = ["zsh", "bash", "fish"]
+        .map(|shell| vec!["install", shell, "--dry-run", "--program", "archive-view"])
+        .into_iter()
+        .chain([vec!["--json", "install", "claude-code", "--dry-run"]]);
+    for words in previews {
+        let words: Vec<String> = words.into_iter().map(String::from).collect();
         let matches = crate::cli::command()
             .try_get_matches_from(std::iter::once("polylogue".to_owned()).chain(words.clone()))
             .unwrap();
@@ -59,10 +61,18 @@ fn a_shell_install_preview_loads_no_deployment() {
             &matches,
             startup.client.output,
             || Ok(startup.client.clone()),
-            || panic!("the {shell} preview loaded the deployment"),
+            || panic!("{words:?} loaded the deployment"),
         );
-        assert_eq!(exit, ExitCode::SUCCESS, "{shell}");
+        assert_eq!(exit, ExitCode::SUCCESS, "{words:?}");
     }
+    let (row, parsed) = crate::cli::parse(&["polylogue", "install", "drive", "--dry-run"]).unwrap();
+    let CommandRunner::Local(local) = row.run else {
+        panic!("install runs locally")
+    };
+    assert!(matches!(
+        local.prepare(row, &parsed).unwrap(),
+        Prepared::Deployment(_)
+    ));
 }
 
 #[test]
@@ -85,12 +95,10 @@ fn install_harness_writes_hooks() {
     let mut output = Vec::new();
     assert_eq!(
         install_with_output(
-            &parsed,
             &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-            &startup,
+            &startup.client,
             true,
             &mut output,
-            &crate::auth::Drive::default()
         ),
         ExitCode::SUCCESS
     );
@@ -136,12 +144,10 @@ fn run_install(startup: &crate::config::Startup, words: &[&str]) -> (ExitCode, V
     let (_, parsed) = crate::cli::parse(&arguments).unwrap();
     let mut output = Vec::new();
     let exit = install_with_output(
-        &parsed,
         &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-        startup,
+        &startup.client,
         true,
         &mut output,
-        &crate::auth::Drive::default(),
     );
     (exit, output)
 }
@@ -251,12 +257,10 @@ fn install_harness_dry_run_prints_every_file_and_writes_nothing() {
             crate::cli::parse(&["polylogue", "install", harness, "--dry-run"]).unwrap();
         let mut text = Vec::new();
         install_with_output(
-            &parsed,
             &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-            &startup,
+            &startup.client,
             false,
             &mut text,
-            &crate::auth::Drive::default(),
         );
         let text = String::from_utf8(text).unwrap();
         for file in files {
@@ -353,12 +357,10 @@ fn chrome_install(startup: &crate::config::Startup, options: &[&str]) -> (ExitCo
     let (_, parsed) = crate::cli::parse(&arguments).unwrap();
     let mut output = Vec::new();
     let exit = install_with_output(
-        &parsed,
         &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-        startup,
+        &startup.client,
         true,
         &mut output,
-        &crate::auth::Drive::default(),
     );
     (exit, output)
 }

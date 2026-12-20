@@ -65,6 +65,7 @@ stored_names! {
         Raw => "raw",
         Trace => "trace",
         Compare => "compare",
+        Contents => "contents",
     }
 }
 impl View {
@@ -82,7 +83,12 @@ impl View {
             }
             Self::Dialogue => &[Text],
             Self::Changes => &[ToolCall, ToolResult],
-            Self::Overview | Self::Tree | Self::Live | Self::Trace | Self::Compare => &[],
+            Self::Overview
+            | Self::Tree
+            | Self::Live
+            | Self::Trace
+            | Self::Compare
+            | Self::Contents => &[],
         }
     }
     pub fn keeps_message(self, message: &Message) -> bool {
@@ -92,7 +98,12 @@ impl View {
         match self {
             Self::Dialogue => !crate::is_harness_message(role, prompt_kind),
             Self::Transcript | Self::Context | Self::Changes | Self::Raw => true,
-            Self::Overview | Self::Tree | Self::Live | Self::Trace | Self::Compare => false,
+            Self::Overview
+            | Self::Tree
+            | Self::Live
+            | Self::Trace
+            | Self::Compare
+            | Self::Contents => false,
         }
     }
 }
@@ -178,6 +189,9 @@ pub struct ReadOptions {
     /// Label the human `user` instead of `you`, for excerpts shared with others
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub neutral_names: bool,
+    /// Include stored embeddings of selected prose in a directory bundle
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_vectors: bool,
     /// Annotations and pages as they stood at this time or position
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]

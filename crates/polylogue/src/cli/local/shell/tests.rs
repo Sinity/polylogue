@@ -17,12 +17,10 @@ fn invoke(startup: &crate::config::Startup, shell: &str, options: &[&str]) -> (E
     let (_, parsed) = crate::cli::parse(&words).unwrap();
     let mut output = vec![];
     let code = super::super::install_with_output(
-        &parsed,
         &serde_json::from_value(parsed.request.arguments.clone()).unwrap(),
-        startup,
+        &startup.client,
         true,
         &mut output,
-        &crate::auth::Drive::default(),
     );
     (code, output)
 }

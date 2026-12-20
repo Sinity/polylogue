@@ -287,6 +287,9 @@ impl IdKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BackgroundUpdate {
+    /// The originating turn when the provider scopes call IDs to turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_at: Option<crate::Timestamp>,
     #[serde(default)]
@@ -406,6 +409,9 @@ pub struct RecordCounts {
     /// Keyed by `record kind: reason`.
     pub skipped: BTreeMap<String, u64>,
     pub unreadable: BTreeMap<String, u64>,
+    /// Contradictory fields in otherwise usable records, by kind and reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_faults: BTreeMap<String, u64>,
     /// Wire leaves neither read nor retained in parsed rows, by `record kind.path`. Not a
     /// failure: it shows where a parser falls behind its format.
     pub unread_fields: BTreeMap<String, u64>,
@@ -473,6 +479,7 @@ impl RecordCounts {
         add(&mut self.used, &other.used);
         add(&mut self.skipped, &other.skipped);
         add(&mut self.unreadable, &other.unreadable);
+        add(&mut self.field_faults, &other.field_faults);
         add(&mut self.unread_fields, &other.unread_fields);
     }
 }

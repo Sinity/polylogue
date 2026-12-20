@@ -307,10 +307,16 @@ impl Worker {
 
     fn run(mut self, wake: Receiver<()>, requests: Receiver<SearchWait>) {
         let mut more = false;
+        let mut was_busy = false;
         // Where the walk of the queue is; `None` starts it from the first row.
         let mut after = None;
         loop {
             if !more {
+                if was_busy && let Some((index, file, _)) = self.opened.as_ref() {
+                    crate::archive::shrink_memory(index);
+                    crate::archive::shrink_memory(file);
+                    was_busy = false;
+                }
                 match wake.recv_timeout(std::time::Duration::from_secs(1)) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -319,7 +325,10 @@ impl Worker {
             if self.stop.is_cancelled() {
                 return;
             }
-            more = self.step(requests.try_iter().collect(), &mut after);
+            let waits: Vec<_> = requests.try_iter().collect();
+            let had_waits = !waits.is_empty();
+            more = self.step(waits, &mut after);
+            was_busy |= more || had_waits;
         }
     }
 

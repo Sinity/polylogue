@@ -48,6 +48,15 @@ impl Records {
         self.counts.add(kind, outcome);
     }
 
+    /// A field disagrees with other evidence. The enclosing record still counts once.
+    pub(crate) fn field_fault(&mut self, kind: &str, reason: &str) {
+        *self
+            .counts
+            .field_faults
+            .entry(format!("{kind}: {reason}"))
+            .or_default() += 1;
+    }
+
     /// A key the record repeats: JSON readers keep only its last value, so
     /// the earlier values are leaves nothing read. The bytes stay stored.
     pub(crate) fn repeated_key(&mut self, kind: &str, path: &str) {

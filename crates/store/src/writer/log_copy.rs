@@ -2,8 +2,8 @@
 //! (docs/architecture.md, index commits). After a batch commits with the
 //! log grown past [`crate::archive::LOG_RESTART_BYTES`], this thread copies
 //! the log on a connection of its own while the writer holds back the work
-//! nobody waits for. Nothing is written to the log meanwhile, so each page
-//! in it is copied once. The writer then truncates the wholly copied log
+//! nobody waits for. The copy leaves the write lock available
+//! for work somebody waits for. The writer then truncates the wholly copied log
 //! on its own connection ([`truncate_copied`]), so its next batch appends
 //! to an empty file: written again from its start in place, a log of a
 //! gigabyte that has left memory is read back from the drive, since a frame
@@ -156,19 +156,30 @@ impl Copied {
 /// The copy never makes the writer wait: a reader that outlasts the wait
 /// leaves the log to grow by every later commit until it ends.
 pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
-    conn.busy_timeout(wait)?;
-    let (busy, log, frames) = conn.query_row("PRAGMA main.wal_checkpoint(FULL)", [], |row| {
-        Ok((
-            row.get::<_, i64>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    Ok(Copied {
-        busy: busy != 0,
-        log: u64::try_from(log).unwrap_or(0),
-        frames: u64::try_from(frames).unwrap_or(0),
-    })
+    // FULL holds the write lock even while waiting for readers or disk.
+    // PASSIVE can copy a committed prefix alongside an open write batch.
+    // It reports success even when readers kept it short of the end.
+    let started = Instant::now();
+    loop {
+        let (busy, log, frames) =
+            conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+        let copied = Copied {
+            busy: busy != 0 || frames < log,
+            log: u64::try_from(log).unwrap_or(0),
+            frames: u64::try_from(frames).unwrap_or(0),
+        };
+        let left = wait.saturating_sub(started.elapsed());
+        if !copied.busy || left.is_zero() {
+            return Ok(copied);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
 }
 
 /// Truncates the wholly copied log of `conn`'s main database to nothing,
@@ -179,11 +190,11 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
 /// copy ended are waited for. Called on the database's writing connection,
 /// which keeps its page cache across it.
 pub(super) fn truncate_copied(conn: &Connection, wait: Duration) -> Result<bool> {
-    conn.busy_timeout(wait)?;
+    crate::activity::statements::busy_timeout(conn, wait)?;
     let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
     });
-    conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
+    crate::activity::statements::busy_timeout(conn, crate::archive::BUSY_TIMEOUT)?;
     Ok(busy? == 0)
 }
 

@@ -1,8 +1,8 @@
 //! Claude Code's side files: what the tool keeps beside its transcripts.
 //! Each file is read whole and becomes events on the session its path or
 //! fields name, citing the file's bytes, which the blob store keeps as the
-//! input. Files that name no session (plans, project memory) are stored
-//! and accounted with the reason; sessions name their plan by `slug`
+//! input. Project memory is read as a document. Plans are stored
+//! without a session; sessions name their plan by `slug`
 //! (a `plan` event from the transcript).
 
 use polylogue_model::JsonExt;
@@ -269,9 +269,7 @@ impl DocumentParser for SideFile {
             ),
             SideFileKind::Memory => (
                 "memory",
-                RecordOutcome::skipped(
-                    "project memory belongs to the project directory, not a session",
-                ),
+                RecordOutcome::skipped("no text document reader for this memory file"),
             ),
         };
         sink.records.record(kind, &outcome);

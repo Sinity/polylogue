@@ -384,6 +384,7 @@ fn open_index_writer(archive: &Archive, files: &IndexFiles) -> Result<Connection
     index.pragma_update(None, "wal_autocheckpoint", 0)?;
     crate::archive::count_log_frames(&index);
     attach_archive(&index, archive)?;
+    crate::activity::statements::busy_timeout(&index, crate::archive::BUSY_TIMEOUT)?;
     Ok(index)
 }
 
@@ -462,7 +463,13 @@ impl Writer {
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
         let archive_sender = archive_writer.sender();
-        let index = IndexWriter::start(archive, files, archive_writer.commit_reader(), commits)?;
+        let index = IndexWriter::start(
+            archive,
+            files,
+            archive_writer.commit_reader(),
+            commits,
+            false,
+        )?;
         let sender = WriterSender {
             index: index.queue.clone(),
             archive_report: Some(Arc::clone(archive_sender.report())),
@@ -530,14 +537,21 @@ impl WriterSender {
             .prepare_selection(self.index.files()?, replayed)
     }
 
-    /// Starts a private index writer using the same capture resources.
+    /// Starts a private index writer using the same capture resources,
+    /// with half the memory budget so it and the serving writer share the
+    /// process allowance.
     pub fn start_replacement(&self) -> Result<Writer> {
-        let archive = &self.index.location;
+        let archive = self
+            .index
+            .location
+            .clone()
+            .with_memory_budget(self.index.location.memory_budget().replacement());
         let index = IndexWriter::start(
-            archive,
+            &archive,
             archive.prepare_replacement()?,
             self.archive.commit_reader(),
             crate::completion::CommitEvents::default(),
+            true,
         )?;
         let sender = WriterSender {
             index: index.queue.clone(),
@@ -585,16 +599,69 @@ impl Writer {
     }
 }
 
+/// Read-only secondary indexes deferred until a private replacement index
+/// finishes filling. Composition and summary queries still need the
+/// event order and kind indexes during the fill.
+const DEFERRED_ON_REPLACEMENT: &[&str] = &[
+    "message_time",
+    "message_period",
+    "event_time",
+    "event_period",
+];
+
+fn defer_read_indexes(index: &Connection) -> Result<Vec<(String, String)>> {
+    let mut saved = Vec::new();
+    for name in DEFERRED_ON_REPLACEMENT {
+        let sql: Option<String> = index.scalar_optional(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            [name],
+        )?;
+        if let Some(sql) = sql {
+            index.execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\""))?;
+            saved.push(((*name).to_owned(), sql));
+        }
+    }
+    Ok(saved)
+}
+
+fn create_deferred_indexes(tx: &Connection, saved: &[(String, String)]) -> Result<()> {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    for (_, sql) in saved {
+        let stmt = if sql.starts_with("CREATE INDEX IF NOT EXISTS ") {
+            sql.clone()
+        } else {
+            sql.replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+        };
+        tx.execute_batch(&stmt)?;
+    }
+    crate::log!(
+        info,
+        "writer: built {} deferred secondary indexes in {:.3} s",
+        saved.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 impl IndexWriter {
     fn start(
         archive: &Archive,
         files: Arc<IndexFiles>,
         archive_commits: crate::archive::writer::ArchiveCommitReader,
         commits: crate::completion::CommitEvents,
+        is_replacement: bool,
     ) -> Result<Self> {
         let path = &files.path;
         let commits = Arc::new(Mutex::new(commits));
         let mut index = open_index_writer(archive, &files)?;
+        let deferred_indexes = if is_replacement {
+            defer_read_indexes(&index)?
+        } else {
+            Vec::new()
+        };
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
@@ -643,9 +710,13 @@ impl IndexWriter {
             batch: None,
             isolated: HashSet::new(),
             lost_batch: None,
+            deferred_indexes,
+            first_serving_batch: !is_replacement
+                && !index.exists("SELECT EXISTS(SELECT 1 FROM summary_state)", [])?,
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
+            copied_bytes: 0,
             log_per_row: 0.0,
             log_limit: archive.index_log_limit(),
             log_held: None,
@@ -1068,6 +1139,8 @@ struct IndexWriterThread {
     /// inputs.db and authored.db, read only.
     archive_reads: Connection,
     index: Connection,
+    deferred_indexes: Vec<(String, String)>,
+    first_serving_batch: bool,
     files: Arc<IndexFiles>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
@@ -1109,6 +1182,8 @@ struct IndexWriterThread {
     /// When the copy in progress was asked for. Until it ends, work nobody
     /// waits for is held back, so the log is not written while it is copied.
     copying: Option<std::time::Instant>,
+    /// Log size at the last copy, reset when SQLite starts over.
+    copied_bytes: u64,
     /// The bytes of log per row the last batch with rows wrote
     /// ([`BATCH_LOG_BYTES`]).
     log_per_row: f64,
@@ -1261,7 +1336,7 @@ impl IndexWriterThread {
             // in the open transaction, after the marked components the
             // batch reaches. The file count locks protect its publication,
             // which starts only at the outer commit.
-            let defer = self.defers_composition(batch.waited_for || batch.continues);
+            let defer = self.defers_composition();
             let compose = |writer: &mut Self| {
                 let mut meter = record::WorkMeter::compose(&writer.index);
                 let foreground = pending.finish(
@@ -1416,24 +1491,24 @@ impl IndexWriterThread {
         self.queue.summary_workers.locked().is_some()
     }
 
-    /// Whether this writer commits a batch with its composition pending: a
-    /// writer filling an index from empty with lent workers does, unless
-    /// somebody waits to read the batch. A serving index composes at once:
-    /// applying a whole component would summarize its sessions again from
-    /// their first row on every append.
-    fn defers_composition(&self, waited_for: bool) -> bool {
+    /// Ordinary batches compose their changed destinations in the writer.
+    /// Fixtures can still exercise recovery of earlier pending marks.
+    fn defers_composition(&self) -> bool {
         #[cfg(any(test, feature = "fixture"))]
-        if self
-            .queue
-            .composition_deferred
-            .load(std::sync::atomic::Ordering::Relaxed)
         {
-            return true;
+            self.queue
+                .composition_deferred
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
-        !waited_for
-            && self.queue_lends_workers()
-            && crate::index::file::IndexStart::recorded(&self.index)
-                .is_ok_and(|start| start.is_some())
+        #[cfg(not(any(test, feature = "fixture")))]
+        {
+            false
+        }
+    }
+
+    /// Whether the index is filling from empty.
+    fn filling(&self) -> bool {
+        crate::index::file::IndexStart::recorded(&self.index).is_ok_and(|start| start.is_some())
     }
 
     /// Whether a session is marked with its composition pending.
@@ -1446,7 +1521,7 @@ impl IndexWriterThread {
     /// Applies the components composed beside the writer in a transaction
     /// of their own, once no batch is open.
     fn apply_compositions(&mut self) {
-        if self.compositions.is_empty() || !self.index.is_autocommit() {
+        if self.compositions.is_empty() || self.copying.is_some() || !self.index.is_autocommit() {
             return;
         }
         let _doing: crate::activity::ActivityGuard =
@@ -1468,6 +1543,7 @@ impl IndexWriterThread {
                         ..AfterCommit::default()
                     });
                 }
+                self.copy_index_log();
                 for (reply, applied) in replies.into_iter().zip(applied) {
                     // The rows are applied even if the composing worker stopped waiting.
                     reply.send(Ok(applied)).ok();
@@ -1508,9 +1584,16 @@ impl IndexWriterThread {
         if after.content && self.queue_lends_workers() && self.composition_pending() {
             self.composer.wake();
         }
-        if after.derived_from {
-            // The summaries of the sessions this commit touched are computed
-            // beside the rows, newest activity first, without a caller asking.
+        // The summaries of the sessions this commit touched are computed
+        // beside the rows, newest activity first, without a caller asking.
+        // While the index fills from empty they wait for the fill to end:
+        // a long session reaches many batches in no particular order, and
+        // folding it after each one rewrites its transcript from an early
+        // line every time.
+        // Publish the newest committed sessions once so that date-filtered
+        // readings work even when an older parse blocks the serving fill.
+        let first = after.messages > 0 && std::mem::take(&mut self.first_serving_batch);
+        if after.derived_from && (first || !self.filling()) {
             self.summaries
                 .request(summary_thread::SummaryWaiter::Nobody);
         }
@@ -1583,6 +1666,7 @@ impl IndexWriterThread {
             }
         }
         let log = crate::archive::log_bytes(self.page_bytes);
+        self.copied_bytes = if truncated { 0 } else { log };
         if truncated {
             self.log_hold_spent = false;
         }
@@ -1618,7 +1702,16 @@ impl IndexWriterThread {
             return;
         }
         let log = crate::archive::log_bytes(self.page_bytes);
-        if log >= self.log_limit.copy_after && self.log_copier.copy(log >= self.log_limit.bytes) {
+        // A pinned reader may outlast many small commits. Retry after
+        // another copy interval of growth, or at the hard limit.
+        if log < self.copied_bytes {
+            self.copied_bytes = 0;
+        }
+        let past_limit = log >= self.log_limit.bytes;
+        if (log - self.copied_bytes >= self.log_limit.copy_after
+            || (past_limit && !self.log_hold_spent))
+            && self.log_copier.copy(past_limit)
+        {
             self.copying = Some(std::time::Instant::now());
         }
     }
@@ -1646,6 +1739,7 @@ impl IndexWriterThread {
         // A message examined while gathering consecutive replacements.
         let mut next_in_queue = None;
         loop {
+            crate::activity::statements::explain_pending(&self.index);
             if self
                 .copying
                 .is_some_and(|since| since.elapsed() > log_copy::COPY_LIMIT)
@@ -1699,6 +1793,7 @@ impl IndexWriterThread {
                         while self.merge_row_keys() {}
                         idle_truncated = true;
                         self.restart_logs();
+                        crate::archive::shrink_memory(&self.index);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1869,11 +1964,19 @@ impl IndexWriterThread {
                     compose_rounds.push(reply);
                     false
                 }
-                IndexWriterMessage::ComposeWrite(rows, reply) => {
-                    self.compositions.push((rows, reply));
+                // A composed component has released its read snapshot. It
+                // can wait for the copy without pinning the log it drains.
+                m @ IndexWriterMessage::ComposeWrite(..) if copying => {
+                    held_back.push_back(m);
                     false
                 }
+                IndexWriterMessage::ComposeWrite(component, reply) => {
+                    *rows += component.messages.len() + component.events.len() + 1;
+                    self.compositions.push((component, reply));
+                    true
+                }
             };
+            let composing = matches!(first, IndexWriterMessage::ComposeWrite(..));
             if push(first, &mut held_back, &mut group, &mut rows, &mut bytes) {
                 // Take the rows ready now. The open transaction already
                 // combines overlapping work across turns.
@@ -1886,6 +1989,12 @@ impl IndexWriterThread {
                         drained = true;
                         break;
                     };
+                    // Adjacent components share a commit and an index log copy.
+                    // Keep the next parse or request in its original order.
+                    if composing != matches!(next, IndexWriterMessage::ComposeWrite(..)) {
+                        next_in_queue = Some(next);
+                        break;
+                    }
                     if !push(next, &mut held_back, &mut group, &mut rows, &mut bytes) {
                         break;
                     }
@@ -2191,7 +2300,9 @@ impl IndexWriterThread {
             }
             if std::mem::take(&mut filled) {
                 // The fill's end starts keeping each statement's `apart`,
-                // which the fill left unset, in the same transaction.
+                // which the fill left unset, and builds any deferred secondary
+                // indexes in the same transaction.
+                let deferred = std::mem::take(&mut self.deferred_indexes);
                 let cleared = (|| -> Result<bool> {
                     let tx = crate::unit::Unit::begin(&self.index)?;
                     let cleared = crate::index::file::clear_start(&tx)?;
@@ -2204,16 +2315,22 @@ impl IndexWriterThread {
                             started.elapsed().as_secs_f64()
                         );
                     }
+                    create_deferred_indexes(&tx, &deferred)?;
                     tx.commit()?;
                     Ok(cleared)
                 })();
                 match cleared {
-                    Ok(true) => self
-                        .commits
-                        .locked()
-                        .committed(crate::completion::CommittedParts::CONTENT),
+                    Ok(true) => {
+                        self.commits
+                            .locked()
+                            .committed(crate::completion::CommittedParts::CONTENT);
+                        // Every session marked during the fill folds once now.
+                        self.summaries
+                            .request(summary_thread::SummaryWaiter::Nobody);
+                    }
                     Ok(false) => {}
                     Err(error) => {
+                        self.deferred_indexes = deferred;
                         self.after_failed_unit(&error, &[]);
                         crate::log!(warning, "writer: index start: {error}");
                     }
@@ -3019,7 +3136,7 @@ impl IndexWriterThread {
                 &tx,
                 &mut meter.messages,
                 &self.foreground_summaries,
-                self.defers_composition(true),
+                self.defers_composition(),
             )?;
             meter.composed();
             let started = std::time::Instant::now();
@@ -3206,7 +3323,7 @@ pub(crate) fn taking_in(index: &Connection) -> Result<Option<(u64, u64)>> {
 }
 
 /// How long the writer waits without work before it truncates its logs.
-const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Adds `other`'s figures to `report`.
 fn merge_report(report: &mut WriteReport, other: WriteReport) {

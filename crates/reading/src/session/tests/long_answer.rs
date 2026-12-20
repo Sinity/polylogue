@@ -134,7 +134,9 @@ fn snapshot_read_page_and_stream_keep_parent_and_child_while_summaries_are_held(
             request.delivery = ReadDelivery::Stream;
             crate::stream(&reader, &services, &request, &operation, &mut output).unwrap();
             assert_eq!(reader.read_position().unwrap(), before);
-            assert_eq!(pool.reader().unwrap().read_position().unwrap(), advanced);
+            // Both accepted reads stay pinned. A third transaction can
+            // already see a later background publication.
+            assert_eq!(fresh.read_position().unwrap(), advanced);
             page
         });
     let text: Vec<_> = page

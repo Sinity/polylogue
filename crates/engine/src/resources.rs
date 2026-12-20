@@ -59,10 +59,12 @@ impl ProcessAllowance {
                 .ancestors()
                 .take_while(|path| path.starts_with(cgroups))
             {
-                if let Ok(limit) = fs::read_to_string(parent.join("memory.max"))
-                    && let Ok(limit) = limit.trim().parse::<u64>()
-                {
-                    memory_bytes = Some(memory_bytes.map_or(limit, |bytes| bytes.min(limit)));
+                for file in ["memory.max", "memory.high"] {
+                    if let Ok(limit) = fs::read_to_string(parent.join(file))
+                        && let Ok(limit) = limit.trim().parse::<u64>()
+                    {
+                        memory_bytes = Some(memory_bytes.map_or(limit, |bytes| bytes.min(limit)));
+                    }
                 }
                 if let Ok(limit) = fs::read_to_string(parent.join("cpu.max")) {
                     let mut fields = limit.split_whitespace();

@@ -489,3 +489,15 @@ fn unrecognized_files_are_counted_by_top_directory_and_extension() {
         );
     }
 }
+
+#[test]
+fn repository_instruction_outweighs_an_incidental_memory_directory() {
+    assert_eq!(
+        row("tool-context", "/work/memory/project/AGENTS.md"),
+        unlinked("codex", "instructions")
+    );
+    assert_eq!(
+        row("tool-context", "/home/op/.claude/memory/AGENTS.md"),
+        unlinked("claude-code", "memory")
+    );
+}

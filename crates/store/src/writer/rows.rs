@@ -204,6 +204,7 @@ pub(crate) fn write_append(
     }
     let a = &p.counts;
     let groups = [
+        ("fault:", &a.field_faults, 0),
         ("fault:attachment: ", &p.rows.attachment_faults, 0),
         ("skipped:", &a.skipped, 1),
         ("unreadable:", &a.unreadable, 0),
@@ -370,21 +371,8 @@ pub(super) fn apply_composed(
         .collect::<Result<Vec<_>>>()?;
     finish_summaries(&tx, &changes, counter)?;
     super::record::composition_pending(&tx)?;
-    let violations: Vec<(String, i64, String)> = tx
-        .prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")?
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get::<_, Option<i64>>(1)?.unwrap_or(-1),
-                r.get(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    if !violations.is_empty() {
-        return Err(StoreError::internal(format_args!(
-            "composed rows name rows that are gone: {violations:?}"
-        )));
-    }
+    // The writer enforces references, so composed rows that name a row gone
+    // since their snapshot fail the commit, and the unit rolls back.
     tx.commit()?;
     let written = applied
         .iter()

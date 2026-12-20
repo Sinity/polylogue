@@ -113,7 +113,8 @@ CREATE TABLE background_outcome (
   call_id           TEXT NOT NULL,
   position          INTEGER NOT NULL,
   body              TEXT NOT NULL,           -- the model BackgroundUpdate as JSON
-  PRIMARY KEY (input_pk, chain, session_id, call_id)
+  turn_id           TEXT NOT NULL,           -- empty when the source has no turn scope
+  PRIMARY KEY (input_pk, chain, session_id, call_id, turn_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX background_outcome_call ON background_outcome(session_id, call_id);
 

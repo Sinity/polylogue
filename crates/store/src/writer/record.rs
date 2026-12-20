@@ -297,7 +297,7 @@ impl MessageWork {
 #[derive(Clone, Copy)]
 struct Sample {
     at: Instant,
-    sql: crate::activity::WriterStatements,
+    sql: crate::activity::WriterTotals,
 }
 
 impl Sample {

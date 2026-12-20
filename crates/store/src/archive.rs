@@ -91,6 +91,13 @@ impl MemoryBudget {
             total: bytes.saturating_mul(3).saturating_div(4),
         }
     }
+    /// The share given to a replacement index writer running beside the
+    /// serving writer, so both stay within the single process allowance.
+    pub fn replacement(self) -> Self {
+        Self {
+            total: (self.total / 2).max(1),
+        }
+    }
     pub fn total(self) -> u64 {
         self.total
     }
@@ -806,6 +813,15 @@ pub fn open_write(path: &Path, cache_mib: i64) -> Result<Connection> {
     conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT)?;
     crate::search::files::attach(&conn)?;
     Ok(conn)
+}
+
+/// Releases unused clean pages from a connection's SQLite page cache back
+/// to the allocator. Called once a writer or helper thread goes idle after a
+/// burst or rebuild, so cold cache pages do not stay allocated or swapped out.
+pub(crate) fn shrink_memory(conn: &Connection) {
+    if let Err(error) = conn.execute_batch("PRAGMA shrink_memory;") {
+        crate::log!(warning, "shrink memory: {error}");
+    }
 }
 
 /// The statement cache and page cache of a write connection.

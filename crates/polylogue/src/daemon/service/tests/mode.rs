@@ -51,6 +51,7 @@ fn launch(startup: crate::config::Startup) -> std::io::Result<Runtime> {
         startup.config,
         startup.engine,
         polylogue_engine::Lifetime::UntilStopped,
+        startup.client.programs,
         &Default::default(),
     )
 }

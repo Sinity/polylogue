@@ -366,6 +366,17 @@ pub fn variable_roots() -> Vec<(&'static str, Root)> {
     roots
 }
 
+/// Which evidence a database contributes. Derived tables can establish
+/// membership independently of the original records they repeat.
+#[derive(Debug, Clone, Copy)]
+pub enum DatabaseRows {
+    All,
+    Membership {
+        tables: &'static [&'static str],
+        column: &'static str,
+    },
+}
+
 /// What is stored for a file found at an origin's location.
 #[derive(Debug, Clone, Copy)]
 pub enum Capture {
@@ -375,7 +386,10 @@ pub enum Capture {
     /// written by the store and parsed in place of the database, never
     /// page images. `is_input` says which found files are databases; the
     /// origin's other files are stored as bytes.
-    RowDump { is_input: fn(&Path) -> bool },
+    RowDump {
+        is_input: fn(&Path) -> bool,
+        rows: fn(&Path) -> DatabaseRows,
+    },
 }
 
 impl Capture {
@@ -488,6 +502,8 @@ pub struct OriginSpec {
     /// What this origin's files are when they are side files (stored, not
     /// read as sessions), from the path they were found at.
     pub side_file: Option<SideFileOf>,
+    /// Native instructions and memories among the files this origin keeps.
+    pub native_documents: bool,
     /// How the store finds the stored bytes an attachment of this origin's
     /// messages names.
     pub attachments: AttachmentRule,
@@ -642,6 +658,24 @@ pub struct LinkPrefix {
 }
 
 impl OriginSpec {
+    pub fn native_document(&self, path: &Path) -> Option<crate::document::native::NativeDocument> {
+        if !self.native_documents {
+            return None;
+        }
+        crate::document::native::NativeDocument::at(path, self.side_file?(path)?)
+    }
+
+    pub fn open_input(&self, path: &Path, input: &str, chain: i64) -> Option<Parse> {
+        self.native_document(path)
+            .map(|file| file.open(input, chain))
+            .or_else(|| (self.open)(path))
+    }
+
+    /// Some origins keep other side files without projecting them.
+    pub fn documents_only(&self) -> bool {
+        self.native_documents && self.support == Support::NoParser
+    }
+
     /// The parser version of this origin's chains: its parts' names and
     /// numbers in declaration order (`record-readers=1,…,codex=4`).
     pub fn parse_version(&self) -> String {
@@ -744,7 +778,7 @@ impl OriginSpec {
 
     pub fn is_row_dump(&self, path: &Path) -> bool {
         match self.capture {
-            Capture::RowDump { is_input } => is_input(path),
+            Capture::RowDump { is_input, .. } => is_input(path),
             Capture::Bytes => false,
         }
     }
@@ -811,6 +845,7 @@ const LIVE: OriginSpec = OriginSpec {
     compressed_form_of: None,
     owned_append_only: false,
     side_file: None,
+    native_documents: false,
     attachments: AttachmentRule::ImportMembers,
 };
 
@@ -848,7 +883,9 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "claude-code-side",
+        native_documents: true,
         parts: parts!(
+            crate::document::native::PART,
             crate::claude_code::PART,
             crate::claude_code::side::PART,
             crate::inline_bytes::PART
@@ -913,6 +950,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         root: crate::codex::database::ROOT,
         locations: crate::codex::database::LOCATIONS,
         capture: Capture::RowDump {
+            rows: crate::codex::database::rows,
             is_input: crate::codex::database::is_row_dump,
         },
         recognize: crate::codex::database::recognize,
@@ -945,6 +983,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         parts: parts!(crate::antigravity::database::PART, crate::row_dump::PART),
         locations: crate::antigravity::database::LOCATIONS,
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::antigravity::database::is_row_dump,
         },
         recognize: crate::antigravity::database::recognize,
@@ -973,6 +1012,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         root: crate::locations::HERMES_ROOT,
         locations: crate::hermes::LOCATIONS,
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::hermes::is_database,
         },
         recognize: crate::hermes::recognize,
@@ -1091,6 +1131,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         },
         locations: &["logs.db"],
         capture: Capture::RowDump {
+            rows: |_| DatabaseRows::All,
             is_input: crate::datasette_llm::is_database,
         },
         recognize: crate::datasette_llm::recognize,
@@ -1121,6 +1162,8 @@ pub static ORIGINS: &[OriginSpec] = &[
     OriginSpec {
         import: Import::NOT_IMPORTED,
         name: TOOL_CONTEXT,
+        native_documents: true,
+        parts: parts!(crate::document::native::PART),
         support: Support::NoParser,
         recognize: recognizes_all,
         side_file: Some(crate::locations::tool_side_file),
@@ -1130,7 +1173,10 @@ pub static ORIGINS: &[OriginSpec] = &[
         import: Import::NOT_IMPORTED,
         name: TOOL_DATABASE,
         support: Support::NoParser,
-        capture: Capture::RowDump { is_input: |_| true },
+        capture: Capture::RowDump {
+            is_input: |_| true,
+            rows: |_| DatabaseRows::All,
+        },
         recognize: recognizes_all,
         side_file: Some(crate::locations::tool_side_file),
         ..LIVE

@@ -22,6 +22,7 @@ pub(crate) fn write(
             request,
             counter,
             hash,
+            pin: &|_, _| panic!("a quotation needs a source snapshot"),
             quote: &|_| Ok(None),
             reading: &|_| Ok(None),
             facts: &mut Vec::new(),
@@ -51,6 +52,7 @@ pub(crate) fn revise(
             request,
             counter,
             hash,
+            pin: &|_, _| panic!("a quotation needs a source snapshot"),
             quote: &|_| Ok(None),
             reading: &|_| Ok(None),
             facts: &mut Vec::new(),
@@ -960,6 +962,7 @@ fn a_concurrent_creator_places_on_the_page_that_exists() {
         &tx,
         "r2",
         Append {
+            origin: None,
             destination: Destination::Ensure("foo".into()),
             section: None,
             items: Items::Rows(vec![(reference("page:other"), None); 2], Display::default()),

@@ -75,7 +75,10 @@ impl Pending {
     pub(crate) fn of(pending: PendingChain, walked: bool, chunk: u64) -> Option<Self> {
         let origin = polylogue_sources::origin::by_name(&pending.format)
             .filter(|o| pending.sidecar.is_some() || has_parse(o))?;
-        let parser = pending.path.as_ref().and_then(|path| (origin.open)(path));
+        let parser = pending
+            .path
+            .as_ref()
+            .and_then(|path| origin.open_input(path, &pending.input, pending.chain));
         let from = if parser.as_ref().is_some_and(Parse::reads_in_order) {
             pending.parse_from
         } else {
@@ -230,11 +233,13 @@ impl Pending {
             }
             HookInterpretation::Ordinary => {}
         }
-        (self.origin.open)(path).or_else(|| {
-            self.origin
-                .is_row_dump(path)
-                .then(polylogue_sources::row_dump::open)
-        })
+        self.origin
+            .open_input(path, &self.input.id, self.chain)
+            .or_else(|| {
+                self.origin
+                    .is_row_dump(path)
+                    .then(polylogue_sources::row_dump::open)
+            })
     }
 
     /// How the chain's parse shares the workers.
@@ -1256,15 +1261,16 @@ pub(crate) fn input_key(id: impl Into<String>, origin: &OriginSpec, imported: bo
 
 /// A parsed origin whose parser does not read the recorded path.
 fn unread_path(origin: &OriginSpec, path: &std::path::Path) -> Option<String> {
-    (origin.support == polylogue_sources::Support::Parsed && (origin.open)(path).is_none()).then(
-        || {
-            format!(
-                "no {} parser reads the recorded path {}",
-                origin.name,
-                path.display()
-            )
-        },
-    )
+    (origin.support == polylogue_sources::Support::Parsed
+        && origin.native_document(path).is_none()
+        && (origin.open)(path).is_none())
+    .then(|| {
+        format!(
+            "no {} parser reads the recorded path {}",
+            origin.name,
+            path.display()
+        )
+    })
 }
 
 /// Whether a chain's state holds rows that reading it from its first byte

@@ -20,8 +20,7 @@ fn begin() -> serde_json::Value {
 
 fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, OutputError> {
     let engine = polylogue_engine::Config::new(
-        destination.parent().unwrap().to_owned(),
-        Default::default(),
+        polylogue_engine::Roots::new(destination.parent().unwrap().to_owned()),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,
@@ -181,8 +180,7 @@ fn observe_stream_line(
     mut after: impl FnMut(&str),
 ) -> Result<u8, OutputError> {
     let engine = polylogue_engine::Config::new(
-        root.to_owned(),
-        Default::default(),
+        polylogue_engine::Roots::new(root.to_owned()),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,
@@ -455,8 +453,7 @@ fn write_with_snapshot(header: serde_json::Value) -> u8 {
 fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
     let root = tempfile::tempdir().unwrap();
     let engine = polylogue_engine::Config::new(
-        root.path().to_owned(),
-        Default::default(),
+        polylogue_engine::Roots::new(root.path().to_owned()),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         1,

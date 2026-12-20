@@ -61,6 +61,13 @@ pub(super) fn bundle(
     fixture: &crate::Fixture,
     directory: &Path,
 ) -> Vec<polylogue_model::bundle::Record> {
+    bundle_for(fixture, directory, "session:claude-code:stored")
+}
+fn bundle_for(
+    fixture: &crate::Fixture,
+    directory: &Path,
+    target: &str,
+) -> Vec<polylogue_model::bundle::Record> {
     std::fs::create_dir(directory).unwrap();
     wait_caught_up(fixture);
     let output = cli(
@@ -69,7 +76,7 @@ pub(super) fn bundle(
             "--deadline",
             "none",
             "--json",
-            "session:claude-code:stored",
+            target,
             "read",
             "--format",
             "jsonl",
@@ -716,6 +723,168 @@ fn tool_output_span_reads_and_traces_the_result_message() {
                 })
                 .collect();
             assert_eq!(records, [target, "message:claude-code:u1"]);
+        },
+    );
+}
+
+#[test]
+fn user_state_moves_between_archives_twice() {
+    use polylogue_model::bundle::Record;
+    let requests = |records: Vec<Record>| {
+        records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Authored(record) => Some(record.prepared),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    with_source(
+        &[source_record("u1", "user", json!("seed"))],
+        |fixture, directory| {
+            for title in ["first", "amended"] {
+                let noted = cli(
+                    fixture,
+                    &[
+                        "--json",
+                        "session:claude-code:stored",
+                        "note",
+                        title,
+                        "--as",
+                        "title",
+                    ],
+                );
+                assert!(noted.status.success(), "{noted:?}");
+            }
+            let transfer = directory.join("transfer");
+            let expected = requests(bundle(fixture, &transfer));
+            assert_eq!(expected.len(), 2, "both revisions travel");
+            assert_eq!(
+                expected[0].effect.annotations[0].root,
+                expected[1].effect.annotations[0].root
+            );
+            let restore = directory.join("restore");
+            let restored = crate::Fixture::new(
+                &restore.join("archive"),
+                &restore.join("home"),
+                &restore.join("config"),
+            );
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
+            for pass in 1..=2 {
+                let imported = cli(
+                    &restored,
+                    &[
+                        "--deadline",
+                        "none",
+                        "--json",
+                        "import",
+                        transfer.to_str().unwrap(),
+                    ],
+                );
+                assert!(imported.status.success(), "{imported:?}");
+                assert_eq!(
+                    requests(bundle(&restored, &directory.join(format!("copy-{pass}")))),
+                    expected
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn kept_result_moves_with_its_original_save() {
+    use polylogue_model::bundle::Record;
+    with_source(
+        &[source_record("u1", "user", json!("seed"))],
+        |fixture, directory| {
+            let saved = cli(
+                fixture,
+                &[
+                    "--request-id",
+                    "kept-original",
+                    "--all",
+                    "messages | sort by id",
+                    "save",
+                    "sample",
+                ],
+            );
+            assert!(saved.status.success(), "{saved:?}");
+            let export = |fixture: &crate::Fixture, path: &Path| {
+                bundle_for(fixture, path, "result:sample")
+                    .into_iter()
+                    .find_map(|record| match record {
+                        Record::Authored(record)
+                            if !record.prepared.effect.saved_rows.is_empty() =>
+                        {
+                            Some(record.prepared)
+                        }
+                        _ => None,
+                    })
+                    .expect("whole result includes the accepted Save")
+            };
+            let path = directory.join("kept");
+            let original = export(fixture, &path);
+            let restore = directory.join("restore");
+            let restored = crate::Fixture::new(
+                &restore.join("archive"),
+                &restore.join("home"),
+                &restore.join("config"),
+            );
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
+            let imported = cli(
+                &restored,
+                &[
+                    "--deadline",
+                    "none",
+                    "--json",
+                    "import",
+                    path.to_str().unwrap(),
+                ],
+            );
+            assert!(imported.status.success(), "{imported:?}");
+            assert_eq!(export(&restored, &directory.join("again")), original);
+        },
+    );
+}
+
+#[test]
+fn page_bundle_carries_its_placed_text() {
+    with_source(
+        &[source_record("u1", "user", json!("seed"))],
+        |fixture, directory| {
+            for args in [
+                ["page:guide", "note", "Guide", "--as", "page"],
+                ["page:guide", "note", "Findings", "--as", "heading"],
+                ["page:guide", "note", "Only once", "--section", "Findings"],
+            ] {
+                let output = cli(fixture, &args);
+                assert!(output.status.success(), "{output:?}");
+            }
+            let path = directory.join("page");
+            bundle_for(fixture, &path, "page:guide");
+            let restore = directory.join("restore");
+            let restored = crate::Fixture::new(
+                &restore.join("archive"),
+                &restore.join("home"),
+                &restore.join("config"),
+            );
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
+            let imported = cli(
+                &restored,
+                &[
+                    "--deadline",
+                    "none",
+                    "--json",
+                    "import",
+                    path.to_str().unwrap(),
+                ],
+            );
+            assert!(imported.status.success(), "{imported:?}");
+            let page = cli(&restored, &["page:guide", "read", "--format", "markdown"]);
+            assert!(page.status.success(), "{page:?}");
+            let text = String::from_utf8(page.stdout).unwrap();
+            assert!(text.contains("Findings"), "{text}");
+            assert_eq!(text.matches("Only once").count(), 1, "{text}");
         },
     );
 }

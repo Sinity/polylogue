@@ -58,7 +58,8 @@ mod source_read;
 /// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
 fn has_parse(origin: &OriginSpec) -> bool {
-    origin.support == Support::Parsed
+    origin.native_documents
+        || origin.support == Support::Parsed
         || (origin.support == Support::NoParser && origin.capture.is_row_dump())
 }
 
@@ -196,16 +197,40 @@ impl From<polylogue_store::StoreError> for EngineError {
     }
 }
 
+/// Tool locations resolved independently of machine identity and resource limits.
 #[derive(Debug, Clone)]
-pub struct Config {
-    /// The one wall clock supplied by the binary boundary.
-    pub clock: polylogue_model::WallClock,
+pub struct Roots {
     /// The home directory origins' locations are relative to.
     pub home: PathBuf,
     /// Tools' own location variables (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`)
     /// as the running user set them. An origin whose root names one of
     /// these reads from it instead of its default under `home`.
     pub tool_dirs: BTreeMap<String, PathBuf>,
+}
+
+impl Roots {
+    pub fn new(home: PathBuf) -> Self {
+        Self {
+            home,
+            tool_dirs: BTreeMap::new(),
+        }
+    }
+
+    /// The directory an origin's locations are relative to.
+    pub fn root(&self, root: polylogue_sources::origin::Root) -> PathBuf {
+        match root.env.and_then(|var| self.tool_dirs.get(var)) {
+            Some(dir) if dir.is_absolute() => dir.clone(),
+            Some(dir) => self.home.join(dir),
+            None => self.home.join(root.default),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// The one wall clock supplied by the binary boundary.
+    pub clock: polylogue_model::WallClock,
+    pub roots: Roots,
     /// The process allowance shared by caches, queued work and parse workers.
     pub memory_budget: polylogue_store::archive::MemoryBudget,
     /// Parse workers, bounded by CPU and memory allowances.
@@ -289,13 +314,8 @@ impl Config {
         Ok(bytes)
     }
 
-    /// The directory an origin's locations are relative to.
     pub fn root(&self, root: polylogue_sources::origin::Root) -> PathBuf {
-        match root.env.and_then(|var| self.tool_dirs.get(var)) {
-            Some(dir) if dir.is_absolute() => dir.clone(),
-            Some(dir) => self.home.join(dir),
-            None => self.home.join(root.default),
-        }
+        self.roots.root(root)
     }
 
     /// Polylogue's own state directory (`$XDG_STATE_HOME/polylogue`): the
@@ -322,14 +342,13 @@ impl Config {
     /// Construct from facts captured once by the binary. Location overrides
     /// are resolved to absolute paths before they cross this boundary.
     pub fn new(
-        home: PathBuf,
-        tool_dirs: BTreeMap<String, PathBuf>,
+        roots: Roots,
         machine: String,
         host: String,
         workers: usize,
         clock: polylogue_model::WallClock,
     ) -> Result<Self, EngineError> {
-        if !home.is_absolute() || tool_dirs.values().any(|path| !path.is_absolute()) {
+        if !roots.home.is_absolute() || roots.tool_dirs.values().any(|path| !path.is_absolute()) {
             return Err(polylogue_model::Reason::BadConfiguration {
                 problem: "configured locations must be absolute".into(),
             }
@@ -346,8 +365,7 @@ impl Config {
         // the worker count, so a default never caps a larger machine.
         Ok(Self {
             clock,
-            home,
-            tool_dirs,
+            roots,
             workers,
             memory_budget: Default::default(),
             reader_memory_bytes: 128 << 20,
@@ -767,6 +785,8 @@ pub struct UserStateReport {
 
 /// Messages the loop thread waits on.
 pub enum LoopMsg {
+    /// Native instruction paths observed at live harness working directories.
+    Instructions(std::collections::BTreeSet<std::path::PathBuf>),
     /// Something changed under a watched location.
     Changed,
     /// Wake the scheduler for a group the inputs writer has already accepted.
@@ -952,8 +972,7 @@ impl Engine {
 #[cfg(test)]
 fn test_config() -> Config {
     Config::new(
-        PathBuf::from("/synthetic/home"),
-        BTreeMap::new(),
+        Roots::new(PathBuf::from("/synthetic/home")),
         "synthetic-machine".into(),
         "synthetic-host".into(),
         2,

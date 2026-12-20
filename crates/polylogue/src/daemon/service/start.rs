@@ -1,6 +1,7 @@
 //! Opening the archive and owning application workers.
 use super::{Daemon, acts};
 use crate::daemon::lifecycle::{LifecycleStage, Progress, join_worker};
+use crate::daemon::server::DaemonRun;
 use polylogue_engine::{Config, Engine, Lifetime, LoopStatus, RunSummary, SharedLoopStatus};
 use polylogue_store::{Archive, ReadPool};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -242,12 +243,18 @@ pub fn start(
     deployment: Arc<crate::config::Config>,
     config: Config,
     lifetime: Lifetime,
+    programs: Vec<std::path::PathBuf>,
     progress: &Progress,
 ) -> std::io::Result<Runtime> {
     let mut lock = Archive::begin_open(&deployment.archive, deployment.price_catalog())
         .map_err(std::io::Error::other)?;
+    let run = DaemonRun {
+        captures: config.captures,
+        lifetime,
+        prepared_index: None,
+    };
     let mut runtime = start_owned(
-        deployment, config, lifetime, progress, &mut lock, None, None,
+        deployment, config, &run, progress, &mut lock, None, programs,
     )?;
     runtime.local_owner = Some(lock);
     Ok(runtime)
@@ -256,12 +263,14 @@ pub fn start(
 pub(crate) fn start_owned(
     deployment: Arc<crate::config::Config>,
     config: Config,
-    lifetime: Lifetime,
+    run: &DaemonRun,
     progress: &Progress,
     lock: &mut polylogue_store::ArchiveLock,
     previous_run: Option<crate::protocol::status::RunEnd>,
-    prepared_index: Option<&std::ffi::OsStr>,
+    programs: Vec<std::path::PathBuf>,
 ) -> std::io::Result<Runtime> {
+    let lifetime = run.lifetime;
+    let prepared_index = run.prepared_index.as_deref().map(std::ffi::OsStr::new);
     let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
     // Computing the socket protocol's identity writes its cache for this
@@ -327,7 +336,6 @@ pub(crate) fn start_owned(
     let hosts = crate::hosting::dir(&deployment.paths, &archive.root);
     let spool = settings.spool_dir(polylogue_sources::hook_spool::ORIGIN);
     let warm = crate::daemon::daemon_cache::DaemonCache::new(&archive, settings.clock.clone());
-    let programs = deployment.programs.clone();
     let daemon = Arc::new(Daemon {
         clock: settings.clock.clone(),
         config: deployment,

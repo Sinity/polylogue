@@ -66,6 +66,7 @@ impl ComposeThread {
         };
         let handle = polylogue_model::spawn_named(THREAD, move || {
             let mut settling = false;
+            let mut cache_warm = false;
             loop {
                 // A round that left a component still receiving its
                 // statements composes it once no commit has marked
@@ -74,6 +75,18 @@ impl ComposeThread {
                     match woken.recv_timeout(SETTLE) {
                         Ok(first) => (first, false),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, true),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else if cache_warm {
+                    match woken.recv_timeout(super::IDLE_AFTER) {
+                        Ok(first) => (first, false),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(conn) = worker.conn.as_ref() {
+                                crate::archive::shrink_memory(conn);
+                            }
+                            cache_warm = false;
+                            continue;
+                        }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 } else {
@@ -114,6 +127,7 @@ impl ComposeThread {
                 if gone {
                     break;
                 }
+                cache_warm = worker.conn.is_some();
             }
         })?;
         Ok(Self {
@@ -279,9 +293,18 @@ impl Worker {
         let slots = lent.as_ref().map_or(0, |lent| lent.slots);
         let mut in_flight: VecDeque<(BTreeSet<String>, BTreeMap<String, Mark>, Running)> =
             VecDeque::new();
-        let mut replies = Vec::new();
+        let mut replies: VecDeque<Receiver<Result<bool>>> = VecDeque::new();
         let mut failed = Vec::new();
         for (names, marks) in due {
+            // A pending reply can still own the entire component in the
+            // writer queue. Keep only a worker round ahead of the writer.
+            while replies.len() >= slots.max(1) {
+                if let Some(reply) = replies.pop_front() {
+                    reply
+                        .recv()
+                        .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)??;
+                }
+            }
             self.stopping.check()?;
             if in_flight.len() < slots
                 && let Some(lent) = &lent
@@ -295,7 +318,7 @@ impl Worker {
                 .map_err(StoreError::from)
                 .and_then(|snapshot| composed(&ComposeInput::of_names(&snapshot, names.clone())?));
             match rows {
-                Ok(rows) => replies.push(self.send(rows)?),
+                Ok(rows) => replies.push_back(self.send(rows)?),
                 Err(error) => failed.push((names, marks, error)),
             }
             if in_flight.len() >= slots
@@ -306,7 +329,7 @@ impl Worker {
                         "a composition worker ended without a result",
                     ))
                 }) {
-                    Ok(rows) => replies.push(self.send(rows)?),
+                    Ok(rows) => replies.push_back(self.send(rows)?),
                     Err(error) => failed.push((names, marks, error)),
                 }
             }
@@ -317,7 +340,7 @@ impl Worker {
                     "a composition worker ended without a result",
                 ))
             }) {
-                Ok(rows) => replies.push(self.send(rows)?),
+                Ok(rows) => replies.push_back(self.send(rows)?),
                 Err(error) => failed.push((names, marks, error)),
             }
         }

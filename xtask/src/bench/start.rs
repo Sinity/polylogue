@@ -47,6 +47,7 @@ pub fn run(
         return Err(format!("{} holds no archive", args.archive.display()));
     }
     let limits = Limits {
+        inherited: false,
         memory_max: args.memory_max.clone(),
         cpus: args.cpus.clone(),
         priority: args.priority.clone(),

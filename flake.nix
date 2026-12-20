@@ -68,6 +68,7 @@
             inherit (build.checks) nix-fmt settings;
             inherit (shells) compiler-cache;
             inherit modules;
+            formats = build.checks.formats;
           }
         );
         services = import ./nix/checks/services.nix {

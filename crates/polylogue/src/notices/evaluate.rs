@@ -1,0 +1,439 @@
+//! Translate confirmed local revisions and complete selections into observations.
+use super::*;
+use polylogue_model::{Reference, RevisionReference, authorship::Channel};
+use polylogue_reading::operation::Context;
+use polylogue_store::{Reader, read::authored_read::AuthoredRead};
+use shared_signals::{
+    ActiveRule, AdvanceOutput, Author, Evaluation, Occurrence, Origin, Row, RuleVersion,
+};
+use std::collections::BTreeSet;
+
+pub(super) fn defaults() -> Vec<ActiveRule> {
+    [
+        (
+            "agent waiting on you",
+            "sessions where waiting:true",
+            300_000,
+        ),
+        (
+            "brief lost",
+            "deliveries where (event:session_brief OR event:search_brief) outcome:not_sent",
+            0,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, query, delay)| ActiveRule {
+        version: RuleVersion {
+            product: "polylogue".into(),
+            id: format!("builtin:{name}"),
+            revision: 1,
+        },
+        rule: shared_signals::Rule {
+            name: name.into(),
+            query: query.into(),
+            fires: Default::default(),
+            duration: shared_signals::Duration(delay),
+            min_change: 1,
+            deliver: Default::default(),
+            target: None,
+            command: None,
+            interrupt: false,
+            quiet_hours: None,
+            rate_limit: None,
+            scope: None,
+            to: vec![],
+            enabled: true,
+        },
+        author: Author::Shipped,
+        via: "builtin".into(),
+        live: delay > 0,
+        shipped: Default::default(),
+    })
+    .collect()
+}
+
+fn confirmed(
+    reader: &Reader<'_>,
+    annotation: &Annotation,
+    machine: &str,
+) -> Result<Option<Author>, HeldNoticeBody> {
+    let reference = annotation.fact.reference();
+    let root = RevisionReference {
+        root: annotation.fact.root.clone(),
+        revision: None,
+    };
+    if !reader
+        .annotation_family_state(&root)?
+        .is_some_and(|s| s.heads.as_slice() == std::slice::from_ref(&reference))
+    {
+        return Ok(None);
+    }
+    let Some(AuthoredRead::Local { record, .. }) = reader.authored_record(&reference)? else {
+        return Ok(None);
+    };
+    let request = &record.prepared.request;
+    let Some(step) = polylogue_model::authored::LineStep::of_id(&request.id) else {
+        return Ok(None);
+    };
+    if request.machine != machine
+        || matches!(
+            request.authorship.via,
+            Channel::Import | Channel::Hook | Channel::Daemon
+        )
+        || !reader.owns_line_execution(&step.line)?
+        || !reader
+            .line_step_result(&step, machine, &request.authorship)?
+            .is_some_and(|s| s.bound)
+    {
+        return Ok(None);
+    }
+    Ok(match &request.authorship.author {
+        polylogue_model::Author::Operator => Some(Author::Operator),
+        polylogue_model::Author::Agent(Some(id)) => Some(Author::Agent(id.to_string())),
+        polylogue_model::Author::Script(program) => Some(Author::Producer(program.clone())),
+        _ => None,
+    })
+}
+
+fn observe(
+    reader: &Reader<'_>,
+    context: &Arc<Context>,
+    evaluator: &Evaluator,
+    active: &ActiveRule,
+) -> Result<Evaluation, HeldNoticeBody> {
+    let ask = crate::daemon::query::QueryRequest::new(&active.rule.query, Arc::clone(context));
+    let options = crate::daemon::query::execution_options(reader, &ask, 0)?;
+    let selection = reader.prepare_query_selection(&active.rule.query, &options)?;
+    let program = selection.program();
+    if !program.incomplete.is_empty() {
+        return Err(program.incomplete.join(", ").into());
+    }
+    let at = context.clock.now.as_millisecond();
+    let mut seen = BTreeSet::new();
+    let mut rows = Vec::new();
+    let mut value = None;
+    reader.visit_occurrences(
+        &selection,
+        None,
+        true,
+        |_, row| -> Result<_, HeldNoticeBody> {
+            use std::ops::ControlFlow::Continue;
+            let target = row
+                .hit
+                .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+            let reference = match target {
+                Some(Reference::Session(session)) => {
+                    Reference::Session(reader.logical_root(&session)?).to_string()
+                }
+                Some(Reference::Delivery(id)) => {
+                    if active.author != Author::Shipped
+                        || reader.delivery(&id)?.is_none_or(|(record, _)| {
+                            record.sender == polylogue_model::DeliverySender::Signal
+                        })
+                    {
+                        return Ok(Continue(()));
+                    }
+                    Reference::Delivery(id).to_string()
+                }
+                Some(reference) => reference.to_string(),
+                None => canonical_json::canonical_hash(
+                    "notice-row",
+                    row.identity
+                        .as_ref()
+                        .ok_or("notice result has no stable identity")?,
+                )
+                .map_err(|e| e.to_string())?
+                .to_hex()
+                .to_string(),
+            };
+            if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
+                || !seen.insert(reference.clone())
+            {
+                return Ok(Continue(()));
+            }
+            if rows.is_empty() && row.aggregates.len() == 1 {
+                value = row.aggregates.values().next().copied().flatten()
+            } else {
+                value = None
+            }
+            let occurrence = Occurrence {
+                id: reference.clone(),
+                period: String::new(),
+            };
+            let observed = evaluator
+                .observed_row(&active.version, &occurrence)
+                .map_or(at, |old| old.observed);
+            rows.push(Row {
+                occurrence,
+                reference,
+                observed,
+                start: None,
+                end: None,
+                origin: Origin::Source,
+                evidence: row.values,
+            });
+            Ok(Continue(()))
+        },
+    )?;
+    Ok(Evaluation {
+        rule: active.version.clone(),
+        at,
+        complete: true,
+        rows,
+        value,
+    })
+}
+
+pub(super) fn advance(
+    checkpoint: &mut Checkpoint,
+    rules: Vec<ActiveRule>,
+    observations: Vec<Evaluation>,
+    at: i64,
+    calendar: &DayCalendar,
+    resuming: bool,
+) -> Result<AdvanceOutput, HeldNoticeBody> {
+    let evaluator = &mut checkpoint.evaluator;
+    for old in &checkpoint.rules {
+        if !rules.iter().any(|r| r.version.id == old.version.id) {
+            evaluator.withdraw(&old.version)
+        }
+    }
+    for rule in &rules {
+        evaluator
+            .replace_rule(rule.clone(), at, calendar)
+            .map_err(|e| e.to_string())?
+    }
+    checkpoint.rules = rules;
+    for observation in observations {
+        evaluator.observe(observation).map_err(|e| e.to_string())?
+    }
+    let host = checkpoint
+        .host
+        .as_mut()
+        .ok_or("missing standalone host policy")?;
+    if resuming {
+        evaluator.resume(at, calendar, host)
+    } else {
+        evaluator.advance(at, calendar, host)
+    }
+    .map_err(|e| e.to_string().into())
+}
+
+#[derive(Default)]
+pub(super) struct Worker {
+    last: Option<polylogue_model::BlobHash>,
+    empty: Option<Evaluator>,
+}
+
+fn next_due(checkpoint: &Checkpoint) -> Option<i64> {
+    checkpoint
+        .evaluator
+        .next_due()
+        .into_iter()
+        .chain(checkpoint.host.as_ref().and_then(HostPolicy::next_due))
+        .min()
+}
+
+impl Worker {
+    pub(super) fn refresh(
+        &mut self,
+        d: &Daemon,
+        context: Arc<Context>,
+    ) -> Result<(Option<i64>, Vec<PendingDelivery>), HeldNoticeBody> {
+        let reader = d.reads.reader()?;
+        let (prior, mut checkpoint) = load_or_initial(d, &reader, &context)?;
+        let now = context.clock.now.as_millisecond();
+        if now < checkpoint.evaluator.now() {
+            return Err("clock precedes the stored evaluator checkpoint".into());
+        }
+        if checkpoint.rules.is_empty()
+            && let Some(empty) = &self.empty
+        {
+            checkpoint.evaluator = empty.clone();
+        }
+        let attention = local_attention(&reader, &context)?;
+        let host = checkpoint
+            .host
+            .as_mut()
+            .ok_or("missing standalone host policy")?;
+        host.set_settings(HostSettings {
+            product: "polylogue".into(),
+            quiet_hours: attention.quiet,
+            away_command: d.config.notices.notifications().away_command.is_some(),
+            ..HostSettings::default()
+        });
+        host.budget.per_hour = attention.budget;
+        let annotations =
+            crate::daemon::query::annotations::list(&reader, "kind:notice_rule", &context)
+                .map_err(|e| e.to_string())?;
+        let firings = reader.last_firings()?;
+        let mut rules = Vec::new();
+        let mut held = Vec::new();
+        let mut unusable = Vec::new();
+        let mut authored = Vec::new();
+        let mut overridden = BTreeSet::new();
+        let mut shown = |id: String, author: String, rule: &shared_signals::Rule| {
+            rules.push(NoticeRule {
+                id,
+                author,
+                name: rule.name.clone(),
+                query: rule.query.clone(),
+                last_fired: firings
+                    .get(&rule.name)
+                    .copied()
+                    .and_then(polylogue_model::Timestamp::from_unix_ms),
+            });
+        };
+        for annotation in annotations {
+            let id = format!("authored:{}", annotation.fact.root);
+            let definition = match definition(&annotation, &d.config.notices.configuration()) {
+                Ok(value) => value,
+                Err(reason) => {
+                    unusable.push(UnusableRule { id, reason });
+                    continue;
+                }
+            };
+            overridden.insert(definition.rule.name.clone());
+            shown(
+                id.clone(),
+                annotation.fact.author.to_string(),
+                &definition.rule,
+            );
+            let Some(author) = confirmed(&reader, &annotation, &checkpoint.owner)? else {
+                held.push(held_rule(&id));
+                continue;
+            };
+            let via = annotation.fact.reference().to_string();
+            let mut revision = 1;
+            if let Some(old) = checkpoint.rules.iter().find(|r| r.version.id == id) {
+                revision = old
+                    .version
+                    .revision
+                    .checked_add(u64::from(old.via != via))
+                    .ok_or("notice revision overflow")?;
+            }
+            authored.push(ActiveRule {
+                version: RuleVersion {
+                    product: "polylogue".into(),
+                    id,
+                    revision,
+                },
+                author,
+                via,
+                rule: definition.rule,
+                live: false,
+                shipped: Default::default(),
+            });
+        }
+        for old in &checkpoint.rules {
+            if let Some(root) = old.version.id.strip_prefix("authored:")
+                && !authored.iter().any(|r| r.version.id == old.version.id)
+                && !held.iter().any(|h| h.id.as_ref() == Some(&old.version.id))
+                && !reader
+                    .annotation_family_state(&RevisionReference {
+                        root: root.into(),
+                        revision: None,
+                    })?
+                    .is_some_and(|s| s.withdrawn())
+            {
+                held.push(held_rule(&old.version.id));
+            }
+        }
+        let mut defaults = defaults();
+        for active in &defaults {
+            if !overridden.contains(&active.rule.name) {
+                shown(active.version.id.clone(), "built-in".into(), &active.rule)
+            }
+        }
+        defaults.retain(|r| !overridden.contains(&r.rule.name));
+        let mut effective =
+            shared_signals::effective_rules(&defaults, &authored).map_err(|e| e.to_string())?;
+        let mut observations = vec![];
+        let filling = reader.index_filling()?;
+        for active in effective.iter().filter(|r| r.rule.enabled) {
+            if filling {
+                held.push(held_rule(&active.version.id));
+                continue;
+            }
+            match observe(&reader, &context, &checkpoint.evaluator, active) {
+                Ok(observation) => observations.push(observation),
+                Err(error) if error.during_stop(d) => return Err(error),
+                Err(error) => held.push(HeldNotice {
+                    id: Some(active.version.id.clone()),
+                    reason: error.reason,
+                    detail: error.detail.map(|detail| *detail),
+                }),
+            }
+        }
+        // A held revision retains its previous baseline. No incomplete
+        // input can withdraw it or advance a pending duration.
+        let blocked = held
+            .iter()
+            .filter_map(|h| h.id.clone())
+            .collect::<BTreeSet<_>>();
+        effective.retain(|r| !blocked.contains(&r.version.id));
+        let idle = effective.iter().all(|r| r.author == Author::Shipped)
+            && observations.iter().all(|o| o.rows.is_empty())
+            && checkpoint
+                .rules
+                .iter()
+                .all(|r| blocked.contains(&r.version.id));
+        for old in &checkpoint.rules {
+            if blocked.contains(&old.version.id) {
+                effective.push(old.clone());
+                observations.push(Evaluation {
+                    rule: old.version.clone(),
+                    at: now,
+                    complete: false,
+                    rows: vec![],
+                    value: None,
+                });
+            }
+        }
+        *d.notice_rules.locked() = Some(NoticeRules::Observed {
+            rules,
+            unusable,
+            held,
+        });
+        d.status.changed();
+        drop(reader);
+        if filling || (idle && !checkpoint.rules.is_empty()) {
+            return Ok((None, vec![]));
+        }
+        // Our own commits also wake the worker. Compare observations without
+        // their sample time so a checkpoint cannot cause another checkpoint.
+        let contents = observations
+            .iter()
+            .map(|o| (&o.rule, o.complete, &o.rows, o.value))
+            .collect::<Vec<_>>();
+        let key = polylogue_model::BlobHash::of(
+            &serde_json::to_vec(&(&effective, contents, attention.quiet, attention.budget))
+                .map_err(|e| e.to_string())?,
+        );
+        let due = next_due(&checkpoint);
+        if self.last == Some(key) && due.is_none_or(|at| at > now) {
+            return Ok((due, vec![]));
+        }
+        let calendar = DayCalendar::new(context.clock.day.clone());
+        let output = advance(
+            &mut checkpoint,
+            effective,
+            observations,
+            now,
+            &calendar,
+            self.last.is_none(),
+        )?;
+        let due = next_due(&checkpoint);
+        // A fresh archive with no matches need not write authored history.
+        // Retain the empty baseline so the first arrival is still new.
+        if idle && output.is_empty() {
+            self.last = Some(key);
+            self.empty = Some(checkpoint.evaluator);
+            return Ok((due, vec![]));
+        }
+        self.empty = None;
+        let pending = outlets::commit(d, &context, prior, checkpoint, output.deliveries)?;
+        self.last = Some(key);
+        Ok((due, pending))
+    }
+}

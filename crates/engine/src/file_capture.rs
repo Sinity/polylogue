@@ -43,6 +43,9 @@ pub(crate) enum Framing {
 
 impl Framing {
     pub(crate) fn of(origin: &OriginSpec, path: &std::path::Path) -> Self {
+        if origin.native_document(path).is_some() {
+            return Self::Document;
+        }
         match (origin.open)(path) {
             Some(Parse::Export(_)) => Self::Stream,
             // A received attachment needs one complete observation. A

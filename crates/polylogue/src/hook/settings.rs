@@ -19,23 +19,20 @@ fn declared(harness: Harness) -> &'static channel::Harness {
 }
 
 /// The harness's hook settings file in its configured directory.
-pub fn settings_path(
-    harness: Harness,
-    config: &polylogue_engine::Config,
-) -> Result<PathBuf, String> {
+pub fn settings_path(harness: Harness, roots: &polylogue_engine::Roots) -> Result<PathBuf, String> {
     match harness {
-        Harness::ClaudeCode => Ok(config
+        Harness::ClaudeCode => Ok(roots
             .root(polylogue_sources::claude_code::ROOT)
             .join("settings.json")),
-        Harness::Codex => Ok(config
+        Harness::Codex => Ok(roots
             .root(polylogue_sources::codex::ROOT)
             .join("hooks.json")),
-        Harness::GeminiCli => Ok(config
+        Harness::GeminiCli => Ok(roots
             .root(polylogue_sources::origin::Root::HOME)
             .join(".gemini/settings.json")),
         Harness::Hermes => Err(format!(
             "Hermes reads its hooks and MCP servers from {}: merge what `polylogue install hermes --dry-run` prints into it",
-            hermes_config_path(config).display()
+            hermes_config_path(roots).display()
         )),
     }
 }
@@ -406,8 +403,8 @@ fn installed_from(saved: &str, harness: Harness, current: &str) -> bool {
 }
 
 /// Hermes's configuration file, where its hooks and MCP servers are declared.
-pub fn hermes_config_path(config: &polylogue_engine::Config) -> PathBuf {
-    config
+pub fn hermes_config_path(roots: &polylogue_engine::Roots) -> PathBuf {
+    roots
         .root(polylogue_sources::locations::HERMES_ROOT)
         .join("config.yaml")
 }

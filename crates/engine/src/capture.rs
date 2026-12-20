@@ -570,6 +570,19 @@ impl Capture {
         self.loaded = false;
     }
 
+    /// Queue verified live checkout files without walking their directories.
+    pub(crate) fn instructions(&mut self, paths: std::collections::BTreeSet<PathBuf>) {
+        let origin = polylogue_sources::origin::by_name(polylogue_sources::origin::TOOL_CONTEXT)
+            .expect("context origin");
+        for path in paths {
+            if origin.native_document(&path).is_some()
+                && !self.found.iter().any(|(file, _)| file.path == path)
+            {
+                self.found.push_back((FoundFile { path, origin }, true));
+            }
+        }
+    }
+
     /// Walks every source at the next step.
     pub(crate) fn walk(&mut self) {
         self.walk_wanted = true;
@@ -834,7 +847,7 @@ impl Capture {
             );
             let state = self.config.state_dir();
             let paths = crate::collectors::CollectorPaths {
-                home: &self.config.home,
+                home: &self.config.roots.home,
                 state: &state,
                 spool: &spool,
             };
@@ -1018,8 +1031,11 @@ impl Capture {
     fn observe_gone(&mut self, unseen: Vec<PathBuf>) -> Result<(), EngineError> {
         for path in unseen {
             activity::progressed();
-            let gone = path.try_exists().is_ok_and(|exists| !exists);
             let location = &self.locations[&path];
+            let gone = path.try_exists().is_ok_and(|exists| !exists)
+                || (location.origin.native_documents
+                    && path.is_symlink()
+                    && collect::instruction_target(&self.config, &path)?.is_none());
             if location.facts.is_some() && gone {
                 let mut batch = batch(
                     input_key(location.input_id.clone(), location.origin, false),
@@ -1090,6 +1106,58 @@ impl Capture {
         report: &mut Report,
     ) -> Result<Option<Queued>, EngineError> {
         let failing = file.path.as_path();
+        if file.path.is_symlink() {
+            let Some(target) = collect::instruction_target(&self.config, &file.path)? else {
+                return Ok(None);
+            };
+            // Only the independently admitted target supplies bytes. The link
+            // itself is evidence of a second path when its file facts agree.
+            let input = self.location_id(&target);
+            if self
+                .locations
+                .get(&file.path)
+                .is_some_and(|known| known.input_id == input && known.facts == Some(now))
+            {
+                return Ok(None);
+            }
+            let context = self.source_read_context(&file.path, file.origin.name);
+            let point =
+                self.reads
+                    .reader()?
+                    .unchanged_watched_alias(&input, &context.source, now)?;
+            let mut location = Location::new(input, file.origin);
+            if let Some(point) = &point {
+                location.stored = point.length;
+                location.chain = Some(point.chain);
+            }
+            self.locations.insert(file.path.clone(), location);
+            if let Some(point) = point {
+                self.observe(
+                    &file.path,
+                    now,
+                    Change::Observed {
+                        revision: point.number,
+                        chain: point.chain,
+                    },
+                    point.length,
+                )?;
+            } else {
+                self.changed.insert(target);
+            }
+            return Ok(None);
+        }
+        if file.origin.native_document(&file.path).is_some()
+            && self
+                .locations
+                .get(&file.path)
+                .is_some_and(|known| known.input_id != self.location_id(&file.path))
+        {
+            // The observed alias was replaced with a regular file.
+            self.locations.insert(
+                file.path.clone(),
+                Location::new(self.location_id(&file.path), file.origin),
+            );
+        }
         if compressed::is_rollout(file) {
             return Ok(match self.rollout_step(file, now) {
                 Ok(compressed::RolloutStep::Unchanged) => {
@@ -1289,7 +1357,32 @@ impl Capture {
         let known = self.locations.get_mut(path).expect("a tracked location");
         known.facts = Some(now);
         known.unread = None;
+        self.refresh_instruction_aliases(path, now);
         Ok(None)
+    }
+
+    fn refresh_instruction_aliases(&mut self, path: &Path, facts: FileFacts) {
+        let known = &self.locations[path];
+        if !known.origin.native_documents
+            || path.is_symlink()
+            || !(known.origin.side_file).is_some_and(|classify| {
+                classify(path).is_some_and(|file| {
+                    file.kind == polylogue_sources::locations::SideKind::Instructions
+                })
+            })
+        {
+            return;
+        }
+        self.changed.extend(
+            self.locations
+                .iter()
+                .filter(|(other, location)| {
+                    other.as_path() != path
+                        && location.input_id == known.input_id
+                        && location.facts != Some(facts)
+                })
+                .map(|(other, _)| other.clone()),
+        );
     }
 
     /// Compares an observed file with the archive's last revision of its
@@ -1373,6 +1466,7 @@ impl Capture {
         // Growth that still ends before the stored head (a truncated file
         // written again) can hold only bytes the archive has.
         if (unchanged || grown)
+            && origin.native_document(path).is_none()
             && let Some(chain) = self.shorter_prefix(path, now, times)?
         {
             return self
@@ -1490,6 +1584,12 @@ impl Capture {
             } else {
                 Change::Rewritten
             };
+        }
+        // A prefix extension is a new version of a whole document. Extending
+        // the old chain would replace the bytes behind its document ID.
+        if matches!(change, Change::Appended { .. }) && known.origin.native_document(path).is_some()
+        {
+            change = Change::Rewritten;
         }
         // A file that grew is being written now: its capture commits at
         // once.
@@ -1622,6 +1722,7 @@ impl Capture {
             Ok(()) => {
                 known.unread = None;
                 known.facts = Some(work.facts);
+                self.refresh_instruction_aliases(&work.path, work.facts);
                 self.works(&failing);
             }
             Err(error) if matches!(error, EngineError::Stopped) || error.source_changed() => {
