@@ -561,12 +561,28 @@ fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -
 /// Sets every statement's `apart` at the end of a fill from empty, which
 /// left it unset; only the few statements that stand apart are written.
 pub(crate) fn fill_statements_apart(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(
+    // UPDATE FROM stages all matching rows before writing. Bound each
+    // statement's temporary storage while keeping the whole fill in the
+    // transaction that clears index_start. Seek over gaps after withdrawals.
+    const KEYS: i64 = 65_536;
+    let mut update = conn.prepare(
         "UPDATE message_parse SET apart=a.apart FROM statement_apart a
          WHERE a.pk=message_parse.pk AND a.apart IS NOT NULL
-           AND message_parse.apart IS NOT a.apart",
-        [],
-    )?)
+           AND message_parse.apart IS NOT a.apart
+           AND message_parse.pk BETWEEN ?1 AND ?2",
+    )?;
+    let mut changed = 0;
+    let mut next =
+        conn.scalar_optional::<i64>("SELECT pk FROM message_parse ORDER BY pk LIMIT 1", [])?;
+    while let Some(first) = next {
+        let last = first.saturating_add(KEYS - 1);
+        changed += update.execute([first, last])?;
+        next = conn.scalar_optional(
+            "SELECT pk FROM message_parse WHERE pk>?1 ORDER BY pk LIMIT 1",
+            [last],
+        )?;
+    }
+    Ok(changed)
 }
 
 pub(super) fn set_membership(
