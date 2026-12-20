@@ -1062,7 +1062,10 @@ fn instruction_aliases_are_limited_to_declared_files_in_the_configured_home() {
     let target = root.join("AGENTS.md");
     let alias = root.join("AGENTS.override.md");
     let mut config = config(home.path());
-    config.tool_dirs.insert("CODEX_HOME".into(), root.clone());
+    config
+        .roots
+        .tool_dirs
+        .insert("CODEX_HOME".into(), root.clone());
     fs::write(&target, "context").unwrap();
     std::os::unix::fs::symlink("AGENTS.md", &alias).unwrap();
     let found = || {
