@@ -1719,6 +1719,7 @@ impl IndexWriterThread {
                         while self.merge_row_keys() {}
                         idle_truncated = true;
                         self.restart_logs();
+                        crate::archive::shrink_memory(&self.index);
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3244,7 +3245,7 @@ pub(crate) fn taking_in(index: &Connection) -> Result<Option<(u64, u64)>> {
 }
 
 /// How long the writer waits without work before it truncates its logs.
-const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Adds `other`'s figures to `report`.
 fn merge_report(report: &mut WriteReport, other: WriteReport) {
