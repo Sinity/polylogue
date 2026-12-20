@@ -53,32 +53,33 @@ let
   };
   noticesType = types.submodule {
     options = {
-      notifications = mkOption {
+      outlets = mkOption {
         default = { };
         type = types.submodule {
           options = {
             away_command = nullableOption commandType "Command that receives each notice the route function sends away, as JSON on standard input.";
             open_command = nullableOption commandType "Command that opens a reference the operator opened from a notification: the reference is its last argument, the activation token is in XDG_ACTIVATION_TOKEN.";
             deadline_ms = nullableOption types.ints.positive "Notification delivery deadline in milliseconds.";
+            values = mkOption {
+              default = { };
+              type = types.attrsOf (
+                types.submodule {
+                  options.kind = mkOption { type = types.enum [ "file" ]; default = "file"; };
+                  options.path = mkOption {
+                    type = absolutePath;
+                    description = "File the named notice outlet may update.";
+                  };
+                }
+              );
+              description = "Named value outlets available to authored rules.";
+            };
+            actions = mkOption {
+              default = { };
+              type = types.attrsOf commandType;
+              description = "Named action commands available to authored rules.";
+            };
           };
         };
-      };
-      value_targets = mkOption {
-        default = { };
-        type = types.attrsOf (
-          types.submodule {
-            options.path = mkOption {
-              type = absolutePath;
-              description = "File the named notice outlet may update.";
-            };
-          }
-        );
-        description = "Named value outlets available to authored rules.";
-      };
-      action_commands = mkOption {
-        default = { };
-        type = types.attrsOf commandType;
-        description = "Named action commands available to authored rules.";
       };
     };
   };

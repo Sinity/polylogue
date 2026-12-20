@@ -5,10 +5,10 @@
 //! process extend it into a `Startup` (identity, the token and TLS files,
 //! `sinex.toml`, `notices.toml`).
 pub mod notices;
-pub use notices::NoticeDeployment;
 use polylogue_model::WallClock;
 use query_language::time::DaySetting;
 use serde::Deserialize;
+use signal_delivery::outlets::Outlets;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -309,7 +309,7 @@ pub struct Config {
     pub http: HttpConfig,
     pub identity: Identity,
     pub requests: polylogue_model::user::RequestMetadata,
-    pub notices: NoticeDeployment,
+    pub notices: Outlets,
     /// Effective deployment catalog, or the diagnostic shown in status when
     /// an invalid `prices.toml` causes fallback to the built-in catalog.
     pub prices: Result<Arc<polylogue_model::Catalog>, String>,
@@ -351,7 +351,7 @@ impl Config {
             token: None,
             tls: None,
         };
-        config.notices = NoticeDeployment::default();
+        config.notices = Outlets::default();
         config.notification_bus_address = None;
         config.embedding_credentials = crate::embeddings::Credentials::new(None);
         Ok(Arc::new(config))
@@ -856,7 +856,7 @@ impl Startup {
         };
         let mode_refusal = mode_refusal(&mode_path);
         let standalone = mode_refusal.is_none();
-        let notices = NoticeDeployment::read(&base.join("notices.toml"))?;
+        let notices = notices::read(&base.join("notices.toml"))?;
         let prices = read_prices(&base.join("prices.toml"));
         let notification_bus_address = process
             .environment
@@ -963,7 +963,7 @@ impl Config {
                 engine.machine.clone(),
                 engine.clock.clone(),
             ),
-            notices: NoticeDeployment::default(),
+            notices: Outlets::default(),
             prices: Ok(polylogue_model::Catalog::builtin_shared()),
             notification_bus_address: None,
             embedding_credentials: crate::embeddings::Credentials::new(None),
