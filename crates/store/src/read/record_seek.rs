@@ -31,7 +31,6 @@ impl Reader<'_> {
         session: &SessionId,
     ) -> Result<Option<PhysicalRecordCounts>> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &session.to_string())?;
         Ok(conn
             .maybe(&RecordCounts::OF_SESSION, [session.to_string()])?
             .map(|counts| PhysicalRecordCounts {

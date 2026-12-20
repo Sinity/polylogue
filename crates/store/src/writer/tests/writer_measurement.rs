@@ -312,7 +312,7 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
 fn overlapping_writer_cost() {
     const WIDTH: u64 = 1024;
     const INPUTS: u64 = 12;
-    crate::timing::set_workers_enabled(true);
+    crate::timing::record_threads();
     for (stride, reverse, window) in [
         (Some(0), false, 1),
         (Some(0), true, 1),
@@ -423,17 +423,16 @@ fn overlapping_writer_cost() {
         drop(reader);
         drop(pool);
         drop(building);
-        let worker = crate::timing::workers()
+        let writers = crate::timing::threads()
             .into_iter()
-            .rfind(|worker| worker.name == WRITER_THREAD)
+            .find(|kind| kind.kind == WRITER_THREAD)
             .unwrap();
         eprintln!(
-            "private writer lifetime CPU seconds {:?}",
-            worker.cpu_seconds
+            "writer threads' CPU seconds so far {:?}",
+            writers.cpu_seconds
         );
         drop(w);
     }
-    crate::timing::set_workers_enabled(false);
 }
 
 #[test]

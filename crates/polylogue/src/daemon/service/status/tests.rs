@@ -1,14 +1,5 @@
 use super::*;
 
-#[test]
-fn sessions_waiting_for_composition_are_still_catching_up() {
-    use polylogue_model::missing::MissingKind;
-    let pending = Missing::counted(MissingKind::Composition, 1, false);
-    let live = Missing::files(MissingKind::NewLinesNotRead, "claude-code", 1);
-    assert!(shows_catch_up(&[pending]));
-    assert!(!shows_catch_up(&[live]));
-}
-
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
     d: &Daemon,
@@ -1314,4 +1305,47 @@ fn a_status_wait_across_an_index_replacement_answers_on_a_later_commit() {
             "status waited out its wait: {answer}"
         );
     });
+}
+
+/// `--details` reports each budgeted component against its fixed size and
+/// the process's own memory; a plain status leaves it out
+/// (docs/operations.md#memory).
+#[test]
+fn status_details_report_memory_against_the_fixed_sizes() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let status = |details: bool| {
+        let answer =
+            crate::test_daemon::Call::new("status", serde_json::json!({ "details": details }))
+                .answer(&daemon.daemon);
+        let value = answer.value().expect("status answers").clone();
+        serde_json::from_value::<crate::protocol::status::Answer>(value).unwrap()
+    };
+    assert_eq!(status(false).memory, None);
+    let memory = status(true).memory.expect("details carry memory");
+    let component = |name: &str| {
+        memory
+            .components
+            .iter()
+            .find(|component| component.name == name)
+            .unwrap_or_else(|| panic!("{name} in {:?}", memory.components))
+    };
+    let writer = component("index writer page cache");
+    assert!(
+        [512 << 20, 2 << 30].contains(&writer.limit_bytes),
+        "{writer:?}"
+    );
+    assert!(writer.used_bytes.is_some_and(|used| used > 0), "{writer:?}");
+    assert_eq!(component("inputs writer page cache").limit_bytes, 32 << 20);
+    let parse = component("parse work in flight");
+    assert_eq!(parse.limit_bytes, daemon.config.bytes_in_flight);
+    assert!(parse.used_bytes.is_some(), "{parse:?}");
+    assert_eq!(component("prepared sessions").limit_bytes, 512 << 20);
+    assert_eq!(component("read pool page caches together").used_bytes, None);
+    // The test runs on Linux, whose kernel counts the process's memory.
+    assert!(
+        memory
+            .process
+            .anonymous_bytes
+            .is_some_and(|bytes| bytes > 0)
+    );
 }

@@ -67,7 +67,6 @@ pub fn import_bytes(bytes: &[u8]) {
         clock: polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
         roots: polylogue_engine::Roots::new(home),
         workers: 1,
-        memory_budget: Default::default(),
         reader_memory_bytes: 32 << 20,
         bytes_in_flight: 1 << 20,
         machine: "fuzz-machine".into(),

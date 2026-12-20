@@ -57,13 +57,8 @@ fn unrelated_reading(engine: &Engine, home: &ClaudeHome) {
     engine.writer.send(batch).unwrap();
     let report = engine.writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    // Its summary is pending, behind its composition while the index fills.
-    assert_eq!(
-        home.count(
-            "SELECT (SELECT COUNT(*) FROM summary_pending) + (SELECT COUNT(*) FROM compose_pending) AS n"
-        ),
-        1
-    );
+    // Its summary is pending while the index fills.
+    assert_eq!(home.count("SELECT COUNT(*) AS n FROM summary_pending"), 1);
 }
 
 /// Observe whether the caller returned while the derive step was held. Always

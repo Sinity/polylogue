@@ -15,10 +15,7 @@ fn process(root: &Path) -> ProcessInputs {
             machine: "synthetic-machine".into(),
             host: "synthetic-host".into(),
         }),
-        allowance: polylogue_engine::resources::ProcessAllowance {
-            cores: Some(2),
-            memory_bytes: Some(4 << 30),
-        },
+        allowance: polylogue_engine::resources::ProcessAllowance { cores: Some(2) },
         cwd: Some(root.into()),
     }
 }
@@ -672,29 +669,21 @@ fn archive_override_selects_its_own_mode_configuration() {
 }
 
 #[test]
-fn startup_sizes_the_pipeline_within_the_process_allowance() {
+fn startup_sizes_the_pipeline_with_fixed_memory_whatever_the_cores() {
     let root = tempfile::tempdir().unwrap();
-    // Workers follow the cores while each has 128 MiB of a third of the
-    // budget (three quarters of the allowance) and the reader caches fit.
-    for (cpus, bytes, workers, budget, readers, queued) in [
-        (24, 8u64 << 30, 16, 6 << 30, 128 << 20, 384 << 20),
-        (16, 1 << 30, 2, 768 << 20, 48 << 20, 48 << 20),
-        (2, 4 << 30, 2, 3 << 30, 128 << 20, 192 << 20),
-        (16, 32 << 30, 16, 24 << 30, 128 << 20, 512 << 20),
-        (32, 16 << 30, 30, 12 << 30, 128 << 20, 512 << 20),
-    ] {
+    // Workers follow the cores while each has a slot of the read pool; the
+    // memory sizes are the same on every machine.
+    for (cpus, workers) in [(2, 2), (24, 24), (128, 60)] {
         let mut inputs = process(root.path());
         inputs.allowance.cores = Some(cpus);
-        inputs.allowance.memory_bytes = Some(bytes);
         let startup = loaded(&inputs, Overrides::default()).unwrap();
         assert_eq!(startup.engine.workers, workers);
-        assert_eq!(startup.engine.memory_budget.total(), budget);
-        assert_eq!(startup.engine.reader_memory_bytes, readers);
+        assert_eq!(startup.engine.reader_memory_bytes, 256 << 20);
         let slot = startup.engine.reader_memory_per_connection().unwrap();
         let chains = 2 * workers as u64 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
         assert!(slot >= 3 * 1024);
-        assert!(slot * (workers as u64 + 1) + chains <= readers);
-        assert_eq!(startup.engine.bytes_in_flight, queued);
+        assert!(slot * (workers as u64 + 1) + chains <= 256 << 20);
+        assert_eq!(startup.engine.bytes_in_flight, 512 << 20);
         assert_eq!(startup.engine.chunk, 16 << 20);
     }
 }

@@ -870,7 +870,7 @@ impl Startup {
             process.clock.clone(),
         )
         .map_err(|error| Error::Invalid(error.to_string()))?
-        .with_memory_budget(process.allowance.memory_budget());
+        .fit_workers_to_readers();
         let config = Arc::new(Config {
             paths: client.paths.clone(),
             archive: client.archive.clone(),

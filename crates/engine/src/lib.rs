@@ -231,15 +231,16 @@ pub struct Config {
     /// The one wall clock supplied by the binary boundary.
     pub clock: polylogue_model::WallClock,
     pub roots: Roots,
-    /// The process allowance shared by caches, queued work and parse workers.
-    pub memory_budget: polylogue_store::archive::MemoryBudget,
-    /// Parse workers, bounded by CPU and memory allowances.
+    /// Parse workers: the usable cores, as many as the read pool has
+    /// connections for ([`Self::fit_workers_to_readers`]).
     pub workers: usize,
-    /// Combined SQLite page-cache target for client and loop readers.
-    /// Mapped reader pages are disabled. This is not a total RSS limit.
+    /// Combined SQLite page-cache target for client and loop readers
+    /// ([`polylogue_store::memory::READ_POOL`]). Mapped reader pages are
+    /// disabled. This is not a total RSS limit.
     pub reader_memory_bytes: u64,
-    /// Bytes in the parse pool at once. The pool takes new work
-    /// only while the bytes in flight stay under this.
+    /// Bytes in the parse pool at once
+    /// ([`polylogue_store::memory::PARSE_IN_FLIGHT`]). The pool takes new
+    /// work only while the bytes in flight stay under this.
     pub bytes_in_flight: u64,
     /// `/etc/machine-id`: paths from two machines never collide.
     pub machine: String,
@@ -267,10 +268,9 @@ impl Config {
     const CHAIN_BYTES_PER_WORKER: u64 = 2 * polylogue_store::blobs::CHAIN_CACHE_KIB * 1024;
     const MIN_READER_BYTES: u64 = 3 * 1024;
 
-    /// Apply one process budget while preserving smaller explicit working budgets.
-    pub fn with_memory_budget(mut self, budget: polylogue_store::archive::MemoryBudget) -> Self {
-        self.memory_budget = budget;
-        self.reader_memory_bytes = self.reader_memory_bytes.min(budget.readers());
+    /// Caps the workers at the read pool's slots: each worker reads its
+    /// chains through a slot of [`Self::reader_memory_bytes`].
+    pub fn fit_workers_to_readers(mut self) -> Self {
         let slots = self
             .reader_memory_bytes
             .saturating_sub(Self::MIN_READER_BYTES)
@@ -278,9 +278,7 @@ impl Config {
         // Keep zero workers and an undersized single slot as explicit
         // configuration errors in reader_memory_per_connection.
         let slots = usize::try_from(slots).unwrap_or(usize::MAX).max(1);
-        self.workers = self.workers.min(budget.worker_count(slots, self.workers));
-        self.bytes_in_flight = self.bytes_in_flight.min(budget.in_flight());
-        self.chunk = self.chunk.min(16 << 20);
+        self.workers = self.workers.min(slots);
         self
     }
 
@@ -360,16 +358,12 @@ impl Config {
             }
             .into());
         }
-        // The working shares at most; the budget the process is given
-        // (`with_memory_budget`, which the engine applies) lowers them and
-        // the worker count, so a default never caps a larger machine.
         Ok(Self {
             clock,
             roots,
             workers,
-            memory_budget: Default::default(),
-            reader_memory_bytes: 128 << 20,
-            bytes_in_flight: 512 << 20,
+            reader_memory_bytes: polylogue_store::memory::READ_POOL,
+            bytes_in_flight: polylogue_store::memory::PARSE_IN_FLIGHT,
             machine,
             host,
             chunk: 16 << 20,
@@ -858,16 +852,15 @@ impl Engine {
 
     /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
-        let budget = config.memory_budget;
-        let config = config.with_memory_budget(budget);
-        let archive = archive.with_memory_budget(config.memory_budget);
+        let config = config.fit_workers_to_readers();
         let writer = Writer::start(&archive)?;
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(
             info,
-            "engine: {} parse workers, {} byte memory budget",
+            "engine: {} parse workers, {} bytes of parse work in flight, {} bytes of reader caches",
             engine.config.workers,
-            engine.archive.memory_budget().total()
+            engine.config.bytes_in_flight,
+            engine.config.reader_memory_bytes
         );
         Ok(engine)
     }

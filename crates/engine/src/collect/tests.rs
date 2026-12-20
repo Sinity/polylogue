@@ -162,7 +162,6 @@ fn config(home: &Path) -> Config {
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         roots: crate::Roots::new(home.to_owned()),
         workers: 1,
-        memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,
         bytes_in_flight: 1 << 20,
         machine: "m".into(),

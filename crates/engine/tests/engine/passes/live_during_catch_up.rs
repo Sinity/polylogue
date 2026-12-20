@@ -83,7 +83,6 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
             Ok(messages) => messages
                 .iter()
                 .any(|message| message.text() == "written during catch-up"),
-            Err(polylogue_store::StoreError::Composing(id)) if id == live.to_string() => false,
             Err(error) => panic!("reading the live session: {error}"),
         }
     });

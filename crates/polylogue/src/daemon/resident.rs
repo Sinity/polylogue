@@ -23,9 +23,9 @@ const IDLE_WAIT: Duration = Duration::from_secs(30);
 const BETWEEN_COMMITS: Duration = Duration::from_secs(2);
 
 /// What the set may hold now: the `daemon.resident_memory` setting, capped
-/// by the process allowance's share; a quarter of it while catching up.
+/// at [`polylogue_store::memory::RESIDENT`]; a quarter of it while catching
+/// up.
 pub(crate) fn budget(daemon: &Daemon, catching_up: bool) -> u64 {
-    let allowance = daemon.archive.memory_budget().resident();
     let setting = daemon
         .reads
         .reader()
@@ -34,7 +34,7 @@ pub(crate) fn budget(daemon: &Daemon, catching_up: bool) -> u64 {
         .and_then(|settings| settings.resident_memory().ok())
         // An unreadable setting holds nothing rather than guess.
         .unwrap_or(0);
-    let budget = setting.min(allowance);
+    let budget = setting.min(polylogue_store::memory::RESIDENT);
     if catching_up { budget / 4 } else { budget }
 }
 

@@ -2715,7 +2715,7 @@ fn oversized_projection_uses_the_stored_value_without_excluding_neighbours() {
     let mut wide = said("wide", "one two", 1_000);
     // The header is kept with the measured blocks. Its decoded size
     // alone exceeds what the part may keep.
-    let allowance = crate::archive::MemoryBudget::default().prepared_bytes();
+    let allowance = crate::memory::PREPARED_VALUES;
     wide.attrs
         .insert("detail".into(), json!("x".repeat(allowance / 2)));
     wide.blocks.push(Block::Other {

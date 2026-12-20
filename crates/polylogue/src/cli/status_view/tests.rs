@@ -111,10 +111,12 @@ fn answer() -> Answer {
             query_vectors_reused: 0,
             resident: None,
         },
+        counters: None,
         recent_log: Vec::new(),
         threads: Vec::new(),
         slow_statements: Vec::new(),
         slow_reads: Vec::new(),
+        memory: None,
     }
 }
 
@@ -825,4 +827,121 @@ fn slow_reads_show_their_stage_times_with_details() {
         details.contains("SLOW READS 13:09:00 · rows (0123456789abcdef) answered in 1520.0 ms, 42 SQLite steps | page 1400.0 ms, send 20.5 ms"),
         "{details}"
     );
+}
+
+#[test]
+fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown() {
+    let mut status = answer();
+    status.memory = Some(crate::protocol::status::Memory {
+        components: vec![
+            polylogue_store::memory::Component {
+                name: "index writer page cache".into(),
+                limit_bytes: 512 << 20,
+                used_bytes: Some(96 << 20),
+            },
+            polylogue_store::memory::Component {
+                name: "summary work in flight".into(),
+                limit_bytes: 256 << 20,
+                used_bytes: None,
+            },
+        ],
+        process: polylogue_engine::resources::ProcessMemory {
+            anonymous_bytes: Some(3 << 30),
+            file_bytes: Some(512 << 20),
+            swap_bytes: None,
+            peak_resident_bytes: Some(5 << 30),
+            cgroup: Some(polylogue_engine::resources::CgroupMemory {
+                high_events: Some(4),
+                max_events: Some(0),
+                oom_events: Some(0),
+                oom_kill_events: Some(0),
+                pressure_some_avg10: Some(1.25),
+                pressure_full_avg10: None,
+            }),
+        },
+    });
+    let details = render(
+        &status,
+        &[],
+        &View {
+            details: true,
+            ..view(TextStyle::Plain)
+        },
+    );
+    for line in [
+        "index writer page cache · 96.0 MiB of 512.0 MiB",
+        "summary work in flight · 256.0 MiB",
+        "process · 3.0 GiB anonymous · 512.0 MiB file · unknown swap · 5.0 GiB peak resident",
+        "cgroup · 4 high · 0 max · 0 oom · 0 oom kills · pressure 1.25% some, unknown full (10 s)",
+    ] {
+        assert!(details.contains(line), "{line} in {details}");
+    }
+}
+
+/// `--details` shows the daemon process since it started: its CPU,
+/// the stages' seconds, CPU per kind of thread and the append cost by the
+/// size of the session appended to.
+#[test]
+fn details_show_the_process_counters_and_append_cost() {
+    use polylogue_store::timing::{ProcessCounters, ThreadKind};
+    use polylogue_store::writer::{AppendBucket, AppendCost, PerMessage};
+    let thread = |kind: &str, started: u64, cpu: f64| ThreadKind {
+        kind: kind.into(),
+        started,
+        running: started,
+        seconds: 600.,
+        cpu_seconds: Some(cpu),
+        run_queue_seconds: None,
+    };
+    let per = |median: f64| PerMessage {
+        total: 0,
+        median: Some(median),
+        bins: Vec::new(),
+    };
+    let mut status = answer();
+    status.counters = Some(crate::protocol::status::Counters {
+        process: ProcessCounters {
+            stage_seconds: [("parse".to_owned(), 22.4), ("summarize".to_owned(), 0.)]
+                .into_iter()
+                .collect(),
+            threads: vec![
+                thread("polylogue-parse", 12, 4.76),
+                thread("polylogue-writer", 1, 23.6),
+            ],
+            cpu_seconds: Some(40.),
+            oldest_read: Some(polylogue_store::timing::OldestRead {
+                thread: "polylogue-parse-3".into(),
+                seconds: 61.,
+            }),
+            index_log_bytes: Some(3 << 29),
+        },
+        append_cost: AppendCost {
+            buckets: vec![AppendBucket {
+                session_messages: "100-1k".into(),
+                batches: 3,
+                messages: 7,
+                vm_steps: per(2_971.),
+                pages_read: per(3.4),
+                rows_written: per(25.),
+            }],
+            several_sessions: 2,
+            new_sessions: 0,
+        },
+    });
+    let mut wide = view(TextStyle::Plain);
+    wide.width = 200;
+    wide.details = true;
+    let text = render(&status, &[], &wide);
+    for expected in [
+        "COUNTERS   process CPU 40 s",
+        "           index log 1.5 GiB · oldest read open 61 s on polylogue-parse-3",
+        "           stages parse 22 s",
+        "           thread CPU writer 24 s · parse ×12 4.8 s",
+        "           appends to sessions of 100-1k messages: 3 batches, 7 messages; median per message 2971 steps, 3.4 pages read, 25 rows written",
+        "           appends not by session size: 2 batches to several sessions, 0 to new sessions",
+    ] {
+        assert!(text.contains(expected), "{expected}\nin\n{text}");
+    }
+    status.counters = None;
+    assert!(!render(&status, &[], &wide).contains("COUNTERS"));
 }
