@@ -269,7 +269,7 @@ impl ExportParser for Bundle {
                 sink.out.links.push(link);
                 "link"
             }
-            Record::Authored(_) | Record::Annotation(_) => {
+            Record::Authored(_) | Record::Annotation(_) | Record::Vector(_) => {
                 sink.records.record(
                     "authored",
                     &RecordOutcome::skipped("historical state restored by import"),

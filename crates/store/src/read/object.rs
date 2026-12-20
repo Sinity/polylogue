@@ -64,18 +64,20 @@ impl Reader<'_> {
         reference: &Reference,
     ) -> Result<ObjectRead<'read>> {
         let record = match reference {
-            Reference::Request(id) if !id.is_empty() => match self.authored_record(reference)? {
-                Some(super::authored_read::AuthoredRead::Local { record, .. }) => {
-                    ObjectRecord::Request(Box::new(Record::Authored(record)))
+            Reference::Request(_) | Reference::Alternate { .. } => {
+                match self.authored_record(reference)? {
+                    Some(super::authored_read::AuthoredRead::Local { record, .. }) => {
+                        ObjectRecord::Request(Box::new(Record::Authored(record)))
+                    }
+                    Some(super::authored_read::AuthoredRead::Incomplete { issue }) => {
+                        return Err(StoreError::ReferenceUnavailable {
+                            reference: reference.to_string(),
+                            reason: issue.to_string(),
+                        });
+                    }
+                    None => return Err(StoreError::NotFound(reference.to_string())),
                 }
-                Some(super::authored_read::AuthoredRead::Incomplete { issue }) => {
-                    return Err(StoreError::ReferenceUnavailable {
-                        reference: reference.to_string(),
-                        reason: issue.to_string(),
-                    });
-                }
-                None => return Err(StoreError::NotFound(reference.to_string())),
-            },
+            }
             Reference::Run(id) => {
                 let run = self.query_run(id)?;
                 let outcome = self.query_run_outcome(id)?;
@@ -125,7 +127,7 @@ impl Reader<'_> {
             }
             _ => {
                 return Err(StoreError::internal(
-                    "object preparation requires a request or run reference",
+                    "object preparation requires an authored object or run reference",
                 ));
             }
         };

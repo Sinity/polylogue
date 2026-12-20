@@ -378,6 +378,11 @@ fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error>
         ..
     } = request;
     options.validate().map_err(Error::Layout)?;
+    if options.with_vectors && *delivery != ReadDelivery::Bundle {
+        return Err(Error::invalid_query(
+            "--with-vectors needs a directory bundle",
+        ));
+    }
     let format = *format;
     let budget = if *delivery == ReadDelivery::Page {
         Some(PageBudget::default().with_tokens(*budget))
@@ -1594,7 +1599,18 @@ pub fn stream(
     operation: &Arc<Context>,
     output: &mut dyn Write,
 ) -> Result<ReadFooter, Error> {
-    let resolved = resolve_at(request, operation)?;
+    let mut resolved = resolve_at(request, operation)?;
+    if resolved.delivery == ReadDelivery::Bundle
+        && let Some([Reference::Page(page)]) = resolved.references.as_deref()
+    {
+        let found = reader
+            .page_at(page, resolved.options.annotation_at())?
+            .ok_or_else(|| Error::not_found(format!("no page:{page}")))?;
+        let record = found.record.fact.reference();
+        let resolved = resolved.to_mut();
+        resolved.target = record.selection_text();
+        resolved.references = Some(vec![record]);
+    }
     let request = resolved.as_ref();
     validate_at(reader, request)?;
     if !request.delivery.streams() {
@@ -1699,7 +1715,25 @@ fn rows_stream(
         })?;
     }
     let mut blobs = if request.delivery == ReadDelivery::Bundle {
-        Some(blobs::Blobs::new(reader)?)
+        let mut blobs = blobs::Blobs::new(reader)?;
+        // An entire kept result includes its original Save, even if no
+        // occurrence selected a row. A row address never exports its peers.
+        if reading.options.annotations()
+            && let Some(snapshot) = &header.snapshot
+            && let SelectionProof::Fixed { references, .. } = &snapshot.selection
+            && let [result @ Reference::Result { row: None, .. }] = references.as_slice()
+        {
+            authored::reference(reader, result, &mut |record, _facts| {
+                let record = ReadRecord::Original {
+                    record: Box::new(record),
+                    parts: vec![],
+                };
+                stream.record(&record)?;
+                blobs.record(&record, None, &mut stream, &check)?;
+                Ok(true)
+            })?;
+        }
+        Some(blobs)
     } else {
         None
     };
@@ -1721,6 +1755,24 @@ fn rows_stream(
                     stream.record(record)?;
                     if let Some(blobs) = &mut blobs {
                         blobs.record(record, attachments, &mut stream, &check)?;
+                        if let Some(original) = record.record() {
+                            if reading.options.with_vectors
+                                && let polylogue_model::bundle::Record::Message(message) = original
+                            {
+                                blobs.vectors(message, &mut stream, &check)?;
+                            }
+                            authored::related(reader, original, &reading.options, |related| {
+                                if related.reference() == original.reference() {
+                                    return Ok(());
+                                }
+                                let extra = ReadRecord::Original {
+                                    record: Box::new(related),
+                                    parts: vec![],
+                                };
+                                stream.record(&extra)?;
+                                blobs.record(&extra, None, &mut stream, &check)
+                            })?;
+                        }
                     }
                 }
             }

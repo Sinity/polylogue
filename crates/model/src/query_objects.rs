@@ -165,6 +165,10 @@ impl ObjectExecutionBinding {
             crate::Reference::Request(id) => {
                 !id.is_empty() && matches!(&self.presentation, ExecutionPresentation::Read { .. })
             }
+            crate::Reference::Alternate { revision, .. } => {
+                revision.revision.is_some()
+                    && matches!(&self.presentation, ExecutionPresentation::Read { .. })
+            }
             crate::Reference::Run(_) => matches!(
                 &self.presentation,
                 ExecutionPresentation::Read { options, .. }
