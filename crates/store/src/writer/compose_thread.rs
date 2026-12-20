@@ -300,7 +300,9 @@ impl Worker {
             // writer queue. Keep only a worker round ahead of the writer.
             while replies.len() >= slots.max(1) {
                 if let Some(reply) = replies.pop_front() {
-                    reply.recv().map_err(|_| StoreError::WriterGone)??;
+                    reply
+                        .recv()
+                        .map_err(|_disconnected| StoreError::WriterGone)??;
                 }
             }
             self.stopping.check()?;

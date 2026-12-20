@@ -374,7 +374,7 @@ impl VectorRecord {
             v.text_hash
                 .as_slice()
                 .try_into()
-                .map_err(|_| BundleError::InvalidVector)?,
+                .map_err(|_wrong_hash_length| BundleError::InvalidVector)?,
         );
         if v.model.is_empty()
             || v.chunk < 0
