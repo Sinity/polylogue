@@ -473,6 +473,43 @@ fn appends_at_same_location_add_no_observation() {
 /// A rewrite back to bytes an earlier chain of the same input holds
 /// continues that chain: a revision of it, no second chain and no extent.
 #[test]
+fn an_exact_rewrite_is_not_hidden_by_a_newer_longer_prefix_match() {
+    for original in [b"A".as_slice(), b"".as_slice()] {
+        let w = crate::fixture::writer::WriterArchive::new();
+        let capture = |change, bytes: &[u8]| {
+            step(
+                &w.archive,
+                &w.writer,
+                "file",
+                "/source/file",
+                change,
+                bytes,
+                bytes.len() as u64,
+            )
+        };
+        let first = capture(crate::Change::First, original);
+        capture(crate::Change::Rewritten, b"X");
+        capture(crate::Change::Rewritten, b"AB");
+        let restored = capture(crate::Change::Rewritten, original);
+        assert_eq!(restored.chain, first.chain);
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.chain WHERE input='file'"
+            ),
+            3
+        );
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.revision WHERE input='file'"
+            ),
+            4
+        );
+    }
+}
+
+#[test]
 fn a_rewrite_to_an_earlier_chains_bytes_continues_that_chain() {
     let w = crate::fixture::writer::WriterArchive::new();
     let (archive, writer) = (&w.archive, &w.writer);
@@ -1123,4 +1160,39 @@ fn standalone_bodies_waiting_together_share_one_sync_and_one_identity() {
         (9, 2, 2)
     );
     assert_eq!(w.writer.archive_position().inputs, before + 2);
+}
+
+#[test]
+fn a_first_observation_at_another_path_reuses_the_same_inputs_bytes() {
+    for bytes in [b"".as_slice(), b"abc".as_slice()] {
+        let w = crate::fixture::writer::WriterArchive::new();
+        let capture = |path: &str| {
+            step(
+                &w.archive,
+                &w.writer,
+                "file",
+                path,
+                crate::Change::First,
+                bytes,
+                bytes.len() as u64,
+            )
+        };
+        let original = capture("/source/original");
+        let alias = capture("/source/alias");
+        assert_eq!(alias.chain, original.chain);
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(*) FROM inputs.revision WHERE input='file' AND kind='first'"
+            ),
+            2
+        );
+        assert_eq!(
+            rows(
+                &w.archive,
+                "SELECT count(DISTINCT path_bytes) FROM inputs.observation WHERE input='file'"
+            ),
+            2
+        );
+    }
 }
