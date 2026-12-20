@@ -463,7 +463,13 @@ impl Writer {
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
         let archive_sender = archive_writer.sender();
-        let index = IndexWriter::start(archive, files, archive_writer.commit_reader(), commits)?;
+        let index = IndexWriter::start(
+            archive,
+            files,
+            archive_writer.commit_reader(),
+            commits,
+            false,
+        )?;
         let sender = WriterSender {
             index: index.queue.clone(),
             archive_report: Some(Arc::clone(archive_sender.report())),
@@ -545,6 +551,7 @@ impl WriterSender {
             archive.prepare_replacement()?,
             self.archive.commit_reader(),
             crate::completion::CommitEvents::default(),
+            true,
         )?;
         let sender = WriterSender {
             index: index.queue.clone(),
@@ -592,16 +599,71 @@ impl Writer {
     }
 }
 
+/// Read-only secondary indexes deferred until a private replacement index
+/// finishes filling, so row inserts skip maintaining ~7.4 GiB of random-keyed
+/// B-trees (plnext-sjuf.147). Zero writer or summary queries use these.
+const DEFERRED_ON_REPLACEMENT: &[&str] = &[
+    "message_time",
+    "message_period",
+    "event_session_order",
+    "event_kind",
+    "event_time",
+    "event_period",
+];
+
+fn defer_read_indexes(index: &Connection) -> Result<Vec<(String, String)>> {
+    let mut saved = Vec::new();
+    for name in DEFERRED_ON_REPLACEMENT {
+        let sql: Option<String> = index.scalar_optional(
+            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+            [name],
+        )?;
+        if let Some(sql) = sql {
+            index.execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\""))?;
+            saved.push(((*name).to_owned(), sql));
+        }
+    }
+    Ok(saved)
+}
+
+fn create_deferred_indexes(tx: &Connection, saved: &[(String, String)]) -> Result<()> {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    for (_, sql) in saved {
+        let stmt = if sql.starts_with("CREATE INDEX IF NOT EXISTS ") {
+            sql.clone()
+        } else {
+            sql.replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
+        };
+        tx.execute_batch(&stmt)?;
+    }
+    crate::log!(
+        info,
+        "writer: built {} deferred secondary indexes in {:.3} s",
+        saved.len(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 impl IndexWriter {
     fn start(
         archive: &Archive,
         files: Arc<IndexFiles>,
         archive_commits: crate::archive::writer::ArchiveCommitReader,
         commits: crate::completion::CommitEvents,
+        is_replacement: bool,
     ) -> Result<Self> {
         let path = &files.path;
         let commits = Arc::new(Mutex::new(commits));
         let mut index = open_index_writer(archive, &files)?;
+        let deferred_indexes = if is_replacement {
+            defer_read_indexes(&index)?
+        } else {
+            Vec::new()
+        };
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
@@ -650,6 +712,7 @@ impl IndexWriter {
             batch: None,
             isolated: HashSet::new(),
             lost_batch: None,
+            deferred_indexes,
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
@@ -1076,6 +1139,7 @@ struct IndexWriterThread {
     /// inputs.db and authored.db, read only.
     archive_reads: Connection,
     index: Connection,
+    deferred_indexes: Vec<(String, String)>,
     files: Arc<IndexFiles>,
     report: WriteReport,
     /// The search thread ([`search_thread`]): woken after each commit, and
@@ -2232,7 +2296,9 @@ impl IndexWriterThread {
             }
             if std::mem::take(&mut filled) {
                 // The fill's end starts keeping each statement's `apart`,
-                // which the fill left unset, in the same transaction.
+                // which the fill left unset, and builds any deferred secondary
+                // indexes in the same transaction.
+                let deferred = std::mem::take(&mut self.deferred_indexes);
                 let cleared = (|| -> Result<bool> {
                     let tx = crate::unit::Unit::begin(&self.index)?;
                     let cleared = crate::index::file::clear_start(&tx)?;
@@ -2245,6 +2311,7 @@ impl IndexWriterThread {
                             started.elapsed().as_secs_f64()
                         );
                     }
+                    create_deferred_indexes(&tx, &deferred)?;
                     tx.commit()?;
                     Ok(cleared)
                 })();
@@ -2259,6 +2326,7 @@ impl IndexWriterThread {
                     }
                     Ok(false) => {}
                     Err(error) => {
+                        self.deferred_indexes = deferred;
                         self.after_failed_unit(&error, &[]);
                         crate::log!(warning, "writer: index start: {error}");
                     }
