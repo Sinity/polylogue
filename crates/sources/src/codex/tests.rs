@@ -1820,3 +1820,242 @@ fn envelope_fields_beside_a_checked_payload_are_accounted() {
         "{unread:?}"
     );
 }
+
+#[test]
+fn completion_disagreement_is_a_field_fault_and_keeps_the_record() {
+    for (answer, expected) in [("One test fails.", 0), ("All passed.", 1)] {
+        let mut records = turn();
+        let mut end = records.pop().unwrap();
+        end["payload"]["last_agent_message"] = json!(answer);
+        let bytes = jsonl(&records);
+        let mut state = ParserState::default();
+        let initial = run(&rollout(), &mut state, &bytes, 0).unwrap();
+        assert!(initial.counts.field_faults.is_empty());
+        let mut resumed = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let step = run(&rollout(), &mut resumed, &jsonl(&[end]), bytes.len() as u64).unwrap();
+        assert_eq!(step.counts.field_faults.values().sum::<u64>(), expected);
+        assert!(step.counts.unreadable.is_empty());
+        let event = &step
+            .output
+            .events
+            .iter()
+            .find(|row| row.event.kind == "task_complete")
+            .unwrap()
+            .event;
+        assert_eq!(event.data["last_agent_message"], answer);
+    }
+}
+
+#[test]
+fn numeric_rollout_clocks_preserve_units_and_unknown_precision() {
+    for (clock, expected) in [
+        (json!(1772359200), Some(1772359200000)),
+        (json!(1772359200123_i64), Some(1772359200123)),
+        (json!(1772359200123456_i64), None),
+    ] {
+        let mut prompt = user(2, "orchard");
+        prompt["timestamp"] = clock;
+        let step = run(
+            &rollout(),
+            &mut ParserState::default(),
+            &jsonl(&[meta(json!({})), prompt]),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            final_messages(&[step])[0].at.map(|at| at.unix_ms()),
+            expected
+        );
+    }
+}
+
+#[test]
+fn absent_output_is_not_an_empty_string_or_a_missing_result() {
+    let mut records = vec![
+        meta(json!({})),
+        env(2, "turn_context", json!({"turn_id":"orchard"})),
+    ];
+    for id in ["empty", "absent", "unresolved"] {
+        records.push(env(
+            3,
+            "response_item",
+            json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":id}),
+        ));
+    }
+    records.push(env(
+        4,
+        "response_item",
+        json!({"type":"function_call_output","call_id":"absent"}),
+    ));
+    records.push(env(
+        5,
+        "response_item",
+        json!({"type":"function_call_output","call_id":"empty","output":""}),
+    ));
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let messages = final_messages(&[step]);
+    let mut results = Vec::new();
+    for message in &messages {
+        assert_eq!(message.attrs["turn_id"], "orchard");
+        if let Block::ToolResult {
+            call_id, output, ..
+        } = &message.blocks[0]
+        {
+            results.push((call_id.as_deref(), output.as_deref()));
+        }
+    }
+    assert_eq!(results, [(Some("absent"), None), (Some("empty"), Some(""))]);
+}
+
+#[test]
+fn item_clocks_keep_both_endpoints_independently_of_message_time() {
+    let mut records = turn();
+    let command = &mut records[7]["payload"];
+    command["started_at_ms"] = json!(1000);
+    command["completed_at_ms"] = json!(3500);
+    records.push(env(14,"event_msg",json!({"type":"item_completed","turn_id":"t1","started_at_ms":4000,"completed_at_ms":4800,"item":{"type":"AgentMessage","id":"answer"}})));
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let clocks: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.event.kind == "item_time")
+        .map(|row| {
+            let item = &row.event.data;
+            (
+                item["turn_id"].as_str(),
+                item["item_id"].as_str(),
+                item["started_at_ms"].as_i64(),
+                item["completed_at_ms"].as_i64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        clocks,
+        [
+            (Some("t1"), Some("call_1"), Some(1000), Some(3500)),
+            (Some("t1"), Some("answer"), Some(4000), Some(4800))
+        ]
+    );
+}
+
+#[test]
+fn spawn_identity_is_independent_of_the_session_title() {
+    let records = [meta(
+        json!({"source":{"subagent":{"thread_spawn":{"parent_thread_id":PARENT,"agent_path":"/root/check","agent_role":"worker","agent_nickname":"Volta"}}}}),
+    )];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let facts = &step
+        .output
+        .events
+        .iter()
+        .find(|e| e.event.kind == "thread_facts")
+        .unwrap()
+        .event
+        .data;
+    assert_eq!(
+        facts,
+        &json!({"agent_path":"/root/check","agent_role":"worker","agent_nickname":"Volta"})
+    );
+    let plain = run(
+        &rollout(),
+        &mut ParserState::default(),
+        &jsonl(&[meta(json!({}))]),
+        0,
+    )
+    .unwrap();
+    assert!(
+        !plain
+            .output
+            .events
+            .iter()
+            .any(|e| e.event.kind == "thread_facts")
+    );
+}
+
+#[test]
+fn turn_events_keep_the_recorded_clocks_duration_and_structured_failure() {
+    let records = [
+        meta(json!({})),
+        env(
+            2,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"first","started_at":1772359202}),
+        ),
+        env(
+            3,
+            "event_msg",
+            json!({"type":"error","turn_id":"first","codex_error_info":"usage_limit_exceeded","message":"Quota reached"}),
+        ),
+        env(
+            4,
+            "event_msg",
+            json!({"type":"task_complete","turn_id":"first","completed_at":1772359204,"duration_ms":1750}),
+        ),
+        env(
+            5,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"second"}),
+        ),
+        user(6, "usage_limit_exceeded"),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let events: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .filter(|e| e.event.data["turn_id"] == "first")
+        .map(|e| &e.event)
+        .collect();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].data["started_at"], 1772359202);
+    assert_eq!(events[1].kind, "error");
+    assert_eq!(events[1].data["codex_error_info"], "usage_limit_exceeded");
+    assert_eq!(events[1].data["message"], "Quota reached");
+    assert_eq!(events[2].data["completed_at"], 1772359204);
+    assert_eq!(events[2].data["duration_ms"], 1750);
+}
+
+#[test]
+fn late_output_does_not_inherit_another_turns_status() {
+    let records = [
+        meta(json!({})),
+        env(2, "turn_context", json!({"turn_id":"second"})),
+        env(
+            3,
+            "response_item",
+            json!({"type":"function_call","name":"exec_command","arguments":"{}","call_id":"same"}),
+        ),
+        env(
+            4,
+            "event_msg",
+            json!({"type":"item_completed","turn_id":"second","item":{"type":"CommandExecution","id":"same","status":"failed","exit_code":11,"durationMs":51}}),
+        ),
+        env(
+            5,
+            "response_item",
+            json!({"type":"function_call_output","turn_id":"first","call_id":"same","output":"orchard"}),
+        ),
+        env(
+            6,
+            "response_item",
+            json!({"type":"function_call_output","turn_id":"second","call_id":"same","output":"meadow"}),
+        ),
+    ];
+    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
+    let messages = final_messages(&[step]);
+    let durations: Vec<_> = messages
+        .iter()
+        .filter_map(|m| match &m.blocks[0] {
+            Block::ToolResult {
+                reported_duration_ms,
+                ..
+            } => Some((m.attrs["turn_id"].as_str(), *reported_duration_ms)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        durations,
+        [(Some("first"), None), (Some("second"), Some(51))]
+    );
+}

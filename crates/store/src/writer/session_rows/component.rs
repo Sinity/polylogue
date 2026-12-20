@@ -653,12 +653,13 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
     Ok(rows)
 }
 
+type CallKey = (String, String, Option<String>);
 type Answer = (Vec<u8>, String, i64, Option<ResultOutcome>, Option<i64>);
 
 #[derive(Default)]
 struct Calls {
-    calls: BTreeMap<(String, String), BTreeSet<String>>,
-    results: BTreeMap<(String, String), Answer>,
+    calls: BTreeMap<CallKey, BTreeSet<String>>,
+    results: BTreeMap<CallKey, Answer>,
 }
 
 impl Calls {
@@ -669,12 +670,12 @@ impl Calls {
             };
             if block.call.is_some() {
                 self.calls
-                    .entry((session.to_owned(), call.clone()))
+                    .entry((session.to_owned(), call.clone(), message.turn.clone()))
                     .or_default()
                     .insert(id.to_owned());
             }
             if let Some(outcome) = &block.result {
-                let key = (session.to_owned(), call.clone());
+                let key = (session.to_owned(), call.clone(), message.turn.clone());
                 if self.results.get(&key).is_none_or(|first| {
                     (&message.order, id, position as i64) < (&first.0, first.1.as_str(), first.2)
                 }) {
@@ -704,8 +705,8 @@ impl Calls {
     ) -> Result<BTreeMap<(String, String), Pairing>> {
         let Self { calls, results } = self;
         let mut pairings = BTreeMap::new();
-        for ((session, call), messages) in calls {
-            let mut result = results.get(&(session.clone(), call.clone()));
+        for ((session, call, turn), messages) in calls {
+            let mut result = results.get(&(session.clone(), call.clone(), turn.clone()));
             if result.is_none() {
                 let origins: BTreeSet<&str> = messages
                     .iter()
@@ -716,17 +717,21 @@ impl Calls {
                     .collect();
                 result = origins
                     .into_iter()
-                    .filter_map(|origin| results.get(&(origin.to_owned(), call.clone())))
+                    .filter_map(|origin| {
+                        results.get(&(origin.to_owned(), call.clone(), turn.clone()))
+                    })
                     .min_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
             }
-            let background = work.background_outcome(&session, &call)?;
+            let background = work.background_outcome(&session, &call, turn.as_deref())?;
             let pairing = Pairing::of(
                 result.map(|(_, message, position, outcome, at)| {
                     (message.to_owned(), *position, outcome.clone(), *at)
                 }),
                 background.as_ref(),
             );
-            pairings.insert((session, call), pairing);
+            for id in messages {
+                pairings.insert((id, call.clone()), pairing.clone());
+            }
         }
         Ok(pairings)
     }

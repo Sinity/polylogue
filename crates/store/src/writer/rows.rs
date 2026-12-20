@@ -204,6 +204,7 @@ pub(crate) fn write_append(
     }
     let a = &p.counts;
     let groups = [
+        ("fault:", &a.field_faults, 0),
         ("fault:attachment: ", &p.rows.attachment_faults, 0),
         ("skipped:", &a.skipped, 1),
         ("unreadable:", &a.unreadable, 0),

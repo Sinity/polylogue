@@ -90,7 +90,7 @@ impl Messages {
         for block in &mut row.blocks {
             if let Some(columns) = &mut block.call
                 && let Value::Text(call) = &columns[0]
-                && let Some(pairing) = self.pairings.get(&(row.session.clone(), call.clone()))
+                && let Some(pairing) = self.pairings.get(&(id.to_owned(), call.clone()))
             {
                 columns.truncate(PAIRING_COLUMNS);
                 columns.extend(pairing_columns(pairing));

@@ -878,11 +878,16 @@ fn codex_s_sqlite_home_is_classified_with_codex_s_ignored_list() {
         rows,
         [
             (Class::Collected, "state_*.sqlite".to_owned(), None, 1),
+            (
+                Class::Collected,
+                "thread_history_*.sqlite".to_owned(),
+                None,
+                1
+            ),
             ignored("**/*-shm", "database sidecar", 1),
             ignored("**/*-wal", "database sidecar", 1),
             ignored("log/**", "diagnostic log", 1),
             ignored("logs_*.sqlite*", "diagnostic log", 1),
-            ignored("thread_history_*.sqlite*", "derived copy of rollouts", 1),
         ]
     );
 }

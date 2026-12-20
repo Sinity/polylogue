@@ -96,6 +96,7 @@ fn oversized_background_duration_keeps_the_stored_result() {
         .output
         .background
         .push(polylogue_model::batch::BackgroundUpdate {
+            turn_id: None,
             result_at: None,
             result_at_evidence: Default::default(),
             reported_duration_ms: Some(u64::MAX),
@@ -213,6 +214,7 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
             step.output
                 .background
                 .push(polylogue_model::batch::BackgroundUpdate {
+                    turn_id: None,
                     result_at: None,
                     result_at_evidence: Default::default(),
                     reported_duration_ms: Some(ms),
@@ -239,5 +241,59 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
             Some(ms) => check("error", ms),
             None => check("ok", 27),
         }
+    }
+}
+
+#[test]
+fn reused_call_ids_only_answer_their_own_turn_even_when_results_arrive_first() {
+    let archive = test_archive();
+    let mut rows = Vec::new();
+    for (turn, duration) in [("first", 17), ("second", 42)] {
+        let (mut call, mut result) = messages(duration);
+        for (prefix, message) in [("result", &mut result), ("call", &mut call)] {
+            message.id = MessageId::parse(&format!("claude-code:{prefix}-{turn}")).unwrap();
+            message.attrs.insert("turn_id".into(), Json::from(turn));
+            rows.push(row(rows.len() as u64 * 100, message.clone()));
+        }
+    }
+    for item in rows {
+        archive
+            .store_reading(
+                batch("turns", Route::Live, item.offset, vec![item], &["s"]),
+                Some(&SOURCE_RECORD),
+            )
+            .unwrap();
+    }
+    let mut updates = batch("turns", Route::Live, 400, vec![], &["s"]);
+    updates.parse[0].counts.records = 1;
+    updates.parse[0].counts.add("notice", &RecordOutcome::Used);
+    for (turn, elapsed) in [("second", 54), ("first", 29)] {
+        updates.parse[0]
+            .output
+            .background
+            .push(polylogue_model::batch::BackgroundUpdate {
+                turn_id: Some(turn.into()),
+                result_at: None,
+                result_at_evidence: Default::default(),
+                reported_duration_ms: Some(elapsed),
+                session: sid("s"),
+                task_id: format!("task-{turn}"),
+                call_id: Some("t1".into()),
+                outcome: ToolOutcome::Ok,
+                output_file: None,
+            });
+    }
+    archive
+        .store_reading(updates, Some(&SOURCE_RECORD))
+        .unwrap();
+    archive.writer.summarize().unwrap();
+    let pool = ReadPool::open(&archive.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let rows=reader.query("SELECT m.id AS caller,t.result_message_id AS result,t.reported_duration_ms AS elapsed FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.call_id='t1' ORDER BY m.id",&[]).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, turn, elapsed) in [(&rows[0], "first", 29), (&rows[1], "second", 54)] {
+        assert_eq!(row["caller"], format!("claude-code:call-{turn}"));
+        assert_eq!(row["result"], format!("claude-code:result-{turn}"));
+        assert_eq!(row["elapsed"], elapsed);
     }
 }
