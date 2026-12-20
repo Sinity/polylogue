@@ -122,7 +122,8 @@ impl<'c> ComposeInput<'c> {
 /// A closure can reach an earlier component that did not reach it (an
 /// event follows a message of another session); they are one component.
 pub(in crate::writer) fn marked_components(conn: &Connection) -> Result<Vec<BTreeSet<String>>> {
-    let _finding = crate::activity::doing("finding connected sessions");
+    let _finding: crate::activity::ActivityGuard =
+        crate::activity::doing("finding connected sessions");
     let marked: Vec<String> = conn
         .prepare_cached("SELECT session_id FROM compose_pending ORDER BY session_id")?
         .query_map([], |r| r.get(0))?
@@ -523,7 +524,7 @@ pub(in crate::writer) fn compose_component(input: &ComposeInput<'_>) -> Result<R
             shown_ids.insert(work.ids.named_in(&shown, &id)?);
         }
     }
-    let _composing = crate::activity::doing_on(
+    let _composing: crate::activity::ActivityGuard = crate::activity::doing_on(
         "composing messages",
         format!("{} message IDs", shown_ids.len()),
     );
@@ -1071,7 +1072,7 @@ pub(in crate::writer) fn apply(context: &Context<'_>, rows: RowSet) -> Result<bo
     if marks_among(tx, &rows.names)? != rows.marks {
         return Ok(false);
     }
-    let _applying = crate::activity::doing_on(
+    let _applying: crate::activity::ActivityGuard = crate::activity::doing_on(
         "applying a component",
         format!("{} messages", rows.messages.len()),
     );

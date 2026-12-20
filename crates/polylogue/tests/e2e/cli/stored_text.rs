@@ -769,7 +769,7 @@ fn user_state_moves_between_archives_twice() {
                 &restore.join("home"),
                 &restore.join("config"),
             );
-            let _daemon = start_daemon(&restored);
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
             for pass in 1..=2 {
                 let imported = cli(
                     &restored,
@@ -830,7 +830,7 @@ fn kept_result_moves_with_its_original_save() {
                 &restore.join("home"),
                 &restore.join("config"),
             );
-            let _daemon = start_daemon(&restored);
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
                 &[
@@ -868,7 +868,7 @@ fn page_bundle_carries_its_placed_text() {
                 &restore.join("home"),
                 &restore.join("config"),
             );
-            let _daemon = start_daemon(&restored);
+            let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
                 &[
