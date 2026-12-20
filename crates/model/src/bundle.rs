@@ -370,12 +370,10 @@ impl VectorRecord {
     }
     fn validate(&self) -> Result<(), BundleError> {
         let v = &self.purchase;
-        let hash = BlobHash(
-            v.text_hash
-                .as_slice()
-                .try_into()
-                .map_err(|_wrong_hash_length| BundleError::InvalidVector)?,
-        );
+        let Ok(bytes) = v.text_hash.as_slice().try_into() else {
+            return Err(BundleError::InvalidVector);
+        };
+        let hash = BlobHash(bytes);
         if v.model.is_empty()
             || v.chunk < 0
             || v.dims <= 0

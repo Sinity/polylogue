@@ -302,7 +302,7 @@ impl Worker {
                 if let Some(reply) = replies.pop_front() {
                     reply
                         .recv()
-                        .map_err(|_disconnected| StoreError::WriterGone)??;
+                        .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)??;
                 }
             }
             self.stopping.check()?;
