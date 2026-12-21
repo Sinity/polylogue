@@ -1196,3 +1196,33 @@ fn resources_list_and_read_manual_session_annotation_result() {
         assert_eq!(reply["error"]["code"], -32002, "{reply}");
     }
 }
+
+/// The tool-call ID comes from the field each harness sends in `_meta`:
+/// Claude Code's `claudecode/toolUseId`, Codex's `callId` (the
+/// `tool_use_id` its PreToolUse hook records for the same call).
+#[test]
+fn each_harness_names_its_tool_call_in_meta() {
+    let meta = |value: serde_json::Value| rmcp::model::Meta(serde_json::from_value(value).unwrap());
+    assert_eq!(
+        super::tool_call_id(&meta(
+            serde_json::json!({"claudecode/toolUseId": "toolu_1"})
+        )),
+        Some("toolu_1".to_owned())
+    );
+    assert_eq!(
+        super::tool_call_id(&meta(serde_json::json!({
+            "callId": "exec-1",
+            "threadId": "01a00000-0000-7000-8000-000000000001",
+            "progressToken": 1
+        }))),
+        Some("exec-1".to_owned())
+    );
+    assert_eq!(
+        super::tool_call_id(&meta(serde_json::json!({"callId": ""}))),
+        None
+    );
+    assert_eq!(
+        super::tool_call_id(&meta(serde_json::json!({"progressToken": 1}))),
+        None
+    );
+}

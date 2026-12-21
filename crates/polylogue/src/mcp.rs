@@ -238,6 +238,18 @@ async fn answer_call(
     .await
 }
 
+/// The harness's ID for this tool call, as it sends it in the request's
+/// `_meta`: Claude Code's `claudecode/toolUseId`, Codex's `callId`. It is
+/// the `tool_use_id` the harness's hook records for the same call, so the
+/// hook spool, not the claim, names the calling session.
+fn tool_call_id(meta: &rmcp::model::Meta) -> Option<String> {
+    ["claudecode/toolUseId", "callId"]
+        .into_iter()
+        .find_map(|key| meta.get(key).and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
 /// Runs one operation as the typed request the call names. A tool call
 /// brings the policy `answer_call` decoded; completion builds its arguments
 /// from the typed struct and its policy is computed with its budget.
@@ -412,11 +424,7 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let tool_call_id = context
-            .meta
-            .get("claudecode/toolUseId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let tool_call_id = tool_call_id(&context.meta);
         let connection = Arc::default();
         let arguments = request.arguments.unwrap_or_default();
         let format = match arguments.get("format").and_then(Value::as_str) {
