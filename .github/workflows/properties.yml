@@ -25,7 +25,7 @@ env:
 jobs:
   explore:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
@@ -42,8 +42,23 @@ jobs:
           export TMPDIR
           nix develop --no-update-lock-file --command cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
           nix develop --no-update-lock-file --command cargo xtask test -p polylogue -E 'test(read_step_round_trips_every_option)'
-      - name: Twenty thousand generated arrival-order worlds
+
+  # Each of the ten parts takes every core of a hosted runner for about ten
+  # minutes, so they run as parallel jobs rather than one after another.
+  worlds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [first, second, third, fourth, fifth, sixth, seventh, eighth, ninth, tenth]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust
+      - name: Two thousand generated arrival-order worlds
+        env:
+          PART: ${{ matrix.part }}
         run: |
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
-          nix develop --no-update-lock-file --command cargo xtask test -p polylogue-store --lib --run-ignored only --test-threads 1 -E 'test(twenty_thousand_generated_worlds)'
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue-store --lib --run-ignored only -E "test(twenty_thousand_generated_worlds::$PART)"
