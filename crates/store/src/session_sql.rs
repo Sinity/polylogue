@@ -171,17 +171,20 @@ pub(crate) fn call_reason(t: &str, m: &str) -> String {
 /// the script's call and before its result, counted by the same rules as
 /// any call (`own_messages`); a script without a result keeps its own
 /// count, since what it ran is unknown. The search walks the session's
-/// messages between the script's call and its result, so its cost follows
-/// that span, not the number of script-run calls in the whole session.
+/// messages between the script's call and its result, then each message's
+/// blocks and their calls, so its cost follows that span, not the number of
+/// script-run calls in the whole session: the join order is fixed and the
+/// session test on the call (`+`) cannot pick `tool_call_script`, which
+/// would read every script-run call of the session for each message.
 pub fn counts_as_action(t: &str) -> String {
     format!(
         "NOT (coalesce({t}.action,'') = 'code' AND {t}.result_message_id IS NOT NULL AND EXISTS (\
-         SELECT 1 FROM message cwm INDEXED BY message_session JOIN block cwb ON cwb.message_pk = cwm.pk \
-         JOIN tool_call cw ON cw.call_block_pk = cwb.pk \
+         SELECT 1 FROM message cwm INDEXED BY message_session CROSS JOIN block cwb ON cwb.message_pk = cwm.pk \
+         CROSS JOIN tool_call cw ON cw.call_block_pk = cwb.pk \
          WHERE cwm.session_pk = {t}.session_pk \
          AND cwm.session_order > (SELECT wm.session_order FROM block wb JOIN message wm ON wm.pk = wb.message_pk WHERE wb.pk = {t}.call_block_pk) \
          AND cwm.session_order < (SELECT rm.session_order FROM message rm WHERE rm.session_pk = {t}.session_pk AND rm.id = {t}.result_message_id) \
-         AND cw.session_pk = {t}.session_pk AND cw.run_by_script = 1 AND {counted}))",
+         AND +cw.session_pk = {t}.session_pk AND cw.run_by_script = 1 AND {counted}))",
         counted = own_messages("cwm", None),
     )
 }
