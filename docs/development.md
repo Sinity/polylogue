@@ -179,7 +179,7 @@ The daemon always counts the seconds of each pipeline stage, the CPU time of eac
 
 ## Shared crates
 
-Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PATH` to build Polylogue against that checkout. With no path it uses `POLYLOGUE_SINEX_COMMON` or the sibling checkout. Run `cargo xtask unlink-common` before committing locks. `lint` and `check` skip workspace-hack verification while linked because it describes the pinned Git dependency graph. Common's `products` checks exercise the products with the proposed revision. After common merges, the `Update product locks` workflow opens or updates Polylogue's `update-polylogue-sinex-common` pull request, which moves the common lock to the new common master. Convert callers there. See the [shared dependency guide](https://github.com/Sinity/polylogue-sinex-common#depending-on-this-repository).
+Start shared changes in polylogue-sinex-common. Use `cargo xtask link-common PATH` to build Polylogue against that checkout. With no path it uses `POLYLOGUE_SINEX_COMMON` or the sibling checkout. Run `cargo xtask unlink-common` before committing locks. `lint` and `check` skip generating and verifying the workspace-hack while linked because it describes the pinned Git dependency graph. Common's `products` checks exercise the products with the proposed revision. After common merges, the `Update product locks` workflow opens or updates Polylogue's `update-polylogue-sinex-common` pull request, which moves the common lock to the new common master. Convert callers there. See the [shared dependency guide](https://github.com/Sinity/polylogue-sinex-common#depending-on-this-repository).
 
 ## Package
 

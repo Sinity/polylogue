@@ -41,7 +41,7 @@ fn owned(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn workspace_hack_verification_is_skipped_while_linked() {
+fn the_workspace_hack_is_skipped_while_linked() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     assert_eq!(workspace_hack_skip_reason(root), None);
@@ -54,7 +54,7 @@ fn workspace_hack_verification_is_skipped_while_linked() {
     .unwrap();
     assert_eq!(
         workspace_hack_skip_reason(root),
-        Some("Skipped workspace-hack verification because the shared crates are linked.")
+        Some("Skipped the workspace-hack because the shared crates are linked.")
     );
 }
 

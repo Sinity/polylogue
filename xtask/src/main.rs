@@ -105,7 +105,7 @@ fn workspace_hack(run: &mut Run) -> devkit::Result {
 fn workspace_hack_skip_reason(root: &Path) -> Option<&'static str> {
     root.join(devkit::cli::COMMON_PATCH_FILE)
         .exists()
-        .then_some("Skipped workspace-hack verification because the shared crates are linked.")
+        .then_some("Skipped the workspace-hack because the shared crates are linked.")
 }
 
 fn clippy(run: &mut Run) -> devkit::Result {
@@ -272,6 +272,12 @@ fn generate(check: bool) -> Result<(), String> {
         &data,
         check,
     )?;
+    // The configuration names devkit by its Git source, which a linked
+    // checkout replaces with a path.
+    if let Some(reason) = workspace_hack_skip_reason(Path::new(".")) {
+        eprintln!("{reason}");
+        return Ok(());
+    }
     let mut hakari = devkit::cargo_command();
     hakari.args(["hakari", "generate"]);
     if check {
