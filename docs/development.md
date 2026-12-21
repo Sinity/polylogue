@@ -162,7 +162,7 @@ The reader benchmark compares stable SQL views in ordered pages and records each
 
 For a private benchmark, set `POLYLOGUE_WRITER_PROFILE` to an output file. The daemon replaces it every two seconds and on exit with SQLite costs and plans from its writer activity record. The trace uses SQL with placeholders. Recording and planning add overhead.
 
-Set `POLYLOGUE_TIMING_WORKERS` to print pipeline stage and worker CPU times at daemon exit; `bench` sets it and copies those lines into the results. On GNU/Linux this also prints C allocator statistics.
+The daemon always counts the seconds of each pipeline stage, the CPU time of each kind of named thread, its memory, and the [append cost](operations.md#append-cost) since it started; `status --details` reports them under `COUNTERS` (`counters` in JSON), and `bench` takes them from its last status into the results.
 
 ## Shared crates
 

@@ -415,6 +415,8 @@ pub struct Reader<'a> {
     /// The read was ended ([`Self::restart`]); the next access starts a new
     /// one on the same connection.
     ended: std::cell::Cell<bool>,
+    /// Counts the started read among those open on the index until it ends.
+    open_read: std::cell::RefCell<Option<crate::timing::OpenRead>>,
 }
 
 /// A connection a read started on. A read ended by [`Reader::restart`]
@@ -608,9 +610,6 @@ pub struct Status {
     /// Sessions whose summaries are pending: until they are folded, their
     /// messages and tool calls are missing from the totals.
     pub summaries_pending: u64,
-    /// Session names whose rows trail their statements: until they are
-    /// composed, reads of them answer that they are being composed.
-    pub composition_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_start: Option<crate::index::file::IndexStart>,
@@ -980,6 +979,7 @@ impl ReadPool {
             alternate_session: Default::default(),
             resident_seen: Default::default(),
             ended: std::cell::Cell::new(false),
+            open_read: Default::default(),
         };
         // A replaced index is a new file, never an old inode reused. Compare
         // around the open without starting a read or delaying an unused slot.
@@ -1323,9 +1323,14 @@ impl Reader<'_> {
 
     /// Starts the read on `conn`. Returns false when the pool's index has changed.
     fn start_on(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
-        limit::ReadLimit::during_stage("opening read snapshot", || {
+        let started = limit::ReadLimit::during_stage("opening read snapshot", || {
             self.open_snapshot(conn, identity)
-        })
+        })?;
+        if started {
+            self.open_read
+                .replace(Some(crate::timing::OpenRead::begin()));
+        }
+        Ok(started)
     }
 
     fn open_snapshot(&self, conn: &Connection, identity: (u64, u64)) -> Result<bool> {
@@ -1420,6 +1425,7 @@ impl Reader<'_> {
         {
             started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
             self.ended.set(true);
+            self.open_read.replace(None);
             self.search_position.borrow_mut().take();
             self.annotation_history_ready.borrow_mut().clear();
             self.alternate_session.replace(None);
@@ -1518,7 +1524,6 @@ impl Reader<'_> {
 
     pub fn session(&self, id: &SessionId) -> Result<Option<Session>> {
         let conn = self.conn()?;
-        require_composed(conn, &id.to_string())?;
         Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, instructions FROM session WHERE id = ?1",
@@ -1533,7 +1538,6 @@ impl Reader<'_> {
     /// The session facts and display title of a reading, without source instructions.
     pub fn session_header(&self, id: &SessionId) -> Result<Option<(Session, Option<String>)>> {
         let conn = self.conn()?;
-        require_composed(conn, &id.to_string())?;
         Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, {} AS display_title FROM session WHERE id = ?1",
@@ -1553,7 +1557,6 @@ impl Reader<'_> {
     /// A recorded empty string stays present; a missing title stays unknown.
     pub fn display_title(&self, id: &SessionId) -> Result<Option<String>> {
         let conn = self.conn()?;
-        require_composed(conn, &id.to_string())?;
         Ok(conn
             .scalar_optional(
                 &format!(
@@ -1687,7 +1690,6 @@ impl Reader<'_> {
     pub(crate) fn session_pk(&self, id: &SessionId) -> Result<Option<SessionPk>> {
         let id = id.to_string();
         let conn = self.conn()?;
-        require_composed(conn, &id)?;
         conn.value("SELECT pk FROM session WHERE id = ?1", [id])
     }
 
@@ -1974,7 +1976,6 @@ impl Reader<'_> {
             search_pending,
             search_pending_is_minimum,
             summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
-            composition_pending: count("SELECT count(*) FROM main.compose_pending")?,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
@@ -2289,14 +2290,4 @@ impl Reader<'_> {
     pub fn with_clock<T>(&self, clock: &query_language::time::Clock, f: impl FnOnce() -> T) -> T {
         self.calendar.with_clock(clock, f)
     }
-}
-
-/// Refuses a read of session `id` while its composition is pending
-/// (docs/architecture.md, composition): its rows may trail its parses, so
-/// the read answers that it is being composed, never empty or missing.
-pub(crate) fn require_composed(conn: &Connection, id: &str) -> Result<()> {
-    if conn.exists(crate::writer::session_rows::SESSION_COMPOSING, [id])? {
-        return Err(StoreError::Composing(id.to_owned()));
-    }
-    Ok(())
 }

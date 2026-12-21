@@ -134,10 +134,7 @@ impl ParsePart {
         self,
         available: impl FnMut(BlobHash) -> Result<Option<u64>>,
     ) -> Result<PreparedPart> {
-        self.prepare_with_budget(
-            available,
-            crate::archive::MemoryBudget::default().prepared_bytes(),
-        )
+        self.prepare_with_budget(available, crate::memory::PREPARED_VALUES)
     }
 
     /// `remaining` bounds the measured blocks the part keeps for

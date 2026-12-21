@@ -114,6 +114,8 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
                 Vec::new()
             },
         ),
+        ("MEMORY", memory(status)),
+        ("COUNTERS", counters(status)),
         ("THREADS", threads(status, view)),
         ("RECENT", recent(status, view)),
         (
@@ -506,12 +508,6 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 view.time(latest.unix_ms())
             ));
         }
-        if store.composition_pending > 0 {
-            lines.push(format!(
-                "rows being composed for {} sessions",
-                count_words(store.composition_pending)
-            ));
-        }
         if store.summaries_pending > 0 {
             lines.push(format!(
                 "titles and counts pending for {} sessions",
@@ -820,6 +816,54 @@ fn readers(status: &Answer) -> Vec<String> {
         .iter()
         .map(|(origin, version)| format!("{} {}", clean(origin), clean(version)))
         .collect()
+}
+
+/// With `--details`: each budgeted component's use of its fixed size, then
+/// the process's memory and its cgroup's events and pressure. An unknown
+/// figure is said to be unknown.
+fn memory(status: &Answer) -> Vec<String> {
+    let Some(memory) = &status.memory else {
+        return Vec::new();
+    };
+    let known = |figure: Option<u64>| figure.map_or_else(|| "unknown".to_owned(), bytes);
+    let mut lines: Vec<String> = memory
+        .components
+        .iter()
+        .map(|part| match part.used_bytes {
+            Some(used) => format!(
+                "{} · {} of {}",
+                clean(&part.name),
+                bytes(used),
+                bytes(part.limit_bytes)
+            ),
+            None => format!("{} · {}", clean(&part.name), bytes(part.limit_bytes)),
+        })
+        .collect();
+    let process = &memory.process;
+    lines.push(format!(
+        "process · {} anonymous · {} file · {} swap · {} peak resident",
+        known(process.anonymous_bytes),
+        known(process.file_bytes),
+        known(process.swap_bytes),
+        known(process.peak_resident_bytes)
+    ));
+    if let Some(group) = &process.cgroup {
+        let count =
+            |figure: Option<u64>| figure.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        let percent = |figure: Option<f64>| {
+            figure.map_or_else(|| "unknown".to_owned(), |p| format!("{p:.2}%"))
+        };
+        lines.push(format!(
+            "cgroup · {} high · {} max · {} oom · {} oom kills · pressure {} some, {} full (10 s)",
+            count(group.high_events),
+            count(group.max_events),
+            count(group.oom_events),
+            count(group.oom_kill_events),
+            percent(group.pressure_some_avg10),
+            percent(group.pressure_full_avg10)
+        ));
+    }
+    lines
 }
 
 fn running(status: &Answer, view: &View<'_>) -> Vec<String> {
@@ -1248,6 +1292,101 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
                 clean(&statement.sql)
             ));
         }
+    }
+    lines
+}
+
+/// Kinds of thread `COUNTERS` names, most CPU first.
+const THREAD_KINDS_SHOWN: usize = 8;
+
+/// With `--details`, the daemon process since it started: its CPU,
+/// seconds per pipeline stage, CPU per kind of thread, and what
+/// appends cost the index writer per message by the size of the session.
+fn counters(status: &Answer) -> Vec<String> {
+    let Some(counters) = &status.counters else {
+        return Vec::new();
+    };
+    let process = &counters.process;
+    let mut lines = Vec::new();
+    let mut parts = Vec::new();
+    if let Some(cpu) = process.cpu_seconds {
+        parts.push(format!("CPU {} s", decimal(cpu)));
+    }
+    if !parts.is_empty() {
+        lines.push(format!("process {}", parts.join(" · ")));
+    }
+    let mut reads = Vec::new();
+    if let Some(log) = process.index_log_bytes {
+        reads.push(format!("index log {}", bytes(log)));
+    }
+    reads.push(match &process.oldest_read {
+        Some(read) => format!(
+            "oldest read open {} s on {}",
+            decimal(read.seconds),
+            clean(&read.thread)
+        ),
+        None => "no read open".to_owned(),
+    });
+    lines.push(reads.join(" · "));
+    let stages: Vec<String> = process
+        .stage_seconds
+        .iter()
+        .filter(|(_, seconds)| **seconds > 0.)
+        .map(|(stage, seconds)| format!("{} {} s", clean(stage), decimal(*seconds)))
+        .collect();
+    if !stages.is_empty() {
+        lines.push(format!("stages {}", stages.join(" · ")));
+    }
+    let mut kinds: Vec<_> = process.threads.iter().collect();
+    kinds.sort_by(|a, b| {
+        b.cpu_seconds
+            .unwrap_or(0.)
+            .total_cmp(&a.cpu_seconds.unwrap_or(0.))
+    });
+    let shown: Vec<String> = kinds
+        .iter()
+        .take(THREAD_KINDS_SHOWN)
+        .filter_map(|kind| {
+            let cpu = kind.cpu_seconds?;
+            let name = clean(kind.kind.strip_prefix("polylogue-").unwrap_or(&kind.kind));
+            let count = if kind.started > 1 {
+                format!(" ×{}", kind.started)
+            } else {
+                String::new()
+            };
+            Some(format!("{name}{count} {} s", decimal(cpu)))
+        })
+        .collect();
+    if !shown.is_empty() {
+        let more = kinds.len().saturating_sub(THREAD_KINDS_SHOWN);
+        let more = if more > 0 {
+            format!(" · {more} more kinds")
+        } else {
+            String::new()
+        };
+        lines.push(format!("thread CPU {}{more}", shown.join(" · ")));
+    }
+    let appends = &counters.append_cost;
+    for bucket in &appends.buckets {
+        let median = |figure: &polylogue_store::writer::PerMessage| {
+            figure.median.map_or_else(|| "?".to_owned(), decimal)
+        };
+        lines.push(format!(
+            "appends to sessions of {} messages: {} batches, {} messages; median per message {} steps, {} pages read, {} rows written",
+            bucket.session_messages,
+            count_words(bucket.batches),
+            count_words(bucket.messages),
+            median(&bucket.vm_steps),
+            median(&bucket.pages_read),
+            median(&bucket.rows_written),
+        ));
+    }
+    if appends.several_sessions + appends.new_sessions > 0 {
+        lines.push(format!(
+            "appends not by session size: {} batches to several sessions, {} to new sessions",
+            count_words(appends.several_sessions),
+            count_words(appends.new_sessions),
+        ));
     }
     lines
 }

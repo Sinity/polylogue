@@ -74,7 +74,7 @@ impl SummaryThread {
         let (oversized, large_requests) = channel::<Vec<SummaryRequest>>();
         let wake_background = requests.clone();
         let owners = Arc::new(SessionOwners::default());
-        let work_kib = queue.location.memory_budget().summary_work_kib();
+        let work_kib = queue.location.summary_work_kib();
         let foreground_kib = (work_kib / 8).max(1);
         let interrupt = Arc::new(Mutex::new(Vec::new()));
         let end_states = Arc::default();

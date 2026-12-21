@@ -390,9 +390,18 @@ impl ArchiveWriter {
             #[cfg(any(test, feature = "fixture"))]
             dispatch: Default::default(),
         });
-        let inner = |conn, schema| WriterThread {
+        let inner = |conn, schema: ArchiveSchema| WriterThread {
             conn,
             schema,
+            cache: archive.state.memory.sampled(
+                match schema {
+                    ArchiveSchema::Inputs => "inputs writer page cache",
+                    ArchiveSchema::Authored => "authored writer page cache",
+                    ArchiveSchema::Queries => "queries writer page cache",
+                    ArchiveSchema::Vectors => "vectors writer page cache",
+                },
+                crate::memory::ARCHIVE_WRITER_CACHE,
+            ),
             shared: Arc::clone(&shared),
             stop: archive.stop().clone(),
         };
@@ -841,6 +850,8 @@ fn is_delivery(write: &UserWrite) -> bool {
 struct WriterThread {
     conn: Connection,
     schema: ArchiveSchema,
+    /// The connection's page cache, its limit and use.
+    cache: Arc<crate::memory::Part>,
     shared: Arc<WriterShared>,
     stop: crate::cancellation::Cancellation,
 }
@@ -1415,6 +1426,7 @@ impl WriterThread {
         if limit == 0 {
             crate::archive::shrink_memory(&self.conn);
         }
+        self.cache.sample_cache(&self.conn);
     }
 }
 

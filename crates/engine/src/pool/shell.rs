@@ -277,6 +277,13 @@ impl<C: Send + Sync + 'static> Shell<C> {
         state.halted || state.closed
     }
 
+    /// The bytes counted against the pool's limit: running parts, parts a
+    /// writer holds and what tasks keep until it is committed.
+    pub(crate) fn bytes_counted(&self) -> u64 {
+        let figures = self.state().policy.figures();
+        figures.in_flight + figures.kept
+    }
+
     /// What a test checks the pool's rules by: the policy's figures, the
     /// tasks not yet answered, and the threads made.
     #[cfg(test)]

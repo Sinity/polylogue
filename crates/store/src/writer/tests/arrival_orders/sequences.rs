@@ -135,7 +135,6 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
             flush: vec![false],
             derive: vec![false],
             recompute: None,
-            deferred: vec![false],
         },
     );
     let parent_route = |archive| {
@@ -635,7 +634,6 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
-            deferred: vec![false],
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");

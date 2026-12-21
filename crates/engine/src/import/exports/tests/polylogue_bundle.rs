@@ -101,7 +101,6 @@ fn authored_crash_child() {
         clock: polylogue_model::WallClock::fixed("2026-01-01T00:00:00Z".parse().unwrap()),
         roots: crate::Roots::new(base.join("home")),
         workers: 1,
-        memory_budget: Default::default(),
         reader_memory_bytes: 8 << 20,
         bytes_in_flight: 1 << 20,
         machine: "test-machine".into(),

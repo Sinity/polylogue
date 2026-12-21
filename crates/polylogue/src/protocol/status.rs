@@ -226,6 +226,10 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<RunningSessions>,
     pub cache: CacheSummary,
+    /// With --details: the work and resources of the daemon process since
+    /// it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<Counters>,
     /// The daemon's latest log records, oldest first: the last
     /// [`RECENT_LOG`], or every kept one with `--log`.
     #[serde(default)]
@@ -241,6 +245,18 @@ pub struct Answer {
     /// oldest first, with the time in each named stage, longest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slow_reads: Vec<SlowRead>,
+    /// With `--details`: each budgeted component's fixed size and what it
+    /// holds now, and the process's memory as the kernel counts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+}
+
+/// Memory against its fixed sizes (docs/operations.md, Memory).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Memory {
+    pub components: Vec<polylogue_store::memory::Component>,
+    pub process: polylogue_engine::resources::ProcessMemory,
 }
 
 /// A finite read slower than every class budget, as its journal record
@@ -587,6 +603,26 @@ pub struct Store {
     /// How the index writer's write-ahead log fared since the daemon started.
     #[serde(default)]
     pub index_log: IndexLog,
+}
+
+/// The daemon process's work and resources since it started: seconds per
+/// pipeline stage, CPU time per kind of thread, its memory, and what
+/// appends cost the index writer by the size of the session
+/// appended to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Counters {
+    #[serde(flatten)]
+    pub process: polylogue_store::timing::ProcessCounters,
+    pub append_cost: polylogue_store::writer::AppendCost,
+}
+
+impl Counters {
+    pub fn now() -> Self {
+        Self {
+            process: polylogue_store::timing::ProcessCounters::now(),
+            append_cost: polylogue_store::writer::append_cost(),
+        }
+    }
 }
 
 /// The index writer's write-ahead log since the daemon started

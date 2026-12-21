@@ -80,10 +80,11 @@ fn committed_transcript_is_readable_during_its_own_summary() {
 
 #[test]
 fn oversized_requests_wait_for_the_background_lane_while_small_reads_finish() {
-    use crate::archive::MemoryBudget;
     use crate::read::limit::ReadLimit;
 
-    let mut fixture = WriterArchive::with_memory_budget(MemoryBudget::from_allowance(2 << 20));
+    // Summary work small enough that the second session alone fills the
+    // foreground lane's eighth of it.
+    let mut fixture = WriterArchive::with_archive(|archive| archive.with_summary_work_kib(96));
     let sender = fixture.writer.sender();
     let background = sender.pause_summary_for_test();
     // One message can be large even though the message count is small.

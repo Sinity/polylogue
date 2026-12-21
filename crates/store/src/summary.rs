@@ -490,7 +490,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
 
 impl<'a> Pass<'a> {
     pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
-        Self::new(&VERSIONS).with_work_kib(archive.memory_budget().summary_work_kib())
+        Self::new(&VERSIONS).with_work_kib(archive.summary_work_kib())
     }
 
     pub(crate) fn new(versions: &'a Versions) -> Self {
@@ -499,7 +499,7 @@ impl<'a> Pass<'a> {
             end_states: None,
             fold_workers: None,
             owners: None,
-            work_kib: crate::archive::MemoryBudget::default().summary_work_kib(),
+            work_kib: crate::memory::SUMMARY_WORK >> 10,
         }
     }
 
@@ -601,6 +601,7 @@ impl<'a> Pass<'a> {
             }
             let result: Result<bool> = (|| {
                 let snapshot = read.unchecked_transaction()?;
+                let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
                 let pk: Option<i64> = snapshot.scalar_optional(
                     "SELECT s.pk FROM session s JOIN summary_pending d ON d.session_pk=s.pk WHERE s.id=?1",
                     [session.to_string()],
@@ -691,8 +692,10 @@ impl<'a> Pass<'a> {
                 return Err(StoreError::WriterGone);
             }
             let snapshot = read.unchecked_transaction()?;
+            let open = crate::timing::OpenRead::begin();
             let prepared = Prepared::read(&snapshot, pk, self.work_kib)?;
             drop(snapshot);
+            drop(open);
             let Some(prepared) = prepared else {
                 pending.pop_front();
                 continue;
@@ -749,6 +752,7 @@ impl<'a> Pass<'a> {
                 return Err(crate::StoreError::WriterGone);
             }
             let tx = self.snapshot(read)?;
+            let open = crate::timing::OpenRead::begin();
             let snapshot = tx.as_deref().unwrap_or(read);
             let Some((token, pending)) = Token::read(snapshot, pk)? else {
                 continue;
@@ -787,6 +791,7 @@ impl<'a> Pass<'a> {
             }
             let restart = (from < pending.from).then(|| from.clone());
             drop(tx);
+            drop(open);
             drop(doing);
             // A version stamp or a lineage row is not an input to the fold.
             // Publish them with its result when there is no earlier row
@@ -942,6 +947,7 @@ impl Fold {
         end_states: Option<&std::sync::Mutex<ordered::EndStates>>,
     ) -> Result<Option<(SessionWrite, u64)>> {
         let tx = read.unchecked_transaction()?;
+        let open = crate::timing::OpenRead::begin();
         let snapshot = &tx;
         let Self {
             pk,
@@ -986,6 +992,7 @@ impl Fold {
             );
         }
         drop(tx);
+        drop(open);
         Ok(Some((
             SessionWrite {
                 pk,

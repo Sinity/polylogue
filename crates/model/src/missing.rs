@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 /// the log and the stage record spell them.
 pub mod stages {
     pub const PARSING: &str = "parsing stored files";
-    pub const COMPOSITION: &str = "composing sessions";
     pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
     pub const LIVE_STATES: &str = "replaying live session states";
@@ -36,10 +35,6 @@ stored_names! {
         /// first count of this run is not in yet. A note, never a degraded
         /// reply.
         CountFromPreviousRun => "count_from_previous_run",
-        /// Sessions whose rows are not composed from their parses yet:
-        /// they show their earlier rows, and reading one alone answers
-        /// that it is being composed.
-        Composition => "composition",
         /// Titles and message counts not computed yet.
         SessionDetails => "session_details",
         /// Texts not in the search index yet.
@@ -120,7 +115,6 @@ impl Missing {
         Some(match self.kind {
             FoldersBeingChecked => stages::CHECKING,
             FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::PARSING,
-            Composition => stages::COMPOSITION,
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,
             LiveStates => stages::LIVE_STATES,
@@ -171,11 +165,6 @@ impl Missing {
                 }
             ),
             CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
-            Composition => format!(
-                "{} {is} being composed from {} parses; until then {show} earlier rows{left}",
-                many("session", "sessions"),
-                if n == 1 && !self.at_least { "its" } else { "their" }
-            ),
             SessionDetails => format!(
                 "titles and message counts of {} are still being computed{left}",
                 many("session", "sessions")

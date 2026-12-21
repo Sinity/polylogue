@@ -85,7 +85,6 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         clock: startup.client.clock.clone(),
         roots: polylogue_engine::Roots::new(home),
         workers: 2,
-        memory_budget: Default::default(),
         reader_memory_bytes: 64 << 20,
         bytes_in_flight: 64 << 20,
         machine: startup.engine.machine.clone(),

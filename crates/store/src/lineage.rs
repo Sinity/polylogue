@@ -421,7 +421,6 @@ impl crate::read::Reader<'_> {
              SELECT id FROM ancestors WHERE id != ?1 ORDER BY id"
         );
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &session.to_string())?;
         let ids: Vec<String> = conn.values(&query, [session.to_string()])?;
         ids.into_iter()
             .map(|id| {
@@ -436,7 +435,6 @@ impl crate::read::Reader<'_> {
     /// ancestry is unresolved.
     pub fn logical_root(&self, session: &SessionId) -> Result<SessionId> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &session.to_string())?;
         let root: Option<String> = conn.value(
             &format!(
                 "SELECT {} FROM session s WHERE s.id=?1",
@@ -470,7 +468,6 @@ impl crate::read::Reader<'_> {
     pub fn latest_continuation(&self, id: &SessionId) -> Result<Option<SessionId>> {
         let id = id.to_string();
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &id)?;
         let successor: Option<String> = conn.value(
             "WITH RECURSIVE continued(id) AS (
                SELECT ?1
@@ -510,14 +507,12 @@ impl crate::read::Reader<'_> {
     /// Links from `id` to its children, ordered by their coordinates.
     pub fn child_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &id.to_string())?;
         links_where(conn, End::Parent, &id.to_string())
     }
 
     /// Links from `id`'s parents to it, ordered by their coordinates.
     pub fn parent_links(&self, id: &SessionId) -> Result<Vec<SessionLink>> {
         let conn = self.conn()?;
-        crate::read::require_composed(conn, &id.to_string())?;
         links_where(conn, End::Child, &id.to_string())
     }
 

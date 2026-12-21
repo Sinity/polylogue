@@ -183,7 +183,7 @@ struct Entry<T> {
     aside: u64,
 }
 
-/// What a test checks the rules by.
+/// What a test checks the rules by, and status the bytes counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Figures {
     /// Bytes of running parts and of parts a writer holds.

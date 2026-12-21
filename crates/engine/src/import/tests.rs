@@ -685,7 +685,6 @@ pub(crate) fn engine_with_workers(
         clock: polylogue_model::WallClock::fixed("2026-10-07T10:00:00Z".parse().unwrap()),
         roots: crate::Roots::new(w.home.clone()),
         workers,
-        memory_budget: Default::default(),
         reader_memory_bytes: 128 << 20,
         bytes_in_flight: 1 << 20,
         machine: "test-machine".into(),

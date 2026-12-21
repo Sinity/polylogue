@@ -50,6 +50,7 @@ pub use kernel_boot::kernel_boot_id;
 pub mod lineage;
 mod live;
 pub mod log;
+pub mod memory;
 pub mod summary;
 pub use live::{
     FollowSnapshot, FollowedCall, FollowedMessage, LiveDetail, LiveEditedFiles, LiveRoot,
@@ -91,6 +92,7 @@ pub mod timing;
 pub mod tool_databases;
 mod unit;
 pub(crate) mod user_state;
+pub mod write_failure;
 mod writer_exit;
 pub use user_state::StepResult;
 mod snapshot_lock;
@@ -241,10 +243,6 @@ pub enum StoreError {
     IncompleteParents(Box<read::ParentIssue>),
     #[error("{0} not found")]
     NotFound(String),
-    /// The session's statements are stored but its rows are not composed
-    /// from them yet: its transcript and counts are pending, not empty.
-    #[error("{0} is pending: its rows are being composed from its stored statements")]
-    Composing(String),
     /// A value longer than SQLite stores in one cell (`SQLITE_LIMIT_LENGTH`).
     /// The unit holding it is refused whole; nothing is truncated, and the
     /// input stays stored with its parse pending.
@@ -423,7 +421,6 @@ impl StoreError {
             Self::Ambiguous { .. } => Code::Ambiguous,
             Self::IncompleteParents(_) => Code::IncompleteParents,
             Self::NotFound(_) => Code::NotFound,
-            Self::Composing(_) => Code::IndexBuilding,
             Self::ValueTooLong => Code::Refused,
             Self::ChatAction(_) => Code::Conflict,
             Self::ImportJob(_) => Code::Conflict,
@@ -481,7 +478,6 @@ impl polylogue_model::HasCause for StoreError {
             Self::Ambiguous { .. } => Cause::Request,
             Self::IncompleteParents(_) => Cause::Request,
             Self::NotFound(_) => Cause::Request,
-            Self::Composing(_) => Cause::Transient,
             Self::ValueTooLong => Cause::Content,
             Self::ChatAction(_) => Cause::Request,
             Self::ImportJob(_) => Cause::Request,

@@ -4,12 +4,17 @@
 //! the pages copied and the time it took. The totals since the process
 //! started are kept here ([`record`]) and logged when the writer stops, so a
 //! benchmark run reads where the writer's time went from the product itself.
+//! What appends cost by the size of the session appended to is kept beside
+//! it ([`append_cost`]).
 
 use crate::Result;
 use polylogue_model::LockExt as _;
 use rusqlite::Connection;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+pub(super) mod append_cost;
+pub use append_cost::{AppendBucket, AppendCost, PerMessage, append_cost};
 
 /// The index writer's work since the process started.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -19,9 +24,9 @@ pub struct WriterRecord {
     /// Those of them that were batches holding parsed rows.
     pub batches: u64,
     /// Pages written to the log by each kind of transaction ([`Wrote`]).
-    pub pages_by: [u64; 6],
+    pub pages_by: [u64; 5],
     /// Transactions of each kind.
-    pub commits_by: [u64; 6],
+    pub commits_by: [u64; 5],
     /// Batches by what ended them ([`Ended`]).
     pub batches_ended: [u64; 7],
     /// Parse units attempted, including units that rolled back.
@@ -88,25 +93,13 @@ pub struct WriterRecord {
     pub truncations_refused: u64,
     pub largest_log_bytes: u64,
     pub log_held: Duration,
-    /// Session names whose composition trails their statements
-    /// (`compose_pending`) after the writer's last transaction.
-    pub compose_pending: u64,
-    /// Components composed beside the writer, their time there (summed
-    /// over the threads that composed them), and the writer's time
-    /// applying them: those applied and those discarded because a mark
-    /// moved since their snapshot.
-    pub components_composed: u64,
-    pub component_compose: Duration,
-    pub components_applied: u64,
-    pub components_discarded: u64,
-    pub component_apply: Duration,
 }
 
 static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     transactions: 0,
     batches: 0,
-    pages_by: [0; 6],
-    commits_by: [0; 6],
+    pages_by: [0; 5],
+    commits_by: [0; 5],
     batches_ended: [0; 7],
     units: 0,
     units_refused: 0,
@@ -145,12 +138,6 @@ static RECORD: Mutex<WriterRecord> = Mutex::new(WriterRecord {
     truncations_refused: 0,
     largest_log_bytes: 0,
     log_held: Duration::ZERO,
-    compose_pending: 0,
-    components_composed: 0,
-    component_compose: Duration::ZERO,
-    components_applied: 0,
-    components_discarded: 0,
-    component_apply: Duration::ZERO,
 });
 
 /// The writer's work since the process started.
@@ -202,12 +189,9 @@ impl WriterRecord {
              {} checkpoints copied {} pages in {:.3} s, {} stopped short by a reader, \
              {} truncations refused by a reader, largest log {} bytes, work held {:.3} s for the log; \
              pages by transaction: {} in {} batches, {} in {} of summaries alone, \
-             {} in {} of search settles alone, {} in {} following the archive, {} in {} others, \
-             {} in {} applying composed components; \
+             {} in {} of search settles alone, {} in {} following the archive, {} in {} others; \
              batches ended by: {} a reader, {} a request, {} a sender, {} nothing coming, \
-             {} no catch-up in them, {} their size or age, {} no group arriving; \
-             compose_pending {}; components composed beside the writer {} in {:.3} s, \
-             {} applied and {} discarded in {:.3} s",
+             {} no catch-up in them, {} their size or age, {} no group arriving",
             self.transactions,
             self.batches,
             self.batches_lost,
@@ -258,8 +242,6 @@ impl WriterRecord {
             self.commits_by[3],
             self.pages_by[4],
             self.commits_by[4],
-            self.pages_by[5],
-            self.commits_by[5],
             self.batches_ended[0],
             self.batches_ended[1],
             self.batches_ended[2],
@@ -267,12 +249,6 @@ impl WriterRecord {
             self.batches_ended[4],
             self.batches_ended[5],
             self.batches_ended[6],
-            self.compose_pending,
-            self.components_composed,
-            self.component_compose.as_secs_f64(),
-            self.components_applied,
-            self.components_discarded,
-            self.component_apply.as_secs_f64(),
         )
     }
 }
@@ -405,8 +381,6 @@ pub(super) enum Wrote {
     ArchiveFollowed = 3,
     #[default]
     Other = 4,
-    /// Components composed beside the writer.
-    Composition = 5,
 }
 
 /// What ended a batch.
@@ -428,30 +402,6 @@ pub(super) enum Ended {
     Full = 5,
     /// No group had come for a while.
     Idle = 6,
-}
-
-/// Records how many session names still wait for their composition.
-pub(super) fn composition_pending(conn: &Connection) -> Result<()> {
-    let pending: i64 = conn.query_row("SELECT count(*) FROM compose_pending", [], |r| r.get(0))?;
-    RECORD.locked().compose_pending = pending.max(0) as u64;
-    Ok(())
-}
-
-/// Records a component composed beside the writer in `time`.
-pub(super) fn component_composed(time: Duration) {
-    let mut record = RECORD.locked();
-    record.components_composed += 1;
-    record.component_compose += time;
-}
-
-/// Records the writer's application of composed components, each applied
-/// or discarded, in `time`.
-pub(super) fn composition_applied(applied: &[bool], time: Duration) {
-    let mut record = RECORD.locked();
-    let count = applied.iter().filter(|&&a| a).count() as u64;
-    record.components_applied += count;
-    record.components_discarded += applied.len() as u64 - count;
-    record.component_apply += time;
 }
 
 pub(super) fn batch_ended(by: Ended) {

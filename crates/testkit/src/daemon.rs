@@ -61,8 +61,6 @@ pub fn environment(
         environment.retain(|(existing, _)| existing != name);
         environment.push((name.to_owned(), value.into_os_string()));
     }
-    // Stage and worker times printed at exit, copied into the results.
-    environment.push(("POLYLOGUE_TIMING_WORKERS".into(), "1".into()));
     Ok(environment)
 }
 
@@ -1190,34 +1188,24 @@ pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
     figures
 }
 
-/// What the daemon printed at exit under `POLYLOGUE_TIMING_WORKERS`: the
-/// seconds of each pipeline stage, and the CPU seconds of its threads by
-/// kind (`polylogue-parse-3` counts as `parse`).
-pub fn exit_timings(log: &str) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
-    let Some(record) = log.lines().rev().find_map(|line| {
-        let at = line.find("{\"pipeline_timings\"")?;
-        serde_json::from_str::<Value>(&line[at..]).ok()
-    }) else {
-        return Default::default();
-    };
-    let stages = record["pipeline_timings"]
+/// The seconds of each pipeline stage and the CPU seconds of the daemon's
+/// threads by kind (`parse` for the `polylogue-parse-N` workers) since it
+/// started, from a `status --details` reply's `counters`.
+pub fn process_timings(status: &Value) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
+    let counters = &status["counters"];
+    let stages = counters["stage_seconds"]
         .as_object()
         .into_iter()
         .flatten()
         .filter_map(|(stage, seconds)| Some((stage.clone(), seconds.as_f64()?)))
         .collect();
     let mut threads = BTreeMap::new();
-    for worker in record["workers"].as_array().into_iter().flatten() {
-        let (Some(name), Some(cpu)) = (worker["name"].as_str(), worker["cpu_seconds"].as_f64())
-        else {
+    for kind in counters["threads"].as_array().into_iter().flatten() {
+        let (Some(name), Some(cpu)) = (kind["kind"].as_str(), kind["cpu_seconds"].as_f64()) else {
             continue;
         };
         let name = name.strip_prefix("polylogue-").unwrap_or(name);
-        let kind = name
-            .rsplit_once('-')
-            .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
-            .map_or(name, |(kind, _)| kind);
-        *threads.entry(kind.to_owned()).or_insert(0.0) += cpu;
+        *threads.entry(name.to_owned()).or_insert(0.0) += cpu;
     }
     (stages, threads)
 }

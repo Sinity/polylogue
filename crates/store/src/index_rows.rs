@@ -476,13 +476,11 @@ fn unmatched(left: &[Digest], right: &[Digest]) -> (HashMap<Digest, u64>, HashMa
     only
 }
 
-/// The work an index still has queued: sessions whose composition trails
-/// their statements, sessions waiting for their summaries, and texts
+/// The work an index still has queued: sessions waiting for their summaries, and texts
 /// waiting for their full-text entries. Two indexes are compared once
 /// neither has any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Queued {
-    pub composition: u64,
     pub summaries: u64,
     pub search: u64,
 }
@@ -502,7 +500,6 @@ pub fn pending(index_db: &Path) -> Result<Queued> {
             .max(0) as u64)
     };
     Ok(Queued {
-        composition: count("compose_pending")?,
         summaries: count("summary_pending")?,
         search: count("search_pending")?,
     })

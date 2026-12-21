@@ -123,6 +123,8 @@ pub(crate) struct Pool {
     workers: usize,
     /// Tells the pool of the stop request.
     _stop_wake: polylogue_store::cancellation::CancellationWake,
+    /// Reports the bytes in flight against their limit in `status`.
+    _memory: Arc<polylogue_store::memory::Part>,
 }
 
 impl Pool {
@@ -137,6 +139,7 @@ impl Pool {
     ) -> Self {
         let workers = workers.max(1);
         let stop = context.archive.stop().clone();
+        let archive = context.archive.clone();
         let under = stop.clone();
         let shared = Shared::new(
             workers,
@@ -156,10 +159,17 @@ impl Pool {
                 }
             })
         };
+        let memory = {
+            let shared = Arc::downgrade(&shared);
+            archive.track_memory("parse work in flight", bytes_in_flight, move || {
+                shared.upgrade().map(|shared| shared.bytes_counted())
+            })
+        };
         Self {
             shared,
             workers,
             _stop_wake: stop_wake,
+            _memory: memory,
         }
     }
 
