@@ -57,12 +57,14 @@ pub fn read_only(path: &Path) -> Result<Connection, String> {
 }
 
 /// Requests no copy-on-write for a directory before files are created in
-/// it, as the daemon does for its archive on Btrfs.
+/// it, as the daemon does for its archive on Btrfs. Filesystems without
+/// the attribute refuse it, and the copy works there all the same.
 fn no_cow(directory: &Path) {
-    let _ = Command::new("chattr")
+    Command::new("chattr")
         .args(["+C", "--"])
         .arg(directory)
-        .output();
+        .output()
+        .ok();
 }
 
 /// Creates `destination` (an archive directory) holding `kept` of the
