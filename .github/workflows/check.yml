@@ -22,7 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # The schema history step checks every squash of the latest
+          # queue batch against its parent, so it needs the history.
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/rust
       - name: Check the fuzz target inventory
