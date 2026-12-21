@@ -242,7 +242,7 @@ async fn answer_call(
 /// `_meta`: Claude Code's `claudecode/toolUseId`, Codex's `callId`. It is
 /// the `tool_use_id` the harness's hook records for the same call, so the
 /// hook spool, not the claim, names the calling session.
-fn tool_call_id(meta: &rmcp::model::Meta) -> Option<String> {
+fn tool_call_id(meta: &serde_json::Map<String, Value>) -> Option<String> {
     ["claudecode/toolUseId", "callId"]
         .into_iter()
         .find_map(|key| meta.get(key).and_then(Value::as_str))
@@ -424,7 +424,7 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let tool_call_id = tool_call_id(&context.meta);
+        let tool_call_id = tool_call_id(&context.meta.0.0);
         let connection = Arc::default();
         let arguments = request.arguments.unwrap_or_default();
         let format = match arguments.get("format").and_then(Value::as_str) {

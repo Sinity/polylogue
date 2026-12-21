@@ -1202,7 +1202,9 @@ fn resources_list_and_read_manual_session_annotation_result() {
 /// `tool_use_id` its PreToolUse hook records for the same call).
 #[test]
 fn each_harness_names_its_tool_call_in_meta() {
-    let meta = |value: serde_json::Value| rmcp::model::Meta(serde_json::from_value(value).unwrap());
+    let meta = |value: serde_json::Value| -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_value(value).unwrap()
+    };
     assert_eq!(
         super::tool_call_id(&meta(
             serde_json::json!({"claudecode/toolUseId": "toolu_1"})
