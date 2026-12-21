@@ -8,12 +8,16 @@ publish = false
 [dependencies]
 blake3.workspace = true
 clap = { version = "4", features = ["derive"] }
+hashed-blobs.workspace = true
 devkit = { workspace = true, features = ["cli", "bench"] }
 libc.workspace = true
 notify.workspace = true
 polylogue-sandbox.workspace = true
 polylogue-testkit.workspace = true
+rusqlite.workspace = true
 serde_json.workspace = true
 
 tempfile.workspace = true
+zip.workspace = true
+zstd.workspace = true
 workspace-hack = { version = "0.1", path = "../crates/workspace-hack" }

@@ -810,7 +810,7 @@ impl Sample {
             &fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?,
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        if manifest["schema"] != SCHEMA {
+        if manifest["schema"] != SCHEMA && manifest["schema"] != super::archive_sample::SCHEMA {
             return Err(format!("{} is not a {SCHEMA} manifest", path.display()));
         }
         let entries = manifest["entries"]

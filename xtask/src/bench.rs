@@ -1,7 +1,10 @@
 //! `xtask bench`: representative measurements of the shipped binary.
 //!
 //! `inventory` lists the population (a home and its exports) and `sample`
-//! draws nested, deterministic samples from it. The workloads (`cold`,
+//! draws nested, deterministic samples from it. `census` describes a real
+//! archive from a settled index, `slice` draws a checked, representative
+//! part of it from a read-only snapshot (`archive_sample.rs`), and `synth`
+//! writes a synthetic population shaped like a census (`synth.rs`). The workloads (`cold`,
 //! `restart`, `reindex`, `reparse`, `appends`, `start`) drive the shipped `polylogue`
 //! binary as a black box through its command line and `status --json`, its
 //! daemon in a transient systemd unit under the run's limits. Each run
@@ -12,6 +15,7 @@
 //! folds its stacks by kind of thread (`profile.rs`). `tails` and
 //! `reads` time interactive reads of finished archives.
 mod appends;
+mod archive_sample;
 mod cold;
 mod compare;
 mod hook;
@@ -22,6 +26,7 @@ mod reads;
 mod results;
 mod sample;
 mod start;
+mod synth;
 mod tails;
 mod workload;
 
@@ -233,6 +238,20 @@ pub enum BenchCommand {
         #[arg(long)]
         trace: Option<PathBuf>,
     },
+    /// Read a settled index of an archive and the archive's inputs into a
+    /// census: every session's size and shape, which inputs state which
+    /// sessions, lineage links, and every input's bytes, history and
+    /// compression (counts and identifiers only). With `--against`, compare
+    /// the census of an index built from a slice with the population's.
+    Census(archive_sample::CensusArgs),
+    /// Draw a representative slice of an archive from its census, check its
+    /// distributions against the population's, and copy it out of a
+    /// read-only snapshot into a new archive home without an index.
+    Slice(archive_sample::SliceArgs),
+    /// Generate a synthetic population shaped like a census, written as a
+    /// source sample in OUT/NAME: Claude Code, Codex and hook spool files
+    /// in its home and a ChatGPT export, with neutral text.
+    Synth(synth::SynthArgs),
     Cold(cold::ColdArgs),
     Restart(cold::RestartArgs),
     /// Record how the files under a home grow, sizes and times only.
@@ -489,6 +508,9 @@ pub fn execute(options: Bench) -> ExitCode {
                 sample::create(&inventory, bytes, seed, &out, &name, trace.as_deref())
             })
             .map(|report| print(&report)),
+        BenchCommand::Census(a) => archive_sample::census(&a).map(|v| print(&v)),
+        BenchCommand::Slice(a) => archive_sample::slice(&a).map(|v| print(&v)),
+        BenchCommand::Synth(a) => synth::run(&a).map(|v| print(&v)),
         BenchCommand::Cold(a) => Workload::Cold(a)
             .run(None, None, None)
             .and_then(|p| report(&p)),
