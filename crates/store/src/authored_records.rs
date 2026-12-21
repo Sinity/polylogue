@@ -40,6 +40,18 @@ pub(crate) fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
 /// The stored request with its outcome and effect. A request whose outcome
 /// and effect were not yet written is incomplete.
 pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
+    Ok(stored_request_with_hash(conn, id)?.map(|(prepared, _)| prepared))
+}
+
+/// [`stored_request`] with the identity hash committed with it. The stored
+/// hash is the request's identity: decoding the body with a later model can
+/// fill defaults the original intent never carried, so hashing the decoded
+/// body again does not reproduce it, and must not turn an old request into a
+/// conflict with every later caller that reads it.
+fn stored_request_with_hash(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(PreparedRequest, Vec<u8>)>> {
     let stored = conn
         .query_row(
             "SELECT content_hash,request,outcome,effect FROM authored.request WHERE id=?1",
@@ -56,10 +68,13 @@ pub(crate) fn stored_request(conn: &Connection, id: &str) -> Result<Option<Prepa
         outcome: crate::encoding::unpack_json(&outcome.ok_or_else(missing)?)?,
         effect: crate::encoding::unpack_json(&effect.ok_or_else(missing)?)?,
     };
-    if prepared.request.id != id || hash.as_slice() != request_hash(&prepared.request)? {
-        return Err(StoreError::Conflict(id.into()));
+    if prepared.request.id != id {
+        return Err(StoreError::stored_data(format!(
+            "request row {id} holds request {}",
+            prepared.request.id
+        )));
     }
-    Ok(Some(prepared))
+    Ok(Some((prepared, hash)))
 }
 
 pub(crate) fn portable_request(conn: &Connection, id: &str) -> Result<Option<PreparedRequest>> {
@@ -73,10 +88,10 @@ pub(crate) fn known_request(
     conn: &Connection,
     request: &UserRequest,
 ) -> Result<Option<PreparedRequest>> {
-    match stored_request(conn, &request.id)? {
+    match stored_request_with_hash(conn, &request.id)? {
         None => Ok(None),
-        Some(prepared) => {
-            if request_hash(&prepared.request)? != request_hash(request)? {
+        Some((prepared, stored)) => {
+            if stored.as_slice() != request_hash(request)? {
                 return Err(StoreError::Conflict(request.id.clone()));
             }
             Ok(Some(prepared))

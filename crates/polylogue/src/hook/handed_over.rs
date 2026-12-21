@@ -3,8 +3,10 @@
 //! harness itself inserted into the addressee's own transcript after the
 //! hand-over that carries the delivery's message, recognised by the item's
 //! structure and by Polylogue's header ([`message_header`]) at the start of
-//! the message. The item is the hook context the harness attached, or the
-//! user turn its inbox made of a message from another process. A reference
+//! the message. The item is the hook context the harness attached, the
+//! user turn or running-turn attachment Claude Code's inbox made of a
+//! message from another process, or the user message item Codex completed
+//! for the queued submission whose client ID is the delivery. A reference
 //! anywhere else (a tool result, a queued but not dequeued prompt, a hook's
 //! printed output, a side conversation, a prompt a person typed, a
 //! subagent's report, a later message or brief that quotes the reference, a
@@ -81,12 +83,7 @@ fn headers(line: &Value) -> Option<(Channel, Vec<&str>)> {
                 .collect();
             Some((Channel::Hook, ids))
         }
-        "user"
-            if line["origin"]["kind"] == "peer"
-                && line["origin"]["verifiedPeerPid"]
-                    .as_u64()
-                    .is_some_and(|pid| pid > 0) =>
-        {
+        "user" if verified_peer(&line["origin"]) => {
             let ids = match line["origin"].get("body") {
                 Some(body) => header(body.as_str()?).into_iter().collect(),
                 None => strings(&line["message"]["content"])
@@ -96,8 +93,34 @@ fn headers(line: &Value) -> Option<(Channel, Vec<&str>)> {
             };
             Some((Channel::Inbox, ids))
         }
+        // A peer message that arrived during a turn, which Claude Code
+        // attaches to the turn at its next tool result.
+        "attachment"
+            if line["attachment"]["type"] == "queued_command"
+                && verified_peer(&line["attachment"]["origin"]) =>
+        {
+            let body = line["attachment"]["origin"]["body"].as_str()?;
+            Some((Channel::Inbox, header(body).into_iter().collect()))
+        }
+        // Codex completed the user message item of a queued submission; its
+        // client ID is the delivery Polylogue queued.
+        "event_msg"
+            if line["payload"]["type"] == "item_completed"
+                && line["payload"]["item"]["type"] == "UserMessage" =>
+        {
+            let id = line["payload"]["item"]["client_id"].as_str()?;
+            Some((Channel::Inbox, vec![id]))
+        }
         _ => None,
     }
+}
+
+/// A message origin Claude Code verified as another local process.
+fn verified_peer(origin: &Value) -> bool {
+    origin["kind"] == "peer"
+        && origin["verifiedPeerPid"]
+            .as_u64()
+            .is_some_and(|pid| pid > 0)
 }
 
 /// Pin the file and the bytes at the boundary. Path, length or wall
@@ -147,9 +170,13 @@ fn boundary(file: &File, end: u64) -> io::Result<([u8; 32], bool)> {
 }
 
 /// A subagent's native rows identify the parent and agent separately.
-/// A relocated file must provide positive native identity.
+/// A relocated file must provide positive native identity. A Codex item
+/// names its thread.
 fn addressed(line: &Value, session: &SessionId, path: &Path, required: bool) -> bool {
     let native = session.native().as_str();
+    if session.origin().as_str() == "codex" {
+        return line["payload"]["thread_id"].as_str() == Some(native);
+    }
     let parent = path
         .ancestors()
         .find(|p| p.file_name().is_some_and(|v| v == "subagents"))
@@ -172,7 +199,7 @@ fn addressed(line: &Value, session: &SessionId, path: &Path, required: bool) -> 
 /// chooses another project or workflow directory, accept only an
 /// unambiguous file whose native records identify this recipient.
 pub(crate) fn located(recorded: &Path, session: &SessionId) -> PathBuf {
-    if recorded.exists() {
+    if recorded.exists() || session.origin().as_str() != "claude-code" {
         return recorded.to_owned();
     }
     let found = (|| {
@@ -225,17 +252,28 @@ pub(crate) fn relocated(
 }
 
 impl TranscriptOffset {
+    /// A Claude Code transcript is `<session>.jsonl`; a Codex rollout is
+    /// `rollout-<time>-<thread>.jsonl`.
     fn addressed_path(session: &SessionId, path: &Path) -> bool {
-        session.origin().as_str() == "claude-code"
-            && path.is_absolute()
-            && path.file_stem().and_then(|x| x.to_str()) == Some(session.native().as_str())
-            && path.extension().is_some_and(|ext| ext == "jsonl")
+        let native = session.native().as_str();
+        let stem = path.file_stem().and_then(|x| x.to_str());
+        let named = match session.origin().as_str() {
+            "claude-code" => stem == Some(native),
+            "codex" => stem.is_some_and(|stem| {
+                stem.starts_with("rollout-")
+                    && stem
+                        .strip_suffix(native)
+                        .is_some_and(|rest| rest.ends_with('-'))
+            }),
+            _ => false,
+        };
+        named && path.is_absolute() && path.extension().is_some_and(|ext| ext == "jsonl")
     }
 
     pub(crate) fn before(session: &SessionId, path: &Path) -> io::Result<Self> {
         if !Self::addressed_path(session, path) {
             return Err(io::Error::other(
-                "transcript does not identify the hook recipient",
+                "transcript does not identify the recipient",
             ));
         }
         let path = located(path, session);

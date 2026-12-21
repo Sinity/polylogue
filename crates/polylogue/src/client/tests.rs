@@ -295,13 +295,6 @@ fn brief_picker_candidates_and_writes_keep_their_bounds_on_every_channel() {
             Some(2050),
         ),
         (
-            "rows",
-            json!({"references":["session:claude-code:s1"], "steps":[{"verb":"tag","name":"test"}]}),
-            LatencyClass::Read,
-            Some(2000),
-            None,
-        ),
-        (
             "set",
             json!({"key":"browser.actions","value":"on"}),
             LatencyClass::Write,

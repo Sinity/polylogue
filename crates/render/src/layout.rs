@@ -344,9 +344,42 @@ fn visit_message(
         // A collapsed harness message ends its record's layout.
         return Ok(false);
     }
+    let envelope = AgentEnvelope::of(&message.blocks);
     let mut absent: Option<(Source, u64)> = None;
-    for (ordinal, block) in row.block_ordinals.iter().zip(&message.blocks) {
+    for (index, (ordinal, block)) in row.block_ordinals.iter().zip(&message.blocks).enumerate() {
         let source = Source::block(&message.id, &message.session, *ordinal, facts.inherited);
+        if let Some(envelope) = &envelope {
+            if index == 0 {
+                if !visit(ReadItem {
+                    source,
+                    kind: ItemKind::Indicator {
+                        indicator: IndicatorKind::Harness,
+                        text: envelope.heading(),
+                        expand: None,
+                    },
+                }) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if index == envelope.header {
+                if let Some(payload) = envelope.payload
+                    && !block_items(
+                        &Block::Text {
+                            text: payload.to_owned(),
+                        },
+                        source,
+                        *ordinal,
+                        options,
+                        facts,
+                        visit,
+                    )?
+                {
+                    return Ok(false);
+                }
+                continue;
+            }
+        }
         let empty = matches!(
             block,
             Block::Thinking {
@@ -387,6 +420,60 @@ fn visit_message(
     }
     Ok(true)
 }
+/// A message between Codex agents: its first block names the author and
+/// recipient, and a text block frames the rest as `Message Type: …`,
+/// `Task name: …`, `Sender: …` and `Payload:` lines. The frame is the
+/// harness's routing, shown once as a heading; only a payload that is
+/// present is shown as text (an encrypted body follows as its own block).
+struct AgentEnvelope<'a> {
+    kind: &'a str,
+    task: &'a str,
+    sender: &'a str,
+    /// The index of the framing text block.
+    header: usize,
+    payload: Option<&'a str>,
+}
+
+impl<'a> AgentEnvelope<'a> {
+    fn of(blocks: &'a [Block]) -> Option<Self> {
+        let Some(Block::Other { type_name, .. }) = blocks.first() else {
+            return None;
+        };
+        if type_name != "agent_message" {
+            return None;
+        }
+        blocks
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(header, block)| {
+                let Block::Text { text } = block else {
+                    return None;
+                };
+                let rest = text.strip_prefix("Message Type: ")?;
+                let (kind, rest) = rest.split_once('\n')?;
+                let (task, rest) = rest.strip_prefix("Task name: ")?.split_once('\n')?;
+                let (sender, rest) = rest.strip_prefix("Sender: ")?.split_once('\n')?;
+                let payload = rest.strip_prefix("Payload:")?;
+                let payload = payload.strip_prefix('\n').unwrap_or(payload);
+                Some(Self {
+                    kind,
+                    task,
+                    sender,
+                    header,
+                    payload: (!payload.trim().is_empty()).then_some(payload),
+                })
+            })
+    }
+
+    fn heading(&self) -> String {
+        format!(
+            "agent message {} from {} to {}",
+            self.kind, self.sender, self.task
+        )
+    }
+}
+
 /// A record's content in the views that show content. False when the
 /// visitor stopped, and then the indicators placed after it are not visited.
 fn visit_content(

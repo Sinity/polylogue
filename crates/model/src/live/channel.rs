@@ -45,8 +45,9 @@ stored_names! {
         /// A headless run of the harness's own resume command.
         Resume => "resume",
         /// The session's own inbox: Claude Code's messaging socket, or the
-        /// thread queue of Codex's shared app-server. It takes a message
-        /// between turns and starts a turn in an idle session.
+        /// thread queue of Codex's shared app-server. It starts a turn in an
+        /// idle session; Claude Code's also adds a message to a running turn
+        /// at its next tool result.
         Inbox => "inbox",
     }
 }
@@ -108,6 +109,12 @@ pub struct Harness {
     /// Its running sessions have an inbox that takes a message and wakes an
     /// idle session: Claude Code's messaging socket, Codex's thread queue.
     pub inbox: bool,
+    /// Its inbox also hands a message to a running turn (Claude Code adds
+    /// it at the turn's next tool result, or as the next prompt when the
+    /// turn ends first), so a message never needs the harness's word on
+    /// whether the session is idle. Codex's thread queue waits for the turn
+    /// to end.
+    pub inbox_in_turn: bool,
     /// The arguments that run it under a `polylogue internal host` process,
     /// for a protocol that needs one; `{id}` stands for the session ID the
     /// host gives it.
@@ -276,6 +283,7 @@ pub const HARNESSES: &[Harness] = &[
             "--session-id={id}",
         ]),
         inbox: true,
+        inbox_in_turn: true,
     },
     Harness {
         name: "codex",
@@ -298,6 +306,7 @@ pub const HARNESSES: &[Harness] = &[
         host: Some(HostProtocol::CodexAppServer),
         host_arguments: None,
         inbox: true,
+        inbox_in_turn: false,
     },
     Harness {
         name: "gemini-cli",
@@ -323,6 +332,7 @@ pub const HARNESSES: &[Harness] = &[
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["--acp"]),
         inbox: false,
+        inbox_in_turn: false,
     },
     Harness {
         name: "hermes",
@@ -340,6 +350,7 @@ pub const HARNESSES: &[Harness] = &[
         host: Some(HostProtocol::Acp),
         host_arguments: Some(&["acp"]),
         inbox: false,
+        inbox_in_turn: false,
     },
 ];
 
@@ -412,8 +423,9 @@ fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
 
 /// The channel `act` takes to a session in `state` whose harness `probe`
 /// describes; preference: protocol, hook, resume. A message to a running
-/// session it does not host takes the session's inbox when the harness says
-/// now that the session is idle (a hook would wait for a turn that may
+/// session it does not host takes the session's inbox when that inbox also
+/// reaches a running turn ([`Harness::inbox_in_turn`]), when the harness
+/// says now that the session is idle (a hook would wait for a turn that may
 /// never come), or when it has no hook; otherwise the hook, whose receipt
 /// acknowledges the hand-over. A session whose inbox was found, or that
 /// Polylogue hosts, runs, so it is never resumed, whatever its archived
@@ -463,7 +475,9 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
     };
     match act {
         SessionAct::Send { live } => {
-            if probe.inbox && !probe.hosted && (probe.idle == Some(true) || !probe.hooks) {
+            let in_turn = self::harness(harness).is_some_and(|h| h.inbox_in_turn);
+            if probe.inbox && !probe.hosted && (in_turn || probe.idle == Some(true) || !probe.hooks)
+            {
                 Ok(Channel::Inbox)
             } else if runs(state, probe) {
                 running_channel("a message")

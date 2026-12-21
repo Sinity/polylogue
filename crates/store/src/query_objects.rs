@@ -191,12 +191,15 @@ fn validate_execution(run: &QueryRun, execution: &ExecutionBinding) -> Result<()
 }
 
 pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
-    // Spans and display aliases may differ. The typed closure and source
-    // declarations are evidence beyond the top-level normal form.
+    // Spans and display aliases may differ. The typed closure and the
+    // declarations of saved results it reads are evidence beyond the
+    // top-level normal form. The declarations of the built-in sources are
+    // the catalog of the build that first stored the question: a later build
+    // that adds a field or rewords its help asks the same question.
     left.id == right.id
         && left.normal_form == right.normal_form
         && left.parameters == right.parameters
-        && left.source_outputs == right.source_outputs
+        && stored_outputs(&left.source_outputs) == stored_outputs(&right.source_outputs)
         && left.edges == right.edges
         && left.dependencies == right.dependencies
         && left.definitions.len() == right.definitions.len()
@@ -208,8 +211,35 @@ pub(crate) fn equivalent(left: &QueryObject, right: &QueryObject) -> bool {
                 a.query_id == b.query_id
                     && a.normal_form == b.normal_form
                     && a.parameters == b.parameters
-                    && a.source_outputs == b.source_outputs
+                    && stored_outputs(&a.source_outputs) == stored_outputs(&b.source_outputs)
             })
+}
+
+/// Whether both records carry the same source declarations, the build's
+/// catalog included.
+fn same_catalog(left: &QueryObject, right: &QueryObject) -> bool {
+    left.source_outputs == right.source_outputs
+        && left
+            .definitions
+            .iter()
+            .zip(&right.definitions)
+            .all(|(a, b)| a.source_outputs == b.source_outputs)
+}
+
+/// The source declarations a stored saved result fixes, rather than the
+/// build's catalog.
+fn stored_outputs(
+    outputs: &[polylogue_model::query_objects::SourceOutput],
+) -> Vec<&polylogue_model::query_objects::SourceOutput> {
+    outputs
+        .iter()
+        .filter(|output| {
+            matches!(
+                output.source,
+                query_language::catalog::OutputSource::Result { .. }
+            )
+        })
+        .collect()
 }
 
 /// The outcome stored for a run.
@@ -252,6 +282,11 @@ pub(crate) fn apply_object(
         }
         if !equivalent(&existing, object) {
             return Err(StoreError::Conflict(format!("query:{id}")));
+        }
+        if !same_catalog(&existing, object) {
+            // The stored record keeps the catalog of the build that first
+            // asked; this build runs the question with its own.
+            return Ok(None);
         }
         validate_object(&existing)?;
         validate_result_bindings(conn, &existing)?;

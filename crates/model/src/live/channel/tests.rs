@@ -100,41 +100,66 @@ fn every_act_on_a_subagent_is_refused() {
     }
 }
 
-/// A message takes a running session's inbox when the harness says now that
-/// the session is idle, or when the session has no hook; a session in a
-/// turn, or whose state the harness does not say, takes its hook; a hosted
-/// session its connection; no other act uses the inbox. A session whose
-/// inbox was found runs whatever the archive's state says.
+/// A message takes a running session's inbox when that inbox also reaches a
+/// running turn (Claude Code's), when the harness says now that the session
+/// is idle, or when the session has no hook; a Codex thread in a turn, or
+/// whose state its app-server does not say, takes its hook; a hosted session
+/// its connection; no other act uses the inbox. A session whose inbox was
+/// found runs whatever the archive's state says.
 #[test]
-fn a_message_takes_the_inbox_only_on_the_harnesss_own_word() {
-    let with = |hooks: bool, hosted: bool, idle: Option<bool>| Probe {
+fn a_message_takes_the_inbox_that_reaches_the_session() {
+    let with = |harness: &str, hooks: bool, hosted: bool, idle: Option<bool>| Probe {
+        harness: harness.into(),
         inbox: true,
         idle,
         ..probe(hosted, hooks, true, true)
     };
     let send = |p: &Probe| channel(SessionAct::Send { live: false }, LiveState::Working, p);
-    assert_eq!(send(&with(true, false, Some(true))), Ok(Channel::Inbox));
-    assert_eq!(send(&with(true, false, Some(false))), Ok(Channel::Hook));
-    assert_eq!(send(&with(true, false, None)), Ok(Channel::Hook));
-    assert_eq!(send(&with(false, false, None)), Ok(Channel::Inbox));
-    assert_eq!(send(&with(true, true, Some(true))), Ok(Channel::Protocol));
+    // Claude Code's own record of whether its session is busy can stay
+    // stale across turns; its inbox reaches the session either way.
+    for idle in [Some(true), Some(false), None] {
+        assert_eq!(
+            send(&with("claude-code", true, false, idle)),
+            Ok(Channel::Inbox)
+        );
+    }
+    assert_eq!(
+        send(&with("codex", true, false, Some(true))),
+        Ok(Channel::Inbox)
+    );
+    assert_eq!(
+        send(&with("codex", true, false, Some(false))),
+        Ok(Channel::Hook)
+    );
+    assert_eq!(send(&with("codex", true, false, None)), Ok(Channel::Hook));
+    assert_eq!(send(&with("codex", false, false, None)), Ok(Channel::Inbox));
+    assert_eq!(
+        send(&with("claude-code", true, true, Some(true))),
+        Ok(Channel::Protocol)
+    );
     assert_eq!(
         channel(
             SessionAct::Notice,
             LiveState::Idle,
-            &with(true, false, Some(true))
+            &with("claude-code", true, false, Some(true))
         ),
         Ok(Channel::Hook)
     );
     // The archive's lagging state says ended, but the harness's own record
     // says the session runs: it is never resumed.
     let lagging = |p: &Probe| channel(SessionAct::Send { live: false }, LiveState::Ended, p);
-    assert_eq!(lagging(&with(true, false, Some(true))), Ok(Channel::Inbox));
-    assert_eq!(lagging(&with(true, false, Some(false))), Ok(Channel::Hook));
+    assert_eq!(
+        lagging(&with("codex", true, false, Some(true))),
+        Ok(Channel::Inbox)
+    );
+    assert_eq!(
+        lagging(&with("codex", true, false, Some(false))),
+        Ok(Channel::Hook)
+    );
     assert_eq!(
         lagging(&Probe {
             inbox: false,
-            ..with(true, false, None)
+            ..with("claude-code", true, false, None)
         }),
         Ok(Channel::Resume)
     );
@@ -142,7 +167,7 @@ fn a_message_takes_the_inbox_only_on_the_harnesss_own_word() {
         channel(
             SessionAct::Resume,
             LiveState::Ended,
-            &with(true, false, Some(true))
+            &with("claude-code", true, false, Some(true))
         ),
         Err(Refusal {
             reason: "session_running",

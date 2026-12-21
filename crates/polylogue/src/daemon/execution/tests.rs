@@ -318,6 +318,38 @@ fn streamed_read_has_no_default_deadline_and_explicit_deadlines_still_apply() {
     );
 }
 
+/// A line that sends or writes is not ended by the interactive read
+/// deadline: under load its selection would otherwise run out before the
+/// act is decided. A deadline its caller names still applies.
+#[test]
+fn a_line_that_acts_takes_only_its_callers_deadline() {
+    for step in [
+        serde_json::json!({"verb":"send", "text":"rebase first"}),
+        serde_json::json!({"verb":"note", "text":"checked"}),
+    ] {
+        let call = test_daemon::Call::new(
+            "rows",
+            serde_json::json!({"selection":"session:claude-code:s1", "steps":[step]}),
+        );
+        let policy = policy(&call);
+        assert!(policy.changes_archive, "{step}");
+        assert_eq!(policy.bound, ReadTimeLimit::CallerOnly, "{step}");
+        let row = crate::commands::command("rows").unwrap();
+        let limit =
+            |deadline| crate::daemon::handler::limit(deadline, &policy, row.latency, &call.caller);
+        assert!(
+            limit(command_surface::Deadline::Default)
+                .deadline()
+                .is_none()
+        );
+        assert!(
+            limit(command_surface::Deadline::Milliseconds(5_000))
+                .deadline()
+                .is_some()
+        );
+    }
+}
+
 #[test]
 fn other_read_requests_use_their_operation_name_in_refusals() {
     let daemon = test_daemon::start("synthetic refusal stage");
