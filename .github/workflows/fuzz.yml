@@ -1,11 +1,11 @@
 name: fuzz
 
 # Coverage-guided runs of every target in `fuzz/` from its seeds, through
-# the same `cargo xtask fuzz` as a local run. Pull requests replay the seeds
-# in the ordinary tests (docs/testing.md#fuzzing).
+# the same `cargo xtask fuzz` as a local run, twice a day. The ordinary
+# tests replay the seeds (docs/testing.md#fuzzing).
 on:
   schedule:
-    - cron: "41 2 * * *"
+    - cron: "41 2,14 * * *"
   workflow_dispatch:
     inputs:
       seconds:
@@ -22,13 +22,14 @@ jobs:
         target: [import_bytes, reference, line]
     steps:
       - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v31
-      - uses: DeterminateSystems/magic-nix-cache-action@v8
+      # The shared setup, without the GitHub Actions cache proxy, whose rate
+      # limit refused the shell's toolchain downloads.
+      - uses: ./.github/actions/rust
       # The corpus and any crash are kept outside the checkout: the run
       # fails when the checkout changes underneath it.
       - name: Fuzz ${{ matrix.target }} from its seeds
         run: >-
-          nix develop --command cargo xtask fuzz run ${{ matrix.target }}
+          nix develop --no-update-lock-file --command cargo xtask fuzz run ${{ matrix.target }}
           --seconds ${{ inputs.seconds || '1200' }} --memory-mb 4096
           --output ${{ runner.temp }}/fuzz-output/${{ matrix.target }}
       - name: Keep any crashing input

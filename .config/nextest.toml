@@ -24,3 +24,9 @@ slow-timeout = { period = "5m", terminate-after = 6 }
 filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'
 test-group = 'arrival-orders'
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# Four killed children and restarts over a large original on the durable
+# filesystem; a hosted runner's disk takes over two minutes.
+[[profile.default.overrides]]
+filter = 'package(polylogue-engine) & test(=faults::large_originals::a_large_original_survives_a_kill_at_each_step)'
+slow-timeout = { period = "60s", terminate-after = 6 }
