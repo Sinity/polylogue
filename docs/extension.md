@@ -45,7 +45,7 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 
 ## In-page UI
 
-The extension's main surface is inside the provider's page, blended with the provider's controls; the popup is secondary. The in-page UI has no board yet and is drawn before it is built ([views without a board](web.md#views-without-a-board)).
+The extension's main surface is inside the provider's page, blended with the provider's controls; the popup is secondary. The in-page UI has no board yet and is drawn before it is built ([views without a board](unbuilt.md#views-without-a-board)).
 
 - **Per-message state and actions in the provider's own action row**, next to its copy button: the message's capture state, **Save to Polylogue** (capture now), **Annotate**, **Copy reference**, **Open in Polylogue** (the reader at that message), and the message's note count with a hover preview.
 - **A summonable chip and panel:** a small chip on the page's edge, with a keyboard shortcut; the panel floats over the page and shows:

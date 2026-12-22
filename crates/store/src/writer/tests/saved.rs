@@ -17,7 +17,7 @@ fn bindings() -> polylogue_query::Bindings {
 }
 
 fn plan(text: &str, bindings: &polylogue_query::Bindings) -> polylogue_query::plan::Plan {
-    polylogue_query::plan::prepare(text, bindings, |_| Ok(())).unwrap()
+    polylogue_query::plan::prepare(text, bindings).unwrap()
 }
 
 fn request(id: &str, write: UserWrite) -> UserRequest {

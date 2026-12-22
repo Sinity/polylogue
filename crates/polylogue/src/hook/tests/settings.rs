@@ -157,7 +157,7 @@ fn uninstall_preserves_empty_containers_and_shell_programs_it_did_not_install() 
 
 #[test]
 fn only_valid_installs_probe_the_version_and_keep_confirmed_events() {
-    for on in [true, false] {
+    for (on, version) in [(true, "2.1.355"), (true, "2.1.316"), (false, "2.1.355")] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{}").unwrap();
@@ -167,18 +167,24 @@ fn only_valid_installs_probe_the_version_and_keep_confirmed_events() {
             Harness::ClaudeCode,
             || {
                 probed.set(true);
-                HarnessVersion::parse("2.1.316")
+                HarnessVersion::parse(version)
             },
             on,
         )
         .unwrap();
         assert_eq!(probed.get(), on);
         let settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        for (event, _) in polylogue_model::live::channel::harness("claude-code")
-            .unwrap()
-            .hook_events_from
-        {
-            assert_eq!(settings["hooks"].get(*event).is_some(), on);
+        for event in ["PostToolUseFailure", "SubagentStart", "Elicitation"] {
+            assert_eq!(settings["hooks"].get(event).is_some(), on, "{event}");
+        }
+        for event in ["ElicitationResult", "PostCompact", "CwdChanged", "Setup"] {
+            let registered = settings["hooks"].get(event).is_some();
+            assert_eq!(registered, on && version == "2.1.355", "{event}");
+        }
+        // The first would replace its worktree creation; the other watches
+        // only the files it is given.
+        for event in ["WorktreeCreate", "FileChanged"] {
+            assert!(settings["hooks"].get(event).is_none(), "{event}");
         }
     }
 }

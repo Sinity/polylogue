@@ -6,7 +6,7 @@ fn plan(text: &str) -> crate::plan::Plan {
         origins: vec!["claude-code".into(), "codex".into()],
         ..Bindings::default()
     };
-    prepare(text, &bindings, |_| Ok(())).unwrap()
+    prepare(text, &bindings).unwrap()
 }
 
 /// Each stage of `text` after its selection: its transform indexes and kind.
@@ -103,7 +103,6 @@ fn measure_stage_refusals_point_at_the_written_text() {
             origins: vec!["claude-code".into()],
             ..Bindings::default()
         },
-        |_| Ok(()),
     )
     .unwrap_err();
     let QueryError::Invalid { message, position } = error else {

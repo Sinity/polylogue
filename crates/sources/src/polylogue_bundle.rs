@@ -243,9 +243,12 @@ impl ExportParser for Bundle {
                 };
                 "message"
             }
-            Record::TextFragment(record) => {
-                sink.push_fragment(*record);
-                "text_fragment"
+            Record::TextFragment(_) => {
+                sink.records.record(
+                    "text_fragment",
+                    &RecordOutcome::skipped("a text fragment, which no reader uses"),
+                );
+                return Ok(());
             }
             Record::Event(record) => {
                 // An imported event is named by its exported identity; the

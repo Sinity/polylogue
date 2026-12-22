@@ -15,7 +15,8 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 fail-fast = false
 
 # The arrival-order property over twenty thousand cases is run by name, as
-# ten tests one after another, each on every core for some minutes.
+# ten tests, each on every core for some minutes (the scheduled properties
+# workflow gives each its own runner).
 [[profile.default.overrides]]
 filter = 'test(twenty_thousand_generated_worlds)'
 slow-timeout = { period = "5m", terminate-after = 6 }

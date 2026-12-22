@@ -102,10 +102,7 @@ pub(crate) fn prepare_query_plan_on(
     // `self` stays in the query: the compiler binds it to the calling
     // session of each execution, so a saved query follows whoever runs it.
     Ok(polylogue_query::plan::prepare_parsed(
-        text,
-        parsed,
-        &bindings,
-        |_| Ok(()),
+        text, parsed, &bindings,
     )?)
 }
 

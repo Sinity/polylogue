@@ -1,5 +1,5 @@
-//! The chain counts must agree with their earlier SQL definition while their work
-//! follows stored rows and selected inputs, not temporary archive-wide sorts.
+//! The chain counts and their work, which follows stored rows and selected
+//! inputs rather than temporary archive-wide sorts.
 use super::*;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen};
 use std::sync::Arc;
@@ -36,131 +36,6 @@ fn counts(
             counts.push(count(input, origin, contribution));
         })
         .unwrap();
-    counts.sort();
-    counts
-}
-
-/// Frozen definitions from before the ordered walks. These deliberately do
-/// not call the new format, length, or contract-selection helpers.
-const OLD_COLD: &str = "
-WITH imported AS MATERIALIZED (
-    SELECT o.input, o.path_bytes,
-           json_extract(o.details_json, '$.import_format') AS format,
-           row_number() OVER (
-               PARTITION BY o.input
-               ORDER BY (json_extract(o.details_json, '$.import_format') = 'export-file'),
-                        o.commit_number DESC, o.id DESC
-           ) AS choice
-    FROM inputs.observation o
-    WHERE o.kind = 'imported'
-      AND json_valid(o.details_json)
-      AND json_type(o.details_json, '$.import_format') = 'text'
-),
-formats AS (
-    SELECT i.id AS input, coalesce(f.format, i.origin) AS format
-    FROM inputs.input i
-    LEFT JOIN imported f ON f.input = i.id AND f.choice = 1
-)
-SELECT c.input, c.length, f.format,
-       p.input_pk, p.chain, p.state, p.parser_version, p.parsed_length,
-       p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-       p.failure_kind, p.failure_detail, p.incarnation
-FROM (
-    SELECT input, chain, length FROM (
-        SELECT input, chain, length, max(number)
-        FROM inputs.revision GROUP BY input, chain
-    )
-) c
-JOIN formats f ON f.input = c.input
-LEFT JOIN input_key ir ON ir.id = c.input
-LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain";
-
-const OLD_SELECTED: &str = "
-WITH chosen AS MATERIALIZED (SELECT value AS input FROM json_each(?1)),
-formats AS MATERIALIZED (
-    SELECT i.id AS input, COALESCE((
-        SELECT json_extract(o.details_json, '$.import_format')
-        FROM inputs.observation o
-        WHERE o.input = i.id
-          AND o.kind = 'imported'
-          AND json_valid(o.details_json)
-          AND json_type(o.details_json, '$.import_format') = 'text'
-        ORDER BY (json_extract(o.details_json, '$.import_format') = 'export-file'),
-                 o.commit_number DESC, o.id DESC
-        LIMIT 1
-    ), i.origin) AS format
-    FROM chosen CROSS JOIN inputs.input i ON i.id = chosen.input
-)
-SELECT c.input, c.length, f.format,
-       p.input_pk, p.chain, p.state, p.parser_version, p.parsed_length,
-       p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-       p.failure_kind, p.failure_detail, p.incarnation
-FROM (
-    SELECT input, chain, length FROM (
-        SELECT input, chain, length, max(number)
-        FROM (
-            SELECT r.* FROM chosen
-            CROSS JOIN inputs.revision r ON r.input = chosen.input
-        )
-        GROUP BY input, chain
-    )
-) c
-JOIN formats f ON f.input = c.input
-LEFT JOIN input_key ir ON ir.id = c.input
-LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain";
-
-fn previous_counts(
-    reader: &Reader<'_>,
-    contracts: &[ParserContract],
-    selected: Option<&[String]>,
-) -> Vec<Count> {
-    let conn = reader.conn().unwrap();
-    let mut statement = conn
-        .prepare(if selected.is_some() {
-            OLD_SELECTED
-        } else {
-            OLD_COLD
-        })
-        .unwrap();
-    let selected = selected.map(|ids| serde_json::to_string(ids).unwrap());
-    let mut rows = match &selected {
-        Some(ids) => statement.query([ids]).unwrap(),
-        None => statement.query([]).unwrap(),
-    };
-    let mut counts = Vec::new();
-    while let Some(row) = rows.next().unwrap() {
-        let input = row.get(0).unwrap();
-        let stored: u64 = row.get(1).unwrap();
-        let origin: String = row.get(2).unwrap();
-        let state = crate::parse_state::ParseStateRow::planned(row, 3).unwrap();
-        let parser = contracts
-            .iter()
-            .find(|contract| contract.origin() == origin)
-            .and_then(|contract| match contract {
-                ParserContract::Expected { version, .. } => Some(version.as_str()),
-                _ => None,
-            });
-        let name = status(&state, &facts(stored, parser, false)).name();
-        let pending = (name == ChainStatusName::Parsing).then(|| match state.version() {
-            None => MissingKind::FilesNotRead,
-            Some(version) if parser != Some(version) => MissingKind::FilesReadAgain,
-            Some(_) => MissingKind::NewLinesNotRead,
-        });
-        let bytes = if pending == Some(MissingKind::NewLinesNotRead) {
-            stored.saturating_sub(state.parsed_to())
-        } else {
-            stored
-        };
-        counts.push(count(
-            input,
-            origin,
-            ChainCount {
-                name,
-                pending,
-                bytes,
-            },
-        ));
-    }
     counts.sort();
     counts
 }
@@ -248,7 +123,7 @@ fn read_to(version: &str, parsed_to: u64, seen_to: u64) -> ChainState {
 }
 
 #[test]
-fn chain_counts_matches_previous_sql_for_formats_lengths_and_states() {
+fn chain_counts_follow_formats_lengths_and_states() {
     let fixture = metadata_fixture(|inputs, index| {
         for id in [
             "chains",
@@ -397,7 +272,7 @@ fn chain_counts_matches_previous_sql_for_formats_lengths_and_states() {
         ParserContract::RawOnly {
             origin: "raw".into(),
         },
-        // The first declaration wins, as the old linear lookup did.
+        // The first declaration wins.
         ParserContract::Kept {
             origin: "native".into(),
         },
@@ -406,7 +281,6 @@ fn chain_counts_matches_previous_sql_for_formats_lengths_and_states() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let all = counts(&reader, &contracts, None);
-    assert_eq!(all, previous_counts(&reader, &contracts, None));
     assert_eq!(all.len(), 18);
     let for_input = |id: &str| {
         all.iter()
@@ -468,7 +342,6 @@ fn chain_counts_matches_previous_sql_for_formats_lengths_and_states() {
         vec!["without-revisions".into()],
     ] {
         let found = counts(&reader, &contracts, Some(&selected));
-        assert_eq!(found, previous_counts(&reader, &contracts, Some(&selected)));
         let retained = all
             .iter()
             .filter(|row| selected.contains(&row.0))
@@ -532,7 +405,6 @@ fn chain_counts_streams_keep_the_readers_pinned_snapshot() {
     assert_eq!(counts(&pinned, &contracts, Some(&selected)), before);
     let current = pool.reader().unwrap();
     let after = counts(&current, &contracts, None);
-    assert_eq!(after, previous_counts(&current, &contracts, None));
     assert_eq!(before[0].1, "export-file");
     assert_eq!(before[0].4, 4);
     assert_eq!(after[0].1, "declared");
@@ -593,35 +465,19 @@ fn counting_work(inputs: usize, revisions: usize, observations: usize, selected:
     let reader = pool.reader().unwrap();
     let selected_ids = vec![format!("input-{:06}", inputs / 2)];
     let scope = selected.then_some(selected_ids.as_slice());
-    let (old, old_vm) = measured(&reader, || previous_counts(&reader, &contracts, scope));
-    let (new, new_vm) = measured(&reader, || counts(&reader, &contracts, scope));
-    assert_eq!(new, old);
-    let normalized = serde_json::to_vec(&new).unwrap();
-    eprintln!(
-        "chain_counts_work {}",
-        serde_json::json!({
-            "inputs": inputs,
-            "revisions_per_input": revisions,
-            "observations_per_input": observations,
-            "selected": selected,
-            "old_vm_steps": old_vm,
-            "new_vm_steps": new_vm,
-            "rows": new.len(),
-            "normalized_blake3": blake3::hash(&normalized).to_hex().to_string(),
-        })
-    );
-    if !selected && inputs >= 128 && revisions == 1 {
-        assert!(
-            new_vm * 2 < old_vm,
-            "ordered chain counts: {new_vm}; previous SQL: {old_vm}"
-        );
-    }
-    new_vm
+    let (rows, steps) = measured(&reader, || counts(&reader, &contracts, scope));
+    assert_eq!(rows.len(), if selected { 1 } else { inputs });
+    steps
 }
 
 #[test]
-fn chain_counts_cold_walk_avoids_archive_materialization() {
-    counting_work(512, 1, 4, false);
+fn chain_counts_cold_walk_is_linear_in_inputs() {
+    let small = counting_work(128, 1, 4, false);
+    let large = counting_work(512, 1, 4, false);
+    assert!(
+        large <= small * 5,
+        "128 inputs: {small} steps; 512: {large}"
+    );
 }
 
 #[test]

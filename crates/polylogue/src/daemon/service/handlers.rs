@@ -96,6 +96,7 @@ impl Operation for ImportStatus {
     fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
         use polylogue_model::chain::{ChainFacts, ChainStatus, status};
         use polylogue_store::ParserContract;
+        use polylogue_store::assets::ImportAssetState;
 
         if arguments.inputs.is_empty() {
             return Err(Failure::bad_request("name at least one imported input"));
@@ -133,6 +134,7 @@ impl Operation for ImportStatus {
                         finished: true,
                     },
                 );
+                let assets = reader.imported_input_assets(&name)?;
                 let counts = chain.state.counts();
                 let records = reader.import_record_outcomes(&name, chain.chain, counts)?;
                 Some(protocol::import::StoredInputStatus {
@@ -141,10 +143,16 @@ impl Operation for ImportStatus {
                     bytes: chain.stored,
                     parser_version,
                     checkpoint_version: chain.state.version().map(str::to_owned),
-                    readable: state == ChainStatus::Done
+                    readable: matches!(state, ChainStatus::Done | ChainStatus::NoParser)
+                        && matches!(assets, ImportAssetState::Ready)
                         && counts.unreadable == 0
                         && !summaries_pending.contains(&name),
                     state: state.name(),
+                    assets: match assets {
+                        ImportAssetState::Ready => None,
+                        ImportAssetState::Pending => Some("pending".into()),
+                        ImportAssetState::Failed(error) => Some(error),
+                    },
                     records,
                 })
             } else {

@@ -1,36 +1,14 @@
 # Terminal interface
 
-What a person sees in a terminal: the start screen, the picker, the editor, row numbers, footers and next lines, refusals, output, the cheatsheet and help topics, `--explain`, and the defaults a person would guess. The grammar these present is [interfaces.md](interfaces.md); completion is [completion.md](completion.md).
+What a person sees in a terminal: what bare `polylogue` prints, the picker, the editor, row numbers, footers and next lines, refusals, output, the cheatsheet and help topics, `--explain`, and the defaults a person would guess. The grammar these present is [interfaces.md](interfaces.md); completion is [completion.md](completion.md).
+
+The designed start screen is in [unbuilt.md](unbuilt.md#terminal-interface).
 
 Nothing here needs a manual. Every mechanism teaches the same grammar in the same words and shows a runnable line, never a description of one; every line any of them prints is parsed by the real line parser in a test.
 
 ## The start screen
 
-Bare `polylogue` on a terminal answers within the status budget, from the daemon's status snapshot:
-
-```console
-$ polylogue
-polylogue · healthy · 41,212 sessions · up to date 3 s ago · claude 5h 61 % (resets 16:40) · codex week 34 %
-waiting on you
-  @1  codex        sinex      permission: apply_patch crates/store/src/writer.rs   4m
-running
-  @2  claude-code  polylogue  working · Bash cargo xtask check --changed           12m
-  @3  claude-code  sinnix     idle                                                  2m
-recent here (polylogue)
-  @4  10:02      Replace opaque vocabulary in one pass   claude-code  $4.10
-  @5  yesterday  Store text bodies compressed in groups  codex        —
-next: polylogue @1 answer allow · polylogue @2 read --follow · polylogue 'repo:here since:7d'
-Tab completes every position · polylogue help is one screen
-```
-
-- The screen is the built-in page `page:home` rendered for a terminal ([pages.md](pages.md#templates-and-built-in-pages)); revising that page changes the screen. Rows new since the reader's seen mark ([reading.md](reading.md#ranges)) are marked.
-- **Pages changed since you looked** (`edits` with `since:seen`) and **Open items** (`open`) follow `recent here` when they have rows ([page-templates.md](page-templates.md#built-in-pages-and-templates)).
-- Each section is a built-in saved query's listing (`waiting`, `running` and `recent`, the last narrowed to `here`; [saved-queries.md](saved-queries.md#built-in-saved-queries)), so the same rows are one word away; rows are numbered, so row numbers work at once.
-- The `next:` line is built from what is on screen: answer the first waiting session, follow the first running one, this repository this week. With nothing waiting it offers a recent session's `read` and the `brief` of a recent phrase.
-- The last line shows while the archive has recorded fewer than about twenty runs by the operator, counted from the `runs` unit with no separate state.
-- **Daemon down:** one line naming the service and how to start it, then `polylogue demo DIR`; exit 6.
-- **Empty archive:** which harness locations are watched and found, a `polylogue install HARNESS` line for each harness found but not wired, `polylogue import PATH` and `polylogue demo DIR`.
-- **Off a terminal**, bare `polylogue` prints the `status` block ([operations.md](operations.md#status)).
+Bare `polylogue` prints the `status` block ([operations.md](operations.md#status)), on a terminal and off it, with the line options the line carried (`--json`, `--deadline`, `--request-id`, `--wait`). The rows of `waiting`, `running` and `recent` are one word away ([saved-queries.md](saved-queries.md#built-in-saved-queries)).
 
 ## The picker
 
@@ -177,23 +155,24 @@ polylogue 'QUERY' [VERB …]   the quotes hold which rows; the words after say w
 polylogue REF [VERB …]       one thing: @3  latest  self  here  7f3a2c10  a chat URL  query:NAME  result:ID
 polylogue read · resume      pick from recent sessions, or from sessions that ended open
 polylogue brief              what to know here; SESSION brief: take it over; 'words' brief: recall
-look      read [--view V] [--follow]   pick   brief
-annotate  note 'TEXT' --as KIND   tag NAME   edit ['TEXT']   withdraw   judge accept|reject|defer   save [NAME] --watch
-act       send 'TEXT'   answer allow|deny|'TEXT'   interrupt   resume [--in HARNESS]
+look      read   pick   brief
+annotate  note TEXT   tag NAME   edit [TEXT]   withdraw   judge VERDICT   save [NAME]
+act       send TEXT   answer VALUE   interrupt   resume
 queries   'rate limit'   'repo:sinex since:7d'   'tool_calls where outcome:error | group by tool | count'
-saved     waiting · running · recent · unfinished · review · notices · yours: failing …
-pages     page:NAME read                     page:NAME edit (your editor)   ROWS save page:NAME --section S [--as FORM]
-commands  status · start 'TEXT' · import PATH|chatgpt · set [KEY VALUE] · web · embed · install · demo · dev
+saved     running · waiting · recent · unfinished · notices · review · questions · triage · saved · open
+commands  help · embed · install · dev · demo · status · assistant-event · rebuild-index · daemon · import · set · start · web · mcp
 rows      @3  @2-5  @1,4  @all   (this terminal)     a plain word searches; Tab completes everything
 any line  --explain (how it is read, runs nothing) · --dry-run (what it would do) · --all (every matched row)
+words     a word that is also a command runs the command; inner quotes search for it: polylogue '"status"'
 try       polylogue 'repo:polylogue since:7d'  ·  polylogue @1 note 'jittered backoff' --as decision
-more      polylogue help VERB · help query · help fields · help views · help kinds · help keys · help --all
+more      polylogue help VERB · help query · help fields · help units · help transforms · help views · help capabilities · help --all
+catalog   help origins · help derived · help settings · help channels · help kinds · help keys · help saved
 ```
 
 - The `queries`, `saved` and `try` lines show the Morrow values.
 - **`polylogue help VERB`** (and `VERB --help`): the sentence, its words and options with their allowed values, its forms (for `brief`: alone, of a session "take it over", of a search "recall", of other rows), its default selection if any, and two to four examples with their first output lines on Morrow (hand-written goldens, never regenerated from output and never run at build time: [testing.md](testing.md#goldens)). `help COMMAND` is the same for a command.
 - **Topics:** `help query` (the grammar and the query language in one screen), `help fields [UNIT]`, `help units`, `help transforms`, `help capabilities` page the generated declarations; `help views` lists each view of `read` with what it reads and shows; `help COMMAND` gives each row of the command with its sentence, why it is a command, its options and examples; `help kinds`, `help keys` and `help saved` list annotation kinds, picker keys and built-in queries. `help origins`, `help settings`, `help channels` and `help derived` show source locations, setting defaults, harness actions and derived products from their declarations. Over MCP `help(topic)` pages them at about 1,000 tokens a page.
-- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)). `polylogue help --to browser` (planned, not built; or `--format html|markdown --to FILE`) gives a printable page (designed, not built).
+- **`help --all`** is the full reference and the agents' skill file: every verb, command, option, unit and field, with each row's reason. `help capabilities` publishes every operation's argument and reply schemas, the arguments the MCP tool list leaves out included ([interfaces.md](interfaces.md#operation-table)).
 - `help` lists the first-word rule in one line: a word that is also a command runs the command, and inner quotes search for it.
 
 ## Explain
@@ -201,22 +180,19 @@ more      polylogue help VERB · help query · help fields · help views · help
 `--explain` on any line prints how it is read and what it would do, and runs nothing:
 
 ```console
-$ polylogue 'repo:sinex since:7d' tag needs-tests --explain
+$ polylogue 'rate limit' tag needs-tests --explain
 first word: query text, rule 8
-selection:  sessions in repository sinex active in the last 7 days, main sessions only, hidden ones excluded
-defaults:   main sessions only (lift with 'kind:*'), hidden excluded (lift with 'hidden:*')
-unit:       sessions · verbs: read pick brief note tag save send answer interrupt resume
-step 1:     would tag each matched session needs-tests; needs --all if more than one matches; undo with withdraw
+selection:  'rate limit'
+step 1:     tag --name needs-tests
 ```
 
-- It names the rule that read the first word ([interfaces.md](interfaces.md#the-first-word)), reads the selection back in words, lists the defaults it applied and how to lift each, names the unit and the verbs valid on it, and says per step what it would do with its words.
-- A daemon line explanation gives each step an `access` word in JSON (`read`, `write`, or `act`). It names the smallest MCP tool that can run the step.
-- For the two optional words it says which reading the line got: `polylogue page:flaky-ci edit read --explain` prints `step 1: edit with no text: opens page:flaky-ci in your editor` and `step 2: read`, and `polylogue annotation:01JB7Q2M edit 'read.' --explain` prints `step 1: edit with the text "read."`.
-- On a command it says what the command would do with its arguments: `polylogue import chatgpt --explain` prints `would ask the browser extension to fetch chatgpt conversations the archive lacks`.
-- A line that does not parse is explained up to where it fails, with the refusal's `did you mean:` line.
-- The grammar part needs no daemon; reading the selection back in words asks the daemon's compiler without running the query. For a single plain word the grammar part says it is searched unless a saved query has that name, and the daemon's part adds `read as: saved query NAME, rule 5` when one has; with `--json` the explanation carries the name as `saved_query`.
+- It names the rule that read the first word ([interfaces.md](interfaces.md#the-first-word)), then the selection and each step with its words and options as the line parser read them.
+- The daemon adds what each step would do, with its `access` (`read`, `write` or `act`), which names the smallest MCP tool that can run the step, and the query's plan as JSON.
+- For the two optional words it says which reading the line got: `polylogue page:flaky-ci edit read --explain` prints `step 1:     edit` and `step 2:     read`, and `polylogue annotation:01JB7Q2M edit 'read.' --explain` prints `step 1:     edit --text read.`.
+- A line that does not parse is refused as usual, with its `did you mean:` line.
+- The grammar part needs no daemon. For a single plain word it says the word is searched unless a saved query has that name, and the daemon's part adds `read as: saved query NAME, rule 5` when one has; with `--json` the explanation carries the name as `saved_query`.
 - `--dry-run` instead resolves the selection and reports counts and per-step effects ([interfaces.md](interfaces.md#steps)).
-- Over MCP it is `explain: true` on any call, and the reply carries the parsed query with spans, which the web uses for facet editing.
+- Over MCP it is `explain: true` on any call, and the reply carries the parsed query with spans.
 
 ## Defaults a person would guess
 
@@ -229,15 +205,3 @@ step 1:     would tag each matched session needs-tests; needs --all if more than
 - Times are local, with the year dropped in the current year; unknown is `—`, never 0.
 - Colour and the pager follow whether the output is a terminal.
 - The same option has the same name on every verb ([interfaces.md](interfaces.md#option-names)).
-
-## The first five minutes
-
-For a person, on the Morrow archive:
-
-1. `polylogue` shows the start screen with numbered rows and a `next:` line of three commands.
-2. Running the third, `polylogue 'repo:here since:7d'`, gives a numbered table whose footer offers `polylogue @1 read`.
-3. `polylogue @1 read` shows the transcript in the pager; `q` leaves it.
-4. Typing `polylogue 'repo:here since:7d' ` and pressing Tab lists the verbs with one line each; choosing `pick read` opens the picker with its keys in the footer.
-5. `polylogue help` shows the one screen, with examples drawn from this archive; Tab after an opening quote then teaches the fields with their values and counts.
-
-Nothing in this sequence needs a word the screen did not show. An agent's first minute is in [agents.md](agents.md#how-agents-get-going).

@@ -282,7 +282,7 @@ fn qualified_saved_queries_complete_their_match_fields_and_values() {
         ("calls", "tool_calls where outcome:error"),
         ("nested-calls", "query:calls"),
     ] {
-        let plan = polylogue_query::plan::prepare(text, &bindings, |_| Ok(())).unwrap();
+        let plan = polylogue_query::plan::prepare(text, &bindings).unwrap();
         fixture.saved_query(name, &plan);
         bindings
             .add_saved(

@@ -23,7 +23,7 @@ fn bindings() -> Bindings {
             "root-c",
         ),
     ] {
-        let plan = prepare(text, &bindings, |_| Ok(())).unwrap();
+        let plan = prepare(text, &bindings).unwrap();
         bindings.add_saved(name, &plan, revision, root).unwrap();
     }
     bindings
@@ -34,8 +34,8 @@ fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
         origins: vec!["codex".into()],
         ..Bindings::default()
     };
-    let compact = prepare("codex:019d0f2a", &options, |_| Ok(())).unwrap();
-    let typed = prepare("session:codex:019d0f2a", &options, |_| Ok(())).unwrap();
+    let compact = prepare("codex:019d0f2a", &options).unwrap();
+    let typed = prepare("session:codex:019d0f2a", &options).unwrap();
     assert_eq!(compact.query_id(), typed.query_id());
 
     let stored = compact.query_object().unwrap();
@@ -45,7 +45,7 @@ fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
 
 #[test]
 fn saved_object_replays_names_and_shapes_without_a_clock() {
-    let plan = prepare("query:nested | where count > 1", &bindings(), |_| Ok(())).unwrap();
+    let plan = prepare("query:nested | where count > 1", &bindings()).unwrap();
     let object = plan.query_object().unwrap();
     assert_eq!(object.definitions.len(), 2);
     assert_eq!(
@@ -80,11 +80,11 @@ fn saved_object_replays_names_and_shapes_without_a_clock() {
 }
 #[test]
 fn saved_object_ignores_alias_labels_and_registry_help() {
-    let a = prepare("query:project", &bindings(), |_| Ok(()))
+    let a = prepare("query:project", &bindings())
         .unwrap()
         .query_object()
         .unwrap();
-    let b = prepare("query:alias", &bindings(), |_| Ok(()))
+    let b = prepare("query:alias", &bindings())
         .unwrap()
         .query_object()
         .unwrap();
@@ -94,7 +94,7 @@ fn saved_object_ignores_alias_labels_and_registry_help() {
 }
 #[test]
 fn object_validation_refuses_forged_or_missing_dependencies() {
-    let object = prepare("query:nested | where count > 1", &bindings(), |_| Ok(()))
+    let object = prepare("query:nested | where count > 1", &bindings())
         .unwrap()
         .query_object()
         .unwrap();
@@ -122,7 +122,7 @@ fn object_validation_refuses_forged_or_missing_dependencies() {
         refusal(&changed),
         "saved output schema differs from its saved definition"
     );
-    let valid = prepare("sessions | sort by id", &Bindings::default(), |_| Ok(()))
+    let valid = prepare("sessions | sort by id", &Bindings::default())
         .unwrap()
         .query_object()
         .unwrap();
@@ -156,7 +156,7 @@ fn refusal(object: &polylogue_model::query_objects::QueryObject) -> String {
 }
 #[test]
 fn object_validation_refuses_duplicate_and_unrelated_definitions() {
-    let object = prepare("query:nested | where count > 1", &bindings(), |_| Ok(()))
+    let object = prepare("query:nested | where count > 1", &bindings())
         .unwrap()
         .query_object()
         .unwrap();
@@ -167,7 +167,6 @@ fn object_validation_refuses_duplicate_and_unrelated_definitions() {
     let other = prepare(
         "sessions where id in (sessions where repo:other)",
         &Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap()
     .query_object()
@@ -185,7 +184,7 @@ fn inline_composition_has_complete_saved_bodies() {
         "sessions | union (sessions where repo:morrow)",
         "sessions where id in (sessions where repo:morrow)",
     ] {
-        let plan = prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
+        let plan = prepare(text, &Bindings::default()).unwrap();
         let object = plan.query_object().unwrap();
         assert_eq!(object.definitions.len(), 1, "{text}");
         rerun(&object).unwrap();
@@ -238,7 +237,7 @@ fn kept_replay_keeps_its_typed_columns() {
             match_columns: vec![],
         },
     );
-    let plan = prepare("result:kept-one | where ready:true", &bindings, |_| Ok(())).unwrap();
+    let plan = prepare("result:kept-one | where ready:true", &bindings).unwrap();
     let object = plan.query_object().unwrap();
     let restored = rerun(&object).unwrap();
     // The saved object stores the schema the rows were read with; a kept
@@ -259,7 +258,7 @@ fn typed_addresses_bind_in_their_row_domains() {
         ("blocks where block:test:message#0", "blocks"),
         ("deliveries where delivery:receipt", "deliveries"),
     ] {
-        let plan = prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
+        let plan = prepare(text, &Bindings::default()).unwrap();
         let Source::Unit { unit, .. } = &plan.bound_query().query().source else {
             panic!("unit source")
         };
@@ -267,12 +266,7 @@ fn typed_addresses_bind_in_their_row_domains() {
         let object = plan.query_object().unwrap();
         assert_eq!(rerun(&object).unwrap().query_id(), plan.query_id());
     }
-    let plan = prepare(
-        "deliveries where event:session_start",
-        &Bindings::default(),
-        |_| Ok(()),
-    )
-    .unwrap();
+    let plan = prepare("deliveries where event:session_start", &Bindings::default()).unwrap();
     let Source::Unit {
         unit,
         condition: Some(condition),
@@ -288,18 +282,13 @@ fn typed_addresses_bind_in_their_row_domains() {
 #[test]
 fn saved_names_keep_their_dependencies_after_renames() {
     let mut original = bindings();
-    let before = prepare("query:nested | where count > 1", &original, |_| Ok(())).unwrap();
-    let changed = prepare(
-        "sessions where repo:other",
-        &Bindings::default(),
-        |_| Ok(()),
-    )
-    .unwrap();
+    let before = prepare("query:nested | where count > 1", &original).unwrap();
+    let changed = prepare("sessions where repo:other", &Bindings::default()).unwrap();
     original.saved.remove("project");
     original
         .add_saved("project", &changed, "new-revision", "root-a")
         .unwrap();
-    let after = prepare("query:nested | where count > 1", &original, |_| Ok(())).unwrap();
+    let after = prepare("query:nested | where count > 1", &original).unwrap();
     assert_eq!(before.query_id(), after.query_id());
     assert_eq!(
         before.query_object().unwrap(),
@@ -308,7 +297,7 @@ fn saved_names_keep_their_dependencies_after_renames() {
     let mut forged = original;
     forged.saved.get_mut("nested").unwrap()[0].hash = changed.query_id();
     assert!(
-        prepare("query:nested", &forged, |_| Ok(()))
+        prepare("query:nested", &forged)
             .unwrap_err()
             .to_string()
             .contains("declared hash")
@@ -322,18 +311,16 @@ fn saved_forks_do_not_poison_unit_queries() {
         reason: "stored body is absent".into(),
     };
     assert_eq!(
-        prepare("query:project", &snapshot, |_| Ok(()))
-            .unwrap_err()
-            .kind(),
+        prepare("query:project", &snapshot).unwrap_err().kind(),
         polylogue_model::Code::NotYetAvailable
     );
-    prepare("sessions", &snapshot, |_| Ok(())).unwrap();
+    prepare("sessions", &snapshot).unwrap();
     let fork = snapshot.saved.get_mut("alias").unwrap();
     fork[0].conflicts = vec![
         polylogue_model::Reference::parse("annotation:root-b@left").unwrap(),
         polylogue_model::Reference::parse("annotation:root-b@right").unwrap(),
     ];
-    let error = prepare("query:alias", &snapshot, |_| Ok(())).unwrap_err();
+    let error = prepare("query:alias", &snapshot).unwrap_err();
     assert_eq!(error.kind(), polylogue_model::Code::Ambiguous);
     let QueryError::Ambiguous { candidates, .. } = error else {
         panic!("expected an ambiguous refusal, got {error:?}");
@@ -351,14 +338,14 @@ fn denominator_classification_and_reference_use_the_pure_validated_plan() {
         ("sessions | measure sessions", true),
     ] {
         assert_eq!(
-            prepare(text, &Bindings::default(), |_| Ok(()))
+            prepare(text, &Bindings::default())
                 .unwrap()
                 .requires_denominator(),
             required,
             "{text}"
         );
     }
-    let plan = prepare("sessions", &Bindings::default(), |_| Ok(())).unwrap();
+    let plan = prepare("sessions", &Bindings::default()).unwrap();
     let reference = format!("query:{}", plan.query_id());
     assert_eq!(
         query_id_from_reference(&reference).unwrap(),
@@ -383,7 +370,7 @@ fn denominator_classification_and_reference_use_the_pure_validated_plan() {
 
 #[test]
 fn object_requirements_follow_typed_sources_not_scalar_spelling() {
-    let id = prepare("sessions", &Bindings::default(), |_| Ok(()))
+    let id = prepare("sessions", &Bindings::default())
         .unwrap()
         .query_id();
     for text in [
@@ -451,8 +438,8 @@ fn recorded_definitions_do_not_reinterpret_live_search_words() {
         ("links", "links"),
         ("changes", "sessions"),
     ] {
-        let before = prepare(words, &Bindings::default(), |_| Ok(())).unwrap();
-        let after = prepare(words, &loaded, |_| Ok(())).unwrap();
+        let before = prepare(words, &Bindings::default()).unwrap();
+        let after = prepare(words, &loaded).unwrap();
         assert_eq!(before.query_id(), after.query_id(), "{words}");
         assert_eq!(
             identity::normal_form(before.expanded_query().query(), before.catalog()).unwrap(),
@@ -550,7 +537,7 @@ fn human_reference_spellings_bind_the_existing_stored_query_identity() {
             "feed where ref:annotation:root@revision",
         ),
     ] {
-        let plan = prepare(surface, &Bindings::default(), |_| Ok(())).unwrap();
+        let plan = prepare(surface, &Bindings::default()).unwrap();
         // Explicit canonical input bypasses the surface normalization being tested.
         let old = query_language::parse::parse(stored, &catalog).unwrap();
         let expected =
@@ -563,7 +550,6 @@ fn human_reference_spellings_bind_the_existing_stored_query_identity() {
     let plan = prepare(
         "annotations where root:alternate:opaque",
         &Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap();
     // Opaque root IDs keep their bytes.
@@ -593,13 +579,11 @@ fn comparison_values_use_the_normalized_conditions_binding() {
     prepare(
         "tool_calls where action:* NOT (exit_code != 0) AND at < 2026-10-01",
         &Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap();
     let error = prepare(
         "tool_calls where exit_code != invalid",
         &Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap_err();
     let QueryError::Language { error, .. } = error else {
@@ -615,7 +599,7 @@ fn comparison_values_use_the_normalized_conditions_binding() {
 #[test]
 fn a_malformed_session_reference_is_refused() {
     let text = "annotations where   about:\"session:\"";
-    let error = prepare(text, &Bindings::default(), |_| Ok(())).unwrap_err();
+    let error = prepare(text, &Bindings::default()).unwrap_err();
     let QueryError::BadValue {
         field,
         value,
@@ -633,7 +617,6 @@ fn a_malformed_session_reference_is_refused() {
         prepare(
             &format!("annotations where about:\"{value}\""),
             &Bindings::default(),
-            |_| Ok(()),
         )
         .unwrap();
     }
@@ -644,21 +627,19 @@ fn annotation_history_roots_bind_natural_references_to_the_stored_family_identit
     let bare = prepare(
         "annotations where root:first withdrawn:*",
         &Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap();
     for text in [
         "annotations where root:annotation:first withdrawn:*",
         "annotations where root:annotation:first@revision withdrawn:*",
     ] {
-        let reference = prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
+        let reference = prepare(text, &Bindings::default()).unwrap();
         assert_eq!(reference.query_id(), bare.query_id(), "{text}");
     }
     for root in ["session:claude-code:first", "alternate:opaque"] {
         let opaque = prepare(
             &format!("annotations where root:{root}"),
             &Bindings::default(),
-            |_| Ok(()),
         )
         .unwrap();
         assert!(
@@ -676,14 +657,10 @@ fn annotation_history_roots_bind_natural_references_to_the_stored_family_identit
 fn preparing_a_query_reads_it_this_often() {
     use crate::reads::counted;
     let bindings = bindings();
-    let (ordinary, ordinary_reads) = counted(|| {
-        prepare("sessions where repo:morrow origin:codex", &bindings, |_| {
-            Ok(())
-        })
-        .unwrap()
-    });
+    let (ordinary, ordinary_reads) =
+        counted(|| prepare("sessions where repo:morrow origin:codex", &bindings).unwrap());
     let (_, spliced_reads) =
-        counted(|| prepare("query:project | group by origin", &bindings, |_| Ok(())).unwrap());
+        counted(|| prepare("query:project | group by origin", &bindings).unwrap());
     // A saved query named as a condition is bound in place from its body,
     // which its definition parsed once; only the caller's text is parsed.
     let clock = crate::time::Clock::new(
@@ -695,14 +672,10 @@ fn preparing_a_query_reads_it_this_often() {
         .unwrap(),
     );
     let (_, relation_reads) = counted(|| {
-        prepare(
-            "sessions where query:project origin:codex",
-            &bindings,
-            |_| Ok(()),
-        )
-        .unwrap()
-        .bound(&crate::Options::fixture(clock, vec!["codex".into()]))
-        .unwrap()
+        prepare("sessions where query:project origin:codex", &bindings)
+            .unwrap()
+            .bound(&crate::Options::fixture(clock, vec!["codex".into()]))
+            .unwrap()
     });
     assert_eq!(
         relation_reads.parses, 1,

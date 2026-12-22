@@ -401,36 +401,61 @@ fn unknown_authored_time_keeps_current_revision_queries() {
     );
 }
 
+/// A bundle of annotations alone states no request; a later bundle of the
+/// same archive can bring the one that wrote them.
 #[test]
-fn private_readers_hydrate_authored_membership_in_temp_tables() {
+fn an_annotation_reads_with_its_request_once_that_is_known() {
+    use crate::read::authored_read::{AuthoredRead, AuthoredReadIssue};
+    use polylogue_model::{RevisionReference, user::UserWrite};
+    let source = test_archive();
+    source
+        .writer
+        .archive()
+        .user(crate::fixture::authored::operator_request(
+            "kept".into(),
+            UserWrite::Assert {
+                annotations: ["first", "second"]
+                    .map(|text| polylogue_model::annotation::NewAnnotation {
+                        kind: AnnotationKind::Note,
+                        key: None,
+                        value: Some(serde_json::json!(text)),
+                        valid_until: None,
+                        links: vec![polylogue_model::annotation::NewAnnotationLink {
+                            role: LinkRole::About,
+                            reference: Reference::parse("repo:synthetic").unwrap(),
+                        }],
+                    })
+                    .into(),
+            },
+        ))
+        .unwrap();
+    let exact = RevisionReference::exact("kept.2".into(), "kept.2".into());
+    let reference = Reference::Annotation(exact.clone());
+    let read = |archive: &TestArchive| {
+        let pool = ReadPool::open(&archive.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let fact = reader.annotation(&exact).unwrap().map(|found| found.fact);
+        (fact, reader.authored_record(&reference).unwrap())
+    };
+    let (Some(fact), Some(AuthoredRead::Local { record, .. })) = read(&source) else {
+        panic!("the source archive holds the note and its request");
+    };
+
     let archive = test_archive();
-    restore(
-        &archive,
-        fact(
-            "kept",
-            "kept",
-            AnnotationKind::Note,
-            &[(LinkRole::About, "session:claude-code:synthetic")],
-        ),
-    );
-    let pool = ReadPool::open(&archive.archive).unwrap();
-    let reader = pool.reader().unwrap();
-    let reference = Reference::Annotation(polylogue_model::RevisionReference::exact(
-        "kept".into(),
-        "kept".into(),
-    ));
-    // Imported legacy facts have no immutable request association, but their
-    // normal authored read must still hydrate membership before reporting it.
+    restore(&archive, fact);
     assert!(matches!(
-        reader.authored_record(&reference).unwrap(),
-        Some(crate::read::authored_read::AuthoredRead::Incomplete {
-            issue: crate::read::authored_read::AuthoredReadIssue::MissingAssociation
+        read(&archive).1,
+        Some(AuthoredRead::Incomplete {
+            issue: AuthoredReadIssue::MissingAssociation
         })
     ));
-    assert_eq!(
-        reader
-            .query("SELECT singleton FROM temp.authored_membership_ready", &[])
-            .unwrap()[0]["singleton"],
-        1
-    );
+    archive
+        .writer
+        .archive()
+        .restore_authored(record.prepared.clone())
+        .unwrap();
+    let Some(AuthoredRead::Local { record: found, .. }) = read(&archive).1 else {
+        panic!("the restored request is found");
+    };
+    assert_eq!(found.prepared, record.prepared);
 }

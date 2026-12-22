@@ -264,34 +264,26 @@ fn a_child_from_a_later_ordinal_cannot_authorize_a_fresh_parent() {
     assert!(!history.contains_key("multi-1"));
 }
 
+/// Lines accepted before the archive recorded which line owns a result.
 #[test]
-fn historical_root_only_edit_cannot_choose_between_archived_bases() {
+fn a_repeat_of_a_line_that_does_not_own_its_result_is_a_conflict() {
     let pages = Pages::start();
     pages.write("note", SESSION, json!({"verb":"note","text":"Original"}));
     let subject = "annotation:note-1";
     let edit = json!({"verb":"edit","text":"Same text"});
     pages.write("edited", subject, edit.clone());
-    pages.write(
-        "later",
-        subject,
-        json!({"verb":"edit","text":"Another base"}),
-    );
     let history = recorded(&pages);
     let target = Pages::start();
     let writer = target.daemon.daemon.writer();
-    let restore = |receipt: PreparedRequest| writer.archive().restore_authored(receipt).unwrap();
     let mut old_line = history["edited"].clone();
     old_line.effect.line_receipts = None;
-    restore(old_line);
-    restore(history["note-1"].clone());
-    restore(history["edited-1"].clone());
-    let (_, first) = target.call(ToolAccess::Write, "edited", subject, edit.clone());
-    assert_eq!(
-        first["reply"]["steps"][0]["outcome"]["reply"]["reply"]["repeat"],
-        true
-    );
-
-    restore(history["later-1"].clone());
+    for receipt in [
+        old_line,
+        history["note-1"].clone(),
+        history["edited-1"].clone(),
+    ] {
+        writer.archive().restore_authored(receipt).unwrap();
+    }
     assert_eq!(
         target.refused("edited", subject, edit).code.as_deref(),
         Some("conflict")
