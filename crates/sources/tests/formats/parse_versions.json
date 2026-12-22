@@ -8,15 +8,15 @@
     "d45d8b9e745b127f491ccc90d1ab03c74be904ed7a96684cf16436958c2f6bc7"
   ],
   "antigravity": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=2,antigravity-history=1",
-    "4782a10352c13ddce87d12b788b7183ef08be8ef35cfa1beafdf95c8eb3a00c0"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=3,antigravity-history=1",
+    "dcd7358c3e8a9102eaa247497630dfb88b1a8590a8ec9528bd5edb6c7c563883"
   ],
   "antigravity-database": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity-database=1,row-dump=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity-database=2,row-dump=1",
     "f8a5181b0b459bcf64dd6ac43c60f0353d88a90a1ba244a976fc7f5772ec74ef"
   ],
   "antigravity-exports": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,antigravity=2,antigravity-cli=3",
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [

@@ -1,0 +1,46 @@
+{
+  "sessions": [
+    {
+      "id": "antigravity:synthetic-wrapped",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "antigravity:synthetic-wrapped:step-0",
+          "role": "user",
+          "at": "2026-03-05T04:21:34Z",
+          "parent": null,
+          "text": "Read the example"
+        },
+        {
+          "id": "antigravity:synthetic-wrapped:step-1",
+          "role": "assistant",
+          "at": "2026-03-05T04:21:35Z",
+          "parent": "antigravity:synthetic-wrapped:step-0",
+          "text": "It is short."
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "session": "antigravity:synthetic-wrapped",
+      "kind": "antigravity_prompt_context",
+      "at": "2026-03-05T04:21:34Z"
+    },
+    {
+      "session": "antigravity:synthetic-wrapped",
+      "kind": "antigravity_system",
+      "at": "2026-03-05T04:21:36Z"
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "USER_INPUT": 1,
+      "PLANNER_RESPONSE": 1,
+      "SYSTEM_MESSAGE": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

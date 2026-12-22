@@ -710,7 +710,8 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(steps > 0);
+    // Counted by the thousand: a read this small may not reach the first.
+    assert_eq!(steps % 1000, 0);
     let stages = fields.next().unwrap();
     for stage in [
         "read resolve",

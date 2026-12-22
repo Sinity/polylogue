@@ -95,3 +95,12 @@ fn summary_origin_does_not_claim_binary_trajectory_databases() {
         assert!(open(Path::new(path)).is_none());
     }
 }
+
+#[test]
+fn a_zero_summary_time_is_no_time() {
+    for time in ["0001-01-01T00:00:00Z", "0001-01-01 00:00:00+00:00"] {
+        let bytes = line(json!({"conversation_id":"zero", "last_modified_time":time}));
+        let step = run(&Summaries, &mut NoState {}, &bytes, 0).unwrap();
+        assert!(step.output.events[0].event.at.is_none(), "{time}");
+    }
+}

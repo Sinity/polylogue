@@ -291,7 +291,11 @@ fn ranged_rows(step: &ParseStep, end: u64) -> Vec<Json> {
 
 /// Some sources write a name as several fields. Form the allowed references
 /// from the original records independently of the parser's rows.
-fn scoped_names(origin: &str, text: &str) -> Option<std::collections::BTreeSet<String>> {
+fn scoped_names(
+    origin: &str,
+    path: &Path,
+    text: &str,
+) -> Option<std::collections::BTreeSet<String>> {
     let mut records = text
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -309,6 +313,14 @@ fn scoped_names(origin: &str, text: &str) -> Option<std::collections::BTreeSet<S
                     frame["turn"].as_str().unwrap(),
                     frame["attempt"].as_str().unwrap(),
                 ));
+            }
+        }
+        // A step is numbered within the conversation its directory names.
+        "antigravity" if path.ends_with("logs/transcript_full.jsonl") => {
+            let conversation = path.iter().rev().nth(3).unwrap().to_str().unwrap();
+            for record in records {
+                let step = record["step_index"].as_u64().unwrap();
+                names.insert(format!("{conversation}:step-{step}"));
             }
         }
         "pi" => {
@@ -341,7 +353,7 @@ fn rows_carry_names_as_the_source_writes_them() {
             .unwrap();
         let out = &step.output;
         let text = String::from_utf8_lossy(&bytes);
-        let scoped = scoped_names(&origin, &text);
+        let scoped = scoped_names(&origin, &path, &text);
         let named = out.aliases.iter().map(|alias| &alias.name);
         let written = out
             .messages

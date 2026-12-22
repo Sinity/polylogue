@@ -214,3 +214,59 @@ fn file_tools_are_writes_or_edits_by_what_they_do() {
     assert_eq!(action("replace_file_content"), ToolAction::FileEdit);
     assert_eq!(action("multi_replace_file_content"), ToolAction::FileEdit);
 }
+
+#[test]
+fn a_prompt_is_the_request_without_what_the_tool_added() {
+    let added = "<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>";
+    let wrapped = format!("<USER_REQUEST>\n  Run it\nand </b>\n</USER_REQUEST>\n{added}");
+    for (content, text, context) in [
+        (wrapped.as_str(), "  Run it\nand </b>", Some(added)),
+        ("<USER_REQUEST>\nOnly\n</USER_REQUEST>", "Only", None),
+        ("No wrapper", "No wrapper", None),
+        ("<USER_REQUEST>\ncut", "<USER_REQUEST>\ncut", None),
+        ("", "", None),
+    ] {
+        let mut row = record(0, "USER_EXPLICIT", "USER_INPUT", json!({"content":content}));
+        row["created_at"] = "2026-03-05T04:21:34Z".into();
+        let input = bytes(&[row]);
+        let parser = Transcript { session: session() };
+        let output = run(&parser, &mut State::default(), &input, 0)
+            .unwrap()
+            .output;
+        assert_eq!(output.messages[0].message.blocks[0].text(), Some(text));
+        let events: Vec<_> = output.events.iter().map(|event| &event.event).collect();
+        assert_eq!(events.len(), usize::from(context.is_some()), "{content}");
+        if let Some(context) = context {
+            assert_eq!(events[0].kind, "antigravity_prompt_context");
+            assert_eq!(events[0].data["content"], context);
+        }
+        assert_eq!(
+            output.sessions[0].started,
+            Some(polylogue_model::Timestamp::parse_rfc3339("2026-03-05T04:21:34Z").unwrap())
+        );
+    }
+}
+
+#[test]
+fn a_response_keeps_its_token_counts_and_an_sdk_message_is_an_event() {
+    let rows = [
+        record(
+            4,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            json!({"content":"Done","input_tokens":5,"cache_read_tokens":70,"output_tokens":9}),
+        ),
+        record(5, "SYSTEM_SDK", "SYSTEM_MESSAGE", json!({"content":"stop"})),
+    ];
+    let parser = Transcript { session: session() };
+    let output = run(&parser, &mut State::default(), &bytes(&rows), 0)
+        .unwrap()
+        .output;
+    let usage = &output.messages[0].message.usage;
+    assert_eq!(
+        (usage.input, usage.cached_input, usage.output),
+        (Some(5), Some(70), Some(9))
+    );
+    assert_eq!(output.events[0].event.kind, "antigravity_system");
+    assert_eq!(output.sessions[0].started, None);
+}
