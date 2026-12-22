@@ -98,8 +98,8 @@ pub use message::{
 pub use reports::{QuotaReport, UsageReport};
 pub use session::{Session, SessionKind, Title, TitleSource};
 pub use time::{
-    Precision, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp, local_clock, local_day,
-    local_minute, rfc3339_in,
+    Precision, SourceTime, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp, local_clock,
+    local_day, local_minute, rfc3339_in,
 };
 pub mod text;
 pub use price::{Catalog, Price, Rate};

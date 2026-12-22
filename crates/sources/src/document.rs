@@ -120,15 +120,9 @@ impl<'a> Sink<'a> {
         id_kind: polylogue_model::IdKind,
         message: polylogue_model::Message,
     ) -> &mut MessageRow {
-        self.out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind,
-            offset: range.start,
-            end: range.end,
-            message,
-            attributes: Default::default(),
-        });
+        self.out
+            .messages
+            .push(MessageRow::new((range.start, range.end), id_kind, message));
         self.out.messages.last_mut().expect("message just added")
     }
 

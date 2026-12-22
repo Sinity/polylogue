@@ -41,7 +41,7 @@ impl DocumentParser for Lookup {
                 return;
             }
         };
-        let Some(path) = v.str("path").filter(|s| !s.is_empty()).map(str::to_owned) else {
+        let Some(path) = v.text("path").map(str::to_owned) else {
             sink.records
                 .record("repo_lookup", &RecordOutcome::unreadable("no path"));
             return;
@@ -67,7 +67,7 @@ impl DocumentParser for Lookup {
         // it found.
         sink.out.repo_lookups.push(RepoLookup {
             path,
-            remote: v.str("remote").filter(|s| !s.is_empty()).map(str::to_owned),
+            remote: v.text("remote").map(str::to_owned),
             root_commits,
         });
         sink.records.record("repo_lookup", &RecordOutcome::Used);

@@ -208,9 +208,9 @@ pub(crate) fn snake_case(name: &str) -> String {
 
 impl HookSpool {
     fn event_name<'a>(&self, value: &'a Json) -> Option<&'a str> {
-        let event = value.str("event").filter(|s| !s.is_empty());
+        let event = value.text("event");
         if self.legacy {
-            value.str("event_type").filter(|s| !s.is_empty()).or(event)
+            value.text("event_type").or(event)
         } else {
             event
         }
@@ -252,7 +252,7 @@ impl Parser for HookSpool {
     ) -> RecordOutcome {
         let kind = self.kind(value);
         records.fields(&kind, value, &FIELDS);
-        let range = (record.offset, record.offset + record.bytes.len() as u64);
+        let range = record.range();
         if let Some(payload) = value.get("unreadable_payload") {
             return RecordOutcome::unreadable(
                 payload
@@ -283,8 +283,7 @@ impl Parser for HookSpool {
             return RecordOutcome::unreadable("no provider");
         };
         let native = value
-            .str("session_id")
-            .filter(|s| !s.is_empty())
+            .text("session_id")
             .or_else(|| value.pointer("/payload/session_id").and_then(Json::as_str))
             .filter(|s| !s.is_empty());
         let Some(native) = native else {
@@ -306,19 +305,9 @@ impl Parser for HookSpool {
                 }
             }
         }
-        let event = {
-            let (at, time_accuracy) = crate::time::parts(at);
-            Event {
-                session: Some(sid),
-                kind: routed_kind(prefix, event_name),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: Some(range),
-                data,
-            }
+        let event = Event {
+            range: Some(range),
+            ..Event::new(Some(sid), routed_kind(prefix, event_name), at, data)
         };
         out.push_event(event);
         RecordOutcome::Used

@@ -48,7 +48,7 @@ pub(super) fn result(call: &Json) -> Block {
     }
     Block::ToolResult {
         reported_duration_ms: None,
-        call_id: call.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
+        call_id: call.text("id").map(str::to_owned),
         outcome,
         output: text,
         data: (!data.is_empty()).then_some(Json::Object(data)),

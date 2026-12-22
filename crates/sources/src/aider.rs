@@ -6,7 +6,7 @@ use crate::export::{ExportParser, ExportState, Input, ItemSink, ScanError, ScanS
 use crate::parse::{DocumentParser, Parse};
 use polylogue_model::{
     Block, Document, DocumentId, DocumentPurpose, Event, Json, Message, NativeId, Origin, Role,
-    Session, SessionKind, Usage,
+    Session, SessionKind,
 };
 use std::path::Path;
 
@@ -167,8 +167,7 @@ impl ExportParser for History {
             }
         }
         self.context = messages;
-        sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {session:Some(sid),kind:"aider_request".into(),
- at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,after:self.last.clone(),range:None,data:serde_json::json!({"logged_at":header.strip_prefix("TO LLM "),"copied_prefix_messages":copied,"companion_name":COMPANION})} });
+        sink.push_event(Event { after:self.last.clone(), ..Event::new(Some(sid), "aider_request", None, serde_json::json!({"logged_at":header.strip_prefix("TO LLM "),"copied_prefix_messages":copied,"companion_name":COMPANION})) });
         sink.records.record("invocation", &RecordOutcome::Used);
         Ok(())
     }
@@ -210,31 +209,19 @@ impl History {
         self.named += 1;
         let id = crate::content_ids::named(sid, role, &blocks, self.named - 1)
             .ok_or("unusable Aider message identity")?;
-        sink.push_message(polylogue_model::IdKind::Content, {
-            let (at, time_accuracy) = crate::time::parts(None);
+        sink.push_message(
+            polylogue_model::IdKind::Content,
             Message {
-                id: id.clone(),
-                session: sid.clone(),
                 parent: self.last.clone(),
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: None,
                 prompt_kind,
                 blocks,
-                usage: Usage::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                production: Default::default(),
                 attrs: serde_json::Map::from_iter([(
                     "aider_logged_at".into(),
                     Json::String(logged_at.into()),
                 )]),
-            }
-        });
+                ..Message::new(id.clone(), sid.clone(), role, None)
+            },
+        );
         self.last = Some(id);
         Ok(())
     }

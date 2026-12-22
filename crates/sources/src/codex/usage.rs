@@ -87,18 +87,14 @@ impl Observer {
         model: Option<String>,
         tier: Option<String>,
     ) -> Option<UsageReport> {
-        let response = p.str("response_id").filter(|id| !id.is_empty())?;
+        let response = p.text("response_id")?;
         let raw = p.get("usage").filter(|usage| usage.is_object())?;
         let (usage, input, output) = counted(raw, tier)?;
         self.per_response = true;
         Some(UsageReport {
             report_id: format!("response:{response}"),
             usage,
-            model: p
-                .str("model")
-                .filter(|model| !model.is_empty())
-                .map(str::to_owned)
-                .or(model),
+            model: p.text("model").map(str::to_owned).or(model),
             response: None,
             measured_completion: Some(true),
             measured_at: None,

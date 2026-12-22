@@ -395,7 +395,7 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
         );
     }
     let observation = if capture["schema_version"] == 2 {
-        let Some(id) = capture.str("capture_id").filter(|id| !id.is_empty()) else {
+        let Some(id) = capture.text("capture_id") else {
             return sink
                 .records
                 .record("capture", &RecordOutcome::unreadable("no observation ID"));
@@ -541,12 +541,6 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
     }
     if let Some(session) = session.filter(|_| !elsewhere) {
         let provenance = capture.get("provenance").cloned().unwrap_or(Json::Null);
-        let (at, time_accuracy) = crate::time::parts(
-            provenance
-                .get("captured_at")
-                .and_then(time_of)
-                .map(crate::time::SourceTime::captured),
-        );
         let data = match observation {
             Some(id) => serde_json::json!({
                 "schema_version": 2,
@@ -568,17 +562,15 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
                     })).collect::<Vec<_>>(),
             }),
         };
-        sink.push_event(Event {
-            session: Some(session),
-            kind: "browser_capture".into(),
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            after: None,
-            range: None,
+        sink.push_event(Event::new(
+            Some(session),
+            "browser_capture",
+            provenance
+                .get("captured_at")
+                .and_then(time_of)
+                .map(crate::time::SourceTime::captured),
             data,
-        });
+        ));
     }
     // Only historical producers put attachment outcomes in the session.
     if observation.is_none() {
@@ -623,8 +615,7 @@ fn page_elsewhere(capture: &Json, origin: &str, session: &Json) -> Option<String
         .and_then(Json::as_str)
         .filter(|url| !url.trim().is_empty())?;
     let expected = session
-        .str("provider_session_id")
-        .filter(|id| !id.is_empty())
+        .text("provider_session_id")
         .and_then(|id| session_id(origin, id));
     if expected.is_some() && crate::origin::conversation_session(url) == expected {
         return None;
@@ -654,13 +645,13 @@ fn turn_role(name: &str) -> Option<(Role, Option<PromptKind>, AttachmentDirectio
 
 /// The turn a turn follows, when it names one.
 fn stated_turn_parent(turn: &Json) -> Option<&str> {
-    turn.str("parent_turn_id").filter(|s| !s.is_empty())
+    turn.text("parent_turn_id")
 }
 
 /// The extension's normalized turns, for a provider page that exposed no
 /// conversation JSON.
 fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
-    let Some(native) = session.str("provider_session_id").filter(|s| !s.is_empty()) else {
+    let Some(native) = session.text("provider_session_id") else {
         sink.records.record(
             "session",
             &RecordOutcome::unreadable("no provider_session_id"),
@@ -673,13 +664,11 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
         return;
     };
     let mut facts = Session::new(sid.clone(), SessionKind::Main);
-    if let Some(title) = session.str("title").filter(|s| !s.is_empty()) {
+    if let Some(title) = session.text("title") {
         facts.offer_title(title, TitleSource::Generated);
     }
     if let Some(at) = session.get("created_at").and_then(time_of) {
-        facts
-            .offer_start(at.timestamp(), at.accuracy())
-            .expect("decoded source time is valid");
+        facts.offer_start(at);
     }
     sink.out.sessions.push(facts);
     sink.records.record("session", &RecordOutcome::Used);
@@ -688,17 +677,13 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
     let mut refused = crate::document::RefusedMessages::default();
     for turn in &list {
         if turn_role(turn.str("role").unwrap_or("")).is_none()
-            && let Some(native) = turn.str("provider_turn_id").filter(|s| !s.is_empty())
+            && let Some(native) = turn.text("provider_turn_id")
         {
             refused.insert(native, stated_turn_parent(turn));
         }
     }
     for (position, turn) in list.into_iter().enumerate() {
-        let role_name = turn
-            .str("role")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
+        let role_name = turn.text("role").unwrap_or("?").to_owned();
         let header = crate::fields::header(turn, &["attachments", "blocks"]);
         sink.records.fields("turn", &header, &TURN_FIELDS);
         for block in turn.array("blocks").into_iter().flatten() {
@@ -706,7 +691,7 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
                 "block",
                 block,
                 if matches!(
-                    block.str("type").filter(|s| !s.is_empty()),
+                    block.text("type"),
                     Some("text" | "markdown" | "thinking" | "reasoning" | "image")
                 ) {
                     &TURN_BLOCK_FIELDS
@@ -729,10 +714,7 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
             .filter_map(|b| turn_block(b, direction))
             .collect();
         if blocks.is_empty()
-            && let Some(text) = turn
-                .str("text")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            && let Some(text) = turn.text("text").map(str::to_owned)
         {
             blocks.push(Block::Text { text });
         }
@@ -744,7 +726,7 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
         // A turn the page shows without an ID is named by its text, so a
         // capture holding only the later turns, or one taken after a turn
         // was edited, names every other turn the same.
-        let (id, id_kind) = match turn.str("provider_turn_id").filter(|s| !s.is_empty()) {
+        let (id, id_kind) = match turn.text("provider_turn_id") {
             Some(native) => (message_id(origin, native), IdKind::Native),
             None => (
                 crate::content_ids::named(
@@ -761,32 +743,20 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
                 .record(&role_name, &RecordOutcome::unreadable("unusable turn ID"));
             continue;
         };
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(turn.get("timestamp").and_then(time_of));
-            Message {
+        let message = Message {
+            parent: refused
+                .parent(stated_turn_parent(turn))
+                .and_then(|p| message_id(origin, p)),
+            model: turn.text("model").map(str::to_owned),
+            prompt_kind,
+            blocks,
+            attrs: crate::fields::attributes(turn, &TURN_FIELDS),
+            ..Message::new(
                 id,
-                session: sid.clone(),
-                parent: refused
-                    .parent(stated_turn_parent(turn))
-                    .and_then(|p| message_id(origin, p)),
+                sid.clone(),
                 role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: turn
-                    .str("model")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                prompt_kind,
-                blocks,
-                usage: Default::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                attrs: crate::fields::attributes(turn, &TURN_FIELDS),
-                production: Default::default(),
-            }
+                turn.get("timestamp").and_then(time_of),
+            )
         };
         // The extension's own turns are the page's text (docs/extension.md).
         sink.push_message(id_kind, message).page_text = true;
@@ -796,24 +766,21 @@ fn turns(origin: &str, session: &Json, sink: &mut Sink<'_>) {
 
 /// One block of a normalized turn.
 fn turn_block(b: &Json, direction: AttachmentDirection) -> Option<Block> {
-    let kind = b.str("type").filter(|s| !s.is_empty()).unwrap_or("");
+    let kind = b.text("type").unwrap_or("");
     Some(match kind {
         "text" | "markdown" => Block::Text {
-            text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
+            text: b.text("text").map(str::to_owned)?,
         },
         "thinking" | "reasoning" => Block::Thinking {
             summary: None,
-            text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned),
+            text: b.text("text").map(str::to_owned),
             signature: None,
             redacted: false,
         },
         "image" => Block::Image(Attachment {
-            name: b.str("name").filter(|s| !s.is_empty()).map(str::to_owned),
-            media_type: b
-                .str("mime_type")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            url: b.str("url").filter(|s| !s.is_empty()).map(str::to_owned),
+            name: b.text("name").map(str::to_owned),
+            media_type: b.text("mime_type").map(str::to_owned),
+            url: b.text("url").map(str::to_owned),
             direction,
             ..Attachment::default()
         }),
@@ -831,22 +798,16 @@ fn attachment(a: &Json, direction: AttachmentDirection, bytes: AttachmentBytes) 
         Ok(stored) => (stored, None),
         Err(failure) => (None, Some(failure)),
     };
-    let media_type = a
-        .str("mime_type")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let media_type = a.text("mime_type").map(str::to_owned);
     let file = Attachment {
-        name: a.str("name").filter(|s| !s.is_empty()).map(str::to_owned),
+        name: a.text("name").map(str::to_owned),
         size: stored
             .and_then(|(_, size)| size)
             .or_else(|| a.u64("size_bytes")),
         blob: stored.map(|(hash, _)| hash),
         failure,
-        url: a.str("url").filter(|s| !s.is_empty()).map(str::to_owned),
-        source_id: a
-            .str("provider_attachment_id")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        url: a.text("url").map(str::to_owned),
+        source_id: a.text("provider_attachment_id").map(str::to_owned),
         direction,
         media_type,
     };
@@ -859,14 +820,10 @@ fn attachment(a: &Json, direction: AttachmentDirection, bytes: AttachmentBytes) 
     } else {
         Block::File(file)
     }];
-    if let Some(text) = a
-        .str("extracted_content")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    {
+    if let Some(text) = a.text("extracted_content").map(str::to_owned) {
         out.push(Block::Other {
             type_name: "attachment_text".into(),
-            data: serde_json::json!({ "file_name": a.str("name").filter(|s| !s.is_empty()), "text": text }),
+            data: serde_json::json!({ "file_name": a.text("name"), "text": text }),
         });
     }
     out
@@ -906,11 +863,10 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
     {
         sink.records.fields("attachment", a, &ATTACHMENT_FIELDS);
         let stored = attachment_bytes(a, sink);
-        let file_id = a.str("provider_attachment_id").filter(|s| !s.is_empty());
-        let name = a.str("name").filter(|s| !s.is_empty());
+        let file_id = a.text("provider_attachment_id");
+        let name = a.text("name");
         let Some(msg_id) = a
-            .str("message_provider_id")
-            .filter(|s| !s.is_empty())
+            .text("message_provider_id")
             .and_then(|m| message_id(origin, m))
         else {
             continue;

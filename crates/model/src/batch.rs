@@ -138,6 +138,20 @@ pub struct MessageRow {
 }
 
 impl MessageRow {
+    /// A row citing `range`, the message's bytes in its input, with nothing
+    /// else said about it.
+    pub fn new(range: (u64, u64), id_kind: crate::IdKind, message: Message) -> Self {
+        Self {
+            offset: range.0,
+            end: range.1,
+            id_kind,
+            page_text: false,
+            response: None,
+            message,
+            attributes: Default::default(),
+        }
+    }
+
     /// The message's stated placement. A portable reading can place a
     /// message in a different conversation from its selected original body.
     pub fn session(&self) -> &SessionId {

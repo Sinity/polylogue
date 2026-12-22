@@ -70,9 +70,7 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
         .filter(owned)
         .filter_map(|turn| time(turn.get(4)))
     {
-        session
-            .offer_start(at.timestamp(), at.accuracy())
-            .expect("decoded source time is valid");
+        session.offer_start(at);
     }
     sink.out.sessions.push(session);
     sink.records.record("conversation", &RecordOutcome::Used);
@@ -100,17 +98,9 @@ pub(crate) fn capture(raw: &Json, native: Option<&str>, sink: &mut Sink<'_>) {
         .and_then(Json::as_str)
         .and_then(|id| message_id(ORIGIN, id))
     {
-        let (at, accuracy) = crate::time::parts(None);
         sink.push_event(Event {
-            session: Some(sid),
-            kind: "active_leaf".into(),
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
             after: Some(leaf),
-            range: None,
-            data: Json::Null,
+            ..Event::new(Some(sid), "active_leaf", None, Json::Null)
         });
     }
 }
@@ -267,25 +257,12 @@ fn message(
     model: Option<&str>,
     blocks: Vec<Block>,
 ) -> Message {
-    let (at, accuracy) = crate::time::parts(at);
     Message {
-        id,
-        session: session.clone(),
         parent,
-        role,
-        at,
-        at_quality: accuracy.quality,
-        at_precision: accuracy.precision,
-        at_until: accuracy.until,
         model: model.map(str::to_owned),
         prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
         blocks,
-        usage: Default::default(),
-        stop_reason: None,
-        reported_cost_usd: None,
-        duration_ms: None,
-        attrs: Default::default(),
-        production: Default::default(),
+        ..Message::new(id, session.clone(), role, at)
     }
 }
 

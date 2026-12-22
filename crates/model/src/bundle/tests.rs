@@ -268,13 +268,12 @@ fn event_identity_keeps_every_stated_source() {
         record.validate(),
         Err(BundleError::Time(crate::TimeAccuracyError::UnknownQuality))
     );
-    record
-        .event
-        .set_time(
-            record.event.at,
-            crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
-        )
-        .unwrap();
+    record.event.set_time(
+        record
+            .event
+            .at
+            .map(|at| crate::SourceTime::intrinsic(at, crate::Precision::Instant)),
+    );
     assert_eq!(record.validate(), Ok(()));
     record.reference = "event:another".into();
     assert_eq!(record.validate(), Err(BundleError::EventReferenceMismatch));

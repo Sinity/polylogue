@@ -148,8 +148,7 @@ impl ExportParser for Snapshot {
         records.fields("snapshot", &metadata, &ROOT);
         let mut output = Output::default();
         match metadata
-            .str("session_id")
-            .filter(|id| !id.is_empty())
+            .text("session_id")
             .and_then(|id| super::session_key(id, &self.profile))
             .filter(|_| metadata.get("messages").is_some_and(Json::is_array))
         {
@@ -157,11 +156,8 @@ impl ExportParser for Snapshot {
                 self.model = super::native(&metadata, "model");
                 let mut session = Session::new(id.clone(), SessionKind::Main);
                 // A local wall time with no offset does not name an instant.
-                let (started, quality) =
-                    crate::time::parts(metadata.get("session_start").and_then(time_of));
-                session
-                    .set_time(started, quality)
-                    .map_err(|e| e.to_string())?;
+
+                session.set_time(metadata.get("session_start").and_then(time_of));
                 session.instructions = super::native(&metadata, "system_prompt");
                 output.sessions.push(session);
                 self.session = Some(id);
@@ -258,17 +254,9 @@ impl ExportParser for Snapshot {
         state.set_last_message(session, &id)?;
         message.id = id.clone();
         for (kind, data) in diagnostics {
-            let (at, quality) = (message.at, message.time_accuracy());
             sink.push_event(Event {
-                session: Some(session.clone()),
-                kind,
-                at,
-                at_quality: quality.quality,
-                at_precision: quality.precision,
-                at_until: quality.until,
                 after: Some(id.clone()),
-                range: None,
-                data,
+                ..Event::new(Some(session.clone()), kind, message.source_time(), data)
             });
         }
         sink.push_message(id_kind, message);

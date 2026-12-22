@@ -151,17 +151,12 @@ impl Session {
 
     /// Keeps the earliest stated start together with its original accuracy.
     /// Equal starts keep the first one.
-    pub fn offer_start(
-        &mut self,
-        at: Timestamp,
-        accuracy: crate::TimeAccuracy,
-    ) -> Result<bool, crate::TimeAccuracyError> {
-        accuracy.validate(Some(at))?;
-        if self.started.is_none_or(|current| at < current) {
-            self.set_time(Some(at), accuracy)?;
-            return Ok(true);
+    pub fn offer_start(&mut self, at: crate::SourceTime) -> bool {
+        let earlier = self.started.is_none_or(|current| at.timestamp() < current);
+        if earlier {
+            self.set_time(Some(at));
         }
-        Ok(false)
+        earlier
     }
 
     /// Merges facts another input (or a later step of the same input) holds

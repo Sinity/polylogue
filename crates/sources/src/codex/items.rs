@@ -31,11 +31,7 @@ pub fn message_blocks(content: &Json, blobs: &mut Vec<ExtractedBlob>) -> Vec<Blo
 fn content_block(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Block {
     match ty(item) {
         "input_text" | "output_text" | "text" | "Text" => Block::Text {
-            text: item
-                .str("text")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_default()
-                .to_owned(),
+            text: item.text("text").unwrap_or_default().to_owned(),
         },
         "code" if item.str("code").is_some() => Block::Text {
             text: item.str("code").unwrap_or_default().to_owned(),
@@ -45,14 +41,8 @@ fn content_block(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Block {
             Block::Image(local_image(item.str("path").unwrap_or_default()))
         }
         "input_file" => Block::File(Attachment {
-            name: item
-                .str("filename")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            url: item
-                .str("file_url")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            name: item.text("filename").map(str::to_owned),
+            url: item.text("file_url").map(str::to_owned),
             direction: AttachmentDirection::Input,
             ..Attachment::default()
         }),
@@ -84,10 +74,7 @@ fn image(
     direction: AttachmentDirection,
     blobs: &mut Vec<ExtractedBlob>,
 ) -> Attachment {
-    let url = item
-        .str("image_url")
-        .filter(|s| !s.is_empty())
-        .or_else(|| item.str("url").filter(|s| !s.is_empty()));
+    let url = item.text("image_url").or_else(|| item.text("url"));
     let mut attachment = Attachment {
         direction,
         ..Attachment::default()
@@ -156,10 +143,7 @@ pub(crate) fn reasoning_block(item: &Json) -> Block {
             parts.extend(items.iter().filter_map(|c| c.str("text")));
         }
     }
-    let signature = item
-        .str("encrypted_content")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let signature = item.text("encrypted_content").map(str::to_owned);
     Block::Thinking {
         summary: None,
         text: (!parts.is_empty()).then(|| parts.join("\n\n")),
@@ -172,8 +156,8 @@ pub(crate) fn reasoning_block(item: &Json) -> Block {
 /// (`mcp__serena__find_symbol`); Codex's own namespaces (`collaboration`)
 /// stay apart from the name with a dot.
 pub fn tool_name(item: &Json) -> Option<String> {
-    let name = item.str("name").filter(|s| !s.is_empty())?;
-    Some(match item.str("namespace").filter(|s| !s.is_empty()) {
+    let name = item.text("name")?;
+    Some(match item.text("namespace") {
         Some(ns) if ns.starts_with("mcp__") && !name.starts_with(ns) => {
             format!("{}__{name}", ns.trim_end_matches('_'))
         }
@@ -512,7 +496,7 @@ pub(crate) struct ItemCompletion {
 }
 
 pub fn completed(item: &Json) -> Option<ItemCompletion> {
-    let status = item.str("status").filter(|s| !s.is_empty());
+    let status = item.text("status");
     let code = item.i64("exit_code");
     let outcome = match (status, code) {
         (_, Some(code)) => exit(code),
@@ -565,7 +549,7 @@ fn duration_ms(v: &Json) -> Option<u64> {
 /// harness ran with no call item of its own (code-mode scripts run
 /// commands this way).
 pub(crate) fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Option<Vec<Block>> {
-    let id = item.str("id").filter(|s| !s.is_empty())?.to_owned();
+    let id = item.text("id")?.to_owned();
     let (tool, input, command, path, output) = match ty(item) {
         "CommandExecution" => {
             let command = match item.get("command") {
@@ -577,10 +561,9 @@ pub(crate) fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Opt
                 _ => None,
             };
             let output = item
-                .str("aggregated_output")
-                .filter(|s| !s.is_empty())
-                .or_else(|| item.str("formatted_output").filter(|s| !s.is_empty()))
-                .or_else(|| item.str("stdout").filter(|s| !s.is_empty()))
+                .text("aggregated_output")
+                .or_else(|| item.text("formatted_output"))
+                .or_else(|| item.text("stdout"))
                 .map(str::to_owned);
             let input = serde_json::json!({
                 "command": item.get("command"),
@@ -598,24 +581,15 @@ pub(crate) fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Opt
                 // Objects have no meaningful path order; keep this chosen
                 // path stable with or without serde's preserve_order.
                 Json::Object(map) => map.keys().min().cloned(),
-                Json::Array(list) => list
-                    .first()
-                    .and_then(|c| c.str("path").filter(|s| !s.is_empty()))
-                    .map(str::to_owned),
+                Json::Array(list) => list.first().and_then(|c| c.text("path")).map(str::to_owned),
                 _ => None,
             };
-            let output = item
-                .str("stdout")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let output = item.text("stdout").map(str::to_owned);
             ("file_change", changes, None, path, output)
         }
         "McpToolCall" => {
-            let server = item
-                .str("server")
-                .filter(|s| !s.is_empty())
-                .unwrap_or("mcp");
-            let tool = item.str("tool").filter(|s| !s.is_empty()).unwrap_or("?");
+            let server = item.text("server").unwrap_or("mcp");
+            let tool = item.text("tool").unwrap_or("?");
             let result = item
                 .get("result")
                 .filter(|r| !r.is_null())
@@ -648,10 +622,7 @@ pub(crate) fn recovered_call(item: &Json, blobs: &mut Vec<ExtractedBlob>) -> Opt
             ("web_search", input, None, None, None)
         }
         "ImageView" => {
-            let path = item
-                .str("path")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            let path = item.text("path").map(str::to_owned);
             let input = serde_json::json!({ "path": item.get("path") });
             ("view_image", input, None, path, None)
         }

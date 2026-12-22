@@ -436,13 +436,13 @@ impl Parser for DirectApi {
         let Some(payload) = value.get("payload").filter(|p| p.is_object()) else {
             return RecordOutcome::unreadable("a capture record without a payload");
         };
-        let Some(call) = payload.str("call_id").filter(|id| !id.is_empty()) else {
+        let Some(call) = payload.text("call_id") else {
             return RecordOutcome::unreadable("a call record without a call ID");
         };
         let Some(endpoint) = payload.str("url").and_then(Endpoint::of) else {
             return RecordOutcome::unreadable("a call to an endpoint no reader reads");
         };
-        let run = payload.str("run").filter(|run| !run.is_empty());
+        let run = payload.text("run");
         let Some(session) = session_id(ORIGIN, run.unwrap_or(call)) else {
             return RecordOutcome::unreadable("an unusable run or call ID");
         };
@@ -452,7 +452,7 @@ impl Parser for DirectApi {
             session,
             attempt: payload.u64("attempt").unwrap_or(1),
             at: value.get("ts").and_then(time::epoch_seconds),
-            range: (record.offset, record.offset + record.bytes.len() as u64),
+            range: record.range(),
         };
         state_session(state, out, &call.session, payload);
         match payload.str("phase") {
@@ -483,17 +483,9 @@ impl Call<'_> {
     /// The event a record of this call is: that the request was sent, or
     /// what came back.
     fn event(&self, kind: &str, data: Json) -> Event {
-        let (at, accuracy) = time::parts(self.at);
         Event {
-            session: Some(self.session.clone()),
-            kind: kind.to_owned(),
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
-            after: None,
             range: Some(self.range),
-            data,
+            ..Event::new(Some(self.session.clone()), kind.to_owned(), self.at, data)
         }
     }
 }
@@ -513,16 +505,12 @@ fn state_session(state: &mut ParserState, out: &mut Output, session: &SessionId,
         .filter(|s| !s.is_empty());
     // The harness names its own origin: `claude-code` or `codex`.
     if let Some(parent) = harness.zip(native).and_then(|(h, n)| session_id(h, n)) {
-        out.links.push(Link {
-            kind: LinkKind::Spawn,
-            copies_prefix: false,
-            reason: None,
+        out.links.push(Link::new(
+            LinkKind::Spawn,
             parent,
-            child: session.clone(),
-            branch_point: None,
-            call_id: None,
-            evidence: "payload.caller.session".into(),
-        });
+            session.clone(),
+            "payload.caller.session",
+        ));
     }
 }
 
@@ -646,38 +634,12 @@ fn result(
 }
 
 fn message(id: MessageId, session: SessionId, role: Role, at: Option<SourceTime>) -> Message {
-    let (at, accuracy) = time::parts(at);
-    Message {
-        id,
-        session,
-        parent: None,
-        role,
-        at,
-        at_quality: accuracy.quality,
-        at_precision: accuracy.precision,
-        at_until: accuracy.until,
-        model: None,
-        prompt_kind: None,
-        blocks: Vec::new(),
-        usage: Usage::default(),
-        stop_reason: None,
-        reported_cost_usd: None,
-        duration_ms: None,
-        production: Default::default(),
-        attrs: Default::default(),
-    }
+    Message::new(id, session, role, at)
 }
 
 fn push(out: &mut Output, (offset, end): (u64, u64), message: Message) {
-    out.messages.push(MessageRow {
-        offset,
-        end,
-        id_kind: IdKind::Native,
-        page_text: false,
-        response: None,
-        message,
-        attributes: Default::default(),
-    });
+    out.messages
+        .push(MessageRow::new((offset, end), IdKind::Native, message));
 }
 
 /// The body a record carries, when it is UTF-8 JSON.

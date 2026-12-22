@@ -71,8 +71,7 @@ pub fn metadata(
         return crate::export::scan(reader, |_, raw| {
             let value: Json = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
             let source_id = value
-                .str("file_id")
-                .filter(|id| !id.is_empty())
+                .text("file_id")
                 .ok_or("library entry has no string file_id")?;
             emit(AssetMetadata {
                 source_id: source_id.to_owned(),

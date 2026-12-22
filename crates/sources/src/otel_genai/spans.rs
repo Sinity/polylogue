@@ -10,8 +10,8 @@ struct RecordedSpan {
 }
 
 fn identity(span: &Json) -> Option<(&str, &str)> {
-    let trace = span.str("traceId").filter(|id| !id.is_empty())?;
-    let id = span.str("spanId").filter(|id| !id.is_empty())?;
+    let trace = span.text("traceId")?;
+    let id = span.text("spanId")?;
     Some((trace, id))
 }
 
@@ -52,10 +52,7 @@ pub(super) fn stage(
         }
     }
     let record = RecordedSpan {
-        parent: value
-            .str("parentSpanId")
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned),
+        parent: value.text("parentSpanId").map(str::to_owned),
         conversation: explicit.map(str::to_owned),
         digest: hash.to_hex().to_string(),
     };

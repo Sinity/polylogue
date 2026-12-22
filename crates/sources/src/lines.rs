@@ -19,6 +19,13 @@ pub struct Record<'a> {
     pub bytes: &'a [u8],
 }
 
+impl Record<'_> {
+    /// Where the record lies in its input.
+    pub fn range(&self) -> (u64, u64) {
+        (self.offset, self.offset + self.bytes.len() as u64)
+    }
+}
+
 /// Complete records in `bytes`, which start at `input_offset` in the input, and how
 /// many bytes they cover. Blank lines are skipped: they hold no record.
 /// `finished` says the bytes reach the end of an input that will not grow,

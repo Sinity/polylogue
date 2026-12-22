@@ -33,6 +33,10 @@ impl<T: ?Sized> LockExt for RwLock<T> {
 /// Typed fields of a JSON object. Absent fields and other types return None.
 pub trait JsonExt {
     fn str(&self, key: &str) -> Option<&str>;
+    /// A string that says something: an empty one is as good as none.
+    fn text(&self, key: &str) -> Option<&str> {
+        self.str(key).filter(|text| !text.is_empty())
+    }
     fn u64(&self, key: &str) -> Option<u64>;
     fn i64(&self, key: &str) -> Option<i64>;
     fn bool(&self, key: &str) -> Option<bool>;

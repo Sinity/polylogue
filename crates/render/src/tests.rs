@@ -3394,9 +3394,9 @@ fn times_render_local_with_quality() {
         SessionId::parse("test:time-session").unwrap(),
         polylogue_model::SessionKind::Main,
     );
-    session
-        .set_time(
-            Some(polylogue_model::Timestamp::parse_rfc3339("2026-11-09T08:12:00Z").unwrap()),
+    session.set_time(Some(
+        polylogue_model::SourceTime::new(
+            polylogue_model::Timestamp::parse_rfc3339("2026-11-09T08:12:00Z").unwrap(),
             polylogue_model::TimeAccuracy {
                 quality: TimeQuality::Captured,
                 precision: Some(polylogue_model::Precision::Bounded),
@@ -3405,7 +3405,8 @@ fn times_render_local_with_quality() {
                 ),
             },
         )
-        .unwrap();
+        .unwrap(),
+    ));
     doc.items.push(ReadItem {
         source: Source::record("session:test:time-session"),
         kind: ItemKind::Card {
@@ -3734,16 +3735,17 @@ fn session_card_and_page_errors_use_plain_text() {
         SessionId::parse("test:session").unwrap(),
         polylogue_model::SessionKind::Main,
     );
-    session
-        .set_time(
-            Some(polylogue_model::Timestamp::from_unix_ms(1_000).unwrap()),
+    session.set_time(Some(
+        polylogue_model::SourceTime::new(
+            polylogue_model::Timestamp::from_unix_ms(1_000).unwrap(),
             polylogue_model::TimeAccuracy {
                 quality: TimeQuality::Captured,
                 precision: Some(polylogue_model::Precision::Minute),
                 until: None,
             },
         )
-        .unwrap();
+        .unwrap(),
+    ));
     let doc = document(vec![ReadItem {
         source: Source::record("session:test:session"),
         kind: ItemKind::Card {

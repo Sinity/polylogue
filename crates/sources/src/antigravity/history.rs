@@ -63,7 +63,7 @@ impl Parser for History {
         records: &mut Records,
     ) -> RecordOutcome {
         records.fields("prompt", v, &FIELDS);
-        let Some(id) = v.str("conversationId").filter(|s| !s.is_empty()) else {
+        let Some(id) = v.text("conversationId") else {
             return RecordOutcome::skipped("prompt without a conversation ID");
         };
         let Some(session) = session_id(super::ORIGIN, id) else {
@@ -72,18 +72,14 @@ impl Parser for History {
         if v.str("display").is_none() {
             return RecordOutcome::skipped("prompt without text");
         }
-        let (at, accuracy) =
-            crate::time::parts(v.get("timestamp").and_then(crate::time::epoch_millis));
         out.push_event(Event {
-            session: Some(session),
-            kind: "prompt".into(),
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
-            after: None,
-            range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-            data: v.clone(),
+            range: Some(record.range()),
+            ..Event::new(
+                Some(session),
+                "prompt",
+                v.get("timestamp").and_then(crate::time::epoch_millis),
+                v.clone(),
+            )
         });
         RecordOutcome::Used
     }

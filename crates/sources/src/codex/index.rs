@@ -44,29 +44,20 @@ impl Parser for History {
         out: &mut Output,
         _: &mut Records,
     ) -> RecordOutcome {
-        let Some(session) = v
-            .str("session_id")
-            .filter(|s| !s.is_empty())
-            .and_then(session_id)
-        else {
+        let Some(session) = v.text("session_id").and_then(session_id) else {
             return RecordOutcome::unreadable("prompt without a session ID");
         };
         if v.str("text").is_none() {
             return RecordOutcome::skipped("prompt without text");
         }
-        out.push_event({
-            let (at, time_accuracy) = crate::time::parts(v.get("ts").and_then(time::epoch_seconds));
-            Event {
-                session: Some(session),
-                kind: "prompt".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-                data: v.clone(),
-            }
+        out.push_event(Event {
+            range: Some(record.range()),
+            ..Event::new(
+                Some(session),
+                "prompt",
+                v.get("ts").and_then(time::epoch_seconds),
+                v.clone(),
+            )
         });
         RecordOutcome::Used
     }
@@ -96,10 +87,7 @@ impl Parser for SessionIndex {
         _: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        let (Some(id), Some(name)) = (
-            v.str("id").filter(|s| !s.is_empty()),
-            v.str("thread_name").filter(|s| !s.is_empty()),
-        ) else {
+        let (Some(id), Some(name)) = (v.text("id"), v.text("thread_name")) else {
             return RecordOutcome::skipped("index line without a thread ID or name");
         };
         if session_id(id).is_none() {

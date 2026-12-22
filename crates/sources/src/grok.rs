@@ -245,10 +245,8 @@ impl Export {
         {
             session.offer_title(title, TitleSource::Generated);
         }
-        let (at, time_accuracy) = crate::time::parts(time(conversation, &mut warnings));
-        session
-            .set_time(at, time_accuracy)
-            .expect("decoded source time is valid");
+
+        session.set_time(time(conversation, &mut warnings));
         sink.out.sessions.push(session);
         sink.records.record("conversation", &RecordOutcome::Used);
         // A response's place among the responses that state a message, ID
@@ -352,49 +350,29 @@ impl Export {
             } else {
                 None
             };
-            sink.push_message(id_kind, {
-                let (at, time_accuracy) = crate::time::parts(at);
+            sink.push_message(
+                id_kind,
                 Message {
-                    id,
-                    session: sid.clone(),
                     parent: refused
                         .parent(stated_parent(fields))
                         .and_then(|id| message_id(ORIGIN, id)),
-                    role,
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
                     model,
                     prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
                     blocks,
-                    usage: Default::default(),
-                    stop_reason: None,
-                    reported_cost_usd: None,
-                    duration_ms: None,
-                    attrs: Default::default(),
-                    production: Default::default(),
-                }
-            });
+                    ..Message::new(id, sid.clone(), role, at)
+                },
+            );
             sink.records.record("response", &RecordOutcome::Used);
         }
         if !warnings.is_empty() {
             warnings.sort();
             warnings.dedup();
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: Some(sid),
-                    kind: "grok_import_diagnostic".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: None,
-                    range: None,
-                    data: serde_json::json!({"warnings": warnings}),
-                }
-            });
+            sink.push_event(Event::new(
+                Some(sid),
+                "grok_import_diagnostic",
+                None,
+                serde_json::json!({"warnings": warnings}),
+            ));
         }
     }
 }
@@ -435,8 +413,7 @@ fn attachments(response: &Json, role: Role) -> Vec<Block> {
     } else {
         AttachmentDirection::Output
     };
-    let text =
-        |value: &Json, key: &str| value.str(key).filter(|s| !s.is_empty()).map(str::to_owned);
+    let text = |value: &Json, key: &str| value.text(key).map(str::to_owned);
     let files = response
         .array("fileAttachmentsMetadata")
         .into_iter()
@@ -493,7 +470,7 @@ fn sender_role(sender: &str) -> Option<Role> {
 
 /// The response a response answers, when it names one.
 fn stated_parent(fields: &Json) -> Option<&str> {
-    fields.str("parentResponseId").filter(|id| !id.is_empty())
+    fields.text("parentResponseId")
 }
 
 #[cfg(test)]

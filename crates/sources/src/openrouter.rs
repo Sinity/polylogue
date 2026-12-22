@@ -236,11 +236,7 @@ impl ExportParser for OpenRouter {
         let Some(sid) = &self.session else {
             return Ok(());
         };
-        let kind = m
-            .str("type")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
+        let kind = m.text("type").unwrap_or("?").to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
         match message(sid, m, &self.characters, &self.items, sink) {
             Ok(message) => {
@@ -259,9 +255,7 @@ impl OpenRouter {
         // The first message after keyed replacements names the room. Only
         // when it has no ID does the earliest message with one name it; that
         // fallback is chosen during the scan, before replacements apply.
-        let first_id = first
-            .and_then(|m| m.str("id").filter(|id| !id.is_empty()))
-            .map(str::to_owned);
+        let first_id = first.and_then(|m| m.text("id")).map(str::to_owned);
         let fallback = self.naming.take().map(|(_, id)| id);
         let Some(first_id) = first_id.or(fallback) else {
             let reason = if first.is_some() {
@@ -277,13 +271,11 @@ impl OpenRouter {
                 .record("room", &RecordOutcome::unreadable("unusable message ID"));
         };
         let mut session = Session::new(sid.clone(), SessionKind::Main);
-        if let Some(title) = doc.str("title").filter(|s| !s.is_empty()) {
+        if let Some(title) = doc.text("title") {
             session.offer_title(title, TitleSource::Generated);
         }
         if let Some(at) = first.and_then(|m| m.get("createdAt")).and_then(time_of) {
-            session
-                .offer_start(at.timestamp(), at.accuracy())
-                .expect("decoded source time is valid");
+            session.offer_start(at);
         }
         self.session = Some(sid.clone());
         sink.out.sessions.push(session);
@@ -291,20 +283,12 @@ impl OpenRouter {
 
         self.characters = doc.get("characters").cloned().unwrap_or(Json::Null);
         self.items = doc.get("items").cloned().unwrap_or(Json::Null);
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid.clone()),
-                kind: "room_models".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: self.characters.clone(),
-            }
-        });
+        sink.push_event(Event::new(
+            Some(sid.clone()),
+            "room_models",
+            None,
+            self.characters.clone(),
+        ));
         let artifacts: serde_json::Map<String, Json> = [
             "artifacts",
             "artifactFiles",
@@ -320,20 +304,12 @@ impl OpenRouter {
         })
         .collect();
         if !artifacts.is_empty() {
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: Some(sid.clone()),
-                    kind: "artifacts".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: None,
-                    range: None,
-                    data: Json::Object(artifacts),
-                }
-            });
+            sink.push_event(Event::new(
+                Some(sid.clone()),
+                "artifacts",
+                None,
+                Json::Object(artifacts),
+            ));
         }
     }
 }
@@ -348,7 +324,7 @@ fn message_header<'a>(
     let (sort, newest_at, id) = match serde_json::from_str::<Json>(raw.get()) {
         Ok(value) if value.is_object() => {
             let at = value.get("createdAt").and_then(time_of);
-            let id = value.str("id").filter(|id| !id.is_empty());
+            let id = value.text("id");
             (
                 room_order(at.map(crate::time::SourceTime::timestamp), id, key),
                 at.map(crate::time::SourceTime::unix_ms),
@@ -460,7 +436,7 @@ fn message(
     items: &Json,
     sink: &mut Sink<'_>,
 ) -> Result<Message, RecordOutcome> {
-    let role = match m.str("type").filter(|s| !s.is_empty()) {
+    let role = match m.text("type") {
         Some("user") => Role::User,
         Some("assistant") => Role::Assistant,
         Some("system") => Role::System,
@@ -468,11 +444,10 @@ fn message(
         None => return Err(RecordOutcome::unreadable("no type")),
     };
     let id = m
-        .str("id")
-        .filter(|s| !s.is_empty())
+        .text("id")
         .and_then(|id| message_id(ORIGIN, id))
         .ok_or_else(|| RecordOutcome::unreadable("no usable id"))?;
-    match m.str("contentType").filter(|s| !s.is_empty()) {
+    match m.text("contentType") {
         None | Some("text") => {}
         Some(other) => {
             return Err(RecordOutcome::skipped(format!(
@@ -503,15 +478,15 @@ fn message(
     // Pasted text the room holds beside the prompt: stored as bytes.
     for a in m.array("attachments").into_iter().flatten() {
         let mut attachment = Attachment {
-            name: a.str("name").filter(|s| !s.is_empty()).map(str::to_owned),
-            media_type: Some(match a.str("type").filter(|s| !s.is_empty()) {
+            name: a.text("name").map(str::to_owned),
+            media_type: Some(match a.text("type") {
                 Some("text") | None => "text/plain".into(),
                 Some(other) => other.to_owned(),
             }),
             direction,
             ..Attachment::default()
         };
-        if let Some(content) = a.str("content").filter(|s| !s.is_empty()) {
+        if let Some(content) = a.text("content") {
             let bytes = content.as_bytes().to_vec();
             let hash = BlobHash::of(&bytes);
             attachment.size = Some(bytes.len() as u64);
@@ -527,25 +502,15 @@ fn message(
     for f in m.array("files").into_iter().flatten() {
         blocks.push(Block::File(Attachment {
             name: f
-                .str("name")
-                .filter(|s| !s.is_empty())
+                .text("name")
                 .map(str::to_owned)
-                .or_else(|| {
-                    f.str("filename")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                }),
+                .or_else(|| f.text("filename").map(str::to_owned)),
             media_type: f
-                .str("type")
-                .filter(|s| !s.is_empty())
+                .text("type")
                 .map(str::to_owned)
-                .or_else(|| {
-                    f.str("mimeType")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                }),
-            url: f.str("url").filter(|s| !s.is_empty()).map(str::to_owned),
-            source_id: f.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
+                .or_else(|| f.text("mimeType").map(str::to_owned)),
+            url: f.text("url").map(str::to_owned),
+            source_id: f.text("id").map(str::to_owned),
             direction,
             ..Attachment::default()
         }));
@@ -564,15 +529,14 @@ fn message(
 
     let meta = m.get("metadata");
     let model = m
-        .str("characterId")
-        .filter(|s| !s.is_empty())
+        .text("characterId")
         .and_then(|c| characters.get(c))
-        .and_then(|c| c.str("model").filter(|s| !s.is_empty()).map(str::to_owned));
+        .and_then(|c| c.text("model").map(str::to_owned));
     let mut production = polylogue_model::Production {
         first_token_ms: meta.and_then(|x| x.u64("latencyDuration")),
         ..Default::default()
     };
-    if let Some(variant) = meta.and_then(|x| x.str("variantSlug").filter(|s| !s.is_empty()))
+    if let Some(variant) = meta.and_then(|x| x.text("variantSlug"))
         && model.as_deref() != Some(variant)
     {
         production.requested_model = Some(variant.to_owned());
@@ -586,38 +550,27 @@ fn message(
         output: meta.and_then(|x| x.u64("tokensCount")),
         ..Usage::default()
     };
-    Ok({
-        let (at, time_accuracy) = crate::time::parts(m.get("createdAt").and_then(time_of));
-        Message {
-            id,
-            session: sid.clone(),
-            parent: m
-                .str("parentMessageId")
-                .filter(|s| !s.is_empty())
-                .and_then(|p| message_id(ORIGIN, p)),
-            role,
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            model: if role == Role::Assistant { model } else { None },
-            prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-            blocks,
-            usage: if role == Role::Assistant {
-                usage
-            } else {
-                Usage::default()
-            },
-            stop_reason: None,
-            reported_cost_usd: if role == Role::Assistant {
-                reported_cost_usd
-            } else {
-                None
-            },
-            duration_ms: meta.and_then(|x| x.u64("generateDuration")),
-            attrs: crate::fields::attributes(m, &MESSAGE_FIELDS),
-            production,
-        }
+    Ok(Message {
+        parent: m
+            .text("parentMessageId")
+            .and_then(|p| message_id(ORIGIN, p)),
+        model: if role == Role::Assistant { model } else { None },
+        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+        blocks,
+        usage: if role == Role::Assistant {
+            usage
+        } else {
+            Usage::default()
+        },
+        reported_cost_usd: if role == Role::Assistant {
+            reported_cost_usd
+        } else {
+            None
+        },
+        duration_ms: meta.and_then(|x| x.u64("generateDuration")),
+        attrs: crate::fields::attributes(m, &MESSAGE_FIELDS),
+        production,
+        ..Message::new(id, sid.clone(), role, m.get("createdAt").and_then(time_of))
     })
 }
 

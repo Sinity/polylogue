@@ -21,20 +21,18 @@ fn a_recorded_title_beats_a_file_name_in_either_arrival_order() {
 fn merge_is_idempotent_and_keeps_the_earliest_start() {
     let mut a = session();
     a.offer_cwd("/a");
-    a.offer_start(
+    a.offer_start(crate::SourceTime::intrinsic(
         Timestamp::from_unix_ms(50).unwrap(),
-        crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
-    )
-    .unwrap();
+        crate::Precision::Instant,
+    ));
     let mut b = session();
     b.offer_cwd("/a");
     b.offer_cwd("/b");
     b.offer_title("t", TitleSource::Generated);
-    b.offer_start(
+    b.offer_start(crate::SourceTime::intrinsic(
         Timestamp::from_unix_ms(10).unwrap(),
-        crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
-    )
-    .unwrap();
+        crate::Precision::Instant,
+    ));
     a.merge(&b);
     let once = a.clone();
     a.merge(&b);
@@ -121,34 +119,31 @@ fn merged_session_start_keeps_selected_time_accuracy() {
     let at = crate::Timestamp::from_unix_ms(10).unwrap();
     let until = crate::Timestamp::from_unix_ms(20).unwrap();
     let mut earlier = session();
-    earlier
-        .set_time(
-            Some(at),
+    earlier.set_time(Some(
+        crate::SourceTime::new(
+            at,
             crate::TimeAccuracy {
                 quality: crate::TimeQuality::Operator,
                 precision: Some(crate::Precision::Bounded),
                 until: Some(until),
             },
         )
-        .unwrap();
+        .unwrap(),
+    ));
     let mut later = session();
-    later
-        .offer_start(
-            crate::Timestamp::from_unix_ms(30).unwrap(),
-            crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
-        )
-        .unwrap();
+    later.offer_start(crate::SourceTime::intrinsic(
+        crate::Timestamp::from_unix_ms(30).unwrap(),
+        crate::Precision::Instant,
+    ));
     later.merge(&earlier);
     assert_eq!(later.started, Some(at));
     assert_eq!(later.time_accuracy(), earlier.time_accuracy());
     let selected = later.clone();
     let mut equal = earlier;
-    equal
-        .set_time(
-            Some(at),
-            crate::TimeAccuracy::intrinsic(crate::Precision::Instant),
-        )
-        .unwrap();
+    equal.set_time(Some(crate::SourceTime::intrinsic(
+        at,
+        crate::Precision::Instant,
+    )));
     later.merge(&equal);
     assert_eq!(later.time_accuracy(), selected.time_accuracy());
     later.merge(&selected);

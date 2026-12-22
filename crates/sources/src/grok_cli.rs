@@ -174,11 +174,7 @@ impl Parser for GrokCli {
     type ParserState = ParserState;
 
     fn kind(&self, value: &Json) -> String {
-        value
-            .str("type")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned()
+        value.text("type").unwrap_or("?").to_owned()
     }
 
     fn parse_record(
@@ -205,19 +201,15 @@ impl Parser for GrokCli {
         let end = record.offset + record.bytes.len() as u64;
         if kind == "backend_tool_call" {
             // A tool the provider ran itself (web search).
-            out.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: Some(sid),
-                    kind: "backend_tool_call".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: parser_state.last.clone(),
-                    range: Some((record.offset, end)),
-                    data: value.get("kind").cloned().unwrap_or(Json::Null),
-                }
+            out.push_event(Event {
+                after: parser_state.last.clone(),
+                range: Some((record.offset, end)),
+                ..Event::new(
+                    Some(sid),
+                    "backend_tool_call",
+                    None,
+                    value.get("kind").cloned().unwrap_or(Json::Null),
+                )
             });
             return RecordOutcome::Used;
         }
@@ -243,7 +235,7 @@ impl Parser for GrokCli {
                     .array("summary")
                     .into_iter()
                     .flatten()
-                    .filter_map(|s| s.str("text").filter(|s| !s.is_empty()))
+                    .filter_map(|s| s.text("text"))
                     .collect();
                 let text = (!summaries.is_empty()).then(|| summaries.join("\n"));
                 let thinking = Block::Thinking {
@@ -290,12 +282,9 @@ impl Parser for GrokCli {
                     blocks.push(Block::ToolCall {
                         written_text: None,
                         run_by_script: false,
-                        call_id: call.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
-                        tool: call
-                            .str("name")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        action: action(call.str("name").filter(|s| !s.is_empty()).unwrap_or("")),
+                        call_id: call.text("id").map(str::to_owned),
+                        tool: call.text("name").map(str::to_owned),
+                        action: action(call.text("name").unwrap_or("")),
                         command: input.str("command").map(str::to_owned),
                         path: input
                             .get("target_file")
@@ -314,10 +303,7 @@ impl Parser for GrokCli {
                 Some(PromptKind::Harness),
                 vec![Block::ToolResult {
                     reported_duration_ms: None,
-                    call_id: value
-                        .str("tool_call_id")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    call_id: value.text("tool_call_id").map(str::to_owned),
                     outcome: ToolOutcome::Unknown {
                         reason: polylogue_model::UnknownReason::StatusFieldUnreadable,
                     },
@@ -332,10 +318,7 @@ impl Parser for GrokCli {
             return RecordOutcome::unreadable("unusable message ID");
         };
         let production = polylogue_model::Production {
-            effort: value
-                .str("reasoning_effort")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            effort: value.text("reasoning_effort").map(str::to_owned),
             ..Default::default()
         };
         // The encrypted content of a reasoning line stays in the stored record.
@@ -346,36 +329,19 @@ impl Parser for GrokCli {
         };
         out.messages.push(MessageRow {
             response,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Content,
-            offset: record.offset,
-            end,
-            message: {
-                let (at, time_accuracy) = crate::time::parts(None);
+            ..MessageRow::new(
+                (record.offset, end),
+                polylogue_model::IdKind::Content,
                 Message {
-                    id: id.clone(),
-                    session: sid,
-                    parent: parser_state.last.replace(id),
-                    role,
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    model: value
-                        .str("model_id")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    parent: parser_state.last.replace(id.clone()),
+                    model: value.text("model_id").map(str::to_owned),
                     prompt_kind,
                     blocks,
-                    usage: Default::default(),
-                    stop_reason: None,
-                    reported_cost_usd: None,
-                    duration_ms: None,
                     attrs,
                     production,
-                }
-            },
-            attributes: Default::default(),
+                    ..Message::new(id, sid, role, None)
+                },
+            )
         });
         RecordOutcome::Used
     }

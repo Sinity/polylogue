@@ -29,6 +29,29 @@ pub struct Event {
     pub data: Json,
 }
 
+impl Event {
+    /// An event with nothing said about where among the messages it lies.
+    pub fn new(
+        session: Option<SessionId>,
+        kind: impl Into<String>,
+        at: Option<crate::SourceTime>,
+        data: Json,
+    ) -> Self {
+        let accuracy = at.map_or(crate::TimeAccuracy::UNKNOWN, crate::SourceTime::accuracy);
+        Self {
+            session,
+            kind: kind.into(),
+            at: at.map(crate::SourceTime::timestamp),
+            at_quality: accuracy.quality,
+            at_precision: accuracy.precision,
+            at_until: accuracy.until,
+            after: None,
+            range: None,
+            data,
+        }
+    }
+}
+
 /// Provider context metadata normalized once, while reading the source.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -109,6 +132,28 @@ pub struct Link {
     pub call_id: Option<String>,
     /// The source field that states the link, for display and audit.
     pub evidence: String,
+}
+
+impl Link {
+    /// A link the source states in the field `evidence`, with no message or
+    /// call named at either end.
+    pub fn new(
+        kind: LinkKind,
+        parent: SessionId,
+        child: SessionId,
+        evidence: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            copies_prefix: false,
+            reason: None,
+            parent,
+            child,
+            branch_point: None,
+            call_id: None,
+            evidence: evidence.into(),
+        }
+    }
 }
 
 /// Original reading coordinates keep independently observed copy orders separate.

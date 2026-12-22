@@ -60,12 +60,10 @@ fn record(message: Message) -> Record {
 #[test]
 fn dialogue_is_dialogue_and_original_positions_survive() {
     let mut timed = message(Role::Assistant, None);
-    timed
-        .set_time(
-            Timestamp::from_unix_ms(1_000),
-            TimeAccuracy::intrinsic(Precision::Instant),
-        )
-        .unwrap();
+    timed.set_time(
+        Timestamp::from_unix_ms(1_000)
+            .map(|at| crate::SourceTime::intrinsic(at, Precision::Instant)),
+    );
     let original = record(timed);
     let Record::Message(before) = original.clone() else {
         unreachable!()

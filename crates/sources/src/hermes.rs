@@ -63,17 +63,9 @@ fn unknown_time_event(
     after: Option<MessageId>,
     data: Json,
 ) -> Event {
-    let (at, time_accuracy) = crate::time::parts(None);
     Event {
-        session: Some(session),
-        kind: kind.into(),
-        at,
-        at_quality: time_accuracy.quality,
-        at_precision: time_accuracy.precision,
-        at_until: time_accuracy.until,
         after,
-        range: None,
-        data,
+        ..Event::new(Some(session), kind, None, data)
     }
 }
 
@@ -549,11 +541,8 @@ impl ExportParser for Database {
                 }
                 session.git_branch = text(row, "git_branch");
                 session.repo = text(row, "git_remote");
-                let (at, accuracy) =
-                    crate::time::parts(row.get("started_at").and_then(crate::time::epoch_seconds));
-                session
-                    .set_time(at, accuracy)
-                    .expect("decoded source time is valid");
+
+                session.set_time(row.get("started_at").and_then(crate::time::epoch_seconds));
                 sink.out.sessions.push(session);
                 sink.push_event(unknown_time_event(
                     id.clone(),
@@ -617,14 +606,13 @@ impl ExportParser for Database {
                             })
                         });
                     sink.out.links.push(Link {
-                        kind,
-                        copies_prefix: false,
-                        reason: None,
-                        parent: parent_id,
-                        child: id.clone(),
                         branch_point,
-                        call_id: None,
-                        evidence: "Hermes parent_session_id/model_config/end_reason".into(),
+                        ..Link::new(
+                            kind,
+                            parent_id,
+                            id.clone(),
+                            "Hermes parent_session_id/model_config/end_reason",
+                        )
                     });
                 }
                 if let Some(prompt) = text(row, "system_prompt") {
@@ -638,21 +626,14 @@ impl ExportParser for Database {
                     );
                 }
                 if let Some(end) = text(row, "end_reason") {
-                    sink.push_event({
-                        let (at, time_accuracy) = crate::time::parts(
+                    sink.push_event(Event {
+                        after: facts.leaf.clone(),
+                        ..Event::new(
+                            Some(id),
+                            "session_end",
                             row.get("ended_at").and_then(crate::time::epoch_seconds),
-                        );
-                        Event {
-                            session: Some(id),
-                            kind: "session_end".into(),
-                            at,
-                            at_quality: time_accuracy.quality,
-                            at_precision: time_accuracy.precision,
-                            at_until: time_accuracy.until,
-                            after: facts.leaf.clone(),
-                            range: None,
-                            data: serde_json::json!({"end_reason":end}),
-                        }
+                            serde_json::json!({"end_reason":end}),
+                        )
                     });
                 }
                 sink.records.record(table, &RecordOutcome::Used);
@@ -705,17 +686,14 @@ impl ExportParser for Database {
                             .or_else(|| facts.system.then(|| self.mid(raw, "system")).flatten());
                         for (kind, data) in diagnostics {
                             sink.push_event({
-                                let (at, time_accuracy) = (message.at, message.time_accuracy());
                                 Event {
-                                    session: Some(sid.clone()),
-                                    kind,
-                                    at,
-                                    at_quality: time_accuracy.quality,
-                                    at_precision: time_accuracy.precision,
-                                    at_until: time_accuracy.until,
                                     after: Some(id.clone()),
-                                    range: None,
-                                    data,
+                                    ..Event::new(
+                                        Some(sid.clone()),
+                                        kind,
+                                        message.source_time(),
+                                        data,
+                                    )
                                 }
                             });
                         }

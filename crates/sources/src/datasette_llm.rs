@@ -11,7 +11,6 @@ use crate::row_dump::{self, GONE_SKIPPED, Line};
 use crate::{RecordOutcome, Records, time};
 use polylogue_model::{
     Block, IdKind, Json, JsonExt, Message, PromptKind, Role, Session, SessionKind, TitleSource,
-    Usage,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -233,7 +232,7 @@ fn response(
     state: &mut dyn ExportState,
 ) -> Result<RecordOutcome, String> {
     sink.records.fields("responses", row, &RESPONSE);
-    let Some(native) = row.str("id").filter(|id| !id.is_empty()) else {
+    let Some(native) = row.text("id") else {
         return Ok(RecordOutcome::unreadable("response row without an ID"));
     };
     let Some(conversation) = row.str("conversation_id") else {
@@ -266,27 +265,14 @@ fn response(
         } else {
             None
         };
-        let (at, accuracy) = time::parts(recorded);
         let mut message = Message {
-            id: id.clone(),
-            session: session.clone(),
             parent: previous,
-            role,
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
             model: model.filter(|_| assistant).map(str::to_owned),
             prompt_kind,
             blocks: vec![Block::Text {
                 text: text.to_owned(),
             }],
-            usage: Usage::default(),
-            stop_reason: None,
-            reported_cost_usd: None,
-            duration_ms: None,
-            production: Default::default(),
-            attrs: Default::default(),
+            ..Message::new(id.clone(), session.clone(), role, recorded)
         };
         if assistant {
             message.duration_ms = row.get("duration_ms").and_then(Json::as_u64);

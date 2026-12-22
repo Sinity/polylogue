@@ -163,10 +163,8 @@ fn document(
     );
     let mut document = Document::new(id, purpose);
     document.title = title;
-    let (at, accuracy) = crate::time::parts(source_time);
-    document
-        .set_time(at, accuracy)
-        .expect("decoded source time is valid");
+
+    document.set_time(source_time);
     document.metadata = serde_json::json!({"source_kind":source_kind});
     Ok(document)
 }
@@ -404,10 +402,7 @@ impl ExportParser for Sidecars {
                 }] = Json::String(id.to_owned());
             }
             if doc.purpose != DocumentPurpose::Context {
-                let (at, accuracy) =
-                    crate::time::parts(declared_time(|key| fields.get(key).cloned()).0);
-                doc.set_time(at, accuracy)
-                    .expect("decoded source time is valid");
+                doc.set_time(declared_time(|key| fields.get(key).cloned()).0);
             }
             if doc.purpose == DocumentPurpose::Instruction {
                 doc.title = fields.str("name").map(str::to_owned);
