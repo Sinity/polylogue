@@ -39,16 +39,18 @@ pub(crate) enum Keyed {
     Text,
     Group,
     Event,
+    EventParse,
 }
 
 impl Keyed {
-    const ALL: [Self; 3] = [Self::Text, Self::Group, Self::Event];
+    const ALL: [Self; 4] = [Self::Text, Self::Group, Self::Event, Self::EventParse];
 
     fn table(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Group => "content_group",
             Self::Event => "event",
+            Self::EventParse => "event_parse",
         }
     }
 
@@ -62,6 +64,7 @@ impl Keyed {
             Self::Text => "text_key",
             Self::Group => "content_group_key",
             Self::Event => "event_key",
+            Self::EventParse => "event_parse_key",
         }
     }
 
@@ -76,7 +79,7 @@ impl Keyed {
     fn row(self) -> &'static str {
         match self {
             Self::Text | Self::Group => "id",
-            Self::Event => "pk",
+            Self::Event | Self::EventParse => "pk",
         }
     }
 
@@ -85,6 +88,7 @@ impl Keyed {
         match self {
             Self::Text | Self::Group => "hash",
             Self::Event => "id",
+            Self::EventParse => "event_id",
         }
     }
 

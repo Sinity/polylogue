@@ -478,8 +478,6 @@ store's module documentation, not of this page.
   session rows a transaction's statements change in that transaction,
   incrementally from what changed, before it commits. No composed row
   trails its statements, so no read reports a session as being composed.
-  The tables `compose_pending` and `compose_released` stay in the `parse`
-  group, unused, until its next change drops them.
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes

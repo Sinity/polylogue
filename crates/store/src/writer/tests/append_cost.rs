@@ -18,7 +18,7 @@ fn count_index_writes(w: &WriterArchive) {
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%'
              AND name NOT LIKE 'sqlite_%' AND name <> 'test_index_writes'
-             AND name NOT IN ('text_key', 'content_group_key', 'event_key', 'row_key_state')
+             AND name NOT IN ('text_key', 'content_group_key', 'event_key', 'event_parse_key', 'row_key_state')
              AND name NOT IN (SELECT name FROM sqlite_schema s WHERE EXISTS
                (SELECT 1 FROM sqlite_schema v WHERE v.type='table' AND v.sql LIKE 'CREATE VIRTUAL%'
                 AND s.name LIKE v.name || '_%'))",

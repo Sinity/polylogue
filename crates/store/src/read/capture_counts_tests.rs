@@ -586,7 +586,7 @@ fn capture_counts_follow_reportable_zero_unreadable_and_fault_replacements() {
 }
 
 #[test]
-fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
+fn capture_counts_classify_retractions_by_item() {
     let mut fixture = WriterArchive::new();
     append(&fixture, "kept-evidence", 0, fields(&[("kept", 9)]));
     let (chain, length) = append(&fixture, "opaque-evidence", 0, skipped(1));
@@ -600,8 +600,7 @@ fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
                 [],
             )
             .unwrap();
-        // Future or unrecognized item kinds need not use skipped's current
-        // counted_only value. None of these prefixes feeds capture counts.
+        // None of these prefixes feeds capture counts.
         for item in [
             "skipped:future",
             "future:opaque",
@@ -610,8 +609,8 @@ fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
         ] {
             index
                 .execute(
-                    "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
-                 SELECT pk, ?1, origin, ?2, 1, 0 FROM input_key WHERE id='opaque-evidence'",
+                    "INSERT INTO parse_unused(input_pk, chain, origin, item, count)
+                 SELECT pk, ?1, origin, ?2, 1 FROM input_key WHERE id='opaque-evidence'",
                     rusqlite::params![chain, item],
                 )
                 .unwrap();
@@ -636,35 +635,4 @@ fn capture_counts_classify_retractions_by_item_instead_of_counted_only() {
         )[0]["n"],
         0
     );
-
-    let (chain, length) = append(&fixture, "flagged-field", 0, fields(&[("flagged", 7)]));
-    fixture.writer.stop();
-    {
-        let index = Connection::open(fixture.archive.paths().index_db()).unwrap();
-        index
-            .execute(
-                "UPDATE parse_unused SET counted_only=1 WHERE input_pk=
-             (SELECT pk FROM input_key WHERE id='flagged-field')",
-                [],
-            )
-            .unwrap();
-    }
-    fixture.restart();
-    let pool = fixture.reads().unwrap();
-    assert_eq!(
-        counts(&pool.reader().unwrap()),
-        (
-            2,
-            vec![("field:kept".into(), 9), ("field:flagged".into(), 7)],
-            vec![]
-        )
-    );
-    replace(
-        &fixture,
-        "flagged-field",
-        chain,
-        length,
-        RecordCounts::default(),
-    );
-    assert_eq!(counts(&pool.reader().unwrap()), expected);
 }

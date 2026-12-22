@@ -93,14 +93,19 @@ const STATEMENT: &str = "SELECT p.pk,p.input_pk,i.id,p.chain,p.event_id,p.sessio
 const OWN: &str = "p.input_pk=?2 AND p.chain=?3
     AND p.event_id IN (SELECT value FROM json_each(?1))";
 const AFFECTED_SESSIONS: &str = "SELECT DISTINCT session_id FROM event_parse
-    WHERE pl_id_key(coalesce(shown_as,event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
-      AND coalesce(shown_as,event_id) IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
+    WHERE pk IN (SELECT value FROM json_each(?1)) AND session_id IS NOT NULL";
 const NAMES: &str = "SELECT p.pk,p.event_id,p.shown_as,p.after_message_id,
     p.content_group,p.content_start,p.content_length,p.data_length,e.pk,p.session_id
     FROM event_parse p LEFT JOIN event e ON e.statement_pk=p.pk";
 const SESSION_NAMES: &str = "p.session_id=?1 AND p.pk>?2 ORDER BY p.pk LIMIT ?3";
 const WRITTEN_NAMES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
-const SHOWN_SOURCES: &str = "pl_id_key(coalesce(p.shown_as,p.event_id))=pl_id_key(?1) AND coalesce(p.shown_as,p.event_id)=?1";
+const SHOWN_SOURCES: &str = "p.pk IN (SELECT value FROM json_each(?1))";
+/// The statements shown under another name than they state.
+const RENAMED: &str = "SELECT pk FROM event_parse INDEXED BY event_parse_shown_as
+    WHERE shown_as IN (SELECT value FROM json_each(?1))";
+/// Of some statements, those shown under the name they state.
+const AS_STATED: &str = "SELECT pk FROM event_parse
+    WHERE pk IN (SELECT value FROM json_each(?1)) AND shown_as IS NULL";
 
 const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
     after_message_id,session_order,kind,at,at_until,at_precision FROM event
@@ -113,12 +118,6 @@ pub(super) const CANDIDATES_BY_PK: &str =
     p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
     WHERE p.pk IN (SELECT value FROM json_each(?1))";
-const CANDIDATES: &str = "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
-    p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
-    p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
-    FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
-    WHERE pl_id_key(coalesce(p.shown_as,p.event_id)) IN (SELECT pl_id_key(value) FROM json_each(?1))
-      AND coalesce(p.shown_as,p.event_id) IN (SELECT value FROM json_each(?1))";
 
 /// The chains of an input, and whether one of them states an event.
 const INPUT_CHAINS: &str = "SELECT chain FROM parse_state WHERE input_pk=?1";
@@ -135,7 +134,8 @@ pub(crate) fn statement_reads() -> Vec<String> {
             [
                 AFFECTED_SESSIONS,
                 PROJECTIONS,
-                CANDIDATES,
+                RENAMED,
+                AS_STATED,
                 CANDIDATES_BY_PK,
                 INPUT_CHAINS,
                 CHAIN_STATES,
@@ -144,6 +144,33 @@ pub(crate) fn statement_reads() -> Vec<String> {
         )
         .chain(replacement_reads(StatementKind::Event))
         .collect()
+}
+
+/// The statements shown under these event IDs: those stating an ID that no
+/// alias renames, and those renamed to one. `find` reads the key table as
+/// the writing connection or as a reader ([`crate::row_keys`]).
+fn statements_shown_as<S: AsRef<str>>(
+    conn: &Connection,
+    ids: &[S],
+    find: impl Fn(&Connection, Keyed, &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<i64>>>,
+) -> Result<Vec<i64>> {
+    let wanted: Vec<&[u8]> = ids.iter().map(|id| id.as_ref().as_bytes()).collect();
+    let stated: Vec<i64> = find(conn, Keyed::EventParse, &wanted)?
+        .into_values()
+        .flatten()
+        .collect();
+    let names: Vec<&str> = ids.iter().map(AsRef::as_ref).collect();
+    let mut out = Vec::with_capacity(stated.len());
+    for (sql, argument) in [
+        (AS_STATED, serde_json::to_string(&stated)?),
+        (RENAMED, serde_json::to_string(&names)?),
+    ] {
+        let mut query = conn.prepare_cached(sql)?;
+        for pk in query.query_map([argument], |row| row.get(0))? {
+            out.push(pk?);
+        }
+    }
+    Ok(out)
 }
 
 fn each(
@@ -246,7 +273,7 @@ pub(super) struct Candidate {
     pub(super) piece: ContentPiece,
 }
 
-/// A candidate from a row of [`CANDIDATES`] or [`CANDIDATES_BY_PK`].
+/// A candidate from a row of [`CANDIDATES_BY_PK`].
 pub(super) fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
     Ok(Candidate {
         pk: r.get(0)?,
@@ -821,8 +848,9 @@ impl CompositionWork<'_, '_> {
         let mut ids = touched.events.iter().peekable();
         while ids.peek().is_some() {
             let page: Vec<_> = ids.by_ref().take(page_size()).collect();
+            let shown = statements_shown_as(tx, &page, crate::row_keys::written)?;
             let mut query = tx.prepare_cached(AFFECTED_SESSIONS)?;
-            let mut rows = query.query([serde_json::to_string(&page)?])?;
+            let mut rows = query.query([serde_json::to_string(&shown)?])?;
             while let Some(row) = rows.next()? {
                 touched.sessions.insert(row.get(0)?);
             }
@@ -1015,8 +1043,9 @@ impl CompositionWork<'_, '_> {
             .iter()
             .map(|id| (id.as_str(), Vec::with_capacity(1)))
             .collect();
-        let mut query = tx.prepare_cached(CANDIDATES)?;
-        let mut rows = query.query([serde_json::to_string(page)?])?;
+        let shown = statements_shown_as(tx, page, crate::row_keys::written)?;
+        let mut query = tx.prepare_cached(CANDIDATES_BY_PK)?;
+        let mut rows = query.query([serde_json::to_string(&shown)?])?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(1)?;
             let alias: Option<String> = r.get(17)?;
@@ -1117,13 +1146,14 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
     let id: String = conn
         .prepare_cached("SELECT id FROM event WHERE pk=?1")?
         .query_row([event_pk], |row| row.get(0))?;
+    let shown = statements_shown_as(conn, &[id], crate::row_keys::read)?;
     let mut ids = Identities::new(conn);
     let mut parses = Vec::new();
     let mut reader = crate::content::Reader::default();
     each(
         conn,
         SHOWN_SOURCES,
-        [&id],
+        [serde_json::to_string(&shown)?],
         |StoredEvent {
              pk,
              source: statement,

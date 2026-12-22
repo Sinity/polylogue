@@ -574,8 +574,7 @@ impl<'c> CompositionWork<'_, 'c> {
             let shared: Vec<String> = tx
                 .prepare_cached(
                     "SELECT DISTINCT a.message_id FROM message_parse a
-                     JOIN message_parse b ON pl_id_key(b.message_id)=pl_id_key(a.message_id)
-                       AND b.message_id=a.message_id AND b.session_id=?2
+                     JOIN message_parse b ON b.message_id=a.message_id AND b.session_id=?2
                      WHERE a.session_id=?1 AND a.blocks_hash IS NOT b.blocks_hash",
                 )?
                 .query_map([&child, &parent], |row| row.get(0))?

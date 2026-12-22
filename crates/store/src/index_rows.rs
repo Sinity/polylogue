@@ -40,6 +40,7 @@ const SKIPPED_TABLES: &[&str] = &[
     "text_key",
     "content_group_key",
     "event_key",
+    "event_parse_key",
     "row_key_state",
     // One row per parsed part, with the inputs.db commit and observation ID
     // of the run.

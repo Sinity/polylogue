@@ -491,7 +491,7 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
         }
         let rows = tx
             .prepare(
-                "SELECT 'order ' || input || ' ' || format || ' ' || chain || ' ' || ifnull(observed_at, '-')
+                "SELECT 'order ' || input || ' ' || format || ' ' || ifnull(observed_at, '-')
                  FROM catch_up_order
                  UNION ALL SELECT 'side ' || input || ' ' || origin || ' ' || kind || ' ' || ifnull(session_id, '-')
                  FROM side_file ORDER BY 1",

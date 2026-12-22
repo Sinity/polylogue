@@ -5,7 +5,7 @@
 //! from the earliest row reached ([`ChangeSummary::mark_pending`]). It lives for one
 //! transaction and is never stored.
 use crate::summary::Key;
-use crate::summary::lines::ProjectedEntries;
+use crate::summary::lines::{Left, ProjectedEntries};
 use crate::{ConnExt as _, Result};
 use polylogue_model::read::IndexEntry;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -316,6 +316,8 @@ impl ChangeSummary {
             )?;
         }
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
+        // The rows each session no longer has, whose lines it still holds.
+        let mut left: BTreeMap<i64, Left> = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut active_path = BTreeSet::new();
         let mut walked_through = BTreeSet::<String>::new();
@@ -375,6 +377,9 @@ impl ChangeSummary {
                 }
             }
             if let Some(before) = before {
+                if after.as_ref().map(|after| after.session) != Some(before.session) {
+                    left.entry(before.session).or_default().messages.push(pk);
+                }
                 duplicates.insert(before.session);
                 lower(before.session, before.key.clone());
                 if let Some(id) = &before.parent
@@ -429,6 +434,11 @@ impl ChangeSummary {
         }
         for (&pk, before) in &changed.events {
             let after = event_position(conn, pk)?;
+            if let Some(before) = before
+                && after.as_ref().map(|after| after.session) != Some(before.session)
+            {
+                left.entry(before.session).or_default().events.push(pk);
+            }
             for position in before.iter().chain(&after) {
                 lower(position.session, position.key.clone());
                 if position.path_marker {
@@ -448,6 +458,7 @@ impl ChangeSummary {
                 from,
                 duplicates.contains(&session),
                 active_path.contains(&session),
+                &left.remove(&session).unwrap_or_default(),
                 &mut changed.projected,
             )?;
             crate::summary::mark(conn, session, &from, self.observed_at.get())?;

@@ -6,6 +6,7 @@ pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec
         conn,
         session_pk,
         &Key::start(),
+        &Left::default(),
         None,
         &mut Default::default(),
     )?;
