@@ -249,7 +249,8 @@ are not yet synced to disk, and no store returns before `inputs.db` knows its bl
 parse in the index is the parse of its chain's bytes up to the length its
 state names. A session's rows equal the composition of the parses present:
 every composed row names a statement present and content still stored
-([composition](#composition)).
+([composition](#composition)). An index nobody reads yet has composed rows
+only from the end of its fill.
 
 A stop at any instant, a crash or a kill, leaves at most these states, and
 the normal start continues from each:
@@ -478,6 +479,8 @@ store's module documentation, not of this page.
   session rows a transaction's statements change in that transaction,
   incrementally from what changed, before it commits. No composed row
   trails its statements, so no read reports a session as being composed.
+  The one exception is an index nobody reads yet, which is composed once
+  at the end of its fill ([one path](#one-path)).
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes
@@ -562,11 +565,15 @@ rules for what is pending and how sources are read.
 - **An index nobody reads yet is filled without what only reads need.**
   This is an index built beside the serving one, or prepared on a copy of
   the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
-  Its batches write the parse and session rows, but publish no transcript
-  lines and keep none of the indexes only reads use. The end of the fill
-  builds those indexes and marks every session, and each session's fold
-  then publishes its transcript once. The index records that such a fill is
-  under way, so an interrupted one resumes the same way, and it cannot be
+  Its batches store statements only: they compose no session rows, publish
+  no transcript lines and keep none of the indexes only reads use. The end
+  of the fill composes everything once. Workers resolve ranges of messages
+  and events from the stored statements, with the code an update uses, and
+  the writer writes the resulting rows in several transactions. It then
+  builds the remaining indexes and marks every session, and each session's
+  fold publishes its transcript once. The index records how far such a fill
+  has come, so an interrupted one goes on from there; what arrives once
+  composing has begun is composed with its batch. The index cannot be
   selected before the fill has ended. The result equals an index that served
   throughout. An index that serves while it fills publishes as it goes.
 - **A part parsed from an earlier state changes nothing.** It is refused,
