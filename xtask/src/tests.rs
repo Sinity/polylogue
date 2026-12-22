@@ -2,40 +2,6 @@ use super::*;
 use std::path::Path;
 use std::{fs, io::Write};
 
-fn parse(args: &[&str]) -> Result<(Base, Selection), String> {
-    let args = ["xtask", "test"]
-        .iter()
-        .chain(args)
-        .map(|arg| (*arg).to_owned());
-    match crate::parse(args.collect()) {
-        Ok(Cli::Test {
-            base, selection, ..
-        }) => Ok((base, *selection)),
-        Ok(_) => unreachable!("the test command parses as itself"),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn workspace() -> selection::Workspace {
-    selection::Workspace::of(&[
-        "polylogue-model",
-        "polylogue-query",
-        "polylogue-sources",
-        "polylogue-render",
-        "polylogue-sandbox",
-        "polylogue-store",
-        "polylogue-engine",
-        "polylogue-testkit",
-        "polylogue",
-        "xtask",
-    ])
-}
-
-fn arguments(args: &[&str]) -> Result<Option<Vec<String>>, String> {
-    let (_, selection) = parse(args)?;
-    selection.nextest_arguments(&workspace(), None)
-}
-
 fn owned(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
@@ -59,223 +25,21 @@ fn the_workspace_hack_is_skipped_while_linked() {
 }
 
 #[test]
-fn a_package_selection_builds_the_named_packages() {
-    assert_eq!(
-        arguments(&[]).unwrap().unwrap(),
-        owned(&["--locked", "--workspace", "--tests"])
-    );
-    for args in [
-        &["-p", "polylogue-store"][..],
-        &["-ppolylogue-store"],
-        &["-p=polylogue-store"],
-        &["--package=polylogue-store"],
-        &["--package", "polylogue-store", "--workspace"],
+fn a_test_command_builds_the_marked_targets_unless_it_names_some() {
+    for (args, expected) in [
+        (&[][..], &["--locked", "--tests"][..]),
+        (
+            &["-p", "polylogue-store", "--lib"],
+            &["--locked", "-p", "polylogue-store", "--lib"],
+        ),
+        (&["--test=e2e"], &["--locked", "--test=e2e"]),
+        (
+            &["--test-threads", "2", "--", "--lib"],
+            &["--locked", "--tests", "--test-threads", "2", "--", "--lib"],
+        ),
     ] {
-        assert_eq!(
-            arguments(args).unwrap().unwrap(),
-            owned(&["--locked", "-p", "polylogue-store", "--tests"]),
-            "{args:?}"
-        );
+        assert_eq!(test_arguments(&owned(args)), owned(expected));
     }
-    assert_eq!(
-        arguments(&["-p", "polylogue-render", "--lib"])
-            .unwrap()
-            .unwrap(),
-        owned(&["--locked", "-p", "polylogue-render", "--lib"])
-    );
-    assert_eq!(
-        arguments(&[
-            "-p",
-            "polylogue-s*",
-            "--exclude",
-            "polylogue-sources",
-            "--exclude",
-            "polylogue-sandbox",
-            "rows"
-        ])
-        .unwrap()
-        .unwrap(),
-        owned(&["--locked", "-p", "polylogue-store", "--tests", "rows"])
-    );
-    let excluded = arguments(&["--exclude", "polylogue-engine"])
-        .unwrap()
-        .unwrap();
-    assert!(!excluded.contains(&"polylogue-engine".to_owned()));
-    assert!(excluded.contains(&"polylogue-testkit".to_owned()));
-    assert!(
-        arguments(&["-p", "polylogue-nothing"])
-            .unwrap_err()
-            .contains("no workspace package matches")
-    );
-}
-
-#[test]
-fn a_changed_selection_intersects_the_named_packages() {
-    let (_, selection) = parse(&["-p", "polylogue-*", "--base", "HEAD^1"]).unwrap();
-    let mut affected = AffectedTests {
-        packages: Some(["polylogue-store", "xtask"].map(String::from).into()),
-        filterset: Some("package(=polylogue-store) | package(=xtask)".into()),
-    };
-    assert_eq!(
-        selection
-            .nextest_arguments(&workspace(), Some(&affected))
-            .unwrap()
-            .unwrap(),
-        owned(&[
-            "--locked",
-            "-p",
-            "polylogue-store",
-            "-E",
-            "package(=polylogue-store) | package(=xtask)",
-            "--tests"
-        ])
-    );
-    affected.packages.as_mut().unwrap().clear();
-    assert_eq!(
-        selection
-            .nextest_arguments(&workspace(), Some(&affected))
-            .unwrap(),
-        None
-    );
-}
-
-#[test]
-fn resource_limits_do_not_broaden_package_or_target_selection() {
-    let expected = owned(&[
-        "--locked",
-        "-p",
-        "polylogue-store",
-        "-E",
-        "(test(index_build))",
-        "--lib",
-        "--build-jobs",
-        "2",
-        "--test-threads",
-        "3",
-    ]);
-    for limits in [
-        vec!["--build-jobs", "2", "--test-threads", "3"],
-        vec!["--jobs=3", "--build-jobs=2"],
-        vec!["--build-jobs=2", "-j3"],
-    ] {
-        for before in [true, false] {
-            let scope = ["-p", "polylogue-store", "--lib", "-E", "test(index_build)"];
-            let args = if before {
-                [limits.as_slice(), &scope].concat()
-            } else {
-                [scope.as_slice(), &limits].concat()
-            };
-            assert_eq!(arguments(&args).unwrap().unwrap(), expected, "{args:?}");
-        }
-    }
-    let separated = arguments(&["--test-threads", "-2", "--", "-j4", "--lib"])
-        .unwrap()
-        .unwrap();
-    assert!(separated.ends_with(&owned(&[
-        "--tests",
-        "--test-threads",
-        "-2",
-        "--",
-        "-j4",
-        "--lib"
-    ])));
-}
-
-#[test]
-fn continuing_after_failures_preserves_the_selected_build() {
-    let scope = ["-p", "polylogue-store", "--lib", "-E", "test(rows)"];
-    let options = ["--build-jobs", "3", "--test-threads", "4", "--no-fail-fast"];
-    for args in [
-        [options.as_slice(), &scope].concat(),
-        [scope.as_slice(), &options].concat(),
-    ] {
-        let mut expected = arguments(&scope).unwrap().unwrap();
-        expected.extend(owned(&options));
-        assert_eq!(arguments(&args).unwrap().unwrap(), expected);
-    }
-}
-
-#[test]
-fn filtersets_partition_and_pass_through_arguments_reach_nextest() {
-    assert_eq!(
-        arguments(&[
-            "-p",
-            "polylogue-store",
-            "-E",
-            "test(a)",
-            "-Etest(b)",
-            "--changed",
-            "--partition",
-            "hash:2/4",
-            "--no-capture",
-            "-E",
-            "test(c)",
-        ])
-        .unwrap()
-        .unwrap(),
-        owned(&[
-            "--locked",
-            "-p",
-            "polylogue-store",
-            "-E",
-            "(test(a)) | (test(b)) | (test(c))",
-            "--tests",
-            "--partition",
-            "hash:2/4",
-            "--no-capture",
-        ])
-    );
-    assert_eq!(
-        arguments(&["--filterset=test(rows)", "--", "-p", "--features"])
-            .unwrap()
-            .unwrap(),
-        owned(&[
-            "--locked",
-            "--workspace",
-            "-E",
-            "(test(rows))",
-            "--tests",
-            "--",
-            "-p",
-            "--features"
-        ])
-    );
-    assert!(parse(&["--changed", "--base", "HEAD"]).is_err());
-    assert!(arguments(&["--no-capture", "--base=HEAD"]).is_err());
-}
-
-#[test]
-fn explicit_target_selection_is_preserved_without_adding_the_default_tests() {
-    for flags in [
-        vec!["--lib"],
-        vec!["--bins"],
-        vec!["--bin", "polylogue"],
-        vec!["--bin=polylogue"],
-        vec!["--test", "e2e"],
-        vec!["--test=e2e"],
-        vec!["--example", "first_build"],
-        vec!["--examples"],
-        vec!["--bench", "index"],
-        vec!["--benches"],
-        vec!["--all-targets"],
-    ] {
-        let selected = arguments(&flags).unwrap().unwrap();
-        assert!(!selected.iter().any(|arg| arg == "--tests"), "{flags:?}");
-        let expected: Vec<String> = flags
-            .iter()
-            .flat_map(|flag| {
-                flag.split_once('=')
-                    .map_or(vec![*flag], |(a, b)| vec![a, b])
-            })
-            .map(str::to_owned)
-            .collect();
-        assert!(selected.ends_with(&expected), "{selected:?}");
-    }
-    let selected = arguments(&["--test-threads", "2", "--", "--lib"])
-        .unwrap()
-        .unwrap();
-    assert!(selected.iter().any(|arg| arg == "--tests"));
-    assert!(selected.ends_with(&owned(&["--test-threads", "2", "--", "--lib"])));
 }
 
 #[test]
@@ -389,25 +153,18 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
         "{}",
         String::from_utf8_lossy(&lockfile.stderr)
     );
-    let execute_options = |mut options: Nextest| {
+    let execute = |args: &[&str]| {
         let mut run = Run::unrecorded("selection-fixture", "test", &[]);
         run.root = root.into();
+        let mut options = nextest(test_arguments(&owned(args)));
         options.env.push((
             "CARGO_TARGET_DIR".into(),
             root.join("build").display().to_string(),
         ));
+        options.allow_no_tests = args.contains(&"--partition");
         let result = run.nextest("test", &options);
         (run, result)
     };
-    let plan = |args: &[&str]| {
-        let (base, selection) = parse(args).unwrap();
-        let comparison = base.reference().map(|reference| {
-            Changes::capture(root, reference, &devkit::Tree::observe(root)).unwrap()
-        });
-        test_options(root, comparison.as_ref(), &selection).unwrap()
-    };
-    let execute =
-        |args: &[&str]| execute_options(plan(args).expect("the selection holds packages"));
     let unfiltered = |run: &Run| {
         let mut results: Vec<_> = run
             .tests
@@ -470,7 +227,7 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
             .contains("a non-test example must not be compiled by default")
     }));
 
-    let (run, result) = execute(&["--exclude", "polylogue-engine"]);
+    let (run, result) = execute(&["--workspace", "--exclude", "polylogue-engine"]);
     result.unwrap();
     assert!(
         !unfiltered(&run)
@@ -528,65 +285,6 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
         unfiltered(&run),
         expected(&[("selected_ignored", "ignored"), ("selected_read", "passed")])
     );
-    // The packages the change selects: the helper and everything that
-    // depends on it, through normal and test-only dependencies.
-    assert_eq!(
-        AffectedTests::capture(
-            &Workspace::read(root).unwrap(),
-            &Changes::capture(root, "HEAD", &devkit::Tree::observe(root)).unwrap()
-        )
-        .unwrap()
-        .packages
-        .unwrap()
-        .into_iter()
-        .collect::<Vec<_>>(),
-        [
-            "helper",
-            "polylogue",
-            "polylogue-engine",
-            "polylogue-sinex",
-            "polylogue-store"
-        ]
-    );
-
-    git(root, &["commit", "-qam", "helper change"]);
-    fs::write(
-        root.join("polylogue-sources/src/lib.rs"),
-        "#[test] fn sources_test() { assert_eq!(2 + 2, 4); }\n",
-    )
-    .unwrap();
-    git(root, &["commit", "-qam", "sources change"]);
-    let args = [
-        "--base",
-        "upstream",
-        "-p",
-        "polylogue-store",
-        "--lib",
-        "--no-capture",
-        "-E",
-        "test(selected_read)",
-    ];
-    let captured = plan(&args).unwrap();
-    git(root, &["branch", "-f", "upstream", "HEAD^1"]);
-    assert!(
-        plan(&args).is_none(),
-        "the advanced base selects sources only"
-    );
-
-    // The old split kept the store build but asked devkit to resolve the
-    // symbolic base again. That filter has no match in the compiled target.
-    let mut split = captured.clone();
-    let filter = split.args.iter().position(|arg| arg == "-E").unwrap();
-    split.args[filter + 1] = "test(selected_read)".into();
-    split.args.push("--base=upstream".to_owned());
-    let (run, result) = execute_options(split);
-    assert!(result.is_err());
-    assert!(passed(&run).is_empty());
-
-    let (run, result) = execute_options(captured);
-    result.unwrap();
-    assert_eq!(passed(&run), ["selected_read"]);
-
     // A selection builds its own packages' targets only: a broken
     // integration target of another package does not stop it.
     fs::create_dir(root.join("polylogue/tests")).unwrap();
@@ -626,23 +324,6 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
             .text
             .contains("unrelated application integration target")
     }));
-}
-
-#[test]
-fn native_feature_flags_pass_through_after_package_and_target_selection() {
-    for flag in [
-        &["--features", "faults"][..],
-        &["-Ffaults"],
-        &["--all-features"],
-        &["--no-default-features"],
-    ] {
-        let args = [&["-p", "polylogue-store", "--lib"][..], flag].concat();
-        let expected = [&["--locked", "-p", "polylogue-store", "--lib"][..], flag].concat();
-        assert_eq!(arguments(&args).unwrap().unwrap(), owned(&expected));
-    }
-    for flag in ["-p", "--exclude", "-E", "--base", "--partition"] {
-        assert!(parse(&[flag]).is_err(), "{flag}");
-    }
 }
 
 fn git(root: &Path, args: &[&str]) {
@@ -688,7 +369,7 @@ fn build_parses_the_profile_and_cargo_message_format() {
         "--message-format=json-render-diagnostics",
     ];
     let Cli::Build { args: parsed } =
-        crate::parse(owned(&[&["xtask", "build"][..], &args].concat())).unwrap()
+        Cli::try_parse_from([&["xtask", "build"][..], &args].concat()).unwrap()
     else {
         panic!("expected build")
     };
