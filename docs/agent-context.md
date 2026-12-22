@@ -53,7 +53,7 @@ A brief for continuing work lets its recipient recover the goal, the constraints
 |---|---|
 | `startup`, `clear` | the brief for the payload's `cwd` |
 | `resume` | what changed since the last session-start, resume or compaction delivery this session received with outcome `delivered` |
-| `compact` | the session's own brief: every prompt its operator typed (`written_by: human`), verbatim and never cut; the latest todo list and plan; annotations on the session; failures not later fixed; what the compaction dropped ([sessions.md](sessions.md#compaction-boundaries)) |
+| `compact` | the session's own brief: every prompt its operator typed, verbatim while the budget holds them; otherwise the newest whole and the others shortened, each with the command that reads it; the latest todo list and plan; annotations on the session; failures not later fixed; what the compaction dropped ([sessions.md](sessions.md#compaction-boundaries)) |
 | `fork` | nothing |
 
 A directory with no recorded sessions says `No session is recorded for this directory: DIR.` This check uses the last recorded working directory before excluding the recipient and applying the delivery cutoff. Incomplete reads cannot establish absence.
@@ -160,7 +160,7 @@ A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that 
 
 ## Budgets
 
-A budget is a request field (`budget_tokens` on the socket, HTTP and MCP, `--budget N` on the CLI), with a default per form; the defaults are in [reading.md](reading.md#paging-and-budgets). They are product values, not settings, adjusted by measured exploration saved. The startup manual and protected operator prompts at compaction count toward the budget and stay whole. If the required header cannot fit, the brief asks for a larger budget. The hook's brief of several sessions named in one prompt shares 10,000 tokens among them.
+A budget is a request field (`budget_tokens` on the socket, HTTP and MCP, `--budget N` on the CLI), with a default per form; the defaults are in [reading.md](reading.md#paging-and-budgets). They are product values, not settings, adjusted by measured exploration saved. The startup manual counts toward the budget and stays whole. The operator's prompts at compaction count too: when they do not fit, the newest stay whole, longer or older ones are shortened with the command that reads each, and the other sections keep a quarter of the room. If the required header cannot fit, the brief asks for a larger budget. The hook's brief of several sessions named in one prompt shares 10,000 tokens among them.
 
 A missing budget uses the form's default. JSON `budget_tokens: null` or CLI `--budget none` lifts the token limit; a number, zero included, stays explicit. A budget too small for the required header, left-out list and one candidate entry is refused.
 

@@ -159,3 +159,27 @@ fn the_hook_receipt_keeps_the_context_the_harness_read() {
     assert_eq!(record.events, ["delivered"]);
     assert_eq!(body, context);
 }
+
+/// `POLYLOGUE_HOOK_CONTEXT=off` records the event and asks no daemon for
+/// context, so the missing daemon is not reported.
+#[test]
+fn hook_context_off_records_without_asking_for_context() {
+    for (value, asks) in [(None, true), (Some("off"), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = crate::command(dir.path());
+        let state = dir.path().join("state");
+        command.env("XDG_STATE_HOME", &state);
+        if let Some(value) = value {
+            command.env("POLYLOGUE_HOOK_CONTEXT", value);
+        }
+        command.args(["internal", "hook", "SessionStart"]);
+        let output = run_with_payload(
+            command,
+            br#"{"session_id":"s1","cwd":"/tmp","source":"startup"}"#,
+        );
+        assert_eq!(output.status.code(), Some(0));
+        let said = !output.stdout.is_empty() || !output.stderr.is_empty();
+        assert_eq!(said, asks, "{output:?}");
+        assert!(state.join("polylogue/hooks").read_dir().unwrap().count() > 0);
+    }
+}

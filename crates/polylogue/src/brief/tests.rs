@@ -1754,6 +1754,67 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
     }
 }
 
+/// The operator's prompts alone exceed the budget: the brief still arrives,
+/// with the newest whole and the way to read the rest.
+#[test]
+fn compaction_prompts_over_the_budget_are_shortened_with_the_way_to_the_rest() {
+    let id = "claude-code:long";
+    let mut f = worked_directory();
+    let prompts = [
+        "First goal: keep the originals. ".repeat(400),
+        "Second: check the parser. ".repeat(4000),
+        "Now run the tests.".to_owned(),
+    ];
+    f.write_session(
+        session_of(id, None, Some("/home/op/proj"), None),
+        prompts
+            .iter()
+            .enumerate()
+            .map(|(n, prompt)| {
+                said(
+                    id,
+                    &format!("claude-code:prompt-{n}"),
+                    Role::User,
+                    Some(T0 + n as i64),
+                    vec![text(prompt)],
+                )
+            })
+            .collect(),
+    );
+    let pool = f.reads().unwrap();
+    let budget = 10_000;
+    let p = brief_of(
+        &pool.reader().unwrap(),
+        &BriefRequest::SessionStart {
+            cwd: "/home/op/proj".into(),
+            session: Some(SessionId::parse(id).unwrap()),
+            source: StartSource::Compact,
+        },
+        "long",
+        &fixture_context(Timestamp::from_unix_ms(T0 + 3_600_000).unwrap()),
+        command_surface::TokenBudget::Tokens(budget),
+    )
+    .unwrap();
+    assert!(p.text.len() <= budget as usize * 4);
+    assert!(p.text.contains("┃ \"Now run the tests.\"\n"), "{}", p.text);
+    assert!(p.text.contains("First goal: keep the originals."));
+    assert!(p.text.contains("Second: check the parser."));
+    assert!(
+        p.text
+            .contains("the whole prompt: `polylogue message:claude-code:prompt-1 read`"),
+        "{}",
+        p.text
+    );
+    assert!(
+        p.left_out
+            .iter()
+            .any(|left| left.item.ends_with("shortened operator prompts")),
+        "{:?}",
+        p.left_out
+    );
+    assert!(p.text.contains("Entry map"));
+}
+
 #[test]
 fn older_observed_claims_remain_visible_without_claiming_external_state() {
     let f = worked_directory();

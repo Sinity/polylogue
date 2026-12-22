@@ -252,8 +252,10 @@ pub const HARNESSES: &[Harness] = &[
             "SessionEnd",
         ],
         // They carry the waits and stalls the live state reads: permission
-        // requests, failed stops, subagent starts, questions.
+        // requests, failed stops, subagent starts, questions. A failed call
+        // ends with PostToolUseFailure in place of PostToolUse.
         hook_events_from: &[
+            ("PostToolUseFailure", "2.1.316"),
             ("PermissionRequest", "2.1.316"),
             ("PermissionDenied", "2.1.316"),
             ("StopFailure", "2.1.316"),

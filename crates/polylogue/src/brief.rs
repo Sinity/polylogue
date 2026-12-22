@@ -880,6 +880,137 @@ struct Fitter {
     late: Option<String>,
     budget: u64,
     sections: Vec<Section>,
+    prompts: Option<OperatorPrompts>,
+}
+
+/// The prompts the operator typed in a compacted session, oldest first.
+/// They come before every section and are whole while the budget holds them;
+/// otherwise the newest stay whole and each of the others is shortened, with
+/// the command that reads it.
+struct OperatorPrompts {
+    /// Reads every one of them whole.
+    pull: String,
+    prompts: Vec<OperatorPrompt>,
+}
+
+struct OperatorPrompt {
+    reference: String,
+    label: String,
+    text: String,
+}
+
+impl OperatorPrompt {
+    /// The prompt with its first `bytes` bytes, cut at a character.
+    fn shown(&self, bytes: usize) -> String {
+        let shown = prefix(&self.text, bytes);
+        let cut = if shown.len() < self.text.len() {
+            format!(
+                "\n(the first {} of {} bytes; the whole prompt: `polylogue {} read`)",
+                shown.len(),
+                self.text.len(),
+                self.reference
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "\n{}\n┃ {}{cut}\n",
+            self.label,
+            archive_json(&serde_json::json!(shown))
+        )
+    }
+}
+
+impl OperatorPrompts {
+    fn new(session: &str, prompts: &[polylogue_store::Prompt], zone: &jiff::tz::TimeZone) -> Self {
+        Self {
+            pull: format!(
+                "polylogue {}",
+                polylogue_render::shell_quote(&format!(
+                    "messages where role:user session:{session}"
+                ))
+            ),
+            prompts: prompts
+                .iter()
+                .map(|p| OperatorPrompt {
+                    reference: polylogue_model::message_reference(&p.message_id),
+                    label: escape(&format!(
+                        "[written_by:{} author:operator session:{session} message:{} at:{}]",
+                        p.written_by,
+                        p.message_id,
+                        day(p.at, zone),
+                    )),
+                    text: p.text.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Their text within `room` bytes, the references it shows, and how many
+    /// are shortened and left out.
+    fn fit(&self, room: usize) -> (String, Vec<String>, usize, usize) {
+        let whole_heading =
+            "\nEvery prompt the operator typed in this session, verbatim, oldest first:\n";
+        let whole: Vec<String> = self.prompts.iter().map(|p| p.shown(p.text.len())).collect();
+        let refs = || self.prompts.iter().map(|p| p.reference.clone());
+        if whole_heading.len() + whole.iter().map(String::len).sum::<usize>() <= room {
+            return (
+                whole_heading.to_owned() + &whole.concat(),
+                refs().collect(),
+                0,
+                0,
+            );
+        }
+        // The sections after the prompts keep a quarter.
+        let heading = |whole: usize, shortened: usize, omitted: usize| {
+            escape(&format!(
+                "\nThe prompts the operator typed in this session, oldest first. The budget \
+                 holds {whole} of {} whole, {shortened} shortened; {omitted} are left out. Read \
+                 them all: `{}`\n",
+                self.prompts.len(),
+                self.pull
+            ))
+        };
+        let count = self.prompts.len();
+        let longest = heading(count, count, count).len();
+        let Some(mut left) = (room - room / 4).checked_sub(longest) else {
+            return (String::new(), Vec::new(), 0, self.prompts.len());
+        };
+        let (mut shortened, mut omitted) = (0, 0);
+        let mut shown = Vec::new();
+        for (prompt, whole) in self.prompts.iter().zip(whole).rev() {
+            let text = if whole.len() <= left {
+                whole
+            } else {
+                // One long prompt leaves half of what remains to older ones.
+                let share = left / 2;
+                let (mut low, mut high) = (0, share.min(prompt.text.len()));
+                while low < high {
+                    let mid = low + (high - low).div_ceil(2);
+                    if prompt.shown(mid).len() <= share {
+                        low = mid;
+                    } else {
+                        high = mid - 1;
+                    }
+                }
+                if low < preview_len(&prompt.text) {
+                    omitted += 1;
+                    continue;
+                }
+                shortened += 1;
+                prompt.shown(low)
+            };
+            left -= text.len();
+            shown.push((text, prompt.reference.clone()));
+        }
+        let mut text = heading(count - shortened - omitted, shortened, omitted);
+        let mut refs = Vec::new();
+        for (prompt, reference) in shown.into_iter().rev() {
+            text.push_str(&prompt);
+            refs.push(reference);
+        }
+        (text, refs, shortened, omitted)
+    }
 }
 
 /// A source prefix ends on a UTF-8 boundary. Quoting it is lossless, even
@@ -999,6 +1130,7 @@ impl Fitter {
             late: None,
             budget,
             sections: Vec::new(),
+            prompts: None,
         })
     }
 
@@ -1051,6 +1183,24 @@ impl Fitter {
             }
             .into());
         };
+        let has_prompts = self.prompts.is_some();
+        if let Some(prompts) = self.prompts.take() {
+            let (text, refs, shortened, omitted) = prompts.fit(available.left);
+            available.left -= text.len();
+            self.text.push_str(&text);
+            self.refs.extend(refs);
+            EntryCounts {
+                whole: 0,
+                shortened,
+                omitted,
+            }
+            .report(
+                &mut self.left_out,
+                "operator prompts",
+                self.budget,
+                &prompts.pull,
+            );
+        }
         let mut shown: Vec<Vec<Option<usize>>> = Vec::new();
         // Admit a candidate only when its preview and attribution fit.
         for section in &self.sections {
@@ -1071,7 +1221,8 @@ impl Fitter {
             }
             shown.push(lengths);
         }
-        if !self.sections.is_empty() && shown.iter().flatten().all(Option::is_none) {
+        if !has_prompts && !self.sections.is_empty() && shown.iter().flatten().all(Option::is_none)
+        {
             return Err(polylogue_model::Reason::BudgetTooSmall {
                 part: "one candidate entry".into(),
             }
@@ -1719,34 +1870,12 @@ fn session_start(
         )
         .expect("writing to a String");
     }
-    // The operator's own words after compaction are never cut.
-    let mut prompt_refs = Vec::new();
-    let mut protected_prompts = String::new();
-    if source == StartSource::Compact
-        && let Some(s) = &me
-    {
-        let prompts = deadline
+    let prompts = match &me {
+        Some(s) if source == StartSource::Compact => deadline
             .section(reader, "operator prompts", || reader.prompts(s))
-            .unwrap_or_default();
-        if !prompts.is_empty() {
-            writeln!(
-                protected_prompts,
-                "\nEvery prompt the operator typed in this session, verbatim, oldest first:"
-            )
-            .expect("writing to a String");
-            for p in &prompts {
-                writeln!(
-                    protected_prompts,
-                    "\n[written_by:human author:operator session:{s} message:{} at:{}]\n┃ {}",
-                    p.message_id,
-                    day(p.at, context.clock.day.zone()),
-                    archive_json(&serde_json::json!(&p.text))
-                )
-                .expect("writing to a String");
-                prompt_refs.push(polylogue_model::message_reference(&p.message_id));
-            }
-        }
-    }
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
     // Resolve directory, checkout and recipient notes before exhaustive
     // reads. A slow repository lookup cannot erase the known scope.
     let mut targets: Vec<Reference> = dirs.iter().cloned().map(Reference::Cwd).collect();
@@ -1833,13 +1962,20 @@ fn session_start(
         header.push_str(&crate::explain::text());
         header.push('\n');
     }
-    header.push_str(&protected_prompts);
     if no_sessions {
         writeln!(header, "No session is recorded for this directory: {here}.")
             .expect("writing to a String");
     }
     let mut fit = Fitter::new(budget, header)?;
-    fit.refs.extend(prompt_refs);
+    if let Some(session) = &me
+        && !prompts.is_empty()
+    {
+        fit.prompts = Some(OperatorPrompts::new(
+            session,
+            &prompts,
+            context.clock.day.zone(),
+        ));
+    }
     if source == StartSource::Compact
         && let Some(id) = session
     {
