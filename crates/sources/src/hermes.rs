@@ -16,15 +16,15 @@ mod verification;
 
 use crate::fields::ExpectedType as T;
 
+use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id};
 use crate::export::{
     ExportParser, ExportState, Input, ItemOrder, ItemSink, ScanError, ScanStats,
     decode_row_dump_line, scan_row_dump,
 };
 use crate::fields::{Fields, Rule};
-use crate::parse::{Output, Parse, ParseStep};
-use crate::row_dump::{GONE_SKIPPED, Line, key};
-use crate::{RecordOutcome, Records};
+use crate::parse::{Parse, ParseStep};
+use crate::row_dump::{GONE_SKIPPED, Line, key, superseded};
 use polylogue_model::{
     Event, Json, Link, LinkKind, MessageId, Session, SessionId, SessionKind, TitleSource,
 };
@@ -454,23 +454,15 @@ impl ExportParser for Database {
         Ok(stats)
     }
     fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let mut records = Records::default();
-        for (kind, count) in &self.superseded {
-            for _ in 0..*count {
-                records.record(
-                    kind,
-                    &RecordOutcome::skipped("superseded row stays in the stored input"),
-                );
-            }
-        }
-        Ok(Some(ParseStep {
-            output: Output::default(),
-            counts: records.finish().map_err(|error| error.to_string())?,
-            start: 0,
-            consumed: length,
-            // Rows restate their whole record: a later row replaces an earlier one.
-            repeats_whole_conversations: self.refusal.is_none() && self.rows_seen,
-        }))
+        let rows = self.superseded.iter();
+        // Rows restate their whole record: a later row replaces an earlier one.
+        let repeats = self.refusal.is_none() && self.rows_seen;
+        superseded(
+            rows.map(|(table, count)| (table.as_str(), *count)),
+            length,
+            repeats,
+        )
+        .map(Some)
     }
     fn item(
         &mut self,
