@@ -407,6 +407,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if let Some(input) = &call.input {
                     self.literal(&serde_json::to_string_pretty(input)?, "json")?;
                 }
+                if let Some(file) = &call.output_file {
+                    self.line(&output_file_line(file))?;
+                }
                 if let Some(output) = &call.output {
                     self.literal(output, "")?;
                 }
@@ -1271,6 +1274,11 @@ pub(crate) fn edit_status(edit: &EditView) -> String {
 }
 
 /// The line that stands for the omitted middle of a tool's output.
+/// Where a call's whole output was read from.
+pub(crate) fn output_file_line(file: &OutputFileRead) -> String {
+    format!("output from {} ({} bytes)", file.name, file.size)
+}
+
 pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
     format!("… {lines} lines / {characters} characters skipped")
 }

@@ -8,10 +8,9 @@ use crate::export::{
 use crate::fields::{ExpectedType as T, Fields, Rule};
 use crate::parse::{Parse, ParseStep};
 use crate::row_dump::{self, GONE_SKIPPED, Line};
-use crate::{RecordOutcome, Records, time};
+use crate::{RecordOutcome, time};
 use polylogue_model::{
     Block, IdKind, Json, JsonExt, Message, PromptKind, Role, Session, SessionKind, TitleSource,
-    Usage,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -148,22 +147,11 @@ impl ExportParser for Database {
     }
 
     fn begin(&mut self, length: u64, _: Option<&[u8]>) -> Result<Option<ParseStep>, String> {
-        let mut records = Records::default();
-        for (table, count) in &self.superseded {
-            for _ in 0..*count {
-                records.record(
-                    table,
-                    &RecordOutcome::skipped("superseded row stays in the stored input"),
-                );
-            }
-        }
-        Ok(Some(ParseStep {
-            output: Default::default(),
-            counts: records.finish().map_err(|error| error.to_string())?,
-            start: 0,
-            consumed: length,
-            repeats_whole_conversations: true,
-        }))
+        let rows = self
+            .superseded
+            .iter()
+            .map(|(table, count)| (*table, *count));
+        row_dump::superseded(rows, length, true).map(Some)
     }
 
     fn item(
@@ -175,12 +163,7 @@ impl ExportParser for Database {
         let value = decode_row_dump_line(bytes)?;
         let (table, outcome) = match Line::read(&value, sink.records) {
             Ok(Line::Schema { schema, metadata }) => {
-                for (table, definition) in schema {
-                    sink.records.unknown_table_schema(table, definition);
-                }
-                for (table, metadata) in metadata.into_iter().flatten() {
-                    sink.records.table_metadata(table, metadata);
-                }
+                row_dump::observe_schema(sink.records, schema, metadata);
                 ("schema", RecordOutcome::Used)
             }
             Ok(Line::Gone { table }) => (table, RecordOutcome::skipped(GONE_SKIPPED)),
@@ -233,7 +216,7 @@ fn response(
     state: &mut dyn ExportState,
 ) -> Result<RecordOutcome, String> {
     sink.records.fields("responses", row, &RESPONSE);
-    let Some(native) = row.str("id").filter(|id| !id.is_empty()) else {
+    let Some(native) = row.text("id") else {
         return Ok(RecordOutcome::unreadable("response row without an ID"));
     };
     let Some(conversation) = row.str("conversation_id") else {
@@ -266,27 +249,14 @@ fn response(
         } else {
             None
         };
-        let (at, accuracy) = time::parts(recorded);
         let mut message = Message {
-            id: id.clone(),
-            session: session.clone(),
             parent: previous,
-            role,
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
             model: model.filter(|_| assistant).map(str::to_owned),
             prompt_kind,
             blocks: vec![Block::Text {
                 text: text.to_owned(),
             }],
-            usage: Usage::default(),
-            stop_reason: None,
-            reported_cost_usd: None,
-            duration_ms: None,
-            production: Default::default(),
-            attrs: Default::default(),
+            ..Message::new(id.clone(), session.clone(), role, recorded)
         };
         if assistant {
             message.duration_ms = row.get("duration_ms").and_then(Json::as_u64);

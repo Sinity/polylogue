@@ -106,7 +106,7 @@ fn records(raw: &Json) -> HashMap<&str, Option<(String, &Json)>> {
         let Some(msg) = node.get("message").filter(|m| m.is_object()) else {
             continue;
         };
-        let id = msg.str("id").filter(|s| !s.is_empty()).unwrap_or(key);
+        let id = msg.text("id").unwrap_or(key);
         let key = key.replace('~', "~0").replace('/', "~1");
         insert(
             id,

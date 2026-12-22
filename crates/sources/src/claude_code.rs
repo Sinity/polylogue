@@ -17,12 +17,13 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 7);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
 mod fields;
 pub mod instructions;
+pub(crate) mod workflow_run;
 
 pub mod side;
 
@@ -185,13 +186,16 @@ pub(crate) struct ParserState {
     /// them. A result record names that record (`sourceToolAssistantUUID`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_calls: BTreeMap<String, Vec<String>>,
+    /// The agents a Workflow run started for each of its tasks, in order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attempts: BTreeMap<String, Vec<String>>,
 }
 
 impl ParserState {
     /// The prompt a record belongs to: its own `promptId`, else the
     /// session's latest.
     fn prompt(&mut self, session: &str, v: &Json) -> Option<String> {
-        match v.str("promptId").filter(|s| !s.is_empty()) {
+        match v.text("promptId") {
             Some(prompt) => {
                 self.prompts.insert(session.to_owned(), prompt.to_owned());
                 Some(prompt.to_owned())
@@ -206,10 +210,7 @@ impl ParserState {
     /// exactly one open call. Returns the open calls of the named record as
     /// they were before this record answered any.
     fn pair_calls(&mut self, v: &Json, role: Role, blocks: &mut [Block]) -> Vec<String> {
-        let source = v
-            .str("sourceToolAssistantUUID")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let source = v.text("sourceToolAssistantUUID").map(str::to_owned);
         let before = source
             .as_ref()
             .and_then(|uuid| self.open_calls.get(uuid).cloned())
@@ -224,7 +225,7 @@ impl ParserState {
                     _ => None,
                 })
                 .collect();
-            if let Some(uuid) = v.str("uuid").filter(|s| !s.is_empty())
+            if let Some(uuid) = v.text("uuid")
                 && !calls.is_empty()
             {
                 self.open_calls.insert(uuid.to_owned(), calls);
@@ -269,7 +270,7 @@ impl ParserState {
                     input,
                     ..
                 } if tool == "Task" => {
-                    if let Some(prompt) = input.str("prompt").filter(|prompt| !prompt.is_empty()) {
+                    if let Some(prompt) = input.text("prompt") {
                         self.open_tasks
                             .entry(native.to_owned())
                             .or_default()
@@ -339,8 +340,7 @@ impl ClaudeCode {
         match &self.file {
             File::Subagent { stem } => {
                 let native = v
-                    .str("agentId")
-                    .filter(|s| !s.is_empty())
+                    .text("agentId")
                     .map(|a| format!("agent-{a}"))
                     .unwrap_or_else(|| stem.clone());
                 let kind = agent_kind(&native);
@@ -356,15 +356,10 @@ impl ClaudeCode {
                 sidechain_start: false,
             },
             File::Main { stem } => {
-                let base = v
-                    .str("sessionId")
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(stem)
-                    .to_owned();
+                let base = v.text("sessionId").unwrap_or(stem).to_owned();
                 if v.bool("isSidechain") == Some(true) {
                     let uuid = v
-                        .str("uuid")
-                        .filter(|uuid| !uuid.is_empty())
+                        .text("uuid")
                         .map(str::to_owned)
                         .unwrap_or_else(|| crate::content_ids::untagged_hash(v));
                     let earlier = parser_state
@@ -429,10 +424,7 @@ impl ClaudeCode {
         } else {
             stated.clone()
         };
-        if let Some(parent) = v
-            .str("resumeSessionId")
-            .filter(|s| !s.is_empty())
-            .and_then(session_id)
+        if let Some(parent) = v.text("resumeSessionId").and_then(session_id)
             && parent != stated
         {
             link(
@@ -466,7 +458,7 @@ impl ClaudeCode {
             }
         }
         let mut s = Session::new(id.clone(), record_session.kind);
-        if let Some(cwd) = v.str("cwd").filter(|s| !s.is_empty()) {
+        if let Some(cwd) = v.text("cwd") {
             // A step's directories continue from the one the session was
             // last in, so its moves, a move back included, join the earlier
             // ones (`Session::merge`).
@@ -480,17 +472,16 @@ impl ClaudeCode {
                 .cwd
                 .insert(id.native().as_str().to_owned(), cwd.to_owned());
         }
-        if let Some(branch) = v.str("gitBranch").filter(|s| !s.is_empty()) {
+        if let Some(branch) = v.text("gitBranch") {
             s.git_branch = Some(branch.to_owned());
         }
-        if let Some(version) = v.str("version").filter(|s| !s.is_empty()) {
+        if let Some(version) = v.text("version") {
             s.tool_version = Some(version.to_owned());
         }
         if let Some(at) = v.get("timestamp").and_then(time::rfc3339) {
-            s.offer_start(at.timestamp(), at.accuracy())
-                .expect("decoded source time is valid");
+            s.offer_start(at);
         }
-        if let Some(mode) = v.str("sessionKind").filter(|s| !s.is_empty()) {
+        if let Some(mode) = v.text("sessionKind") {
             s.mode = Some(mode.to_owned());
         }
         state(out, s);
@@ -531,11 +522,11 @@ impl ClaudeCode {
         v: &Json,
         out: &mut Output,
     ) {
-        if let Some(slug) = v.str("slug").filter(|s| !s.is_empty()) {
+        if let Some(slug) = v.text("slug") {
             let data = serde_json::json!({ "slug": slug, "file": format!("plans/{slug}.md") });
             self.name_event(parser_state, record, v, out, "plan", slug, data);
         }
-        if let Some(team) = v.str("teamName").filter(|s| !s.is_empty()) {
+        if let Some(team) = v.text("teamName") {
             let data = serde_json::json!({ "team": team });
             self.name_event(parser_state, record, v, out, "team", team, data);
         }
@@ -552,14 +543,10 @@ impl ClaudeCode {
         name: &str,
         data: Json,
     ) {
-        let Some(stem) = v
-            .str("sessionId")
-            .filter(|s| !s.is_empty())
-            .or(match &self.file {
-                File::Main { stem } | File::Subagent { stem } => Some(stem.as_str()),
-                File::Journal { .. } => None,
-            })
-        else {
+        let Some(stem) = v.text("sessionId").or(match &self.file {
+            File::Main { stem } | File::Subagent { stem } => Some(stem.as_str()),
+            File::Journal { .. } => None,
+        }) else {
             return;
         };
         let key = format!("{kind}\u{0}{stem}");
@@ -568,20 +555,15 @@ impl ClaudeCode {
         }
         parser_state.names.insert(key, name.to_owned());
         if let Some(session) = session_id(stem) {
-            out.push_event({
-                let (at, time_accuracy) =
-                    crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
-                Event {
-                    session: Some(session),
-                    kind: kind.to_owned(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: parser_state.last.clone(),
-                    range: Some(range(record)),
+            out.push_event(Event {
+                after: parser_state.last.clone(),
+                range: Some(record.range()),
+                ..Event::new(
+                    Some(session),
+                    kind.to_owned(),
+                    v.get("timestamp").and_then(time::rfc3339),
                     data,
-                }
+                )
             });
         }
     }
@@ -605,20 +587,15 @@ impl ClaudeCode {
         let Some(session) = session else {
             return RecordOutcome::unreadable("session ID is empty");
         };
-        out.push_event({
-            let (at, time_accuracy) =
-                crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
-            Event {
-                session: Some(session),
-                kind: kind.to_owned(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: parser_state.last.clone(),
-                range: Some(range(record)),
-                data: context_boundary(kind, v),
-            }
+        out.push_event(Event {
+            after: parser_state.last.clone(),
+            range: Some(record.range()),
+            ..Event::new(
+                Some(session),
+                kind.to_owned(),
+                v.get("timestamp").and_then(time::rfc3339),
+                context_boundary(kind, v),
+            )
         });
         RecordOutcome::Used
     }
@@ -644,7 +621,7 @@ impl ClaudeCode {
         if let Some(mut other) = pending.take_if(|b| {
             b.session.as_ref().map(|s| s.native().as_str()) != Some(record_session.native.as_str())
         }) {
-            other.range = other.range.map(|(start, _)| (start, range(record).1));
+            other.range = other.range.map(|(start, _)| (start, record.range().1));
             out.push_event(other);
         }
         let own = if pending.is_none() {
@@ -657,7 +634,7 @@ impl ClaudeCode {
         };
         let outcome = self.message(parser_state, decoded, Role::User, out, records);
         if let Some(mut boundary) = pending.or(own) {
-            boundary.range = boundary.range.map(|(start, _)| (start, range(record).1));
+            boundary.range = boundary.range.map(|(start, _)| (start, record.range().1));
             let mut data: polylogue_model::CompactionBoundary =
                 serde_json::from_value(boundary.data.clone()).unwrap_or_default();
             data.summary = parser_state.last.clone();
@@ -689,30 +666,29 @@ impl ClaudeCode {
         let Some(session) = self.session(parser_state, v, record_session, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
-        let (at, time_accuracy) = crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
+        let at = v.get("timestamp").and_then(time::rfc3339);
         let mut invalid = None;
         if let Some(failed) = v.get("attachment").and_then(|a| a.get("failedMcpServers")) {
             match failed.as_array() {
                 Some(failed) => {
                     for server in failed {
-                        let Some(name) = server.str("name").filter(|s| !s.is_empty()) else {
+                        let Some(name) = server.text("name") else {
                             invalid = Some("a failed MCP server has no name");
                             continue;
                         };
                         out.push_event(Event {
-                            session: Some(session.clone()),
-                            kind: "mcp_server_failed".into(),
-                            at,
-                            at_quality: time_accuracy.quality,
-                            at_precision: time_accuracy.precision,
-                            at_until: time_accuracy.until,
                             after: parser_state.last.clone(),
-                            range: Some(range(record)),
-                            data: serde_json::json!({
-                                "name": name,
-                                "error": server.get("error"),
-                                "code": server.get("errorCode"),
-                            }),
+                            range: Some(record.range()),
+                            ..Event::new(
+                                Some(session.clone()),
+                                "mcp_server_failed",
+                                at,
+                                serde_json::json!({
+                                    "name": name,
+                                    "error": server.get("error"),
+                                    "code": server.get("errorCode"),
+                                }),
+                            )
                         });
                     }
                 }
@@ -737,7 +713,7 @@ impl ClaudeCode {
             }
         }
         if !blocks.is_empty() {
-            let (id, id_kind) = match v.str("uuid").filter(|s| !s.is_empty()) {
+            let (id, id_kind) = match v.text("uuid") {
                 Some(uuid) => (message_id(uuid), IdKind::Native),
                 None => (
                     crate::content_ids::named(&session, Role::System, &blocks, record.offset),
@@ -747,33 +723,16 @@ impl ClaudeCode {
             let Some(id) = id else {
                 return RecordOutcome::unreadable("message ID is empty");
             };
-            out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                offset: record.offset,
-                end: range(record).1,
+            out.messages.push(MessageRow::new(
+                record.range(),
                 id_kind,
-                message: Message {
-                    id: id.clone(),
-                    session,
+                Message {
                     parent: written_parent(v),
-                    role: Role::System,
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    model: None,
                     prompt_kind: Some(PromptKind::InjectedContext),
                     blocks,
-                    usage: Usage::default(),
-                    stop_reason: None,
-                    reported_cost_usd: None,
-                    duration_ms: None,
-                    attrs: Default::default(),
-                    production: Production::default(),
+                    ..Message::new(id.clone(), session, Role::System, at)
                 },
-                attributes: Default::default(),
-            });
+            ));
             parser_state.last = Some(id);
         }
         match invalid {
@@ -807,7 +766,7 @@ impl ClaudeCode {
             let Some(session) = self.session(parser_state, v, record_session, out) else {
                 return RecordOutcome::unreadable("session ID is empty");
             };
-            let (id, id_kind) = match v.str("uuid").filter(|s| !s.is_empty()) {
+            let (id, id_kind) = match v.text("uuid") {
                 Some(uuid) => (message_id(uuid), IdKind::Native),
                 None => (
                     crate::content_ids::named(&session, Role::System, &blocks, record.offset),
@@ -828,47 +787,34 @@ impl ClaudeCode {
                 .map(|(block, source_index)| polylogue_model::ParsedHookField {
                     block,
                     start: record.offset,
-                    end: range(record).1,
+                    end: record.range().1,
                     pointer: format!("/hookAdditionalContext/{source_index}"),
                 })
                 .collect();
             out.messages.push(MessageRow {
-                response: None,
-                page_text: false,
-                offset: record.offset,
-                end: range(record).1,
-                id_kind,
-                message: {
-                    let (at, time_accuracy) =
-                        crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
+                attributes: polylogue_model::MessageAttributes {
+                    hook_fields,
+                    ..Default::default()
+                },
+                ..MessageRow::new(
+                    record.range(),
+                    id_kind,
                     Message {
-                        id: id.clone(),
-                        session,
                         parent: written_parent(v),
-                        role: Role::System,
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        model: None,
                         prompt_kind: Some(if injected_context {
                             PromptKind::InjectedContext
                         } else {
                             PromptKind::Harness
                         }),
                         blocks,
-                        usage: Usage::default(),
-                        stop_reason: None,
-                        reported_cost_usd: None,
-                        duration_ms: None,
-                        attrs: Default::default(),
-                        production: Production::default(),
-                    }
-                },
-                attributes: polylogue_model::MessageAttributes {
-                    hook_fields,
-                    ..Default::default()
-                },
+                        ..Message::new(
+                            id.clone(),
+                            session,
+                            Role::System,
+                            v.get("timestamp").and_then(time::rfc3339),
+                        )
+                    },
+                )
             });
             parser_state.last = Some(id);
         }
@@ -913,7 +859,7 @@ impl ClaudeCode {
         let msg = v.get("message").unwrap_or(&Json::Null);
         let content = msg.get("content").unwrap_or(&Json::Null);
         let mut blocks = blocks::blocks(v, content, &mut out.blobs);
-        let end = range(record).1;
+        let end = record.range().1;
         let copied = fork.is_some();
         let (id, id_kind) = if let Some((parent, message)) = fork {
             let child = child.expect("a copy has a named child");
@@ -940,7 +886,7 @@ impl ClaudeCode {
             }
             (Some(message), IdKind::Native)
         } else {
-            match v.str("uuid").filter(|s| !s.is_empty()) {
+            match v.text("uuid") {
                 Some(uuid) => (message_id(uuid), IdKind::Native),
                 None => (
                     crate::content_ids::named_blocks(&session, role, &mut blocks, record.offset),
@@ -978,11 +924,8 @@ impl ClaudeCode {
             None
         };
         let usage = msg.get("usage").map(usage).unwrap_or_default();
-        let stop_reason = msg
-            .str("stop_reason")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let model = msg.str("model").filter(|s| !s.is_empty());
+        let stop_reason = msg.text("stop_reason").map(str::to_owned);
+        let model = msg.text("model");
         // This reserved value marks a runtime-authored notice.
         let harness = role == Role::Assistant && model == Some("<synthetic>");
         let model = model.filter(|_| !harness).map(str::to_owned);
@@ -1024,47 +967,36 @@ impl ClaudeCode {
         // message. Runtime notices keep their own record identity.
         let response = (role == Role::Assistant && !harness)
             .then(|| {
-                msg.str("id")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| v.str("requestId").filter(|s| !s.is_empty()))
+                msg.text("id")
+                    .or_else(|| v.text("requestId"))
                     .map(str::to_owned)
             })
             .flatten();
-        let message = {
-            let (at, time_accuracy) =
-                crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
-            Message {
-                id: id.clone(),
+        let message = Message {
+            parent: written_parent(v),
+            model,
+            prompt_kind: if harness {
+                Some(PromptKind::Harness)
+            } else {
+                prompt_kind
+            },
+            blocks,
+            usage,
+            stop_reason,
+            reported_cost_usd: cost,
+            duration_ms: duration,
+            attrs,
+            production,
+            ..Message::new(
+                id.clone(),
                 session,
-                parent: written_parent(v),
                 role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model,
-                prompt_kind: if harness {
-                    Some(PromptKind::Harness)
-                } else {
-                    prompt_kind
-                },
-                blocks,
-                usage,
-                stop_reason,
-                reported_cost_usd: cost,
-                duration_ms: duration,
-                attrs,
-                production,
-            }
+                v.get("timestamp").and_then(time::rfc3339),
+            )
         };
         out.messages.push(MessageRow {
             response,
-            page_text: false,
-            id_kind,
-            offset: record.offset,
-            end,
-            message,
-            attributes: Default::default(),
+            ..MessageRow::new((record.offset, end), id_kind, message)
         });
         parser_state.last = Some(id);
         RecordOutcome::Used
@@ -1090,10 +1022,7 @@ impl ClaudeCode {
         let Some(parent) = self.own_session(out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
-        if let Some(agent) = v
-            .str("agentId")
-            .filter(|s| !s.is_empty())
-            .map(|a| format!("agent-{a}"))
+        if let Some(agent) = v.text("agentId").map(|a| format!("agent-{a}"))
             && let Some(child) = session_id(&agent)
         {
             link(
@@ -1103,17 +1032,41 @@ impl ClaudeCode {
                 child.clone(),
                 "workflow journal",
             );
-            if let Some(label) = v.str("label").filter(|s| !s.is_empty()) {
+            if let Some(label) = v.text("label") {
                 let mut agent = Session::new(child, SessionKind::Subagent);
                 agent.offer_title(label, TitleSource::AgentName);
                 state(out, agent);
             }
         }
-        self.event(parser_state, decoded, kind, out)
+        let (key, agent) = (v.text("key"), v.text("agentId"));
+        let outcome = self.event(parser_state, decoded, kind, out);
+        if outcome != RecordOutcome::Used {
+            return outcome;
+        }
+        let event = &mut out.events.last_mut().expect("the event just sent").event;
+        if let (Some(data), File::Journal { run, .. }) = (event.data.as_object_mut(), &self.file) {
+            data.insert("run".into(), run.as_str().into());
+            // A task keeps its key when the run starts another agent for
+            // it, so the agents started under one key are its attempts. The
+            // result names the one whose answer the run took.
+            if let (Some(key), Some(agent)) = (key, agent) {
+                let attempts = parser_state.attempts.entry(key.to_owned()).or_default();
+                let known = attempts.iter().position(|started| started == agent);
+                let at = known.unwrap_or(attempts.len());
+                if known.is_none() {
+                    attempts.push(agent.to_owned());
+                }
+                data.insert("attempt".into(), (at + 1).into());
+                if at > 0 {
+                    data.insert("retry_of".into(), attempts[at - 1].as_str().into());
+                }
+            }
+        }
+        outcome
     }
 
     fn title(&self, v: &Json, field: &str, source: TitleSource, out: &mut Output) -> RecordOutcome {
-        let Some(text) = v.str(field).filter(|s| !s.is_empty()) else {
+        let Some(text) = v.text(field) else {
             return RecordOutcome::skipped(format!("no {field}"));
         };
         if self
@@ -1153,7 +1106,7 @@ fn prompt_kind(
     if delegated && !human && written {
         return Some(PromptKind::Model);
     }
-    let entry = v.str("entrypoint").filter(|s| !s.is_empty());
+    let entry = v.text("entrypoint");
     let supplied = v.str("promptSource") == Some("sdk")
         || entry.is_some_and(|e| e.starts_with("sdk"))
         || started_with && entry.is_none();
@@ -1192,29 +1145,19 @@ fn link_at(
     evidence: &str,
 ) {
     out.links.push(Link {
-        kind,
         copies_prefix: evidence == "fork-context-ref",
-        reason: None,
-        parent,
-        child,
         branch_point: at,
         call_id,
-        evidence: evidence.to_owned(),
+        ..Link::new(kind, parent, child, evidence.to_owned())
     });
 }
 
 /// The record's parent as the source names it.
 fn written_parent(v: &Json) -> Option<MessageId> {
-    v.str("parentUuid")
-        .filter(|s| !s.is_empty())
-        .and_then(message_id)
+    v.text("parentUuid").and_then(message_id)
 }
 
 /// Where a record starts and ends in its input.
-fn range(record: Record<'_>) -> (u64, u64) {
-    (record.offset, record.offset + record.bytes.len() as u64)
-}
-
 /// Claude Code's subscription windows: five hours from the first response
 /// after the last window ended, and a week on a fixed schedule. They exist
 /// whether or not a turn was ever refused.
@@ -1234,12 +1177,12 @@ pub(crate) const QUOTA_LIMITS: &[QuotaLimit] = &[
 /// `quotaLimits`, which Claude Code records only when it refuses a turn:
 /// `{status, resetsAt, rateLimitType}`.
 fn quota(q: &Json) -> Option<QuotaSample> {
-    let kind = q.str("rateLimitType").filter(|s| !s.is_empty())?;
+    let kind = q.text("rateLimitType")?;
     let limit = QUOTA_LIMITS.iter().find(|l| {
         kind == l.limit
             || (l.minutes == polylogue_model::WEEK_MINUTES && kind.starts_with("seven_day"))
     })?;
-    let status = q.str("status").filter(|s| !s.is_empty()).map(str::to_owned);
+    let status = q.text("status").map(str::to_owned);
     Some(QuotaSample {
         windows: vec![QuotaWindow {
             limit: QuotaLimit {
@@ -1259,7 +1202,7 @@ fn quota(q: &Json) -> Option<QuotaSample> {
 /// How the harness produced a message: settings, attribution and the
 /// API's diagnostics (`Production`).
 fn production(v: &Json, msg: &Json) -> Production {
-    let s = |k: &str| v.str(k).filter(|s| !s.is_empty()).map(str::to_owned);
+    let s = |k: &str| v.text(k).map(str::to_owned);
     let kept = |x: Option<&Json>| x.filter(|x| !x.is_null()).cloned();
     Production {
         server_tool_use: msg
@@ -1365,7 +1308,7 @@ fn message_attrs(record: &Json, message: &Json, blocks: &[Block]) -> serde_json:
         ("promptSource", "prompt_source"),
         ("entrypoint", "entrypoint"),
     ] {
-        if let Some(value) = record.str(field).filter(|s| !s.is_empty()) {
+        if let Some(value) = record.text(field) {
             attrs.insert(attr.into(), Json::String(value.to_owned()));
         }
     }
@@ -1446,11 +1389,8 @@ pub(crate) fn usage(u: &Json) -> Usage {
         cache_write_long: u
             .get("cache_creation")
             .and_then(|c| c.u64("ephemeral_1h_input_tokens")),
-        service_tier: u
-            .str("service_tier")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        speed: u.str("speed").filter(|s| !s.is_empty()).map(str::to_owned),
+        service_tier: u.text("service_tier").map(str::to_owned),
+        speed: u.text("speed").map(str::to_owned),
     }
 }
 
@@ -1572,12 +1512,10 @@ impl Parser for ClaudeCode {
     }
 
     fn kind(&self, v: &Json) -> String {
-        let ty = v.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let ty = v.text("type").unwrap_or("?");
         let sub = match ty {
-            "system" => v.str("subtype").filter(|s| !s.is_empty()),
-            "progress" => v
-                .get("data")
-                .and_then(|d| d.str("type").filter(|s| !s.is_empty())),
+            "system" => v.text("subtype"),
+            "progress" => v.get("data").and_then(|d| d.text("type")),
             _ => None,
         };
         match sub {
@@ -1598,7 +1536,7 @@ impl Parser for ClaudeCode {
         if !v.is_object() {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
-        let Some(ty) = v.str("type").filter(|s| !s.is_empty()) else {
+        let Some(ty) = v.text("type") else {
             return RecordOutcome::skipped("no type field");
         };
         if first {
@@ -1618,9 +1556,8 @@ impl Parser for ClaudeCode {
         if record_session.kind == SessionKind::Sidechain {
             self.sidechain(parser_state, v, ty, &record_session, out);
         }
-        let hook = (ty == "system"
-            && v.str("subtype").filter(|s| !s.is_empty()) == Some("stop_hook_summary"))
-        .then(|| hook_text(v));
+        let hook = (ty == "system" && v.text("subtype") == Some("stop_hook_summary"))
+            .then(|| hook_text(v));
         let message_record = matches!(ty, "user" | "assistant")
             || (ty == "summary" && v.get("message").is_some())
             || hook
@@ -1646,14 +1583,14 @@ impl Parser for ClaudeCode {
         let summary = (ty == "user" && v.bool("isCompactSummary") == Some(true))
             || (ty == "summary" && v.get("message").is_some());
         if !summary && let Some(mut boundary) = parser_state.pending_boundary.take() {
-            boundary.range = boundary.range.map(|(start, _)| (start, range(record).1));
+            boundary.range = boundary.range.map(|(start, _)| (start, record.range().1));
             out.push_event(boundary);
         }
         match ty {
             "user" if summary => self.compaction_summary(parser_state, decoded, out, records),
             "user" => self.message(parser_state, decoded, Role::User, out, records),
             "assistant" => self.message(parser_state, decoded, Role::Assistant, out, records),
-            "system" => match v.str("subtype").filter(|s| !s.is_empty()) {
+            "system" => match v.text("subtype") {
                 Some("stop_hook_summary") => self.hook_summary(
                     parser_state,
                     decoded,
@@ -1726,7 +1663,7 @@ impl Parser for ClaudeCode {
                 self.event(parser_state, decoded, "queue", out)
             }
             "relocated" => {
-                if let Some(dir) = v.str("relocatedCwd").filter(|s| !s.is_empty()) {
+                if let Some(dir) = v.text("relocatedCwd") {
                     self.own_session_with(out, |s| s.offer_cwd(dir));
                 }
                 self.event(parser_state, decoded, "relocated", out)
@@ -1756,9 +1693,7 @@ impl Parser for ClaudeCode {
             "continued-in" => {
                 let (Some(parent), Some(child)) = (
                     self.own_session(out),
-                    v.str("continuedInSessionId")
-                        .filter(|s| !s.is_empty())
-                        .and_then(session_id),
+                    v.text("continuedInSessionId").and_then(session_id),
                 ) else {
                     return RecordOutcome::skipped("continued-in without a target");
                 };
@@ -1773,20 +1708,14 @@ impl Parser for ClaudeCode {
             }
             "fork-context-ref" => {
                 let child = self.session(parser_state, v, &record_session, out);
-                let (Some(parent), Some(child)) = (
-                    v.str("parentSessionId")
-                        .filter(|s| !s.is_empty())
-                        .and_then(session_id),
-                    child,
-                ) else {
+                let (Some(parent), Some(child)) =
+                    (v.text("parentSessionId").and_then(session_id), child)
+                else {
                     return RecordOutcome::skipped("fork-context-ref without a parent");
                 };
                 // Evidence for the subagent link, with its branch point:
                 // never a second parent.
-                let at = v
-                    .str("parentLastUuid")
-                    .filter(|s| !s.is_empty())
-                    .and_then(message_id);
+                let at = v.text("parentLastUuid").and_then(message_id);
                 link_at(
                     out,
                     LinkKind::Spawn,
@@ -1800,7 +1729,7 @@ impl Parser for ClaudeCode {
             }
             "progress" => {
                 let data = v.get("data").unwrap_or(&Json::Null);
-                match data.str("type").filter(|s| !s.is_empty()) {
+                match data.text("type") {
                     Some("agent_progress") => {
                         self.agent_progress(parser_state, decoded, data, out, records)
                     }
@@ -1834,8 +1763,7 @@ impl ClaudeCode {
         out: &mut Output,
     ) {
         let uuid = v
-            .str("uuid")
-            .filter(|uuid| !uuid.is_empty())
+            .text("uuid")
             .map(str::to_owned)
             .unwrap_or_else(|| crate::content_ids::untagged_hash(v));
         if record_session.sidechain_start
@@ -1892,20 +1820,9 @@ impl ClaudeCode {
     /// replay; this is said once per file.
     fn compaction_ownership(&self, record: Record<'_>, v: &Json, out: &mut Output) {
         let session = self.own_session(out);
-        let (at, accuracy) = crate::time::parts(v.get("timestamp").and_then(time::rfc3339));
-        out.push_event(Event {
-            session,
-            kind: "compaction_ownership_unknown".into(),
-            at,
-            at_quality: accuracy.quality,
-            at_precision: accuracy.precision,
-            at_until: accuracy.until,
-            after: None,
-            range: Some(range(record)),
-            data: serde_json::json!({
+        out.push_event(Event { range: Some(record.range()), ..Event::new(session, "compaction_ownership_unknown", v.get("timestamp").and_then(time::rfc3339), serde_json::json!({
                 "reason": "compactor identity and root carrier do not establish which work session owns the replay"
-            }),
-        });
+            })) });
     }
 
     /// An agent's progress as its parent's transcript records it: the spawn
@@ -1927,16 +1844,12 @@ impl ClaudeCode {
         records.fields("progress/agent_progress", v, &fields::AGENT_PROGRESS_FIELDS);
         let parent = self.session(parser_state, v, record_session, out);
         let child = data
-            .str("agentId")
-            .filter(|s| !s.is_empty())
+            .text("agentId")
             .and_then(|a| session_id(&format!("agent-{a}")));
         let (Some(parent), Some(child)) = (parent, child) else {
             return RecordOutcome::skipped("agent progress without an agent ID");
         };
-        let call = v
-            .str("parentToolUseID")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let call = v.text("parentToolUseID").map(str::to_owned);
         link_at(
             out,
             LinkKind::Spawn,
@@ -1953,7 +1866,7 @@ impl ClaudeCode {
                 },
             };
             let embedded = embedded_record(embedded, data);
-            let role = match embedded.str("type").filter(|s| !s.is_empty()) {
+            let role = match embedded.text("type") {
                 Some("assistant") => Role::Assistant,
                 Some("user") => Role::User,
                 _ => {
@@ -2021,18 +1934,17 @@ fn renders_context(v: &Json) -> bool {
 /// parent belongs under the nearest message above it; a compaction boundary
 /// points there through `logicalParentUuid`.
 fn alias_row(record: Record<'_>, v: &Json, out: &mut Output) {
-    let Some(name) = v.str("uuid").filter(|s| !s.is_empty()).and_then(message_id) else {
+    let Some(name) = v.text("uuid").and_then(message_id) else {
         return;
     };
-    let (offset, end) = range(record);
+    let (offset, end) = record.range();
     out.aliases.push(polylogue_model::Alias {
         offset,
         end,
         name,
         target: v
-            .str("logicalParentUuid")
-            .filter(|s| !s.is_empty())
-            .or_else(|| v.str("parentUuid").filter(|s| !s.is_empty()))
+            .text("logicalParentUuid")
+            .or_else(|| v.text("parentUuid"))
             .and_then(message_id),
     });
 }

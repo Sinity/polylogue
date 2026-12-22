@@ -162,19 +162,9 @@ fn file_event(
     let Some(session) = session_id(session) else {
         return RecordOutcome::unreadable("session ID in the path is empty");
     };
-    out.push_event({
-        let (at, time_accuracy) = crate::time::parts(None);
-        Event {
-            session: Some(session),
-            kind: kind.to_owned(),
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            after: None,
-            range: Some((0, len as u64)),
-            data,
-        }
+    out.push_event(Event {
+        range: Some((0, len as u64)),
+        ..Event::new(Some(session), kind.to_owned(), None, data)
     });
     RecordOutcome::Used
 }
@@ -253,9 +243,7 @@ impl DocumentParser for SideFile {
                 let reference = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
                 let call = (reference.starts_with("toolu_") || reference.starts_with("call_"))
                     .then_some(reference);
-                let data = serde_json::json!({
-                    "file": name, "ref": reference, "call_id": call, "size": len,
-                });
+                let data = crate::tool_output::facts(name, call, len);
                 (
                     "tool_output_file",
                     file_event(session, "tool_output_file", data, len, sink.out),
@@ -283,11 +271,7 @@ fn job_state(bytes: &[u8], len: usize, out: &mut Output) -> RecordOutcome {
         Ok(v) => v,
         Err(d) => return d,
     };
-    let Some(sid) = v
-        .str("sessionId")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-    else {
+    let Some(sid) = v.text("sessionId").map(str::to_owned) else {
         return RecordOutcome::unreadable("job state without a sessionId");
     };
     let sid = sid.as_str();
@@ -307,8 +291,7 @@ fn job_state(bytes: &[u8], len: usize, out: &mut Output) -> RecordOutcome {
         s.offer_cwd(cwd);
     }
     if let Some(at) = v.get("createdAt").and_then(time::rfc3339) {
-        s.offer_start(at.timestamp(), at.accuracy())
-            .expect("decoded source time is valid");
+        s.offer_start(at);
     }
     if let Some(version) = v.str("cliVersion") {
         s.tool_version = Some(version.to_owned());
@@ -319,16 +302,8 @@ fn job_state(bytes: &[u8], len: usize, out: &mut Output) -> RecordOutcome {
         .filter(|p| *p != sid)
         .and_then(session_id)
     {
-        out.links.push(Link {
-            kind: LinkKind::Resume,
-            copies_prefix: false,
-            reason: None,
-            parent,
-            child: id,
-            branch_point: None,
-            call_id: None,
-            evidence: "resumeSessionId".to_owned(),
-        });
+        out.links
+            .push(Link::new(LinkKind::Resume, parent, id, "resumeSessionId"));
     }
     file_event(sid, "background_job", v, len, out)
 }
@@ -350,14 +325,8 @@ fn spawn_link(stem: &str, session: Option<&str>, v: &Json, out: &mut Output) {
         return;
     }
     out.links.push(Link {
-        kind: LinkKind::Spawn,
-        copies_prefix: false,
-        reason: None,
-        parent,
-        child,
-        branch_point: None,
         call_id: Some(call.to_owned()),
-        evidence: "toolUseId".to_owned(),
+        ..Link::new(LinkKind::Spawn, parent, child, "toolUseId")
     });
 }
 
@@ -395,20 +364,14 @@ impl Parser for History {
         let Some(session) = session_id(sid) else {
             return RecordOutcome::unreadable("session ID is not valid");
         };
-        out.push_event({
-            let (at, time_accuracy) =
-                crate::time::parts(v.get("timestamp").and_then(crate::time::epoch_millis));
-            Event {
-                session: Some(session),
-                kind: "prompt_history".to_owned(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: Some(super::range(record)),
-                data: v.clone(),
-            }
+        out.push_event(Event {
+            range: Some(record.range()),
+            ..Event::new(
+                Some(session),
+                "prompt_history",
+                v.get("timestamp").and_then(crate::time::epoch_millis),
+                v.clone(),
+            )
         });
         RecordOutcome::Used
     }

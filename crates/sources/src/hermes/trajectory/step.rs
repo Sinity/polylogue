@@ -85,6 +85,7 @@ pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
                     output,
                     data: (!data.is_empty()).then_some(Json::Object(data)),
                     attachments,
+                    output_file: None,
                 });
             }
         } else {
@@ -99,7 +100,7 @@ pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
 }
 
 fn nonempty_str<'a>(value: &'a Json, field: &str) -> Option<&'a str> {
-    value.str(field).filter(|s| !s.is_empty())
+    value.text(field)
 }
 
 fn content(value: &Json, blocks: &mut Vec<Block>, limits: &mut Vec<&'static str>) {

@@ -83,6 +83,7 @@ fn counts_follow_script_calls_and_late_results() {
         output: Some("failed".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     }];
     apply(
         &w,
@@ -101,6 +102,7 @@ fn counts_follow_script_calls_and_late_results() {
         output: Some("done".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     }];
     apply(
         &w,

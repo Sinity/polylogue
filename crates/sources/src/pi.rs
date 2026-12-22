@@ -8,8 +8,8 @@ use std::path::Path;
 
 use polylogue_model::{
     Alias, ApiError, Attachment, AttachmentDirection, Block, CompactionBoundary, Event, Json,
-    JsonExt, KeptRange, Message, MessageId, Production, PromptKind, RecordOutcome, Role, Session,
-    SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome, UnknownReason, Usage,
+    JsonExt, KeptRange, Message, MessageId, PromptKind, RecordOutcome, Role, Session, SessionId,
+    SessionKind, TitleSource, ToolAction, ToolOutcome, UnknownReason, Usage,
 };
 
 use crate::document::{message_id, session_id, time_of};
@@ -95,8 +95,7 @@ impl Parser for Pi {
                 }
                 let mut session = Session::new(id.clone(), SessionKind::Main);
                 session.cwd.extend(entry.str("cwd").map(str::to_owned));
-                let (at, time) = crate::time::parts(entry.get("timestamp").and_then(time_of));
-                session.set_time(at, time).expect("valid source time");
+                session.set_time(entry.get("timestamp").and_then(time_of));
                 *state = State::Session(id.clone());
                 out.sessions.push(session);
                 out.push_event(event(id, None, record, "pi_session", entry));
@@ -120,7 +119,7 @@ impl Parser for Pi {
                 None => return RecordOutcome::unreadable("missing or invalid Pi parentId"),
             },
         };
-        let range = (record.offset, record.offset + record.bytes.len() as u64);
+        let range = record.range();
 
         let parsed = match kind {
             "message" => parse_message(entry, session, id.clone(), parent.clone(), out)
@@ -214,15 +213,8 @@ impl Parser for Pi {
                 message
                     .attrs
                     .extend(crate::fields::attributes(entry, fields));
-                out.messages.push(MessageRow {
-                    offset: range.0,
-                    end: range.1,
-                    id_kind: Default::default(),
-                    page_text: false,
-                    response: None,
-                    message,
-                    attributes: Default::default(),
-                });
+                out.messages
+                    .push(MessageRow::new(range, Default::default(), message));
                 records.fields(kind, entry, fields);
                 RecordOutcome::Used
             }
@@ -243,17 +235,15 @@ fn event(
     kind: &str,
     data: &Json,
 ) -> Event {
-    let (at, time) = crate::time::parts(data.get("timestamp").and_then(time_of));
     Event {
-        session: Some(session),
-        kind: kind.into(),
-        at,
-        at_quality: time.quality,
-        at_precision: time.precision,
-        at_until: time.until,
         after,
-        range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-        data: data.clone(),
+        range: Some(record.range()),
+        ..Event::new(
+            Some(session),
+            kind,
+            data.get("timestamp").and_then(time_of),
+            data.clone(),
+        )
     }
 }
 
@@ -303,25 +293,15 @@ fn message(
     role: Role,
     prompt_kind: Option<PromptKind>,
 ) -> Message {
-    let (at, time) = crate::time::parts(entry.get("timestamp").and_then(time_of));
     Message {
-        id,
-        session: session.clone(),
         parent,
-        role,
-        at,
-        at_quality: time.quality,
-        at_precision: time.precision,
-        at_until: time.until,
-        model: None,
         prompt_kind,
-        blocks: Vec::new(),
-        usage: Usage::default(),
-        stop_reason: None,
-        reported_cost_usd: None,
-        duration_ms: None,
-        production: Production::default(),
-        attrs: Default::default(),
+        ..Message::new(
+            id,
+            session.clone(),
+            role,
+            entry.get("timestamp").and_then(time_of),
+        )
     }
 }
 
@@ -437,6 +417,7 @@ fn tool_result(wire: &Json, out: &mut Output) -> Block {
             Some(serde_json::json!({"details": details, "other_content": other}))
         },
         attachments,
+        output_file: None,
     }
 }
 

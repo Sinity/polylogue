@@ -765,9 +765,7 @@ fn joint_claim(session: &str, offset: u64, text: Option<&str>) -> MessageRow {
     let mut message = text_message("shared", "s", Role::Assistant, "", None);
     message.id = MessageId::parse("chatgpt:shared").unwrap();
     message.session = SessionId::parse(&format!("chatgpt:{session}")).unwrap();
-    message
-        .set_time(None, polylogue_model::TimeAccuracy::UNKNOWN)
-        .unwrap();
+    message.set_time(None);
     message.blocks = text
         .into_iter()
         .map(|text| Block::Text { text: text.into() })
@@ -1113,6 +1111,7 @@ fn with_call() -> Vec<Message> {
         output: Some("done".into()),
         data: None,
         attachments: Vec::new(),
+        output_file: None,
     }];
     vec![said("a", "first", 1_000), call, result]
 }

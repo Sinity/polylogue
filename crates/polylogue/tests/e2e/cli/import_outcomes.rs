@@ -377,9 +377,10 @@ fn an_unparsed_input_reads_back_as_it_was_stored() {
     assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
     assert!(out.stdout == unnamed);
     let source = source.to_str().unwrap();
-    // Stored, and never readable as sessions.
+    // Stored, and no parser reads it, so the import waits for none.
     let out = cli(&env, &["import", source, "--origin", "tool-context"]);
-    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.starts_with(b"stored: "), "{out:?}");
     let id = blake3::hash(&bytes).to_string();
 
     let out = cli(&env, &["dev", "input", &id]);

@@ -246,8 +246,7 @@ impl ExportParser for OtelGenAi {
         {
             let mut s = Session::new(sid.clone(), SessionKind::Main);
             if let Some(at) = span.start {
-                s.offer_start(at.timestamp(), at.accuracy())
-                    .expect("decoded source time is valid");
+                s.offer_start(at);
             }
             sink.out.sessions.push(s);
         }
@@ -388,7 +387,7 @@ fn model_span(
             continue;
         }
         let mut next_to_store = None;
-        let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
+        let (id, id_kind) = match m.text("id") {
             Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
             None => {
                 let Some(name) = crate::content_ids::unnumbered_message_id(sid, role, &blocks)
@@ -428,17 +427,9 @@ fn model_span(
             // occurrences of the same content were visited before it.
             first_sessions.remember_metadata(&key, &next.to_le_bytes())?;
         }
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(if is_output { span.start } else { None });
+        let message =
             Message {
-                id,
-                session: sid.clone(),
                 parent,
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
                 model: is_output.then(|| model.clone()).flatten(),
                 prompt_kind: (role == Role::User).then_some(if m.str("role") == Some("tool") {
                     PromptKind::Harness
@@ -452,7 +443,6 @@ fn model_span(
                     Usage::default()
                 },
                 stop_reason: m.str("finish_reason").map(str::to_owned),
-                reported_cost_usd: None,
                 duration_ms: match (is_output, span.start_ns, span.end_ns) {
                     (true, Some(a), Some(b)) if b >= a => Some((b - a) / 1_000_000),
                     _ => None,
@@ -465,27 +455,25 @@ fn model_span(
                 } else {
                     Default::default()
                 },
-                production: Default::default(),
-            }
-        };
+                ..Message::new(
+                    id,
+                    sid.clone(),
+                    role,
+                    if is_output { span.start } else { None },
+                )
+            };
         sink.push_message(id_kind, message);
     }
     Ok(())
 }
 
 fn span_event(span: &Span<'_>, sid: &polylogue_model::SessionId) -> Event {
-    let (at, time_accuracy) = crate::time::parts(span.interval());
-    Event {
-        session: Some(sid.clone()),
-        kind: "otel_span".into(),
-        at,
-        at_quality: time_accuracy.quality,
-        at_precision: time_accuracy.precision,
-        at_until: time_accuracy.until,
-        after: None,
-        range: None,
-        data: span.raw.clone(),
-    }
+    Event::new(
+        Some(sid.clone()),
+        "otel_span",
+        span.interval(),
+        span.raw.clone(),
+    )
 }
 
 fn tool_outcome(status: Option<&Json>) -> ToolOutcome {
@@ -499,7 +487,7 @@ fn tool_outcome(status: Option<&Json>) -> ToolOutcome {
 }
 
 fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<'_>) {
-    let coordinate = match span.raw.str("spanId").filter(|id| !id.is_empty()) {
+    let coordinate = match span.raw.text("spanId") {
         Some(id) if !span.trace.is_empty() => format!("{}:{id}", span.trace),
         _ => format!("span:{}", blake3::hash(span.raw.to_string().as_bytes())),
     };
@@ -526,31 +514,18 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
         None => Json::Null,
     };
     let mut emit = |id, parent, role, block, time| {
-        let (at, accuracy) = crate::time::parts(time);
         let is_result = role == Role::User;
         sink.push_message(
             polylogue_model::IdKind::Native,
             Message {
-                id,
-                session: sid.clone(),
                 parent,
-                role,
-                at,
-                at_quality: accuracy.quality,
-                at_precision: accuracy.precision,
-                at_until: accuracy.until,
-                model: None,
                 prompt_kind: is_result.then_some(PromptKind::Harness),
                 blocks: vec![block],
-                usage: Usage::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
                 production: polylogue_model::Production {
                     response_boundary_unknown: (!is_result).then_some(true),
                     ..Default::default()
                 },
-                attrs: Default::default(),
+                ..Message::new(id, sid.clone(), role, time)
             },
         );
     };
@@ -592,6 +567,7 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
                 }),
                 data: None,
                 attachments: Vec::new(),
+                output_file: None,
             },
             ended,
         );
@@ -639,6 +615,7 @@ fn parts(m: &Json) -> Vec<Block> {
                 },
                 data: None,
                 attachments: Vec::new(),
+                output_file: None,
             }),
             Some(other) => blocks.push(Block::Other {
                 type_name: other.to_owned(),

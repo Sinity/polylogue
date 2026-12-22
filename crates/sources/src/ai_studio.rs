@@ -354,7 +354,7 @@ impl ExportParser for AiStudio {
             }
             self.state.model = doc
                 .get("runSettings")
-                .and_then(|v| v.str("model").filter(|s| !s.is_empty()))
+                .and_then(|v| v.text("model"))
                 .map(|m| m.strip_prefix("models/").unwrap_or(m).to_owned());
         }
         Ok(Some(crate::parse::ParseStep::whole(
@@ -419,9 +419,7 @@ impl AiStudio {
                     && let Some(at) = chunk.get("createTime").and_then(time_of)
                 {
                     let mut session = Session::new(sid.clone(), SessionKind::Main);
-                    session
-                        .offer_start(at.timestamp(), at.accuracy())
-                        .expect("decoded source time is valid");
+                    session.offer_start(at);
                     sink.out.sessions.push(session);
                     self.state.started = true;
                 }
@@ -470,19 +468,9 @@ impl AiStudio {
             session.aliases = session_id(ORIGIN, &self.content_key).into_iter().collect();
         }
         sink.out.sessions.push(session);
-        let whole_prompt = |kind: &str, data: Json| {
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid.clone()),
-                kind: kind.into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: Some((0, self.state.length)),
-                data,
-            }
+        let whole_prompt = |kind: &str, data: Json| Event {
+            range: Some((0, self.state.length)),
+            ..Event::new(Some(sid.clone()), kind, None, data)
         };
         sink.push_event(whole_prompt(
             "run_settings",
@@ -517,16 +505,12 @@ impl AiStudio {
     /// chunk made a message.
     fn finish(&mut self, sid: &polylogue_model::SessionId, sink: &mut Sink<'_>) {
         for parent in std::mem::take(&mut self.state.parents) {
-            sink.out.links.push(Link {
-                kind: LinkKind::Fork,
-                copies_prefix: false,
-                reason: None,
+            sink.out.links.push(Link::new(
+                LinkKind::Fork,
                 parent,
-                child: sid.clone(),
-                branch_point: None,
-                call_id: None,
-                evidence: "branchParent.promptId".into(),
-            });
+                sid.clone(),
+                "branchParent.promptId",
+            ));
         }
         if !self.state.emitted {
             sink.records
@@ -536,10 +520,7 @@ impl AiStudio {
 }
 
 fn chunk_role(chunk: &Json) -> Option<&str> {
-    chunk
-        .str("role")
-        .filter(|s| !s.is_empty())
-        .or_else(|| chunk.str("author").filter(|s| !s.is_empty()))
+    chunk.text("role").or_else(|| chunk.text("author"))
 }
 
 /// `systemInstruction` is `{}` when empty, `{"text": …}` or
@@ -549,13 +530,13 @@ fn system_text(value: Option<&Json>) -> Option<String> {
     if let Some(text) = v.as_str() {
         return Some(text.to_owned());
     }
-    if let Some(t) = v.str("text").filter(|s| !s.is_empty()) {
+    if let Some(t) = v.text("text") {
         return Some(t.to_owned());
     }
     let joined: String = v
         .array("parts")?
         .iter()
-        .filter_map(|p| p.str("text").filter(|s| !s.is_empty()))
+        .filter_map(|p| p.text("text"))
         .collect();
     (!joined.is_empty()).then_some(joined)
 }
@@ -580,7 +561,7 @@ impl AiStudio {
         };
         // A chunk without an ID is named by its content, so deleting or
         // inserting a chunk leaves the others' IDs alone.
-        let (id, id_kind) = match chunk.str("id").filter(|s| !s.is_empty()) {
+        let (id, id_kind) = match chunk.text("id") {
             Some(id) => (
                 message_id(ORIGIN, &message_key(&self.native, "id", id)),
                 IdKind::Scoped,
@@ -638,7 +619,7 @@ impl AiStudio {
                     &mut blocks,
                     item,
                     item.bool("thought") == Some(true),
-                    item.str("thoughtSignature").filter(|s| !s.is_empty()),
+                    item.text("thoughtSignature"),
                 );
             }
             if let Some(code) = item.get("executableCode") {
@@ -657,10 +638,7 @@ impl AiStudio {
                     tool: Some("code_execution".into()),
                     action: ToolAction::Code,
                     input: code.clone(),
-                    command: code
-                        .str("code")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    command: code.text("code").map(str::to_owned),
                     path: None,
                 });
             }
@@ -669,7 +647,7 @@ impl AiStudio {
                 // several unanswered calls leave its call unknown.
                 let call_id = self.state.pending_call.take();
                 self.state.ambiguous_calls = false;
-                let outcome = match result.str("outcome").filter(|s| !s.is_empty()) {
+                let outcome = match result.text("outcome") {
                     Some("OUTCOME_OK") => ToolOutcome::Ok,
                     Some("OUTCOME_FAILED") => ToolOutcome::Error { reason: None },
                     Some("OUTCOME_DEADLINE_EXCEEDED") => ToolOutcome::Error {
@@ -683,12 +661,10 @@ impl AiStudio {
                     reported_duration_ms: None,
                     call_id,
                     outcome,
-                    output: result
-                        .str("output")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    output: result.text("output").map(str::to_owned),
                     data: Some(result.clone()),
                     attachments: Vec::new(),
+                    output_file: None,
                 });
             }
             if let Some(inline) = item.get("inlineData") {
@@ -697,20 +673,14 @@ impl AiStudio {
             // A file the part names by URI (`fileData`) rather than inlines.
             if let Some(file) = item.get("fileData") {
                 blocks.push(Block::File(Attachment {
-                    media_type: file
-                        .str("mimeType")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                    url: file
-                        .str("fileUri")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
+                    media_type: file.text("mimeType").map(str::to_owned),
+                    url: file.text("fileUri").map(str::to_owned),
                     direction: direction(role),
                     ..Attachment::default()
                 }));
             }
         }
-        if let Some(error) = chunk.str("errorMessage").filter(|s| !s.is_empty()) {
+        if let Some(error) = chunk.text("errorMessage") {
             blocks.push(Block::Other {
                 type_name: "error".into(),
                 data: Json::String(error.to_owned()),
@@ -725,16 +695,11 @@ impl AiStudio {
         for field in ["executableCode", "codeExecutionResult"] {
             message.attrs.remove(field);
         }
-        let (at, accuracy) = crate::time::parts(chunk.get("createTime").and_then(time_of));
-        message
-            .set_time(at, accuracy)
-            .expect("decoded source time is valid");
+
+        message.set_time(chunk.get("createTime").and_then(time_of));
         if role == Role::Assistant {
             message.model = self.state.model.clone();
-            message.stop_reason = chunk
-                .str("finishReason")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
+            message.stop_reason = chunk.text("finishReason").map(str::to_owned);
             let tokens = chunk.u64("tokenCount");
             message.usage = Usage {
                 output: tokens.filter(|_| !thought),
@@ -772,27 +737,9 @@ fn plain(
     role: Role,
     blocks: Vec<Block>,
 ) -> Message {
-    {
-        let (at, time_accuracy) = crate::time::parts(None);
-        Message {
-            id,
-            session,
-            parent: None,
-            role,
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            model: None,
-            prompt_kind: None,
-            blocks,
-            usage: Usage::default(),
-            stop_reason: None,
-            reported_cost_usd: None,
-            duration_ms: None,
-            attrs: Default::default(),
-            production: Default::default(),
-        }
+    Message {
+        blocks,
+        ..Message::new(id, session, role, None)
     }
 }
 
@@ -800,7 +747,7 @@ fn plain(
 /// A part carrying only a signature keeps it in place as reasoning whose
 /// text was not given, without inventing thought text.
 fn push_text(blocks: &mut Vec<Block>, item: &Json, thought: bool, signature: Option<&str>) {
-    let Some(text) = item.str("text").filter(|s| !s.is_empty()) else {
+    let Some(text) = item.text("text") else {
         if let Some(signature) = signature {
             blocks.push(Block::Thinking {
                 summary: None,
@@ -871,14 +818,8 @@ fn inline_attachment(
     sink: &mut Sink<'_>,
 ) -> Attachment {
     let mut a = Attachment {
-        media_type: inline
-            .str("mimeType")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
-        name: inline
-            .str("name")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        media_type: inline.text("mimeType").map(str::to_owned),
+        name: inline.text("name").map(str::to_owned),
         direction,
         ..Attachment::default()
     };
@@ -889,21 +830,11 @@ fn inline_attachment(
 /// Inline bytes in a part (`inlineData`): an image when the type says so,
 /// else a file.
 fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
-    let a = inline_attachment(inline, direction(role), sink);
-    if a.media_type
-        .as_deref()
-        .is_some_and(|m| m.starts_with("image/"))
-    {
-        Block::Image(a)
-    } else {
-        Block::File(a)
-    }
+    inline_attachment(inline, direction(role), sink).into_block()
 }
 
 fn drive_asset_id(doc: &Json) -> Option<&str> {
-    doc.str("id")
-        .filter(|s| !s.is_empty())
-        .or_else(|| doc.str("fileId").filter(|s| !s.is_empty()))
+    doc.text("id").or_else(|| doc.text("fileId"))
 }
 
 /// Drive files, inline bytes and YouTube videos attached to a chunk.
@@ -919,18 +850,10 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
         if let Some(doc) = chunk.get(key) {
             let a = Attachment {
                 name: doc
-                    .str("name")
-                    .filter(|s| !s.is_empty())
+                    .text("name")
                     .map(str::to_owned)
-                    .or_else(|| {
-                        doc.str("title")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    }),
-                media_type: doc
-                    .str("mimeType")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                    .or_else(|| doc.text("title").map(str::to_owned)),
+                media_type: doc.text("mimeType").map(str::to_owned),
                 source_id: drive_asset_id(doc).map(str::to_owned),
                 url: None,
                 direction,
@@ -954,10 +877,9 @@ fn media_blocks(chunk: &Json, role: Role, sink: &mut Sink<'_>) -> Vec<Block> {
         }
     }
     if let Some(video) = chunk.get("youtubeVideo") {
-        let id = video.str("id").filter(|id| !id.is_empty());
+        let id = video.text("id");
         let url = video
-            .str("url")
-            .filter(|url| !url.is_empty())
+            .text("url")
             .map(str::to_owned)
             .or_else(|| id.map(|id| format!("https://www.youtube.com/watch?v={id}")));
         if url.is_none() {
@@ -1042,17 +964,13 @@ impl ExportParser for Listing {
         let f: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let f = &f;
         sink.records.fields("file", f, &LISTING_FIELDS);
-        let Some(sid) = f
-            .str("id")
-            .filter(|s| !s.is_empty())
-            .and_then(|id| session_id(ORIGIN, id))
-        else {
+        let Some(sid) = f.text("id").and_then(|id| session_id(ORIGIN, id)) else {
             sink.records
                 .record("file", &RecordOutcome::unreadable("no id"));
             return Ok(());
         };
         let mut session = Session::new(sid, SessionKind::Main);
-        if let Some(name) = f.str("name").filter(|s| !s.is_empty()) {
+        if let Some(name) = f.text("name") {
             session.offer_title(name, TitleSource::Generated);
         }
         session.gone = f.bool("removed") == Some(true);
@@ -1061,9 +979,7 @@ impl ExportParser for Listing {
             .and_then(time_of)
             .map(crate::time::SourceTime::file_mtime)
         {
-            session
-                .offer_start(at.timestamp(), at.accuracy())
-                .expect("decoded source time is valid");
+            session.offer_start(at);
         }
         sink.out.sessions.push(session);
         sink.records.record("file", &RecordOutcome::Used);

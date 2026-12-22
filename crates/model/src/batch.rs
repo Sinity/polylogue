@@ -138,6 +138,20 @@ pub struct MessageRow {
 }
 
 impl MessageRow {
+    /// A row citing `range`, the message's bytes in its input, with nothing
+    /// else said about it.
+    pub fn new(range: (u64, u64), id_kind: crate::IdKind, message: Message) -> Self {
+        Self {
+            offset: range.0,
+            end: range.1,
+            id_kind,
+            page_text: false,
+            response: None,
+            message,
+            attributes: Default::default(),
+        }
+    }
+
     /// The message's stated placement. A portable reading can place a
     /// message in a different conversation from its selected original body.
     pub fn session(&self) -> &SessionId {
@@ -214,6 +228,33 @@ impl Output {
     /// Adds an event the step states with nothing else said about it.
     pub fn push_event(&mut self, event: Event) {
         self.events.push(event.into());
+    }
+
+    /// Adds another step's rows after these. Every field is named, so a new
+    /// one cannot be left behind.
+    pub fn append(&mut self, next: Self) {
+        let Self {
+            sessions,
+            messages,
+            documents,
+            events,
+            links,
+            aliases,
+            copies,
+            background,
+            blobs,
+            repo_lookups,
+        } = next;
+        self.sessions.extend(sessions);
+        self.messages.extend(messages);
+        self.documents.extend(documents);
+        self.events.extend(events);
+        self.links.extend(links);
+        self.aliases.extend(aliases);
+        self.copies.extend(copies);
+        self.background.extend(background);
+        self.blobs.extend(blobs);
+        self.repo_lookups.extend(repo_lookups);
     }
 }
 

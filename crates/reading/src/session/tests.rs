@@ -4,7 +4,7 @@ use polylogue_store::fixture::writer::{WriterArchive, link, message_in};
 
 #[test]
 fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
-    use polylogue_model::{IdKind, MessageRow, Output, TimeAccuracy, Timestamp};
+    use polylogue_model::{IdKind, MessageRow, Output, Timestamp};
     let mut body = message_in(
         "chatgpt:original",
         "chatgpt:shared",
@@ -14,7 +14,7 @@ fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
             text: "answer".into(),
         }],
     );
-    body.set_time(None, TimeAccuracy::UNKNOWN).unwrap();
+    body.set_time(None);
     let mut donor = message_in(
         "chatgpt:branch",
         "chatgpt:shared",

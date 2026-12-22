@@ -61,9 +61,18 @@ pub enum Block {
         /// Images or files the tool returned (screenshots, rendered pages).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The file the tool keeps the whole output in, when the output is
+        /// too long for the transcript.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_file: Option<Box<OutputFile>>,
     },
     Image(Attachment),
     File(Attachment),
+    /// A message body the harness encrypted: present in the source, and
+    /// readable only by the provider.
+    Encrypted {
+        ciphertext: String,
+    },
     /// A block kind this origin's parser does not read yet. Kept whole.
     Other {
         type_name: String,
@@ -145,7 +154,7 @@ impl Block {
             Block::ToolResult { .. } => BlockKind::ToolResult,
             Block::Image(_) => BlockKind::Image,
             Block::File(_) => BlockKind::File,
-            Block::Other { .. } => BlockKind::Other,
+            Block::Encrypted { .. } | Block::Other { .. } => BlockKind::Other,
         }
     }
 
@@ -157,6 +166,14 @@ impl Block {
             _ => None,
         }
     }
+}
+
+/// A file holding a tool's whole output, beside the session that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OutputFile {
+    /// The session whose outputs the tool keeps the file among.
+    pub session: crate::SessionId,
+    pub name: String,
 }
 
 /// How a tool call ended. Kinds never collapse into one success figure.
@@ -249,6 +266,22 @@ pub struct Attachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     pub direction: AttachmentDirection,
+}
+
+impl Attachment {
+    /// The block a file makes by its media type: an image when the type
+    /// says so, else a file.
+    pub fn into_block(self) -> Block {
+        if self
+            .media_type
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("image/"))
+        {
+            Block::Image(self)
+        } else {
+            Block::File(self)
+        }
+    }
 }
 
 crate::stored_names! {

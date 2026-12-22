@@ -190,9 +190,8 @@ fn chain_facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts 
 
 /// Pure side-file origins still keep non-document inputs without a parser.
 fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
-    polylogue_sources::origin::by_name(origin).is_none_or(|spec| {
-        !spec.documents_only() || path.is_some_and(|path| spec.native_document(path).is_some())
-    })
+    polylogue_sources::origin::by_name(origin)
+        .is_none_or(|spec| !spec.documents_only() || path.is_some_and(|path| spec.reads(path)))
 }
 
 fn parser<'a>(versions: &'a [(String, String)], origin: &str) -> Option<&'a str> {
@@ -340,6 +339,28 @@ impl Reader<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         token.check()?;
         Ok(failed)
+    }
+
+    /// Whether an input is parsed as `origin`, under the path its chains are
+    /// read by.
+    pub fn reads_input(&self, input: &str, origin: &str) -> Result<bool> {
+        let token = self.scope_token();
+        let path = self
+            .conn()?
+            .prepare_cached(
+                "SELECT COALESCE(i.path_bytes, (SELECT o.path_bytes FROM inputs.observation o
+                     WHERE o.input = i.id ORDER BY o.id LIMIT 1))
+                 FROM inputs.input_reading i WHERE i.id = ?1 AND i.format = ?2",
+            )?
+            .query_row(params![input, origin], |row| {
+                row.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()?;
+        token.check()?;
+        Ok(path.is_some_and(|path| {
+            let path = path.map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+            reads_path(origin, path.as_deref())
+        }))
     }
 
     /// Like [`Self::pending_chains`] for a page of known inputs.

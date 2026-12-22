@@ -78,6 +78,7 @@ fn call(input: Option<serde_json::Value>, output: Option<&str>) -> ReadItem {
                 input,
                 output: output.map(str::to_owned),
                 output_excerpt: None,
+                output_file: None,
                 result_source: None,
                 child: None,
                 edit: None,

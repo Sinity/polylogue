@@ -242,12 +242,14 @@ fn tool_pair_uses_declared_relationship_outside_current_record() {
         output: Some("failure remains error".into()),
         data: Some(json!({"exit_code":0})),
         attachments: vec![],
+        output_file: None,
     };
     let source = Source::record("block:test:earlier:call#7");
     let mut facts = LayoutFacts::default();
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: "block:test:session:message#0".into(),
             call: SourceBlock {
                 source: source.clone(),
@@ -294,6 +296,7 @@ fn unknown_call_and_empty_output_are_distinct() {
         output: Some(String::new()),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let items = layout(message(vec![result]), &options, &LayoutFacts::default());
     let ItemKind::Call { call } = &items[1].kind else {
@@ -961,8 +964,10 @@ fn declared_tool_pairs_refuse_conflicting_ids() {
         output: None,
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let pair = ToolPair {
+        output_file: None,
         emit_at: "block:test#0".into(),
         call: SourceBlock {
             source: Source::record("block:test#0"),
@@ -989,6 +994,7 @@ fn result_output(output: String, options: ReadOptions) -> (Record, Box<CallItem>
         output: Some(output),
         data: None,
         attachments: vec![],
+        output_file: None,
     }]);
     let items = layout(record.clone(), &options, &LayoutFacts::default());
     let ItemKind::Call { call } = items[1].kind.clone() else {
@@ -1082,6 +1088,7 @@ fn multiple_result_attachments_keep_individual_availability_and_source() {
         output: None,
         data: None,
         attachments,
+        output_file: None,
     }]);
     let mut facts = LayoutFacts::default();
     facts.attachments.insert(
@@ -1632,6 +1639,7 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
         output: None,
         data: None,
         attachments: vec![Default::default()],
+        output_file: None,
     };
     let call_source = Source::block(
         &MessageId::parse("test:session:message").unwrap(),
@@ -1649,6 +1657,7 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -1905,6 +1914,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
     facts.tool_pairs.insert(
         1,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -1919,6 +1929,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                     output: Some("original result".into()),
                     data: None,
                     attachments: vec![],
+                    output_file: None,
                 },
             }),
             running: false,
@@ -2020,6 +2031,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                     input: Some(json!({})),
                     output: Some("translated result".into()),
                     output_excerpt: None,
+                    output_file: None,
                     result_source: Some(result_source),
                     child: None,
                     edit: None,
@@ -2199,6 +2211,7 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
         output: Some("original result".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let result_source = Source::block(
         &MessageId::parse("test:session:message").unwrap(),
@@ -2223,6 +2236,7 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -3394,9 +3408,9 @@ fn times_render_local_with_quality() {
         SessionId::parse("test:time-session").unwrap(),
         polylogue_model::SessionKind::Main,
     );
-    session
-        .set_time(
-            Some(polylogue_model::Timestamp::parse_rfc3339("2026-11-09T08:12:00Z").unwrap()),
+    session.set_time(Some(
+        polylogue_model::SourceTime::new(
+            polylogue_model::Timestamp::parse_rfc3339("2026-11-09T08:12:00Z").unwrap(),
             polylogue_model::TimeAccuracy {
                 quality: TimeQuality::Captured,
                 precision: Some(polylogue_model::Precision::Bounded),
@@ -3405,7 +3419,8 @@ fn times_render_local_with_quality() {
                 ),
             },
         )
-        .unwrap();
+        .unwrap(),
+    ));
     doc.items.push(ReadItem {
         source: Source::record("session:test:time-session"),
         kind: ItemKind::Card {
@@ -3552,6 +3567,7 @@ fn every_kind_document() -> ReadDocument {
             output: Some("out".into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         };
         items.extend(
             layout(message(vec![result]), &options, &LayoutFacts::default())
@@ -3605,6 +3621,7 @@ fn every_kind_document() -> ReadDocument {
                 input: None,
                 output: None,
                 output_excerpt: None,
+                output_file: None,
                 result_source: None,
                 child: None,
                 edit: None,
@@ -3734,16 +3751,17 @@ fn session_card_and_page_errors_use_plain_text() {
         SessionId::parse("test:session").unwrap(),
         polylogue_model::SessionKind::Main,
     );
-    session
-        .set_time(
-            Some(polylogue_model::Timestamp::from_unix_ms(1_000).unwrap()),
+    session.set_time(Some(
+        polylogue_model::SourceTime::new(
+            polylogue_model::Timestamp::from_unix_ms(1_000).unwrap(),
             polylogue_model::TimeAccuracy {
                 quality: TimeQuality::Captured,
                 precision: Some(polylogue_model::Precision::Minute),
                 until: None,
             },
         )
-        .unwrap();
+        .unwrap(),
+    ));
     let doc = document(vec![ReadItem {
         source: Source::record("session:test:session"),
         kind: ItemKind::Card {
@@ -4074,9 +4092,8 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
 #[test]
 fn an_encrypted_agent_message_body_says_it_is_encrypted() {
     let items = layout(
-        message(vec![Block::Other {
-            type_name: "encrypted_agent_message".into(),
-            data: json!({"ciphertext": "gAAAAsynthetic"}),
+        message(vec![Block::Encrypted {
+            ciphertext: "gAAAAsynthetic".into(),
         }]),
         &ReadOptions::default(),
         &LayoutFacts::default(),
@@ -4114,9 +4131,8 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
                     "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n{payload}"
                 ),
             },
-            Block::Other {
-                type_name: "encrypted_agent_message".into(),
-                data: json!({"ciphertext": "gAAAAsynthetic"}),
+            Block::Encrypted {
+                ciphertext: "gAAAAsynthetic".into(),
             },
         ])
     };
@@ -4148,6 +4164,33 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
     );
     assert!(plain.contains("run the narrow test"), "{plain}");
     assert!(!plain.contains("Sender:"), "{plain}");
+}
+
+/// A message from another thread has no frame: its heading is the two
+/// threads, and its text is shown whole.
+#[test]
+fn a_message_between_threads_names_both() {
+    let text = encode(
+        &document(layout(
+            message(vec![
+                Block::Other {
+                    type_name: "agent_message".into(),
+                    data: json!({"author": "codex:one", "recipient": "codex:two"}),
+                },
+                Block::Text {
+                    text: "count the crates".into(),
+                },
+            ]),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Terminal,
+    );
+    assert!(
+        text.contains("agent message from codex:one to codex:two"),
+        "{text}"
+    );
+    assert!(text.contains("count the crates"), "{text}");
 }
 
 #[test]

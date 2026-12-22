@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 4);
+    crate::origin::ParserPart::new("codex-rollout", 5);
 
 mod fields;
 mod header;
@@ -43,7 +43,8 @@ use items::ItemCompletion;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, Event, IdKind, Json, Link, LinkKind, Message,
     MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
-    Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome, Usage,
+    ReferenceReason, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -146,10 +147,7 @@ pub fn recognize(path: &Path, head: &crate::document::Head<'_>) -> bool {
 /// seconds. Relative resets lack the provider observation time needed to
 /// place them: token records can be emitted after draining tools.
 fn quota(q: &Json) -> Option<QuotaSample> {
-    let limit = q
-        .str("limit_id")
-        .filter(|s| !s.is_empty())
-        .unwrap_or("codex");
+    let limit = q.text("limit_id").unwrap_or("codex");
     let windows = ["primary", "secondary"]
         .iter()
         .filter_map(|slot| {
@@ -175,13 +173,10 @@ fn quota(q: &Json) -> Option<QuotaSample> {
         })
         .collect();
     let sample = QuotaSample {
-        plan: q
-            .str("plan_type")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        plan: q.text("plan_type").map(str::to_owned),
         credits: q
             .get("credits")
-            .and_then(|c| c.str("balance").filter(|s| !s.is_empty()))
+            .and_then(|c| c.text("balance"))
             .map(str::to_owned),
         windows,
     };
@@ -237,7 +232,7 @@ impl File {
 /// A message item's role, of the four the Responses item format defines, or the
 /// unreadable record a message with another role or none is.
 fn message_role(item: &Json) -> Result<Role, RecordOutcome> {
-    match item.str("role").filter(|s| !s.is_empty()) {
+    match item.text("role") {
         Some("user") => Ok(Role::User),
         Some("assistant") => Ok(Role::Assistant),
         Some("developer" | "system") => Ok(Role::System),
@@ -426,7 +421,7 @@ const BARE_ITEMS: &[&str] = &[
 /// Classification also runs for record counts. Leave timestamps and
 /// ordinals to the stateful read.
 fn envelope(v: &Json) -> (&str, &Json) {
-    let ty = v.str("type").filter(|s| !s.is_empty());
+    let ty = v.text("type");
     if let Some(payload) = v.get("payload").filter(|p| p.is_object()) {
         return (ty.unwrap_or("?"), payload);
     }
@@ -444,20 +439,12 @@ fn envelope(v: &Json) -> (&str, &Json) {
 
 impl Rollout {
     fn unknown_boundaries(session: SessionId, out: &mut Output) {
-        out.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(session),
-                kind: "response_boundaries_unknown".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: serde_json::json!({}),
-            }
-        });
+        out.push_event(Event::new(
+            Some(session),
+            "response_boundaries_unknown",
+            None,
+            serde_json::json!({}),
+        ));
     }
 
     fn own(&self, parser_state: &mut ParserState) -> Option<SessionId> {
@@ -475,11 +462,7 @@ impl Rollout {
         at: Option<crate::time::SourceTime>,
         out: &mut Output,
     ) -> RecordOutcome {
-        let Some(thread) = p
-            .str("id")
-            .filter(|s| !s.is_empty())
-            .or(self.thread.as_deref())
-        else {
+        let Some(thread) = p.text("id").or(self.thread.as_deref()) else {
             return RecordOutcome::unreadable("session_meta without a thread ID");
         };
         let Some(id) = session_id(thread) else {
@@ -505,7 +488,7 @@ impl Rollout {
         }
         parser_state.supplied_prompts =
             p.str("source") == Some("exec") || p.str("originator") == Some("codex_exec");
-        let subagent = p.str("thread_source").filter(|s| !s.is_empty()) == Some("subagent")
+        let subagent = p.text("thread_source") == Some("subagent")
             || p.get("source").and_then(|s| s.get("subagent")).is_some();
         let kind = if subagent {
             SessionKind::Subagent
@@ -519,36 +502,27 @@ impl Rollout {
             s.kind = SessionKind::Subagent;
         }
         if let Some(at) = p.get("timestamp").and_then(rollout_time) {
-            s.offer_start(at.timestamp(), at.accuracy())
-                .expect("decoded source time is valid");
+            s.offer_start(at);
         }
-        if let Some(cwd) = p.str("cwd").filter(|s| !s.is_empty()) {
+        if let Some(cwd) = p.text("cwd") {
             s.offer_cwd(cwd);
         }
-        if let Some(v) = p.str("cli_version").filter(|s| !s.is_empty()) {
+        if let Some(v) = p.text("cli_version") {
             s.tool_version = Some(v.to_owned());
         }
-        if let Some(branch) = p
-            .get("git")
-            .and_then(|g| g.str("branch").filter(|s| !s.is_empty()))
-        {
+        if let Some(branch) = p.get("git").and_then(|g| g.text("branch")) {
             s.git_branch = Some(branch.to_owned());
         }
-        if let Some(url) = p
-            .get("git")
-            .and_then(|g| g.str("repository_url").filter(|s| !s.is_empty()))
-        {
+        if let Some(url) = p.get("git").and_then(|g| g.text("repository_url")) {
             s.repo = Some(url.to_owned());
         }
         s.instructions = p
-            .str("instructions")
-            .filter(|s| !s.is_empty())
+            .text("instructions")
             .or_else(|| p.pointer("/base_instructions/text").and_then(Json::as_str))
             .map(str::to_owned)
             .or(s.instructions.take());
         s.model_provider = p
-            .str("model_provider")
-            .filter(|s| !s.is_empty())
+            .text("model_provider")
             .map(str::to_owned)
             .or(s.model_provider.take());
         s.git_commit = p
@@ -559,22 +533,18 @@ impl Rollout {
         // A spawned thread's name is on the record or in its spawn source.
         let spawn = p.pointer("/source/subagent/thread_spawn");
         if let Some(name) = p
-            .str("agent_nickname")
-            .filter(|s| !s.is_empty())
-            .or_else(|| spawn.and_then(|t| t.str("agent_nickname").filter(|s| !s.is_empty())))
+            .text("agent_nickname")
+            .or_else(|| spawn.and_then(|t| t.text("agent_nickname")))
         {
             s.offer_title(name, TitleSource::AgentName);
         }
-        let parent = p
-            .str("parent_thread_id")
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                p.get("source")
-                    .and_then(|s| s.get("subagent"))
-                    .and_then(|s| s.get("thread_spawn"))
-                    .and_then(|t| t.str("parent_thread_id").filter(|s| !s.is_empty()))
-            });
-        let forked = p.str("forked_from_id").filter(|s| !s.is_empty());
+        let parent = p.text("parent_thread_id").or_else(|| {
+            p.get("source")
+                .and_then(|s| s.get("subagent"))
+                .and_then(|s| s.get("thread_spawn"))
+                .and_then(|t| t.text("parent_thread_id"))
+        });
+        let forked = p.text("forked_from_id");
         // Only a fork starts from copied history. A thread spawned without
         // one also carries the ordinal, there counting its own records.
         let copies_history = forked.and(p.u64("subagent_history_start_ordinal"));
@@ -597,14 +567,8 @@ impl Rollout {
         };
         if let Some(from) = forked.and_then(session_id).filter(|from| *from != id) {
             let relation = Link {
-                kind,
                 copies_prefix: copies_history.is_some(),
-                reason: None,
-                parent: from.clone(),
-                child: id.clone(),
-                branch_point: None,
-                call_id: None,
-                evidence: evidence.into(),
+                ..Link::new(kind, from.clone(), id.clone(), evidence)
             };
             if copies_history.is_some() {
                 Self::unknown_boundaries(from, out);
@@ -639,10 +603,7 @@ impl Rollout {
         let facts: serde_json::Map<String, Json> = ["agent_role", "agent_path", "agent_nickname"]
             .into_iter()
             .filter_map(|key| {
-                let value = p
-                    .str(key)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| spawn?.str(key).filter(|s| !s.is_empty()))?;
+                let value = p.text(key).or_else(|| spawn?.text(key))?;
                 Some((key.to_owned(), Json::from(value)))
             })
             .collect();
@@ -666,19 +627,10 @@ impl Rollout {
         let Some(session) = self.own(parser_state) else {
             return RecordOutcome::unreadable("no thread ID in the file name or its header");
         };
-        out.push_event({
-            let (at, time_accuracy) = crate::time::parts(at);
-            Event {
-                session: Some(session),
-                kind: kind.to_owned(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: parser_state.last.clone(),
-                range: parser_state.current,
-                data: data.clone(),
-            }
+        out.push_event(Event {
+            after: parser_state.last.clone(),
+            range: parser_state.current,
+            ..Event::new(Some(session), kind.to_owned(), at, data.clone())
         });
         RecordOutcome::Used
     }
@@ -717,7 +669,7 @@ impl Rollout {
         copied: bool,
         out: &mut Output,
     ) -> RecordOutcome {
-        let ty = item.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let ty = item.text("type").unwrap_or("?");
         let session = if copied {
             // A copy with a known parent keeps its contents there. Items
             // without provider IDs use the parent's content names.
@@ -748,7 +700,7 @@ impl Rollout {
         else {
             return RecordOutcome::skipped("item with no content");
         };
-        let (id, id_kind) = match item.str("id").filter(|s| !s.is_empty()) {
+        let (id, id_kind) = match item.text("id") {
             Some(native) => (message_id(native), IdKind::Native),
             None => (
                 crate::content_ids::named_blocks(&session, role, &mut blocks, record.offset),
@@ -803,9 +755,7 @@ impl Rollout {
                     if part.str("type") != Some("code") || part.str("code").is_none() {
                         return None;
                     }
-                    let language = part
-                        .str("language")
-                        .filter(|language| !language.is_empty())?;
+                    let language = part.text("language")?;
                     Some(serde_json::json!({"block": block, "language": language}))
                 })
                 .collect();
@@ -813,49 +763,24 @@ impl Rollout {
                 attrs.insert("code_languages".into(), Json::Array(code_languages));
             }
         }
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(at);
-            Message {
-                id: id.clone(),
-                session,
-                parent: None,
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: (role == Role::Assistant)
-                    .then(|| parser_state.model.clone())
+        let message = Message {
+            model: (role == Role::Assistant)
+                .then(|| parser_state.model.clone())
+                .flatten(),
+            prompt_kind,
+            blocks,
+            attrs,
+            production: Production {
+                phase: item.text("phase").map(str::to_owned),
+                response_boundary_unknown: (role == Role::Assistant).then_some(true),
+                effort: (role == Role::Assistant && !copied)
+                    .then(|| parser_state.effort.clone())
                     .flatten(),
-                prompt_kind,
-                blocks,
-                usage: Usage::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                attrs,
-                production: Production {
-                    phase: item
-                        .str("phase")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned),
-                    response_boundary_unknown: (role == Role::Assistant).then_some(true),
-                    effort: (role == Role::Assistant && !copied)
-                        .then(|| parser_state.effort.clone())
-                        .flatten(),
-                    ..Production::default()
-                },
-            }
+                ..Production::default()
+            },
+            ..Message::new(id.clone(), session, role, at)
         };
-        let mut row = MessageRow {
-            response: None,
-            page_text: false,
-            id_kind,
-            offset: record.offset,
-            end: record.offset + record.bytes.len() as u64,
-            message,
-            attributes: Default::default(),
-        };
+        let mut row = MessageRow::new(record.range(), id_kind, message);
         if copied {
             let parent = row.message.session.clone();
             if let Some(child) = self.own(parser_state)
@@ -899,18 +824,13 @@ impl Rollout {
         at: Option<crate::time::SourceTime>,
         out: &mut Output,
     ) -> Option<(Role, Option<PromptKind>, Vec<Block>)> {
-        let call_id = || {
-            item.str("call_id")
-                .filter(|s| !s.is_empty())
-                .or(item.str("id").filter(|s| !s.is_empty()))
-                .map(str::to_owned)
-        };
+        let call_id = || item.text("call_id").or(item.text("id")).map(str::to_owned);
         Some(match ty {
             "compaction_summary" => (
                 Role::User,
                 Some(PromptKind::CompactionSummary),
                 vec![Block::Text {
-                    text: item.str("message").filter(|s| !s.is_empty())?.to_owned(),
+                    text: item.text("message")?.to_owned(),
                 }],
             ),
             "message" => {
@@ -931,13 +851,9 @@ impl Rollout {
                     Json::Array(parts) => parts
                         .iter()
                         .flat_map(|part| {
-                            if let Some(ciphertext) = part
-                                .str("encrypted_content")
-                                .filter(|value| !value.is_empty())
-                            {
-                                vec![Block::Other {
-                                    type_name: "encrypted_agent_message".into(),
-                                    data: serde_json::json!({"ciphertext": ciphertext}),
+                            if let Some(ciphertext) = part.text("encrypted_content") {
+                                vec![Block::Encrypted {
+                                    ciphertext: ciphertext.to_owned(),
                                 }]
                             } else {
                                 items::message_blocks(
@@ -951,21 +867,41 @@ impl Rollout {
                 };
                 blocks.insert(
                     0,
-                    Block::Other {
-                        type_name: "agent_message".into(),
-                        data: serde_json::json!({
-                            "author": item.get("author"),
-                            "recipient": item.get("recipient"),
-                        }),
-                    },
+                    items::between_agents(item.get("author"), item.get("recipient")),
                 );
+                (Role::User, Some(PromptKind::Model), blocks)
+            }
+            "function_call_output" if let Some(sent) = items::Delegation::of(item) => {
+                // A thread's message to this one arrives as the output of a
+                // call the sending thread made.
+                let sender = session_id(sent.from)?;
+                let blocks = vec![
+                    items::between_agents(
+                        Some(&sender.to_string().into()),
+                        Some(&session.to_string().into()),
+                    ),
+                    Block::Text {
+                        text: sent.text.to_owned(),
+                    },
+                ];
+                if sender != *session {
+                    out.links.push(Link {
+                        reason: Some(ReferenceReason::Send),
+                        ..Link::new(
+                            LinkKind::Reference,
+                            sender,
+                            session.clone(),
+                            "codex_delegation",
+                        )
+                    });
+                }
                 (Role::User, Some(PromptKind::Model), blocks)
             }
             "reasoning" => (Role::Assistant, None, vec![items::reasoning_block(item)]),
             "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" => {
                 let tool = items::tool_name(item)
                     .unwrap_or_else(|| ty.trim_end_matches("_call").to_owned());
-                let input = items::call_input(item);
+                let input = items::without_ciphertext(&tool, items::call_input(item));
                 let id = call_id();
                 let block = Block::ToolCall {
                     written_text: items::written_text(&tool, &input),
@@ -1003,13 +939,14 @@ impl Rollout {
                     output: (!raw.is_null()).then_some(text),
                     data: (!raw.is_string() && !raw.is_null()).then(|| raw.clone()),
                     attachments,
+                    output_file: None,
                 };
                 (Role::User, Some(PromptKind::Harness), vec![block])
             }
             "web_search_call" => {
                 // One item holds both the search and that it ran.
                 let id = call_id();
-                let outcome = match item.str("status").filter(|s| !s.is_empty()) {
+                let outcome = match item.text("status") {
                     Some("completed") => ToolOutcome::Ok,
                     Some("failed") => ToolOutcome::Error { reason: None },
                     _ => ToolOutcome::Unknown {
@@ -1034,6 +971,7 @@ impl Rollout {
                         output: None,
                         data: None,
                         attachments: Vec::new(),
+                        output_file: None,
                     },
                 ];
                 (Role::Assistant, None, blocks)
@@ -1146,7 +1084,7 @@ impl Rollout {
         out: &mut Output,
     ) -> RecordOutcome {
         let item = p.get("item").unwrap_or(&Json::Null);
-        let ty = item.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let ty = item.text("type").unwrap_or("?");
         let turn_id = p
             .str("turn_id")
             .map(str::to_owned)
@@ -1165,8 +1103,10 @@ impl Rollout {
             }
         }
         match ty {
-            "AgentMessage" | "UserMessage" | "Reasoning" if timed => RecordOutcome::Used,
-            "AgentMessage" | "UserMessage" | "Reasoning" => {
+            "AgentMessage" | "UserMessage" | "Reasoning" | "FunctionCallOutput" if timed => {
+                RecordOutcome::Used
+            }
+            "AgentMessage" | "UserMessage" | "Reasoning" | "FunctionCallOutput" => {
                 RecordOutcome::skipped("mirrors the response item, which is stored")
             }
             "ContextCompaction" => {
@@ -1178,7 +1118,7 @@ impl Rollout {
                         "no thread ID in the file name or its header",
                     );
                 };
-                let id = item.str("id").filter(|s| !s.is_empty()).unwrap_or("");
+                let id = item.text("id").unwrap_or("");
                 if parser_state.turn_id.is_some()
                     && turn != parser_state.turn_id.as_deref()
                     && !id.is_empty()
@@ -1215,39 +1155,20 @@ impl Rollout {
                     return RecordOutcome::unreadable("item ID is empty");
                 };
                 let duration = items::completed_record(p).and_then(|c| c.duration_ms);
-                out.messages.push(MessageRow {
-                    response: None,
-                    page_text: false,
-                    id_kind: polylogue_model::IdKind::Native,
-                    offset: record.offset,
-                    end: record.offset + record.bytes.len() as u64,
-                    message: {
-                        let (at, time_accuracy) = crate::time::parts(at);
-                        Message {
-                            id: mid.clone(),
-                            session,
-                            parent: None,
-                            role: Role::Assistant,
-                            at,
-                            at_quality: time_accuracy.quality,
-                            at_precision: time_accuracy.precision,
-                            at_until: time_accuracy.until,
-                            model: None,
-                            prompt_kind: Some(PromptKind::Harness),
-                            blocks,
-                            usage: Usage::default(),
-                            stop_reason: None,
-                            reported_cost_usd: None,
-                            duration_ms: duration,
-                            attrs: turn
-                                .map(|id| ("turn_id".to_owned(), Json::from(id)))
-                                .into_iter()
-                                .collect(),
-                            production: Production::default(),
-                        }
+                out.messages.push(MessageRow::new(
+                    record.range(),
+                    polylogue_model::IdKind::Native,
+                    Message {
+                        prompt_kind: Some(PromptKind::Harness),
+                        blocks,
+                        duration_ms: duration,
+                        attrs: turn
+                            .map(|id| ("turn_id".to_owned(), Json::from(id)))
+                            .into_iter()
+                            .collect(),
+                        ..Message::new(mid.clone(), session, Role::Assistant, at)
                     },
-                    attributes: Default::default(),
-                });
+                ));
                 parser_state.last = Some(mid);
                 RecordOutcome::Used
             }
@@ -1263,13 +1184,11 @@ impl Rollout {
                 if item.str("kind") == Some("started")
                     && let (Some(parent), Some(child)) = (
                         self.own(parser_state),
-                        item.str("agent_thread_id")
-                            .filter(|s| !s.is_empty())
-                            .and_then(session_id),
+                        item.text("agent_thread_id").and_then(session_id),
                     )
                     && parser_state.spawned.insert(child.to_string())
                 {
-                    let call = item.str("id").filter(|s| !s.is_empty()).map(str::to_owned);
+                    let call = item.text("id").map(str::to_owned);
                     link(
                         out,
                         LinkKind::Spawn,
@@ -1298,7 +1217,7 @@ impl Rollout {
         out: &mut Output,
         records: &mut Records,
     ) -> RecordOutcome {
-        let sub = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let sub = p.text("type").unwrap_or("?");
         match sub {
             "token_count" => {
                 // Keep the observation as reported, including malformed,
@@ -1371,7 +1290,7 @@ impl Rollout {
             }
             "exec_command_end" | "patch_apply_end" | "mcp_tool_call_end" => {
                 // Older rollouts: how a call ended, before item_completed.
-                let id = p.str("call_id").filter(|s| !s.is_empty()).unwrap_or("");
+                let id = p.text("call_id").unwrap_or("");
                 if p.str("turn_id")
                     .is_none_or(|turn| Some(turn) == parser_state.turn_id.as_deref())
                     && let (Some(call), Some(done)) =
@@ -1423,17 +1342,16 @@ impl Rollout {
             "thread_settings" => {
                 if let Some(tier) = p
                     .get("thread_settings")
-                    .and_then(|s| s.str("service_tier").filter(|s| !s.is_empty()))
+                    .and_then(|s| s.text("service_tier"))
                 {
                     parser_state.tier = Some(tier.to_owned());
                 }
                 self.event(parser_state, p, sub, at, out)
             }
             "thread_name_updated" => {
-                if let (Some(name), Some(s)) = (
-                    p.str("thread_name").filter(|s| !s.is_empty()),
-                    parser_state.session.as_mut(),
-                ) {
+                if let (Some(name), Some(s)) =
+                    (p.text("thread_name"), parser_state.session.as_mut())
+                {
                     s.offer_title(name, TitleSource::Generated);
                 }
                 self.event(parser_state, p, sub, at, out)
@@ -1446,9 +1364,7 @@ impl Rollout {
 /// The text of a user message item, for pairing it with a `user_message`
 /// event that records the same prompt.
 fn user_content(item: &Json) -> Option<(&Json, String)> {
-    if item.str("type").filter(|s| !s.is_empty()) != Some("message")
-        || item.str("role").filter(|s| !s.is_empty()) != Some("user")
-    {
+    if item.text("type") != Some("message") || item.text("role") != Some("user") {
         return None;
     }
     let content = item.get("content")?;
@@ -1459,7 +1375,7 @@ fn user_content(item: &Json) -> Option<(&Json, String)> {
         content,
         parts
             .iter()
-            .filter_map(|c| c.str("text").filter(|s| !s.is_empty()))
+            .filter_map(|c| c.text("text"))
             .collect::<Vec<_>>()
             .join("\n"),
     ))
@@ -1509,7 +1425,7 @@ fn user_event_item(event: &Json) -> Json {
         );
     }
     let mut item = serde_json::json!({"type": "message", "role": "user", "content": content});
-    if let Some(id) = event.str("client_id").filter(|s| !s.is_empty()) {
+    if let Some(id) = event.text("client_id") {
         item["id"] = Json::String(id.to_owned());
     }
     item
@@ -1627,14 +1543,9 @@ fn link(
         return;
     }
     let value = Link {
-        kind,
-        copies_prefix: false,
-        reason: None,
-        parent,
-        child,
         branch_point: at,
         call_id,
-        evidence: evidence.to_owned(),
+        ..Link::new(kind, parent, child, evidence.to_owned())
     };
     out.links.push(value);
 }
@@ -1646,7 +1557,7 @@ impl Parser for Rollout {
         let (ty, p) = envelope(v);
         match ty {
             "response_item" | "event_msg" => {
-                let sub = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+                let sub = p.text("type").unwrap_or("?");
                 format!("{ty}/{sub}")
             }
             _ => ty.to_owned(),
@@ -1666,7 +1577,7 @@ impl Parser for Rollout {
             return RecordOutcome::unreadable("record is not a JSON object");
         }
         let (ty, p) = envelope(v);
-        let sub = p.str("type").filter(|s| !s.is_empty()).unwrap_or("?");
+        let sub = p.text("type").unwrap_or("?");
         let ordinal = v.u64("ordinal");
         let wrapped = !std::ptr::eq(p, v);
         parser_state.item_at = if wrapped { "/payload" } else { "" };
@@ -1692,7 +1603,7 @@ impl Parser for Rollout {
                 &fields::ENVELOPE,
             );
         }
-        parser_state.current = Some((record.offset, record.offset + record.bytes.len() as u64));
+        parser_state.current = Some(record.range());
         if first {
             parser_state.usage.start();
         }
@@ -1803,26 +1714,20 @@ impl Parser for Rollout {
                 if let Some(id) = p.str("turn_id") {
                     parser_state.begin_turn(Some(id));
                 }
-                if let Some(model) = p.str("model").filter(|s| !s.is_empty()) {
+                if let Some(model) = p.text("model") {
                     parser_state.model = Some(model.to_owned());
                 }
-                parser_state.effort = p.str("effort").filter(|s| !s.is_empty()).map(str::to_owned);
-                if let Some(tier) = p.str("service_tier").filter(|s| !s.is_empty()) {
+                parser_state.effort = p.text("effort").map(str::to_owned);
+                if let Some(tier) = p.text("service_tier") {
                     parser_state.tier = Some(tier.to_owned());
                 }
-                if let (Some(cwd), Some(s)) = (
-                    p.str("cwd").filter(|s| !s.is_empty()),
-                    parser_state.session.as_mut(),
-                ) {
+                if let (Some(cwd), Some(s)) = (p.text("cwd"), parser_state.session.as_mut()) {
                     s.offer_cwd(cwd);
                 }
                 if let Some(s) = parser_state.session.as_mut()
                     && s.instructions.is_none()
                 {
-                    s.instructions = p
-                        .str("user_instructions")
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                    s.instructions = p.text("user_instructions").map(str::to_owned);
                 }
                 self.event(parser_state, p, "turn_context", at, out)
             }
@@ -1852,10 +1757,7 @@ impl Parser for Rollout {
                 // as source data, without creating authored messages.
                 if parser_state.last.is_none()
                     && let Some(history) = p.array("replacement_history")
-                    && let Some(at) = history
-                        .iter()
-                        .rev()
-                        .find_map(|i| i.str("id").filter(|s| !s.is_empty()))
+                    && let Some(at) = history.iter().rev().find_map(|i| i.text("id"))
                     && let Some(point) = message_id(at)
                 {
                     if parser_state.copied_until.is_some() {
@@ -1871,7 +1773,7 @@ impl Parser for Rollout {
                         .array("replacement_history")
                         .into_iter()
                         .flatten()
-                        .filter_map(|item| item.str("id").filter(|s| !s.is_empty()))
+                        .filter_map(|item| item.text("id"))
                         .filter_map(message_id)
                         .collect(),
                     replacement_history: p
@@ -1880,7 +1782,7 @@ impl Parser for Rollout {
                         .unwrap_or(Json::Null),
                     ..Default::default()
                 };
-                if let Some(summary) = p.str("message").filter(|s| !s.is_empty()) {
+                if let Some(summary) = p.text("message") {
                     let item = serde_json::json!({"type":"compaction_summary", "message":summary});
                     if self.response_item(parser_state, record, &item, at, false, out)
                         == RecordOutcome::Used
@@ -1967,12 +1869,11 @@ fn stored_item_fields(
             .flatten()
             .enumerate()
             .filter_map(|(index, part)| {
-                part.str("encrypted_content")
-                    .filter(|value| !value.is_empty())?;
+                part.text("encrypted_content")?;
                 Some(polylogue_model::StoredField {
                     // Block zero records the sender and recipient.
                     block: Some((index + 1) as u64),
-                    field: "/data/ciphertext".into(),
+                    field: "/ciphertext".into(),
                     start: row.offset,
                     end: row.end,
                     pointer: format!("{item_at}/content/{index}/encrypted_content"),

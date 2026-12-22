@@ -752,6 +752,7 @@ fn block_bytes(block: &Block) -> Result<Vec<u8>> {
             output,
             data,
             attachments,
+            output_file,
         } if output.is_some() || data.is_some() => Block::ToolResult {
             reported_duration_ms: *reported_duration_ms,
             call_id: call_id.clone(),
@@ -759,6 +760,7 @@ fn block_bytes(block: &Block) -> Result<Vec<u8>> {
             output: output.as_ref().map(|_| String::new()),
             data: None,
             attachments: attachments.clone(),
+            output_file: output_file.clone(),
         },
         Block::ToolCall {
             written_text: Some(_),

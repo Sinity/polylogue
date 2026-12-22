@@ -6,6 +6,8 @@ use serde::Serialize;
 enum Validity {
     Exact,
     Parameterized,
+    /// Read by declared patterns: its figures state how often they are right.
+    Extracted,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -118,6 +120,28 @@ pub const SESSION_COUNTS: Construct = Construct {
         "stored_counts_match_morrow_after_the_real_loop",
     ],
     figures: &[],
+};
+
+/// Who wrote a prompt is told from the text's own markers, since a harness
+/// and other agents also write user messages.
+pub const PROMPT_COUNT: Construct = Construct {
+    name: "prompt count",
+    represents: "A session's shown active-path messages that a person wrote as prose",
+    reads: &[
+        "message.written_by",
+        "message.prompt_kind",
+        "message.on_active_path",
+        "message.duplicate_of",
+    ],
+    unit: "prompts",
+    denominator: SESSION_COUNTS.denominator,
+    unknown: SESSION_COUNTS.unknown,
+    parameters: &[],
+    validity: Validity::Extracted,
+    tests: SESSION_COUNTS.tests,
+    figures: &[
+        "Precision 0.97 (95% interval 0.94 to 0.99): of 200 rows drawn at random from one real archive, 3 held no text and 191 of the other 197 were written or pasted by a person; the 6 others were another agent's messages. Judged by one agent reading each row (2026-12-22)",
+    ],
 };
 
 pub const OUTLOOK: Construct = Construct {
@@ -238,9 +262,13 @@ pub const SESSION_LINEAGE: Construct = Construct {
 pub const PRODUCTS: &[Construct] = &[
     SESSION_LINEAGE,
     SESSION_COUNTS,
+    PROMPT_COUNT,
     SESSION_SPAN,
     SESSION_TIME,
     OUTLOOK,
     FACETS,
     COMPARE,
 ];
+
+#[cfg(test)]
+mod tests;

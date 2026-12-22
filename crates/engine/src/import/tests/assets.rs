@@ -754,3 +754,103 @@ fn a_package_keeps_its_conversation_its_declared_asset_and_its_malformed_member_
     assert!(report.refused.iter().all(|r| r.path != broken.path));
     assert_eq!(report.members.len(), 3, "{report:?}");
 }
+
+/// Files no conversation shows: one the export holds, the same bytes under
+/// another ID, and one it names without holding it. Importing again and
+/// building the index again from the stored originals change nothing.
+#[test]
+fn library_files_are_read_without_a_conversation() {
+    use polylogue_model::{BlobHash, DocumentId};
+    use std::io::Write;
+
+    let w = ClaudeHome::new();
+    let export = w.dir.path().join("export.zip");
+    let library = serde_json::to_vec(&serde_json::json!([
+        {"id":"l1","file_id":"file_One","file_name":"plan.txt","mime_type":"text/plain",
+         "origination_thread_id":"asset-session"},
+        {"id":"l2","file_id":"file_Two","file_name":"copy.txt"},
+        {"id":"l3","file_id":"file_Gone","file_name":"gone.txt","origination_message_id":"m9"},
+    ]))
+    .unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&export).unwrap());
+    for (name, body) in [
+        ("conversations-000.json", conversation().as_slice()),
+        ("library_files.json", library.as_slice()),
+        ("file_One.dat", b"the plan".as_slice()),
+        ("file_Two.dat", b"the plan".as_slice()),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(body).unwrap();
+    }
+    zip.finish().unwrap();
+    for round in ["import", "import again", "rebuild"] {
+        if round == "rebuild" {
+            std::fs::remove_file(&export).unwrap();
+            polylogue_testkit::delete_index(&w.root);
+        }
+        let (mut engine, _lock) = engine(&w, 1024);
+        if round != "rebuild" {
+            let report = engine.import(std::slice::from_ref(&export)).unwrap();
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+        }
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        let reader = engine.reads.reader().unwrap();
+        let read = |entry: &str| {
+            let id = DocumentId::parse(&format!("chatgpt:library:{entry}")).unwrap();
+            let mut document = reader.document(&id).unwrap().expect(round);
+            reader.find_document_files(&mut document).unwrap();
+            document
+        };
+        let plan = Some(BlobHash::of(b"the plan"));
+        let first = read("l1");
+        assert_eq!(first.title.as_deref(), Some("plan.txt"), "{round}");
+        assert_eq!(first.metadata["session"], "chatgpt:asset-session");
+        assert_eq!(first.blocks[0].attachments()[0].blob, plan, "{round}");
+        assert_eq!(read("l2").blocks[0].attachments()[0].blob, plan, "{round}");
+        let gone = read("l3");
+        assert_eq!(gone.title.as_deref(), Some("gone.txt"));
+        assert_eq!(gone.metadata["message"], "chatgpt:m9");
+        assert_eq!(gone.blocks[0].attachments()[0].blob, None, "{round}");
+        assert_eq!(
+            reader
+                .query(
+                    "SELECT count(*) AS n FROM document WHERE origin='chatgpt'",
+                    &[]
+                )
+                .unwrap()[0]["n"],
+            3,
+            "{round}"
+        );
+        // The file with a reader is read; the two members, one input as
+        // they hold the same bytes, are kept as they are.
+        let files = reader.file_counts(&crate::parser_contracts()).unwrap();
+        let total = |state| files.total(state);
+        use polylogue_store::read::FileState;
+        assert_eq!(total(FileState::Side), 1, "{round}");
+        assert_eq!(total(FileState::NoReader), 0, "{round}");
+    }
+}
+
+/// The same bytes under a name that is read and one that is not, in either
+/// order: the import ends, and nothing waits.
+#[test]
+fn an_export_ends_when_its_empty_library_list_shares_its_bytes() {
+    for names in [
+        ["library_files.json", "other_files.bin"],
+        ["other_files.bin", "library_files.json"],
+    ] {
+        let w = ClaudeHome::new();
+        let (mut engine, _lock) = engine(&w, 1024);
+        for name in names {
+            let export = w.dir.path().join(format!("export-{name}"));
+            std::fs::create_dir_all(&export).unwrap();
+            std::fs::write(export.join("conversations.json"), conversation()).unwrap();
+            std::fs::write(export.join(name), b"[]").unwrap();
+            let report = engine.import(std::slice::from_ref(&export)).unwrap();
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+            assert!(matches!(report.readable, Readable::Now), "{names:?}");
+        }
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    }
+}

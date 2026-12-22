@@ -96,27 +96,10 @@ pub(super) fn occurrence(seed: String, number: u64) -> String {
 }
 
 pub(super) fn system(id: MessageId, session: SessionId, text: String) -> Message {
-    {
-        let (at, time_accuracy) = crate::time::parts(None);
-        Message {
-            id,
-            session,
-            parent: None,
-            role: Role::System,
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            model: None,
-            prompt_kind: Some(PromptKind::Harness),
-            blocks: vec![Block::Text { text }],
-            usage: Default::default(),
-            stop_reason: None,
-            reported_cost_usd: None,
-            duration_ms: None,
-            attrs: Default::default(),
-            production: Default::default(),
-        }
+    Message {
+        prompt_kind: Some(PromptKind::Harness),
+        blocks: vec![Block::Text { text }],
+        ..Message::new(id, session, Role::System, None)
     }
 }
 
@@ -313,11 +296,8 @@ pub(super) fn parse(
     } else {
         None
     };
-    let (at, accuracy) =
-        crate::time::parts(row.get("timestamp").and_then(crate::time::epoch_seconds));
-    message
-        .set_time(at, accuracy)
-        .expect("decoded source time is valid");
+
+    message.set_time(row.get("timestamp").and_then(crate::time::epoch_seconds));
     message.model = model.filter(|_| role == Role::Assistant && !harness);
     message.stop_reason = text(row, "finish_reason");
     if let Some(tokens) = row.u64("token_count") {

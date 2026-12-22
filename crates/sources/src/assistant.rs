@@ -7,7 +7,7 @@ use base64::Engine as _;
 use polylogue_model::authorship::Authorship;
 use polylogue_model::{
     BlobHash, Block, Event, IdKind, Message, MessageRow, Output, Precision, PromptKind,
-    ReadPosition, Reference, Role, Session, SessionId, SessionKind, TimeQuality, Timestamp, Usage,
+    ReadPosition, Reference, Role, Session, SessionId, SessionKind, SourceTime, Timestamp, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -283,12 +283,9 @@ impl Parser for Assistant {
         let session_id = original.session();
         let mut session = Session::new(session_id.clone(), SessionKind::Main);
         let request_message = original.message_id(0);
-        let at = frame.at;
-        let quality = if at.is_some() {
-            TimeQuality::Intrinsic
-        } else {
-            TimeQuality::Unknown
-        };
+        let at = frame
+            .at
+            .map(|at| SourceTime::intrinsic(at, Precision::Instant));
         let (kind, data, message) = match &frame.event {
             EventKind::Request {
                 prompt,
@@ -357,48 +354,39 @@ impl Parser for Assistant {
         };
         out.sessions.push(session);
         if let Some((role, text, model, usage, stop_reason, reported_cost_usd)) = message {
-            out.messages.push(MessageRow {
-                offset: record.offset,
-                end,
-                id_kind: IdKind::Native,
-                page_text: false,
-                response: None,
-                message: Message {
-                    id: original.message_id(frame.sequence),
-                    session: session_id.clone(),
+            out.messages.push(MessageRow::new(
+                (record.offset, end),
+                IdKind::Native,
+                Message {
                     parent: (frame.sequence != 0).then_some(request_message.clone()),
-                    role,
-                    at,
-                    at_quality: quality,
-                    at_precision: at.map(|_| Precision::Instant),
-                    at_until: None,
                     model,
                     prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
                     blocks: vec![Block::Text { text }],
                     usage,
                     stop_reason,
                     reported_cost_usd,
-                    duration_ms: None,
-                    production: Default::default(),
-                    attrs: Default::default(),
+                    ..Message::new(
+                        original.message_id(frame.sequence),
+                        session_id.clone(),
+                        role,
+                        at,
+                    )
                 },
-                attributes: Default::default(),
-            });
+            ));
         }
         out.events.push(
             Event {
-                session: Some(session_id),
-                kind: kind.into(),
-                at,
-                at_quality: quality,
-                at_precision: at.map(|_| Precision::Instant),
-                at_until: None,
                 after: Some(request_message),
                 range: Some((record.offset, end)),
-                data: serde_json::json!({
-                    "session": frame.session, "turn": frame.turn, "attempt": frame.attempt,
-                    "sequence": frame.sequence, "author": original.author, "detail": data,
-                }),
+                ..Event::new(
+                    Some(session_id),
+                    kind,
+                    at,
+                    serde_json::json!({
+                        "session": frame.session, "turn": frame.turn, "attempt": frame.attempt,
+                        "sequence": frame.sequence, "author": original.author, "detail": data,
+                    }),
+                )
             }
             .into(),
         );

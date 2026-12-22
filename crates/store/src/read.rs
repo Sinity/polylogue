@@ -2020,12 +2020,7 @@ impl Reader<'_> {
                     signature: Some(signature),
                     ..
                 } => Some(signature),
-                Block::Other { type_name, data } if type_name == "encrypted_agent_message" => {
-                    data.get_mut("ciphertext").and_then(|value| match value {
-                        serde_json::Value::String(ciphertext) => Some(ciphertext),
-                        _ => None,
-                    })
-                }
+                Block::Encrypted { ciphertext } => Some(ciphertext),
                 _ => None,
             };
             if let Some(field) = field

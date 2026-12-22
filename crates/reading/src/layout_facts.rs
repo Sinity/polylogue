@@ -1,7 +1,7 @@
 //! Indexed tool relationships enrich layout one pair at a time. Stored
 //! records remain unchanged; offsets describe the existing emitted item order.
 use super::Error;
-use polylogue_model::{MessageId, is_harness_message, read::*};
+use polylogue_model::{Block, MessageId, is_harness_message, read::*};
 use polylogue_store::Reader;
 use std::ops::ControlFlow;
 
@@ -257,6 +257,37 @@ fn segments(
     }
     Ok(segments)
 }
+/// Puts the whole output of a result that names its file in the place of
+/// the part the transcript holds. A result with another version of its text
+/// keeps the text that version was written for.
+fn read_whole_output(
+    reader: &Reader<'_>,
+    pair: &mut ToolPair,
+    layout: &Layout<'_>,
+) -> Result<(), Error> {
+    let Some(result) = &mut pair.result else {
+        return Ok(());
+    };
+    if let Block::ToolResult {
+        output,
+        output_file: Some(file),
+        ..
+    } = &mut result.block
+        && layout
+            .facts
+            .alternates
+            .mark_for(&result.source, layout.options)
+            .is_none()
+        && let Some(bytes) = reader.output_file(file)?
+    {
+        pair.output_file = Some(OutputFileRead {
+            name: file.name.clone(),
+            size: bytes.len() as u64,
+        });
+        *output = Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    Ok(())
+}
 fn pair_parts(
     reader: &Reader<'_>,
     segment: &Segment,
@@ -282,6 +313,9 @@ fn pair_parts(
     pair.call.source.inherited = layout.facts.inherited;
     if let Some(result) = &mut pair.result {
         result.source.inherited = layout.facts.inherited;
+    }
+    if layout.options.tools() == Expansion::Full {
+        read_whole_output(reader, &mut pair, layout)?;
     }
     let source = if pair.call.source.reference == segment.item.source.reference {
         pair.call.clone()

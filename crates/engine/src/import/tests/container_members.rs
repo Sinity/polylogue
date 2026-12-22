@@ -527,7 +527,8 @@ fn sidecar_receipts_in_either_order_share_bytes_but_not_interpretations() {
                 w.count("SELECT count(*) AS n FROM import_asset_metadata WHERE sidecar='conversation_asset_file_names.json' AND name='first.png'"),
                 1
             );
-            assert_eq!(w.count("SELECT count(*) AS n FROM parse_state"), 0);
+            // The bytes are no Library list: read as one, they give nothing.
+            assert_eq!(w.count("SELECT count(*) AS n FROM document"), 0);
         }
     }
 }

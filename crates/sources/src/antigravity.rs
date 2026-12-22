@@ -79,14 +79,12 @@ impl DocumentParser for ConversationFile {
         sink.out
             .sessions
             .push(Session::new(self.session.clone(), SessionKind::Main));
-        sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {
-            session: Some(self.session.clone()),
-            kind: "antigravity_conversation_bytes".into(),
- at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until,
-            after: None,
-            range: None,
-            data: serde_json::json!({"hash":BlobHash::of(bytes).to_string(),"length":bytes.len()}),
-        } });
+        sink.push_event(Event::new(
+            Some(self.session.clone()),
+            "antigravity_conversation_bytes",
+            None,
+            serde_json::json!({"hash":BlobHash::of(bytes).to_string(),"length":bytes.len()}),
+        ));
         // The bytes are kept; the transcript in them is encrypted and is read
         // from the language server's export, which the conversion record
         // for this conversation tracks.
@@ -179,8 +177,7 @@ impl DocumentParser for Antigravity {
                 ),
             );
             let Some(id) = value
-                .str("cascadeId")
-                .filter(|s| !s.is_empty())
+                .text("cascadeId")
                 .and_then(|id| session_id(ORIGIN, id))
             else {
                 sink.records.record(
@@ -193,27 +190,13 @@ impl DocumentParser for Antigravity {
             sink.out
                 .sessions
                 .push(Session::new(id.clone(), SessionKind::Main));
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: Some(id),
-                    kind: "antigravity_conversion".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: None,
-                    range: None,
-                    data: value,
-                }
-            });
+            sink.push_event(Event::new(Some(id), "antigravity_conversion", None, value));
             sink.records.record("conversion", &outcome);
             return;
         }
         sink.records.fields("export", &value, &FIELDS);
         let Some((native, markdown)) = value
-            .str("cascadeId")
-            .filter(|s| !s.is_empty())
+            .text("cascadeId")
             .zip(value["markdown"].as_str())
             .filter(|_| value["source"] == "antigravity_language_server")
         else {
@@ -229,28 +212,19 @@ impl DocumentParser for Antigravity {
             return;
         };
         let mut session = Session::new(id.clone(), SessionKind::Main);
-        if let Some(title) = value.str("title").filter(|s| !s.is_empty()) {
+        if let Some(title) = value.text("title") {
             session.offer_title(title, TitleSource::Generated);
         }
         sink.out.sessions.push(session);
         let mut metadata = value.as_object().expect("validated export object").clone();
         metadata.remove("markdown");
         // The source reports its last update, not the time of each message.
-        sink.push_event({
-            let (at, time_accuracy) =
-                crate::time::parts(value.get("lastModifiedTime").and_then(crate::time::rfc3339));
-            Event {
-                session: Some(id.clone()),
-                kind: "antigravity_session".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: Json::Object(metadata),
-            }
-        });
+        sink.push_event(Event::new(
+            Some(id.clone()),
+            "antigravity_session",
+            value.get("lastModifiedTime").and_then(crate::time::rfc3339),
+            Json::Object(metadata),
+        ));
         let mut role = Role::Assistant;
         let mut body = String::new();
         let mut sections = Vec::new();
@@ -305,23 +279,10 @@ impl DocumentParser for Antigravity {
                 sink.push_message(
                     polylogue_model::IdKind::Native,
                     Message {
-                        attrs: Default::default(),
-                        id: mid.clone(),
-                        session: id.clone(),
-                        parent: parent.replace(mid),
-                        role: message_role,
-                        at: None,
-                        at_quality: polylogue_model::TimeQuality::Unknown,
-                        at_precision: None,
-                        at_until: None,
-                        model: None,
+                        parent: parent.replace(mid.clone()),
                         prompt_kind: (message_role == Role::User).then_some(PromptKind::Prose),
                         blocks,
-                        usage: Default::default(),
-                        stop_reason: None,
-                        reported_cost_usd: None,
-                        duration_ms: None,
-                        production: Default::default(),
+                        ..Message::new(mid, id.clone(), message_role, None)
                     },
                 );
                 sink.records.record(

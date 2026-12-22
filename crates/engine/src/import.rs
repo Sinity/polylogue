@@ -21,6 +21,13 @@ struct StoredImport {
     asset: Option<ImportAssetMember>,
 }
 
+impl StoredImport {
+    /// Whether a file of this name is read, not only kept.
+    fn has_parse(&self) -> bool {
+        has_parse(self.origin) && self.origin.reads(&self.path)
+    }
+}
+
 struct ImportAssetMember {
     import_id: String,
     member: String,
@@ -303,7 +310,7 @@ impl FileImport {
         let pending = stored_packages
             .iter()
             .flatten()
-            .filter(|member| has_parse(member.origin) || member.asset.is_some())
+            .filter(|member| member.has_parse() || member.asset.is_some())
             .map(|member| member.path.clone())
             .collect::<Vec<_>>();
         if !pending.is_empty() {
@@ -334,7 +341,7 @@ impl AcceptedImport {
             self.packages
                 .iter()
                 .flatten()
-                .filter(|member| has_parse(member.origin))
+                .filter(|member| member.has_parse())
                 .map(|member| member.stored.input.clone())
                 .collect()
         })
@@ -407,7 +414,12 @@ impl AcceptedImport {
                         }
                     }
                 }
-                if !has_parse(member.origin) {
+                // The same bytes can lie in an export under several names;
+                // the archive reads them under one.
+                let reads = member.has_parse()
+                    && (!member.origin.documents_only()
+                        || reader.reads_input(input, member.origin.name)?);
+                if !reads {
                     if waits_for_assets {
                         pending.push(member.path.clone());
                     }
@@ -636,7 +648,7 @@ impl FileImport {
         for (at, member) in paths.into_iter().zip(stored) {
             let Some(member) = member else { continue };
             any = true;
-            if has_parse(member.origin) {
+            if member.has_parse() {
                 group.inputs.push(member.stored.input.clone());
             }
             if member.origin.name == polylogue_sources::polylogue_bundle::ORIGIN
@@ -934,12 +946,17 @@ fn classify_accepted(
     container_member: Option<ImportContainerMember>,
     origin: &OriginSpec,
 ) {
+    // Of the files an export carries beside its conversations, only its
+    // lists have a reader.
+    let asset = origin.support == Support::Kept || !origin.reads(at);
     report.members.push(ImportClassification {
         path: at.to_path_buf(),
         container_member,
         origin: Some(origin.name.into()),
         class: match origin.support {
+            _ if asset => "asset",
             Support::Parsed => "parsed",
+            Support::NoParser if origin.documents_only() => "parsed",
             Support::NoParser => "no parser yet",
             Support::Kept => "asset",
         }
@@ -947,7 +964,7 @@ fn classify_accepted(
         reason: None,
         accepted: None,
     });
-    if origin.support == Support::Kept {
+    if asset {
         package.assets += 1;
     }
 }
