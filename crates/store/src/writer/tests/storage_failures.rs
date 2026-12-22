@@ -131,8 +131,8 @@ fn a_full_temporary_directory_fails_the_end_of_an_unread_fill_below_the_limit() 
 
     let failure = end_fill(&fixture);
     assert!(vfs::fired() > 0);
-    assert_eq!(failure.subject, "index start: unread fill");
-    let line = diagnosis("index start: unread fill");
+    assert_eq!(failure.subject, "index start: composition");
+    let line = diagnosis("index start: composition");
     assert!(line.contains(": SQLITE_FULL (13); "), "{line}");
     assert_no_os_cause(&line);
     assert!(!line.contains("at its limit"), "{line}");

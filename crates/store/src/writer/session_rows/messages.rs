@@ -232,6 +232,9 @@ const PARENT_CONSUMERS_FILLING: &str = "SELECT p.message_id,p.content_group,p.co
      WHERE p.session_id=?1 AND a.apart>=?2";
 /// Whether the index is filling from empty (`index::file::IndexStart`).
 const FILLING: &str = "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')";
+/// The statements of a range of keys, as the end of a fill resolves them.
+const STATED_IN_RANGE: &str =
+    "SELECT pk,message_id,session_id FROM message_parse WHERE pk BETWEEN ?1 AND ?2 ORDER BY pk";
 const SHOWN_KEYS: &str = "SELECT m.id,p.message_id,p.session_id FROM message m
      LEFT JOIN message_parse p ON p.pk=m.statement_pk WHERE m.session_pk=?1";
 
@@ -249,6 +252,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
         STATED_KEYS,
         PARENT_CONSUMERS,
         PARENT_CONSUMERS_FILLING,
+        STATED_IN_RANGE,
         SHOWN_KEYS,
         BY_PK.as_str(),
         SHOWN_ROW,
@@ -596,14 +600,12 @@ pub(crate) fn statements_apart(
             .collect::<rusqlite::Result<_>>()?)
     }
     let ranges = key_ranges(conn, "message_parse")?;
-    let apart = match workers {
-        Some(workers) => workers.map(conn, ranges, read)?,
-        None => ranges
-            .into_iter()
-            .map(|range| read(conn, range))
-            .collect::<Result<_>>()?,
-    };
-    Ok(apart.into_iter().flatten().collect())
+    let mut found = crate::summary::parallel::InOrder::new(workers, ranges.into_iter(), read);
+    let mut apart = Vec::new();
+    while let Some(rows) = found.next(conn)? {
+        apart.extend(rows);
+    }
+    Ok(apart)
 }
 
 /// Sets what [`statements_apart`] found; the other statements hold NULL.
@@ -1909,6 +1911,40 @@ pub(super) struct ConversationRow<'s> {
     pub(super) reduced: ReducedMessage<'s>,
 }
 
+/// A statement as the rows it belongs to are linked to it.
+struct Member {
+    pk: i64,
+    message_pk: Option<i64>,
+    retracted: bool,
+}
+
+/// Everything the statements of one shown message ID give, ready to write.
+pub(in crate::writer) struct ResolvedMessage {
+    pub(super) shown: String,
+    standing: Vec<Member>,
+    contested: bool,
+    rows: Vec<ResolvedRow>,
+}
+
+struct ResolvedRow {
+    /// The row is another conversation's own copy of the shown message.
+    copy: bool,
+    /// Its statements, as indexes into [`ResolvedMessage::standing`].
+    members: Vec<usize>,
+    session: String,
+    message: NewMessage,
+    /// The statements that supply field groups besides the selected one.
+    groups: Vec<(&'static str, i64)>,
+}
+
+/// The rows an ID is shown with before it is composed: (row, session row)
+/// and each copy's (row, ID, session row).
+#[derive(Default)]
+pub(super) struct ShownRows {
+    row: Option<(i64, i64)>,
+    copies: Vec<(i64, String, i64)>,
+}
+
 /// The row a statement belongs to among the rows `produced` for its ID: the
 /// one its conversation shows, or the origin's; none when retracted.
 pub(super) fn membership<T: Clone>(
@@ -1926,7 +1962,76 @@ pub(super) fn membership<T: Clone>(
         .filter(|_| !retracted)
 }
 
-impl<'c> CompositionWork<'_, 'c> {
+impl<'c> Reducer<'c> {
+    /// What the statements of the shown ID `shown` give.
+    pub(super) fn resolve(&mut self, shown: &str) -> Result<ResolvedMessage> {
+        let selected = self.select_statements(shown)?;
+        self.resolve_selected(shown, &selected)
+    }
+
+    fn resolve_selected(&mut self, shown: &str, selected: &Selected) -> Result<ResolvedMessage> {
+        let mut rows = Vec::with_capacity(1);
+        for row in self.conversation_rows(shown, selected)? {
+            let ConversationRow {
+                conversation,
+                members,
+                id,
+                mut reduced,
+            } = row;
+            let message = self.bind_message(&id, &mut reduced)?;
+            let mut groups: Vec<_> = reduced
+                .groups
+                .iter()
+                .map(|(group, source)| (group.as_str(), source.pk))
+                .collect();
+            groups.sort_unstable();
+            rows.push(ResolvedRow {
+                copy: conversation.is_some(),
+                members,
+                session: reduced.session,
+                message,
+                groups,
+            });
+        }
+        Ok(ResolvedMessage {
+            shown: shown.to_owned(),
+            standing: selected
+                .standing
+                .iter()
+                .zip(&selected.retracted)
+                .map(|(existing, &retracted)| Member {
+                    pk: existing.pk,
+                    message_pk: existing.message_pk,
+                    retracted,
+                })
+                .collect(),
+            contested: !selected.candidates.is_empty(),
+            rows,
+        })
+    }
+
+    /// The shown messages whose first statement is among those with the
+    /// keys `first..=last`, each resolved from all of its statements: the
+    /// ranges of the table together resolve every shown message once.
+    pub(super) fn resolve_range(
+        &mut self,
+        (first, last): (i64, i64),
+    ) -> Result<Vec<ResolvedMessage>> {
+        let conn = self.conn;
+        let mut resolved = Vec::new();
+        let mut stated = conn.prepare_cached(STATED_IN_RANGE)?;
+        let mut rows = stated.query([first, last])?;
+        while let Some(row) = rows.next()? {
+            let (pk, id, session) = <(i64, String, String)>::try_from(row)?;
+            let shown = self.shown_message(&session, &id)?;
+            let selected = self.select_statements(&shown)?;
+            if selected.standing.iter().map(|existing| existing.pk).min() == Some(pk) {
+                resolved.push(self.resolve_selected(&shown, &selected)?);
+            }
+        }
+        Ok(resolved)
+    }
+
     fn body(
         &mut self,
         existing: &MessageStatement,
@@ -1935,13 +2040,13 @@ impl<'c> CompositionWork<'_, 'c> {
         self.reads.full_values += 1;
         if !existing.layout.is_complete() {
             return parses::merge_version(
-                self.context.tx,
+                self.conn,
                 &mut self.reader,
                 &versions[existing.hash.as_slice()],
             );
         }
         parses::read_known_parse(
-            self.context.tx,
+            self.conn,
             &mut self.reader,
             &existing.text_keys,
             &existing.layout,
@@ -1950,279 +2055,14 @@ impl<'c> CompositionWork<'_, 'c> {
         )
     }
 
-    /// Compose the projections of one shown ID from its statements at the
-    /// commit position, then link every associated statement to its row.
-    /// Each conversation shows what its own source recorded: the origin
-    /// keeps the ID, and a conversation whose statements say something else
-    /// shows its own message, named by its content ([`own_copy_name`]).
-    /// Joins first statements of an ID by their chain to the shown message
-    /// when composing it again cannot change any row; any other is composed.
-    ///
-    /// Such a statement `a` must state, in every fact composition reads,
-    /// what the statement shown (`s`) states: content and block hashes,
-    /// stated session, route, completion, ID kind, session kind and export
-    /// time, with complete layouts. Then:
-    /// - placement: the message is placed by the least order key of its
-    ///   statements, and `a`'s is not less than the one shown;
-    /// - grouping: no conversation holds a copy of the message, and `a` has
-    ///   `s`'s blocks, so it joins `s`'s conversation;
-    /// - integrity: no statement of the ID holds a sparse view, whose
-    ///   agreement with every other statement composition checks;
-    /// - fields: each field group comes from the first of its eligible
-    ///   statements by an order whose last tie-break is the input ID. `a`
-    ///   is eligible wherever `s` is and ties `s` up to the input, so it
-    ///   can supply a group only in place of a statement of the same
-    ///   content, which states the same values; with an input ID after `s`'s
-    ///   and after every other supplier's it supplies none.
-    ///
-    /// `a`'s input states nothing else of the ID, so no input's newest
-    /// chain changes and nothing is retracted.
-    pub(super) fn screen_message_additions(&mut self, touched: &mut ChangedNames) -> Result<()> {
-        for (id, added) in std::mem::take(&mut touched.message_additions) {
-            if touched.messages.contains_key(&id) {
-                continue;
-            }
-            let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
-            match self.joins_shown(&id, &pks)? {
-                Some((message_pk, session_pk, key)) => {
-                    for pk in pks {
-                        set_membership(self.context.tx, pk, Some(message_pk))?;
-                    }
-                    self.context.changes.repeated_message(session_pk, key);
-                }
-                None => {
-                    let change = touched.messages.entry(id).or_default();
-                    for (_, place) in added {
-                        change.merge(ChangedMessage { place: Some(place) });
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The shown message the statements `pks` of `id` join, if they change
-    /// no row: its key, its session's and its place there.
-    fn joins_shown(
-        &mut self,
-        id: &str,
-        pks: &[i64],
-    ) -> Result<Option<(i64, i64, crate::summary::Key)>> {
-        let tx = self.context.tx;
-        let Some((message_pk, copy_of, shown, order, session_pk)) = tx
-            .prepare_cached(SHOWN_ROW)?
-            .query_row([id], |row| {
-                <(i64, Option<String>, Option<i64>, Vec<u8>, i64)>::try_from(row)
-            })
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let Some(shown) = shown else { return Ok(None) };
-        let found = |sql: &str| -> Result<bool> {
-            Ok(tx
-                .prepare_cached(sql)?
-                .query_row([id], |_| Ok(()))
-                .optional()?
-                .is_some())
-        };
-        if copy_of.is_some() || found(COPIED)? || found(SPARSE_STATED)? {
-            return Ok(None);
-        }
-        let Some(main) = statements(tx, &BY_PK, [shown])?.pop() else {
-            return Ok(None);
-        };
-        if main.id != id || !main.layout.is_complete() {
-            return Ok(None);
-        }
-        let suppliers: Vec<String> = tx
-            .prepare_cached(SUPPLIER_INPUTS)?
-            .query_map([message_pk], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let main_kind = self.facts.kind(tx, &main)?;
-        let main_observed = self.facts.export_activity_at(tx, &main)?;
-        let main_capture = self.facts.is_capture(tx, main.input_pk)?;
-        let mut inputs = BTreeSet::from([main.input_pk]);
-        for &pk in pks {
-            let Some(added) = statements(tx, &BY_PK, [pk])?.pop() else {
-                return Ok(None);
-            };
-            let same = added.id == main.id
-                && added.hash == main.hash
-                && added.blocks_hash == main.blocks_hash
-                && added.session == main.session
-                && added.route == main.route
-                && added.completion == main.completion
-                && added.id_kind == main.id_kind
-                && added.layout.is_complete()
-                && added.display_order() >= order
-                && added.input.as_str() > main.input.as_str()
-                && suppliers
-                    .iter()
-                    .all(|input| added.input.as_str() > input.as_str())
-                && inputs.insert(added.input_pk);
-            // A content-named statement a newer complete chain of its input
-            // no longer holds is retracted: it belongs to no row, which
-            // full selection decides.
-            // Marks of repeated messages tell a capture's parses from others.
-            if !same
-                || self.facts.is_capture(tx, added.input_pk)? != main_capture
-                || self.facts.kind(tx, &added)? != main_kind
-                || self.facts.export_activity_at(tx, &added)? != main_observed
-                || (added.content_named()
-                    && self.facts.newer_complete(tx, added.input_pk, added.chain)?)
-            {
-                return Ok(None);
-            }
-            for chain in self.input_chains(added.input_pk)? {
-                if chain != added.chain
-                    && tx
-                        .prepare_cached(INPUT_STATES)?
-                        .query_row(params![added.input_pk, chain, id], |_| Ok(()))
-                        .optional()?
-                        .is_some()
-                {
-                    return Ok(None);
-                }
-            }
-        }
-        let key = crate::summary::Key::message(&order, id);
-        Ok(Some((message_pk, session_pk, key)))
-    }
-
-    pub(super) fn compose_message(
-        &mut self,
-        shown: &str,
-        fresh: &mut Vec<NewMessage>,
-    ) -> Result<Vec<String>> {
-        let tx = self.context.tx;
-        let row: Option<(i64, i64, Option<String>)> = tx
-            .prepare_cached("SELECT pk,session_pk,copy_of FROM message WHERE id=?1")?
-            .query_row([shown], |row| <(i64, i64, Option<String>)>::try_from(row))
-            .optional()?;
-        // A conversation's own message is composed with the ID it shares.
-        if let Some((_, _, Some(origin))) = &row
-            && origin != shown
-        {
-            let origin = origin.clone();
-            return self.compose_message(&origin, fresh);
-        }
-        let row = row.map(|(pk, session_pk, _)| (pk, session_pk));
-        let copies: Vec<(i64, String, i64)> = tx
-            .prepare_cached("SELECT pk,id,session_pk FROM message WHERE copy_of=?1")?
-            .query_map([shown], |row| <(i64, String, i64)>::try_from(row))?
-            .collect::<rusqlite::Result<_>>()?;
-        let selected = self.select_statements(shown)?;
-        let Selected {
-            standing,
-            candidates,
-            retracted,
-            ..
-        } = &selected;
-        if standing.is_empty() && row.is_none() && copies.is_empty() {
-            return Ok(Vec::new());
-        }
-        if row.is_none() && !candidates.is_empty() {
-            self.counts.inserted_messages += 1;
-        } else {
-            self.counts.composed_messages += 1;
-        }
-        let mut sessions = Vec::new();
-        let mut produced: Vec<(Vec<usize>, i64)> = Vec::new();
-        for shown_row in self.conversation_rows(shown, &selected)? {
-            let ConversationRow {
-                conversation,
-                members,
-                id,
-                mut reduced,
-            } = shown_row;
-            let existing = match &conversation {
-                None => row,
-                Some(_) => copies
-                    .iter()
-                    .find(|(_, copy, _)| *copy == id)
-                    .map(|(pk, _, session_pk)| (*pk, *session_pk)),
-            };
-            let session_pk = self.session_row(&reduced.session)?;
-            let bound = self.bind_message(&id, &mut reduced, session_pk)?;
-            sessions.push(reduced.session.clone());
-            if conversation.is_none()
-                && existing.is_none()
-                && copies.is_empty()
-                && standing.len() == 1
-                && standing[0].message_pk.is_none()
-            {
-                // A single statement has no exceptional supplying statements. The paged
-                // insert links it by statement_pk and pairs its calls.
-                debug_assert!(reduced.groups.is_empty());
-                fresh.push(bound);
-                return Ok(sessions);
-            }
-            let groups = reduced.groups.clone();
-            let pk = self.show_message(bound, &groups, existing)?;
-            let copy_of = conversation.as_ref().map(|_| shown);
-            if tx
-                .prepare_cached("UPDATE message SET copy_of=?2 WHERE pk=?1 AND copy_of IS NOT ?2")?
-                .execute(params![pk, copy_of])?
-                > 0
-            {
-                self.counts.written_messages += 1;
-            }
-            produced.push((members, pk));
-        }
-        let kept: Vec<i64> = produced.iter().map(|(_, pk)| *pk).collect();
-        let ours: Vec<(i64, i64, String)> = row
-            .map(|(pk, session_pk)| (pk, session_pk, shown.to_owned()))
-            .into_iter()
-            .chain(
-                copies
-                    .into_iter()
-                    .map(|(pk, id, session_pk)| (pk, session_pk, id)),
-            )
-            .collect();
-        for (pk, session_pk, id) in &ours {
-            if !kept.contains(pk) {
-                // The session that showed it is settled again: a conversation
-                // shown only by its own copy ends with it.
-                if let Some(session) = tx
-                    .prepare_cached("SELECT id FROM session WHERE pk=?1")?
-                    .query_row([session_pk], |row| row.get::<_, String>(0))
-                    .optional()?
-                {
-                    sessions.push(session);
-                }
-                self.remove_message(*pk, *session_pk, id)?;
-                self.counts.written_messages += 1;
-            }
-        }
-        for (i, existing) in standing.iter().enumerate() {
-            let membership = membership(&produced, i, retracted[i]);
-            if let Some(old) = existing.message_pk
-                && Some(old) != membership
-                && !ours.iter().any(|(pk, ..)| *pk == old)
-                && let Some((old_id, session_pk)) = tx
-                    .prepare_cached("SELECT id,session_pk FROM message WHERE pk=?1")?
-                    .query_row([old], |row| <(String, i64)>::try_from(row))
-                    .optional()?
-            {
-                self.displaced.push(old_id);
-                self.context.changes.whole_session(session_pk);
-            }
-            if existing.message_pk != membership {
-                set_membership(tx, existing.pk, membership)?;
-            }
-        }
-        Ok(sessions)
-    }
-
     /// The statements of shown ID `shown` at the commit position, which of
     /// them compete for its rows, and where the origin is placed.
     pub(super) fn select_statements(&mut self, shown: &str) -> Result<Selected> {
-        let tx = self.context.tx;
+        let tx = self.conn;
         let mut standing = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
             for existing in statements_of(tx, &stated_id)? {
-                if self.shown_message(&existing)? == shown {
+                if self.shown_message(&existing.session, &existing.id)? == shown {
                     standing.push(existing);
                 }
             }
@@ -2319,7 +2159,7 @@ impl<'c> CompositionWork<'_, 'c> {
         standing: &[MessageStatement],
         candidates: Vec<usize>,
     ) -> Result<Vec<(Option<String>, Vec<usize>)>> {
-        let tx = self.context.tx;
+        let tx = self.conn;
         let first = &standing[candidates[0]].blocks_hash;
         if candidates
             .iter()
@@ -2443,8 +2283,8 @@ impl<'c> CompositionWork<'_, 'c> {
                         )
                         .map(|parse| parse.message.blocks)
                     };
-                    let partial = blocks(self.context.tx, &mut self.reader, copy)?;
-                    let whole = blocks(self.context.tx, &mut self.reader, original)?;
+                    let partial = blocks(self.conn, &mut self.reader, copy)?;
+                    let whole = blocks(self.conn, &mut self.reader, original)?;
                     if caught_while_written(&partial, &whole) {
                         return Ok(true);
                     }
@@ -2461,7 +2301,7 @@ impl<'c> CompositionWork<'_, 'c> {
         standing: &'a [MessageStatement],
         members: &[usize],
     ) -> Result<ReducedMessage<'a>> {
-        let tx = self.context.tx;
+        let tx = self.conn;
         let versions = sparse_versions(standing);
         let (main, owner, groups, header) = if let [only] = members {
             (*only, None, Vec::new(), None)
@@ -2687,30 +2527,12 @@ impl<'c> CompositionWork<'_, 'c> {
         })
     }
 
-    pub(super) fn insert_page(&mut self, fresh: &mut Vec<NewMessage>) -> Result<()> {
-        write_messages(
-            self.context.tx,
-            self.context.changes,
-            fresh,
-            true,
-            Dependents {
-                calls: &mut self.calls,
-                events: &mut self.events,
-                ids: &mut self.ids,
-            },
-        )?;
-        self.counts.written_messages += fresh.len() as u64;
-        fresh.clear();
-        Ok(())
-    }
-
     /// Resolve value, price, placement and block columns together for
     /// new and existing destinations under the same final identities.
     pub(super) fn bind_message(
         &mut self,
         id: &str,
         reduced: &mut ReducedMessage<'_>,
-        session_pk: i64,
     ) -> Result<NewMessage> {
         let ReducedMessage {
             content,
@@ -2722,7 +2544,6 @@ impl<'c> CompositionWork<'_, 'c> {
             ..
         } = reduced;
         let place = RowPlace {
-            session_pk,
             order,
             in_progress: *in_progress,
             original_blocks: (value.selection.block_count != value.pieces.len() as u64)
@@ -2785,17 +2606,14 @@ impl<'c> CompositionWork<'_, 'c> {
         ] {
             *count = count.filter(|n| i64::try_from(*n).is_ok());
         }
-        if self.context.changes.records_rows() {
-            self.context.changes.projected_message(
-                id,
-                measured_message_entries(
-                    message,
-                    &value.selection.block_ordinals,
-                    MessagePlace::default(),
-                    std::mem::take(&mut value.measured.metrics),
-                ),
-            );
-        }
+        let entries = self.with_entries.then(|| {
+            measured_message_entries(
+                message,
+                &value.selection.block_ordinals,
+                MessagePlace::default(),
+                std::mem::take(&mut value.measured.metrics),
+            )
+        });
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
         Ok(NewMessage {
@@ -2806,20 +2624,357 @@ impl<'c> CompositionWork<'_, 'c> {
                 .map(str::to_owned),
             pk: None,
             id: id.to_owned(),
-            session_pk,
+            session_pk: 0,
             parent,
             at,
             order: std::mem::take(order),
             row: new_row,
             markers,
             blocks,
+            entries,
         })
+    }
+
+    fn chatgpt_owner(&mut self, id: &str, candidates: &[Candidate<'_>]) -> Result<Option<String>> {
+        let tx = self.conn;
+        let claims = candidates
+            .iter()
+            .map(|candidate| {
+                let message = &candidate.header.message;
+                Ok(compose::ChatGptPlacement {
+                    session: &candidate.header.session,
+                    message,
+                    start: self.facts.chatgpt_start(tx, candidate.statement)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut copies = tx.prepare_cached(
+            "SELECT DISTINCT r.child_id, r.parent_id FROM shared_prefix_message m
+             JOIN shared_prefix r ON r.pk=m.prefix_pk
+             WHERE m.message_id=?1 AND r.mode='listed'",
+        )?;
+        let copies = copies.query_map([id], |row| <(String, String)>::try_from(row))?;
+        compose::chatgpt_owner(claims, copies.map(|copy| Ok(copy?)))
+    }
+}
+
+impl CompositionWork<'_, '_> {
+    /// Joins first statements of an ID by their chain to the shown message
+    /// when composing it again cannot change any row; any other is composed.
+    ///
+    /// Such a statement `a` must state, in every fact composition reads,
+    /// what the statement shown (`s`) states: content and block hashes,
+    /// stated session, route, completion, ID kind, session kind and export
+    /// time, with complete layouts. Then:
+    /// - placement: the message is placed by the least order key of its
+    ///   statements, and `a`'s is not less than the one shown;
+    /// - grouping: no conversation holds a copy of the message, and `a` has
+    ///   `s`'s blocks, so it joins `s`'s conversation;
+    /// - integrity: no statement of the ID holds a sparse view, whose
+    ///   agreement with every other statement composition checks;
+    /// - fields: each field group comes from the first of its eligible
+    ///   statements by an order whose last tie-break is the input ID. `a`
+    ///   is eligible wherever `s` is and ties `s` up to the input, so it
+    ///   can supply a group only in place of a statement of the same
+    ///   content, which states the same values; with an input ID after `s`'s
+    ///   and after every other supplier's it supplies none.
+    ///
+    /// `a`'s input states nothing else of the ID, so no input's newest
+    /// chain changes and nothing is retracted.
+    pub(super) fn screen_message_additions(&mut self, touched: &mut ChangedNames) -> Result<()> {
+        for (id, added) in std::mem::take(&mut touched.message_additions) {
+            if touched.messages.contains_key(&id) {
+                continue;
+            }
+            let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
+            match self.joins_shown(&id, &pks)? {
+                Some((message_pk, session_pk, key)) => {
+                    for pk in pks {
+                        set_membership(self.context.tx, pk, Some(message_pk))?;
+                    }
+                    self.context.changes.repeated_message(session_pk, key);
+                }
+                None => {
+                    let change = touched.messages.entry(id).or_default();
+                    for (_, place) in added {
+                        change.merge(ChangedMessage { place: Some(place) });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The shown message the statements `pks` of `id` join, if they change
+    /// no row: its key, its session's and its place there.
+    fn joins_shown(
+        &mut self,
+        id: &str,
+        pks: &[i64],
+    ) -> Result<Option<(i64, i64, crate::summary::Key)>> {
+        let tx = self.context.tx;
+        let Some((message_pk, copy_of, shown, order, session_pk)) = tx
+            .prepare_cached(SHOWN_ROW)?
+            .query_row([id], |row| {
+                <(i64, Option<String>, Option<i64>, Vec<u8>, i64)>::try_from(row)
+            })
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(shown) = shown else { return Ok(None) };
+        let found = |sql: &str| -> Result<bool> {
+            Ok(tx
+                .prepare_cached(sql)?
+                .query_row([id], |_| Ok(()))
+                .optional()?
+                .is_some())
+        };
+        if copy_of.is_some() || found(COPIED)? || found(SPARSE_STATED)? {
+            return Ok(None);
+        }
+        let Some(main) = statements(tx, &BY_PK, [shown])?.pop() else {
+            return Ok(None);
+        };
+        if main.id != id || !main.layout.is_complete() {
+            return Ok(None);
+        }
+        let suppliers: Vec<String> = tx
+            .prepare_cached(SUPPLIER_INPUTS)?
+            .query_map([message_pk], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let main_kind = self.reducer.facts.kind(tx, &main)?;
+        let main_observed = self.reducer.facts.export_activity_at(tx, &main)?;
+        let main_capture = self.reducer.facts.is_capture(tx, main.input_pk)?;
+        let mut inputs = BTreeSet::from([main.input_pk]);
+        for &pk in pks {
+            let Some(added) = statements(tx, &BY_PK, [pk])?.pop() else {
+                return Ok(None);
+            };
+            let same = added.id == main.id
+                && added.hash == main.hash
+                && added.blocks_hash == main.blocks_hash
+                && added.session == main.session
+                && added.route == main.route
+                && added.completion == main.completion
+                && added.id_kind == main.id_kind
+                && added.layout.is_complete()
+                && added.display_order() >= order
+                && added.input.as_str() > main.input.as_str()
+                && suppliers
+                    .iter()
+                    .all(|input| added.input.as_str() > input.as_str())
+                && inputs.insert(added.input_pk);
+            // A content-named statement a newer complete chain of its input
+            // no longer holds is retracted: it belongs to no row, which
+            // full selection decides.
+            // Marks of repeated messages tell a capture's parses from others.
+            if !same
+                || self.reducer.facts.is_capture(tx, added.input_pk)? != main_capture
+                || self.reducer.facts.kind(tx, &added)? != main_kind
+                || self.reducer.facts.export_activity_at(tx, &added)? != main_observed
+                || (added.content_named()
+                    && self
+                        .reducer
+                        .facts
+                        .newer_complete(tx, added.input_pk, added.chain)?)
+            {
+                return Ok(None);
+            }
+            for chain in self.input_chains(added.input_pk)? {
+                if chain != added.chain
+                    && tx
+                        .prepare_cached(INPUT_STATES)?
+                        .query_row(params![added.input_pk, chain, id], |_| Ok(()))
+                        .optional()?
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let key = crate::summary::Key::message(&order, id);
+        Ok(Some((message_pk, session_pk, key)))
+    }
+
+    /// Compose the projections of one shown ID from its statements at the
+    /// commit position, then link every associated statement to its row.
+    /// Each conversation shows what its own source recorded: the origin
+    /// keeps the ID, and a conversation whose statements say something else
+    /// shows its own message, named by its content ([`own_copy_name`]).
+    pub(super) fn compose_message(
+        &mut self,
+        shown: &str,
+        fresh: &mut Vec<NewMessage>,
+    ) -> Result<Vec<String>> {
+        match self.shown_rows(shown)? {
+            Ok(rows) => {
+                let resolved = self.reducer.resolve(shown)?;
+                self.write_message(resolved, rows, fresh)
+            }
+            Err(origin) => self.compose_message(&origin, fresh),
+        }
+    }
+
+    /// The rows `shown` has now. A conversation's own message is composed
+    /// with the ID it shares, which is given instead.
+    pub(super) fn shown_rows(&self, shown: &str) -> Result<std::result::Result<ShownRows, String>> {
+        let tx = self.context.tx;
+        let row: Option<(i64, i64, Option<String>)> = tx
+            .prepare_cached("SELECT pk,session_pk,copy_of FROM message WHERE id=?1")?
+            .query_row([shown], |row| <(i64, i64, Option<String>)>::try_from(row))
+            .optional()?;
+        if let Some((_, _, Some(origin))) = &row
+            && origin != shown
+        {
+            return Ok(Err(origin.clone()));
+        }
+        let copies = tx
+            .prepare_cached("SELECT pk,id,session_pk FROM message WHERE copy_of=?1")?
+            .query_map([shown], |row| <(i64, String, i64)>::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Ok(ShownRows {
+            row: row.map(|(pk, session_pk, _)| (pk, session_pk)),
+            copies,
+        }))
+    }
+
+    /// Writes what the statements of a shown ID give where it differs from
+    /// the rows `shown_rows` it has; returns the sessions that show it.
+    pub(super) fn write_message(
+        &mut self,
+        resolved: ResolvedMessage,
+        shown_rows: ShownRows,
+        fresh: &mut Vec<NewMessage>,
+    ) -> Result<Vec<String>> {
+        let tx = self.context.tx;
+        let ShownRows { row, copies } = shown_rows;
+        let ResolvedMessage {
+            shown,
+            standing,
+            contested,
+            rows,
+        } = resolved;
+        if standing.is_empty() && row.is_none() && copies.is_empty() {
+            return Ok(Vec::new());
+        }
+        if row.is_none() && contested {
+            self.counts.inserted_messages += 1;
+        } else {
+            self.counts.composed_messages += 1;
+        }
+        let mut sessions = Vec::new();
+        let mut produced: Vec<(Vec<usize>, i64)> = Vec::new();
+        for resolved in rows {
+            let ResolvedRow {
+                copy,
+                members,
+                session,
+                mut message,
+                groups,
+            } = resolved;
+            let existing = if copy {
+                copies
+                    .iter()
+                    .find(|(_, copy, _)| *copy == message.id)
+                    .map(|(pk, _, session_pk)| (*pk, *session_pk))
+            } else {
+                row
+            };
+            message.place(self.session_row(&session)?);
+            sessions.push(session);
+            if let Some(entries) = message.entries.take() {
+                self.context.changes.projected_message(&message.id, entries);
+            }
+            if !copy
+                && existing.is_none()
+                && copies.is_empty()
+                && standing.len() == 1
+                && standing[0].message_pk.is_none()
+            {
+                // A single statement has no exceptional supplying statements. The paged
+                // insert links it by statement_pk and pairs its calls.
+                debug_assert!(groups.is_empty());
+                fresh.push(message);
+                return Ok(sessions);
+            }
+            let pk = self.show_message(message, &groups, existing)?;
+            let copy_of = copy.then_some(shown.as_str());
+            if tx
+                .prepare_cached("UPDATE message SET copy_of=?2 WHERE pk=?1 AND copy_of IS NOT ?2")?
+                .execute(params![pk, copy_of])?
+                > 0
+            {
+                self.counts.written_messages += 1;
+            }
+            produced.push((members, pk));
+        }
+        let kept: Vec<i64> = produced.iter().map(|(_, pk)| *pk).collect();
+        let ours: Vec<(i64, i64, String)> = row
+            .map(|(pk, session_pk)| (pk, session_pk, shown))
+            .into_iter()
+            .chain(
+                copies
+                    .into_iter()
+                    .map(|(pk, id, session_pk)| (pk, session_pk, id)),
+            )
+            .collect();
+        for (pk, session_pk, id) in &ours {
+            if !kept.contains(pk) {
+                // The session that showed it is settled again: a conversation
+                // shown only by its own copy ends with it.
+                if let Some(session) = tx
+                    .prepare_cached("SELECT id FROM session WHERE pk=?1")?
+                    .query_row([session_pk], |row| row.get::<_, String>(0))
+                    .optional()?
+                {
+                    sessions.push(session);
+                }
+                self.remove_message(*pk, *session_pk, id)?;
+                self.counts.written_messages += 1;
+            }
+        }
+        for (i, existing) in standing.iter().enumerate() {
+            let membership = membership(&produced, i, existing.retracted);
+            if let Some(old) = existing.message_pk
+                && Some(old) != membership
+                && !ours.iter().any(|(pk, ..)| *pk == old)
+                && let Some((old_id, session_pk)) = tx
+                    .prepare_cached("SELECT id,session_pk FROM message WHERE pk=?1")?
+                    .query_row([old], |row| <(String, i64)>::try_from(row))
+                    .optional()?
+            {
+                self.displaced.push(old_id);
+                self.context.changes.whole_session(session_pk);
+            }
+            if existing.message_pk != membership {
+                set_membership(tx, existing.pk, membership)?;
+            }
+        }
+        Ok(sessions)
+    }
+
+    pub(super) fn insert_page(&mut self, fresh: &mut Vec<NewMessage>) -> Result<()> {
+        write_messages(
+            self.context.tx,
+            self.context.changes,
+            fresh,
+            true,
+            Dependents {
+                calls: &mut self.calls,
+                events: &mut self.events,
+                ids: &mut self.reducer.ids,
+            },
+        )?;
+        self.counts.written_messages += fresh.len() as u64;
+        fresh.clear();
+        Ok(())
     }
 
     fn show_message(
         &mut self,
         mut message: NewMessage,
-        groups: &[(FieldGroup, &MessageStatement)],
+        routes: &[(&str, i64)],
         row: Option<(i64, i64)>,
     ) -> Result<i64> {
         let tx = self.context.tx;
@@ -2853,7 +3008,7 @@ impl<'c> CompositionWork<'_, 'c> {
                 Dependents {
                     calls: &mut self.calls,
                     events: &mut self.events,
-                    ids: &mut self.ids,
+                    ids: &mut self.reducer.ids,
                 },
             )?[0]
         } else {
@@ -2863,11 +3018,6 @@ impl<'c> CompositionWork<'_, 'c> {
             self.compose_dependents(pk, &message.id, message.session_pk)?;
             pk
         };
-        let mut routes: Vec<_> = groups
-            .iter()
-            .map(|(group, source)| (group.as_str(), source.pk))
-            .collect();
-        routes.sort_unstable();
         let stored_routes = tx.prepare_cached(
             "SELECT field_group,statement_pk FROM message_route WHERE message_pk=?1 ORDER BY field_group",
         )?
@@ -2889,28 +3039,6 @@ impl<'c> CompositionWork<'_, 'c> {
         }
         self.counts.written_messages += u64::from(written);
         Ok(pk)
-    }
-
-    fn chatgpt_owner(&mut self, id: &str, candidates: &[Candidate<'_>]) -> Result<Option<String>> {
-        let tx = self.context.tx;
-        let claims = candidates
-            .iter()
-            .map(|candidate| {
-                let message = &candidate.header.message;
-                Ok(compose::ChatGptPlacement {
-                    session: &candidate.header.session,
-                    message,
-                    start: self.facts.chatgpt_start(tx, candidate.statement)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut copies = tx.prepare_cached(
-            "SELECT DISTINCT r.child_id, r.parent_id FROM shared_prefix_message m
-             JOIN shared_prefix r ON r.pk=m.prefix_pk
-             WHERE m.message_id=?1 AND r.mode='listed'",
-        )?;
-        let copies = copies.query_map([id], |row| <(String, String)>::try_from(row))?;
-        compose::chatgpt_owner(claims, copies.map(|copy| Ok(copy?)))
     }
 
     /// What is computed from a composed message and so computed again with

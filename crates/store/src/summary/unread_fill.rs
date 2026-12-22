@@ -1,17 +1,51 @@
 //! The first fill of an index nobody reads until it is selected: one built
-//! beside the serving index, or prepared on an archive copy. Its composing
-//! transactions publish no transcript, mark no session pending and keep no
-//! index that only reads use. The transaction that ends the fill computes
-//! the marks transcripts and folds read, builds those indexes and marks
-//! every session, whose fold then publishes its transcript once
+//! beside the serving index, or prepared on an archive copy. Its batches
+//! only store what the inputs state. Its end composes every session once
+//! from those statements, range by range ([`Stage`]), and its last
+//! transaction computes the marks transcripts and folds read, builds the
+//! indexes only reads use, which the fill leaves out, and marks every
+//! session, whose fold then publishes its transcript once
 //! ([`super::lines::unpublished`]). The result is the one the same
-//! rows give transaction by transaction.
+//! statements give transaction by transaction.
 
 use crate::{ConnExt as _, Result};
 use rusqlite::Connection;
 
-/// Set in the index's meta while such a fill runs, across restarts.
+/// The [`Stage`] in the index's meta while such a fill runs, across restarts.
 const UNREAD_FILL: &str = "unread_fill";
+
+/// How far such a fill has come. A batch that commits after composition
+/// began composes what it changes, as in any index: the ranges still to
+/// come then find those rows as they would write them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Stage {
+    /// Batches store statements and compose nothing.
+    Storing,
+    /// The messages first stated up to this statement are composed.
+    Messages(i64),
+    /// Every message is, and the events first stated up to this statement.
+    Events(i64),
+    /// Everything is composed.
+    Composed,
+}
+
+/// The stage of the fill, while one runs.
+pub(crate) fn stage(index: &Connection) -> Result<Option<Stage>> {
+    crate::meta_get(index, UNREAD_FILL)?
+        .map(|stage| serde_json::from_str(&stage).map_err(crate::StoreError::from))
+        .transpose()
+}
+
+/// Whether a batch composes what it changes, rather than leaving it to the
+/// end of the fill.
+pub(crate) fn composes(index: &Connection) -> Result<bool> {
+    Ok(stage(index)? != Some(Stage::Storing))
+}
+
+pub(crate) fn set_stage(tx: &Connection, stage: Stage) -> Result<()> {
+    crate::meta_set(tx, UNREAD_FILL, serde_json::to_string(&stage)?)
+}
 
 /// Indexes no composing transaction reads.
 const READ_INDEXES: &[&str] = &[
@@ -44,16 +78,16 @@ pub(crate) fn finished(index: &Connection) -> Result<bool> {
     Ok(!running(index)? && missing_indexes(index)?.is_empty())
 }
 
-/// Starts such a fill in an index that holds no session yet. One with
-/// sessions goes on as it began.
+/// Starts such a fill in an index that holds no input yet. One with
+/// inputs goes on as it began.
 pub(crate) fn begin(index: &Connection) -> Result<()> {
     if crate::index::file::IndexStart::recorded(index)?.is_none()
-        || index.exists("SELECT EXISTS(SELECT 1 FROM session)", [])?
+        || index.exists("SELECT EXISTS(SELECT 1 FROM input_key)", [])?
     {
         return Ok(());
     }
     let tx = crate::unit::Unit::begin(index)?;
-    crate::meta_set(&tx, UNREAD_FILL, "1")?;
+    set_stage(&tx, Stage::Storing)?;
     for name in READ_INDEXES {
         tx.execute_batch(&format!("DROP INDEX IF EXISTS main.{name}"))?;
     }

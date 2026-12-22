@@ -316,6 +316,12 @@ impl Pending {
             counter,
             changes: &self.changes,
         };
+        if !crate::summary::unread_fill::composes(tx)? {
+            // The end of the fill composes every session.
+            parses::remove_released_texts(tx, &self.names.released_texts)?;
+            parses::remove_released_groups(tx, &self.names.released_groups)?;
+            return Ok(Default::default());
+        }
         *work = super::session_rows::compose(&context, self.names)?;
         finish_summaries(tx, &self.changes, counter)?;
         crate::summary::settle(

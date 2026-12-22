@@ -96,8 +96,7 @@ impl FoldWorkers {
         })
     }
 
-    /// `work` on each of `items` on the workers, in the order of the items.
-    /// The caller does what no worker takes.
+    /// `work` on each of `items`, in the order of the items.
     pub(crate) fn map<I: Clone + Send + 'static, T: Send + 'static>(
         &self,
         read: &Connection,
@@ -105,32 +104,66 @@ impl FoldWorkers {
         work: fn(&Connection, I) -> Result<T>,
     ) -> Result<Vec<T>> {
         let mut out = Vec::with_capacity(items.len());
-        let mut in_flight: VecDeque<(I, Receiver<Result<T>>)> = VecDeque::new();
-        let mut collect = |(item, result): (I, Receiver<Result<T>>)| -> Result<()> {
-            // A pool being replaced drops its queued jobs.
-            out.push(match result.recv() {
-                Ok(result) => result?,
-                Err(_) => work(read, item)?,
-            });
-            Ok(())
+        let mut done = InOrder::new(Some(self), items.into_iter(), work);
+        while let Some(result) = done.next(read)? {
+            out.push(result);
+        }
+        Ok(out)
+    }
+}
+
+/// `work` on each of some items on lent workers, a few items ahead of the
+/// caller, who takes the results in the order of the items. The caller does
+/// what no worker takes, on its own connection.
+pub(crate) struct InOrder<'w, I, T, Items> {
+    workers: Option<&'w FoldWorkers>,
+    items: Items,
+    work: fn(&Connection, I) -> Result<T>,
+    in_flight: VecDeque<(I, Receiver<Result<T>>)>,
+}
+
+impl<'w, I, T, Items> InOrder<'w, I, T, Items>
+where
+    I: Clone + Send + 'static,
+    T: Send + 'static,
+    Items: Iterator<Item = I>,
+{
+    pub(crate) fn new(
+        workers: Option<&'w FoldWorkers>,
+        items: Items,
+        work: fn(&Connection, I) -> Result<T>,
+    ) -> Self {
+        Self {
+            workers,
+            items,
+            work,
+            in_flight: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn next(&mut self, read: &Connection) -> Result<Option<T>> {
+        let work = self.work;
+        let Some(workers) = self.workers else {
+            return self.items.next().map(|item| work(read, item)).transpose();
         };
-        for item in items {
-            self.stop.check()?;
-            if in_flight.len() >= self.slots.max(1)
-                && let Some(first) = in_flight.pop_front()
-            {
-                collect(first)?;
-            }
+        workers.stop.check()?;
+        // One more than the workers at work: each finds its next item waiting.
+        while self.in_flight.len() <= workers.slots
+            && let Some(item) = self.items.next()
+        {
             let (done, result) = channel();
             let lent = item.clone();
-            // A refused job drops its sender, and its item is done when collected.
-            (self.submit)(self.job(move |read| {
+            // A refused job drops its sender, and its item is done when taken.
+            (workers.submit)(workers.job(move |read| {
                 done.send(read.and_then(|read| work(read, lent))).ok();
             }));
-            in_flight.push_back((item, result));
+            self.in_flight.push_back((item, result));
         }
-        in_flight.into_iter().try_for_each(collect)?;
-        Ok(out)
+        let Some((item, result)) = self.in_flight.pop_front() else {
+            return Ok(None);
+        };
+        // A pool being replaced drops its queued jobs.
+        result.recv().unwrap_or_else(|_| work(read, item)).map(Some)
     }
 }
 

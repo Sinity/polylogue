@@ -72,3 +72,68 @@ fn a_served_index_has_the_indexes_reads_name() {
     w.writer.summarize().unwrap();
     assert!(count(&w, LINES) > 0);
 }
+
+/// The end of a fill composes in several transactions. Stopped after any of
+/// them, with more stated before it goes on, it ends with the rows of an
+/// index that was served throughout.
+#[test]
+fn an_end_stopped_at_any_step_goes_on_from_there() {
+    let first: Vec<String> = (0..20).map(|n| format!("m{n}")).collect();
+    let later = ["m3", "m19", "later"];
+    let write = |w: &mut WriterArchive, names: &[&str]| {
+        for session in ["s", "t"] {
+            let messages: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(n, name)| said(session, &format!("{session}-{name}"), 1_000 * n as i64))
+                .collect();
+            let after = messages[messages.len() / 2].id.to_string();
+            w.events = vec![crate::fixture::writer::event(
+                &format!("claude-code:{session}"),
+                names[0],
+                500,
+                Some(&after),
+            )];
+            w.write(session, messages);
+        }
+        w.writer.flush().unwrap();
+    };
+    let first: Vec<&str> = first.iter().map(String::as_str).collect();
+    let mut served = WriterArchive::new();
+    write(&mut served, &first);
+    write(&mut served, &later);
+    served.writer.summarize().unwrap();
+    let mut stopped = 0;
+    loop {
+        let mut filled = WriterArchive::preparing();
+        write(&mut filled, &first);
+        crate::fault::arm(
+            "write.fill_step",
+            "",
+            crate::fault::Action::Fail,
+            stopped,
+            1,
+        );
+        filled.writer.index_filled();
+        let ended = filled.writer.flush().unwrap().errors.is_empty();
+        crate::fault::clear();
+        filled.restart_preparing();
+        write(&mut filled, &later);
+        filled.writer.index_filled();
+        filled.writer.summarize().unwrap();
+        let compared =
+            crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+                .unwrap();
+        assert!(
+            compared.differences.is_empty(),
+            "stopped at step {stopped}: {:?}",
+            compared.differences
+        );
+        if ended {
+            break;
+        }
+        stopped += 1;
+    }
+    // Names, at least two ranges of messages and one of events, and the rest.
+    assert!(stopped >= 6, "{stopped} steps");
+}

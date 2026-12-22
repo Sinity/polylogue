@@ -80,6 +80,7 @@ mod attachments;
 mod batch;
 pub(crate) mod capture;
 pub(crate) mod chain;
+mod fill;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
 mod hook_fields;
@@ -2185,87 +2186,7 @@ impl IndexWriterThread {
                 }
             }
             if std::mem::take(&mut filled) {
-                // The fill's end starts keeping each statement's `apart`,
-                // which the fill left unset, and does what a fill nobody
-                // reads left to it in the same transaction.
-                let index = &self.index;
-                let steps = crate::write_failure::Steps::new(index, INDEX_WRITER, "index start");
-                let workers = self.queue.fold_workers(
-                    &self.files,
-                    &self.stop,
-                    summary_thread::after_fill_slots,
-                );
-                let cleared =
-                    (|| -> std::result::Result<bool, crate::write_failure::StepFailed> {
-                        // Every batch has committed and only this thread
-                        // writes, so what the workers read holds below.
-                        let started = std::time::Instant::now();
-                        let apart = steps.step("apart read", {
-                            crate::index::file::IndexStart::recorded(index).and_then(|start| {
-                                start
-                                    .map(|_| {
-                                        session_rows::messages::statements_apart(
-                                            index,
-                                            workers.as_ref(),
-                                        )
-                                    })
-                                    .transpose()
-                            })
-                        })?;
-                        if let Some(workers) = &workers {
-                            steps.step(
-                                "read ahead",
-                                crate::summary::unread_fill::read_ahead(index, workers),
-                            )?;
-                        }
-                        let tx = steps.step("begin", crate::unit::Unit::begin(index))?;
-                        let cleared =
-                            steps.step("clear start", crate::index::file::clear_start(&tx))?;
-                        if let Some(apart) = apart {
-                            steps.step(
-                                "apart update",
-                                session_rows::messages::mark_apart(&tx, &apart),
-                            )?;
-                            crate::log!(
-                                info,
-                                "writer: the filled index marks {} statements apart in {:.3} s",
-                                apart.len(),
-                                started.elapsed().as_secs_f64()
-                            );
-                        }
-                        steps.step("unread fill", crate::summary::unread_fill::finish(&tx))?;
-                        steps.step("commit", tx.commit())?;
-                        Ok(cleared)
-                    })();
-                match cleared {
-                    Ok(true) => {
-                        let unread = std::mem::take(&mut self.unread_fill);
-                        if unread {
-                            self.log_limit = self.location.index_log_limit();
-                        }
-                        self.serve_with_smaller_cache();
-                        self.commits
-                            .locked()
-                            .committed(crate::completion::CommittedParts::CONTENT);
-                        // Every session marked during the fill folds once now.
-                        self.summaries.request(if unread {
-                            summary_thread::SummaryWaiter::AfterFill
-                        } else {
-                            summary_thread::SummaryWaiter::Nobody
-                        });
-                    }
-                    Ok(false) => {}
-                    Err(failed) => {
-                        self.after_lost_unit("index start", &failed.error, &[]);
-                        // The fill's end is tried again when catch-up next
-                        // finds nothing pending.
-                        self.report.errors.push(polylogue_model::Failure::new(
-                            format_args!("index start: {}", failed.step),
-                            &failed.error,
-                        ));
-                        crate::log!(warning, "writer: index start: {failed}");
-                    }
-                }
+                self.end_fill(rx, &mut held_back);
             }
             for reply in pending_counts.drain(..) {
                 // The pending count is only for the requesting reader.
@@ -3020,11 +2941,16 @@ impl IndexWriterThread {
         self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
+        let composes = crate::summary::unread_fill::composes(&tx)?;
         let mut unit = rows::Pending {
             changes: crate::change_summary::ChangeSummary::of(&tx)?,
             names: parses::ChangedNames {
                 counter,
-                prepared: session_rows::PreparedValues::with_limit(crate::memory::PREPARED_VALUES),
+                prepared: session_rows::PreparedValues::with_limit(if composes {
+                    crate::memory::PREPARED_VALUES
+                } else {
+                    0
+                }),
                 ..Default::default()
             },
             settling,

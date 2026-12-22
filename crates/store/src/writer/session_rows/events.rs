@@ -140,6 +140,10 @@ pub(super) const CANDIDATES_BY_PK: &str =
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
     WHERE p.pk IN (SELECT value FROM json_each(?1))";
 
+/// The IDs a range of statements is shown under.
+const SHOWN_IN_RANGE: &str =
+    "SELECT coalesce(shown_as,event_id) FROM event_parse WHERE pk BETWEEN ?1 AND ?2";
+
 /// The chains of an input, and whether one of them states an event.
 const INPUT_CHAINS: &str = "SELECT chain FROM parse_state WHERE input_pk=?1";
 const CHAIN_STATES: &str =
@@ -158,6 +162,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
                 RENAMED,
                 AS_STATED,
                 CANDIDATES_BY_PK,
+                SHOWN_IN_RANGE,
                 INPUT_CHAINS,
                 CHAIN_STATES,
             ]
@@ -192,6 +197,30 @@ fn statements_shown_as<S: AsRef<str>>(
         }
     }
     Ok(out)
+}
+
+/// The statements of each of these shown event IDs, as candidates.
+fn stated_events<'i>(
+    conn: &Connection,
+    ids: &'i [String],
+    find: impl Fn(&Connection, Keyed, &[&[u8]]) -> Result<HashMap<Vec<u8>, Vec<i64>>>,
+) -> Result<BTreeMap<&'i str, Vec<Candidate>>> {
+    let mut stated: BTreeMap<_, Vec<Candidate>> = ids
+        .iter()
+        .map(|id| (id.as_str(), Vec::with_capacity(1)))
+        .collect();
+    let shown = statements_shown_as(conn, ids, find)?;
+    let mut query = conn.prepare_cached(CANDIDATES_BY_PK)?;
+    let mut rows = query.query([serde_json::to_string(&shown)?])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(1)?;
+        let alias: Option<String> = r.get(12)?;
+        stated
+            .get_mut(alias.as_deref().unwrap_or(&id))
+            .expect("a statement is shown under an ID it was found by")
+            .push(candidate(r)?);
+    }
+    Ok(stated)
 }
 
 fn each(
@@ -375,11 +404,18 @@ pub(super) fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
 }
 
 /// Where a statement's event is shown, by its shown session's name.
-pub(super) struct ShownPlacement {
-    pub(super) session: Option<String>,
-    pub(super) after: Option<String>,
-    pub(super) position: i64,
-    pub(super) order: Option<Vec<u8>>,
+struct ShownPlacement {
+    session: Option<String>,
+    after: Option<String>,
+    position: i64,
+    order: Option<Vec<u8>>,
+}
+
+/// An event as its statements and the messages shown give it, ready to write.
+pub(in crate::writer) struct ResolvedEvent {
+    id: String,
+    statement: Candidate,
+    place: ShownPlacement,
 }
 
 /// Where a statement's event is shown.
@@ -401,18 +437,13 @@ fn insert_events(tx: &Connection, rows: &[[Value; 10]]) -> Result<()> {
     )
 }
 
-impl CompositionWork<'_, '_> {
-    /// Writes the page's new events together: nothing composed in a page
-    /// reads another of its events.
-    fn insert_new_events(&mut self) -> Result<()> {
-        let rows = std::mem::take(&mut self.new_events);
-        insert_events(self.tx(), &rows)
-    }
-
-    fn event_placement(&mut self, statement: &Candidate) -> Result<Placement> {
-        let tx = self.tx();
-        let shown = self.shown_placement(statement, |after| {
-            Ok(tx
+impl Reducer<'_> {
+    /// The event of these statements as it is shown, and where.
+    fn resolve_event(&mut self, id: &str, candidates: Vec<Candidate>) -> Result<ResolvedEvent> {
+        let statement = self.select_event(candidates)?;
+        let conn = self.conn;
+        let place = self.shown_placement(&statement, |after| {
+            Ok(conn
                 .prepare_cached(
                     "SELECT p.position,m.session_order FROM message m
                      JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1",
@@ -423,23 +454,46 @@ impl CompositionWork<'_, '_> {
                 .optional()?
                 .unwrap_or_default())
         })?;
-        let session_pk = match &shown.session {
-            Some(session) => Some(self.session_row(session)?),
-            None => None,
-        };
-        Ok(Placement {
-            session_pk,
-            after: shown.after,
-            position: shown.position,
-            order: shown.order,
+        Ok(ResolvedEvent {
+            id: id.to_owned(),
+            statement,
+            place,
         })
+    }
+
+    /// The shown events whose first statement is among those with the keys
+    /// `first..=last`, each resolved from all of its statements and the
+    /// messages shown.
+    pub(super) fn resolve_event_range(
+        &mut self,
+        (first, last): (i64, i64),
+    ) -> Result<Vec<ResolvedEvent>> {
+        let conn = self.conn;
+        let ids: Vec<String> = conn
+            .prepare_cached(SHOWN_IN_RANGE)?
+            .query_map([first, last], |row| row.get(0))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()?
+            .into_iter()
+            .collect();
+        let mut resolved = Vec::with_capacity(ids.len());
+        for (id, statements) in stated_events(conn, &ids, crate::row_keys::read)? {
+            if statements
+                .iter()
+                .map(|statement| statement.pk)
+                .min()
+                .is_some_and(|earliest| (first..=last).contains(&earliest))
+            {
+                resolved.push(self.resolve_event(id, statements)?);
+            }
+        }
+        Ok(resolved)
     }
 
     /// Where a statement's event is shown: its session and the message it
     /// follows as shown, its place in its input, and its order key.
     /// `message` gives the position of the statement a shown message
     /// selects and its order key.
-    pub(super) fn shown_placement(
+    fn shown_placement(
         &mut self,
         statement: &Candidate,
         message: impl FnOnce(&str) -> Result<(Option<i64>, Option<Vec<u8>>)>,
@@ -490,13 +544,53 @@ impl CompositionWork<'_, '_> {
         })
     }
 
-    fn show_event(
-        &mut self,
-        row: Option<&ShownEvent>,
-        id: &str,
-        statement: &Candidate,
-    ) -> Result<()> {
-        let placed = self.event_placement(statement)?;
+    /// The statement shown of an event's statements: from the newest chain
+    /// stating it for each input, the first by value order, then chain,
+    /// then stated ID, which orders equal statements of one input on the
+    /// same chain.
+    fn select_event(&mut self, mut candidates: Vec<Candidate>) -> Result<Candidate> {
+        let tx = self.conn;
+        self.facts
+            .keep_newest_chains(tx, &mut candidates, |r| (r.input_pk, r.chain))?;
+        let (selected, _) = candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, r)| {
+                (
+                    compose::value_order(r.route, &r.hash, &r.input),
+                    r.chain,
+                    &r.id,
+                )
+            })
+            .expect("at least one retained statement");
+        Ok(candidates.swap_remove(selected))
+    }
+}
+
+impl CompositionWork<'_, '_> {
+    /// Writes the page's new events together: nothing composed in a page
+    /// reads another of its events.
+    fn insert_new_events(&mut self) -> Result<()> {
+        let rows = std::mem::take(&mut self.new_events);
+        insert_events(self.tx(), &rows)
+    }
+
+    fn show_event(&mut self, row: Option<&ShownEvent>, resolved: ResolvedEvent) -> Result<()> {
+        let ResolvedEvent {
+            id,
+            statement,
+            place,
+        } = resolved;
+        let session_pk = match &place.session {
+            Some(session) => Some(self.session_row(session)?),
+            None => None,
+        };
+        let placed = Placement {
+            session_pk,
+            after: place.after,
+            position: place.position,
+            order: place.order,
+        };
         if row.is_some_and(|row| {
             row.statement_pk == statement.pk
                 && row.place == placed
@@ -528,7 +622,7 @@ impl CompositionWork<'_, '_> {
                 ])?;
         } else {
             let values: [Value; 10] = [
-                id.to_owned().into(),
+                id.clone().into(),
                 placed.session_pk.into(),
                 placed.position.into(),
                 placed.after.into(),
@@ -543,7 +637,7 @@ impl CompositionWork<'_, '_> {
                 (Some(session), Some(order)) => {
                     self.context.changes.inserted_event(
                         session,
-                        crate::summary::Key::event(order, id),
+                        crate::summary::Key::event(order, &id),
                         crate::summary::is_path_marker(&statement.kind),
                     );
                     self.new_events.push(values);
@@ -887,8 +981,8 @@ impl CompositionWork<'_, '_> {
             let prior: Option<String> = row.get(2)?;
             let next = displayed_alias(
                 tx,
-                &mut self.reader,
-                &mut self.ids,
+                &mut self.reducer.reader,
+                &mut self.reducer.ids,
                 &id,
                 row.get::<_, Option<String>>(9)?.as_deref(),
                 row.get::<_, Option<String>>(3)?.as_deref(),
@@ -914,9 +1008,9 @@ impl CompositionWork<'_, '_> {
     pub(super) fn affected_event_sessions(&mut self, touched: &mut ChangedNames) -> Result<()> {
         let mut stated = BTreeSet::new();
         for session in &touched.whole {
-            let shown = self.ids.session(session)?;
-            stated.extend(self.ids.stated(session)?);
-            stated.extend(self.ids.stated(&shown)?);
+            let shown = self.reducer.ids.session(session)?;
+            stated.extend(self.reducer.ids.stated(session)?);
+            stated.extend(self.reducer.ids.stated(&shown)?);
         }
         let tx = self.tx();
         for session in stated {
@@ -937,8 +1031,8 @@ impl CompositionWork<'_, '_> {
             // contested claim names the session itself, but withdrawing
             // either claimant moves it.
             if let Some(session) = session
-                && !self.ids.claimed(&session)?
-                && self.ids.copies(&session)?.is_empty()
+                && !self.reducer.ids.claimed(&session)?
+                && self.reducer.ids.copies(&session)?.is_empty()
             {
                 continue;
             }
@@ -1139,22 +1233,7 @@ impl CompositionWork<'_, '_> {
     fn compose_event_page(&mut self, page: &[String]) -> Result<()> {
         let tx = self.context.tx;
         let projections = self.event_projections(page)?;
-        let mut candidates: BTreeMap<_, Vec<Candidate>> = page
-            .iter()
-            .map(|id| (id.as_str(), Vec::with_capacity(1)))
-            .collect();
-        let shown = statements_shown_as(tx, page, crate::row_keys::written)?;
-        let mut query = tx.prepare_cached(CANDIDATES_BY_PK)?;
-        let mut rows = query.query([serde_json::to_string(&shown)?])?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(1)?;
-            let alias: Option<String> = r.get(12)?;
-            let votes = candidates
-                .get_mut(alias.as_deref().unwrap_or(&id))
-                .expect("destination in page");
-            votes.push(candidate(r)?);
-        }
-        for (id, statements) in candidates {
+        for (id, statements) in stated_events(tx, page, crate::row_keys::written)? {
             let row = projections.get(id);
             if !statements.is_empty() {
                 self.compose_event(id, statements, row)?;
@@ -1173,30 +1252,19 @@ impl CompositionWork<'_, '_> {
         candidates: Vec<Candidate>,
         row: Option<&ShownEvent>,
     ) -> Result<()> {
-        let selected = self.select_event(candidates)?;
-        self.show_event(row, id, &selected)
+        let resolved = self.reducer.resolve_event(id, candidates)?;
+        self.show_event(row, resolved)
     }
 
-    /// The statement shown of an event's statements: from the newest chain
-    /// stating it for each input, the first by value order, then chain,
-    /// then stated ID, which orders equal statements of one input on the
-    /// same chain.
-    pub(super) fn select_event(&mut self, mut candidates: Vec<Candidate>) -> Result<Candidate> {
-        let tx = self.tx();
-        self.facts
-            .keep_newest_chains(tx, &mut candidates, |r| (r.input_pk, r.chain))?;
-        let (selected, _) = candidates
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, r)| {
-                (
-                    compose::value_order(r.route, &r.hash, &r.input),
-                    r.chain,
-                    &r.id,
-                )
-            })
-            .expect("at least one retained statement");
-        Ok(candidates.swap_remove(selected))
+    /// Writes events resolved together where they differ from their rows.
+    pub(super) fn write_events(&mut self, resolved: Vec<ResolvedEvent>) -> Result<()> {
+        let ids: Vec<String> = resolved.iter().map(|event| event.id.clone()).collect();
+        let projections = self.event_projections(&ids)?;
+        for event in resolved {
+            let row = projections.get(&event.id);
+            self.show_event(row, event)?;
+        }
+        self.insert_new_events()
     }
 }
 
