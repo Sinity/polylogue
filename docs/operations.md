@@ -185,7 +185,7 @@ The daemon keeps derived state in memory so the classes hold. Each item is keyed
 
 ### Memory
 
-Every cache and every kind of work in flight has a fixed size. None depends on how much memory the machine has or how much its cgroup allows, so the daemon needs the same on a small and a large machine; memory beyond these is left to the kernel's page cache, which the kernel can take back under pressure. A SQLite page cache is private memory the kernel can only swap once it is filled, so these caches hold a working set, and an index writer gives back what its cache holds beyond the serving size once its index has filled. The sizes are initial values; one changes only with a paired measurement that shows the benefit.
+Every cache and every kind of work in flight has a fixed size, except the lookup columns of the embedding vectors. The vectors' own values, 512 bytes each, are pages of their search file ([search.md](search.md#what-is-embedded)), which the kernel can drop; those stored since the file was loaded are held as well. No size depends on how much memory the machine has or how much its cgroup allows, so the daemon needs the same on a small and a large machine; memory beyond these is left to the kernel's page cache, which the kernel can take back under pressure. A SQLite page cache is private memory the kernel can only swap once it is filled, so these caches hold a working set, and an index writer gives back what its cache holds beyond the serving size once its index has filled. The sizes are initial values; one changes only with a paired measurement that shows the benefit.
 
 | Component | Size |
 |---|---:|
@@ -200,6 +200,7 @@ Every cache and every kind of work in flight has a fixed size. None depends on h
 | what the first summary pass after a [fill nobody reads](architecture.md#one-path) may add to it, from the page cache that fill's writer gives back | 1.25 GiB |
 | the page caches of the workers in that pass and at the end of that fill, together | 256 MiB |
 | prepared sessions ([resident sessions](#the-daemons-cache)) | 512 MiB |
+| embedding vectors, once loaded | about 70 to 90 bytes for each |
 
 Parse workers are as many as the usable physical cores (within the CPU quota), and no more than the read pool has connections for. More workers share the same bytes in flight rather than add to them, so the worker count is not limited by memory.
 

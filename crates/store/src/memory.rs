@@ -63,8 +63,9 @@ pub(crate) const fn mib(bytes: u64) -> i64 {
 #[serde(deny_unknown_fields)]
 pub struct Component {
     pub name: String,
-    /// Its fixed size.
-    pub limit_bytes: u64,
+    /// Its fixed size; absent for one that grows with what the archive holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
     /// What it holds now; absent when that is not measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
@@ -119,7 +120,7 @@ impl Part {
         };
         Component {
             name: self.name.to_owned(),
-            limit_bytes: self.limit.load(Ordering::Relaxed),
+            limit_bytes: Some(self.limit.load(Ordering::Relaxed)),
             used_bytes: used,
         }
     }
