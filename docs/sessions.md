@@ -2,6 +2,8 @@
 
 The parsed model every other area reads: sessions and what identifies them, messages and blocks, names and references, message authorship, times and their quality, links between sessions, compaction boundaries, attachments, pastes, sidecars, one conversation arriving by several routes, and logical sessions. How these rows are produced from stored bytes is in [archive.md](archive.md#parsing); how they are read and rendered is in [reading.md](reading.md) and [transcripts.md](transcripts.md). Authorship of the user's own records (notes, tags, judgments) is a different thing, in [annotations.md](annotations.md#authorship).
 
+Designs not built are in [unbuilt.md](unbuilt.md#sessions).
+
 ## Sessions
 
 - **A message ID is `origin:native`** with the source's own ID where it gives one, otherwise a content ID ([archive.md](archive.md#parses)); authored records name messages by these IDs, so an unchanged message keeps its notes through a rewrite (for repeated equal messages, see the numbering rule there).
@@ -105,9 +107,9 @@ An attachment is a stored entity, not a flag on a block:
 | `message`, `block`, `position` | where in the conversation it appeared |
 | `supplied_by` | `operator` (an upload), `model` (a file the model produced for the user), `tool` (media a tool returned), `unknown` |
 | `name`, `media_type`, `size` | as recorded |
-| `availability` | `present` (bytes stored, hash matches), `unfetched`, `failed` (with the reason), `unavailable_at_source` |
+| `availability` | `present` (bytes stored), `unknown`, `unavailable` or `failed`, each with its reason |
 | `blob` | the bytes' hash, when present |
-| `source_ref` | the provider's file ID, Drive ID, path or URL |
+| `source_id` | the provider's file ID, Drive ID, path or URL |
 
 - **"Preserved" means stored bytes whose hash matches.** Anything else states its availability.
 - Malformed inline bytes or an invalid blob hash give the attachment a failure reason. The source record and its other blocks remain readable.
@@ -121,20 +123,14 @@ An attachment is a stored entity, not a flag on a block:
   | claude.ai export | `extracted_content` as a document (the export has no bytes); bytes from captures |
   | AI Studio | inline base64, [attachments observed with a current Drive prompt](capture.md#ai-studio-attachments-from-drive), and [verified attachment members of the original Takeout](capture.md#ai-studio-attachments-in-a-takeout) |
   | Claude Code | inline base64 images, `tool_result` media, `paste-cache` |
-  | Codex | inline `data:` images; `local_images` files, read when the rollout line is observed, because they are screenshots in paths that disappear. This is the one read outside a root, limited to paths a parsed record names; a missing file is `unavailable_at_source` |
+  | Codex | inline `data:` images; `local_images` files, read when the rollout line is observed, because they are screenshots in paths that disappear. This is the one read outside a root, limited to paths a parsed record names; a missing file leaves the attachment without bytes |
   | Hermes | `pastes/`, `image_cache/` |
 
 - In a Claude.ai export, the conversation’s `name` supplies its title when present and nonempty. An empty name leaves the normal title fallback in effect. Each nonempty `attachments[].extracted_content` is a document that records its conversation, source message position, and attachment position. The original file remains listed on the message.
 - In a ChatGPT export, an attachment is matched to the stored export members by the native file ID and the export's naming and library sidecars. When the attachment states a size, the member must contain that many bytes. A file ID can match without a name, and several distinct matching files stay separate matches.
 - When the shown ChatGPT source supplies no attachment bytes or matches, another current export of the same conversation can supply the file. Its statement of the same message must agree on block content and original ordinals. Its own import must contain the matching native file ID and agree with the stated size when known.
-- A ChatGPT answer that links a file the code interpreter wrote (`sandbox:/mnt/data/report.md`) holds a file block for each linked file, in the order first linked: named by the path's last part, with the link as its URL and the message and link as its source ID, because the provider's download takes both. A link to a directory names no file. Live capture fetches the bytes while the sandbox lasts ([extension.md](extension.md#live-capture)). The file of a sandbox that expired before capture fetched it, or of an answer only an export holds, has no bytes and stays `unfetched`.
+- A ChatGPT answer that links a file the code interpreter wrote (`sandbox:/mnt/data/report.md`) holds a file block for each linked file, in the order first linked: named by the path's last part, with the link as its URL and the message and link as its source ID, because the provider's download takes both. A link to a directory names no file. Live capture fetches the bytes while the sandbox lasts ([extension.md](extension.md#live-capture)). The file of a sandbox that expired before capture fetched it, or of an answer only an export holds, has no bytes.
 - `polylogue attachment:<message>#<n> read --to FILE` works for every origin and writes the exact bytes for any caller, through a temporary file that replaces `FILE` only once the length and hash agree ([reading.md](reading.md#attachments)).
-
-## Pastes
-
-- Paste spans come from transcript markers, `history.jsonl` `pastedContents` (exact text or a hash only), `UserPromptSubmit` hook payloads, and `paste-cache/*.txt` bodies for hash-only references. They are never found by pattern-matching text.
-- Each span has a boundary state: `exact`, `projected`, `whole_message_fallback` or `hash_only`.
-- Polylogue owns the span; in primary mode Sinex owns the join between a clipboard event and a paste.
 
 ## Sidecars and linked materials
 

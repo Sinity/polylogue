@@ -2,6 +2,8 @@
 
 A query and its reply are stored objects with identities, so they can be cited, reused and compared over time. This page owns those objects: queries, runs, saved queries, saved results, figures, findings, pre-registration and watches, and the verb `save` that writes them and rows on a page included. The query language is [query.md](query.md); the reference grammar is [references.md](references.md); notice rules and notices are [operations.md](operations.md#notices); the line grammar and the `--all` rule are [interfaces.md](interfaces.md#steps).
 
+Designs not built are in [unbuilt.md](unbuilt.md#saved-queries).
+
 ## Query objects
 
 | Object | Reference | What it is | Unit |
@@ -11,7 +13,7 @@ A query and its reply are stored objects with identities, so they can be cited, 
 | saved query | `query:NAME`, `query:NAME@N` | a name for a query, with revisions | `queries` (field `name`) |
 | saved result | `result:<id>`, `result:NAME`, `result:<id>#<row>`, `result:<id>.matches` | the rows of one run, stored, never run again | `results` |
 
-Composition edges are recorded at compile time in `query_edge(query, uses, kind)`, where `kind` is `saved` (a name and the hash it resolved to), `result` (a saved result used as source), `combine` or `in` (a sub-query). "Which queries use this one" and "what did this run depend on" are queries over `queries`.
+Composition edges are recorded at compile time in `query_dependency(query, depends_on, kind, detail)`: the saved queries and saved results a query names, with what each name resolved to.
 
 ## Identity
 
@@ -90,21 +92,16 @@ Inside a saved query's definition, `result:NAME` is fixed at save time to the `r
 
 **Built-in names.** A saved query of your own with a built-in name takes precedence; withdrawing yours restores the built-in one.
 
-**Freezing and starring.** Freezing rows is `save` with no name; starring a row is `tag star` ([annotations.md](annotations.md#tag)); pinning a row is saving it to the built-in page `pinned` (`polylogue @2 save page:pinned`).
+**Freezing and starring.** Freezing rows is `save` with no name; starring a row is `tag star` ([annotations.md](annotations.md#tag)).
 
 ### Saving to a page
 
-`save page:NAME` places the selection's rows on page NAME, one slot per row, creating the page when it does not exist; `--section S` and `--after SLOT` place them, `--fixed` shows exact revisions, `--live` places the query as one live query cell, `--kept` places a newly saved result as one fixed query cell that keeps its query beside it so it can run again, and `--template T` shapes a new page. `--as FORM` says how the slots show what they hold (`card`, `excerpt`, `text`, `full`, `table`, `list`, `count`, `value`, `chart`, `compare`); without it each kind of target takes its default form ([pages.md](pages.md#forms)). Saving a row the page already shows in that section moves its slot. The rules are [pages.md](pages.md#writing); live and fixed query cells are [pages.md](pages.md#queries-on-pages).
+`save page:NAME` places the selection's rows on page NAME, one slot per row, creating the page when it does not exist; `--section S` places them under a section, `--fixed` shows exact revisions, and `--live` places the query as one live query cell. `--as FORM` says how the slots show what they hold; without it each kind of target takes its default form, and [pages.md](pages.md#forms) lists the forms. The rules are [pages.md](pages.md#writing); live and fixed query cells are [pages.md](pages.md#queries-on-pages).
 
 ```console
 $ polylogue 'sessions where repo:morrow since:7d' save page:flaky-ci --live --section 'Recent work'
 $ polylogue @1-6 save page:reading/agents --as card
-$ polylogue 'tool_calls since:30d | measure usage' save page:report --saved --as chart --section Results
 ```
-
-A [figure](#figures) on a page is saved as a value: `polylogue errors-30d save page:report --as value` shows its value, denominator, unknown count and exactness. A figure's rows are not archive things, so without `--live` it goes on as a fixed query cell showing the figure as it stood when saved; with `--live` it runs each time the page is read.
-
-A page's earlier version is read with `--at`, not saved: nothing is stored for it ([pages.md](pages.md#time-and-checkpoints)). `polylogue page:flaky-ci save --watch` watches the page's changes, named after the page ([Watches](#watches)). So one verb keeps a query, its rows and rows on a page.
 
 ## Saved names
 
@@ -112,7 +109,7 @@ A name is lowercase letters, digits and `-`, starting with a letter. Saving a na
 
 ## Built-in saved queries
 
-Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`), listed beside your own without an author, resolved by name, completed by the shell ([completion.md](completion.md#positions)), shown on the start screen and in `help` ([terminal.md](terminal.md#the-start-screen)), and overridden by a saved query of your own with the same name. Their plans are compiled ahead of the first use ([operations.md](operations.md#the-daemons-cache)).
+Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`), listed beside your own without an author, resolved by name, completed by the shell ([completion.md](completion.md#positions)), shown in `help`, and overridden by a saved query of your own with the same name. Their plans are compiled ahead of the first use ([operations.md](operations.md#the-daemons-cache)).
 
 | Name | Text |
 |---|---|
@@ -126,14 +123,6 @@ Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`
 | `triage` | `sessions where triage_score > 0 \| sort by triage_score desc` |
 | `saved` | `queries where name:* \| sort by saved_at desc` |
 | `open` | `annotations where kind:(question|goal|problem) open:true` (open questions, goals and problems) |
-| `edits` | `annotations where referenced_by:page:* \| sort by at desc` (changes to pages, their slots and the annotations they show, newest first, with author and page; what changed since you looked is `polylogue 'annotations where referenced_by:page:* since:seen \| sort by at desc'`) |
-| `wanted` | `links where target_kind:page target_state:waiting \| group by target \| count` (page names linked or placed that do not exist, with how many link to each) |
-| `changed-sources` | `links where role:cites target_state:(changed missing withdrawn) \| group by page` (citations whose source changed, went missing or was withdrawn) |
-| `uncited` | `annotations where referenced_by:page:* grounding:uncited` (text on pages written by anyone but the operator with no citation) |
-
-Pages add grouping by page to `open`; the page-specific queries below `open` join it when page links and slots are available.
-
-Built-in pages (`home`, `index`, `pinned`, `cost`) and page templates sit beside the built-in saved queries, built in and overridden the same way ([pages.md](pages.md#templates-and-built-in-pages)).
 
 `recent` and `unfinished` are the default selection of `read` and `resume` with no selection ([interfaces.md](interfaces.md#a-verb-with-no-selection)).
 
@@ -199,6 +188,5 @@ A watch is a saved query that tells you when rows start matching: `save NAME --w
 - A reading taken while the index catches up, or an incomplete reply, is held as incomplete, never reported as a change.
 - Occurrences are keyed by logical session, so a re-parse never fires a watch again and one logical session fires once.
 - A watch over annotations compares by kind, target, key and value.
-- **A page watch**, `polylogue page:flaky-ci save --watch`, is named after the page and watches `annotations where referenced_by:page:flaky-ci`: its slots and the annotations they show, so a revision counts as a change, and so does a citation on the page whose source changed ([pages.md](pages.md#time-and-checkpoints)).
 - A watch only notifies; it never starts or resumes a session ([session-control.md](session-control.md)).
 - Withdrawing the saved query withdraws its watch; withdrawing only the `notice_rule` annotation stops the watch and leaves the name.
