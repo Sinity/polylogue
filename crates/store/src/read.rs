@@ -2081,6 +2081,21 @@ impl Reader<'_> {
         crate::blobs::StoredChain::load_on(conn, &catalog, input, chain, range)
     }
 
+    /// The chain of `input` to read and how many bytes it holds: `chain`, or
+    /// the latest one.
+    pub fn stored_input(&self, input: &str, chain: Option<i64>) -> Result<Option<(i64, u64)>> {
+        let Some(chain) = chain else {
+            return Ok(self
+                .latest_stored_chain(input)?
+                .map(|latest| (latest.chain, latest.stored)));
+        };
+        let length: Option<u64> = self.conn()?.scalar(
+            "SELECT max(length) FROM inputs.revision WHERE input=?1 AND chain=?2",
+            rusqlite::params![input, chain],
+        )?;
+        Ok(length.map(|length| (chain, length)))
+    }
+
     /// Reads only the extents a range covers, with their integrity checks.
     pub fn stored_range(
         &self,

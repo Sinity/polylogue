@@ -64,6 +64,45 @@ pub mod help {
 }
 
 pub mod follow;
+pub mod input {
+    //! The stored bytes of one input, a range at a time.
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Serialize};
+
+    /// Bytes in one answer unless `length` asks for fewer.
+    pub const RANGE_BYTES: u64 = 64 * 1024;
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    pub struct Arguments {
+        /// The input's ID: the BLAKE3 of an imported file, or the ID a trace shows
+        #[schemars(extend("argument_form" = "positional"))]
+        pub input: String,
+        /// Read from this byte (default: the first)
+        #[serde(default)]
+        pub offset: u64,
+        /// Bytes in one answer, at most the default of 65536
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub length: Option<u64>,
+        /// An earlier version of a file that was rewritten (default: the latest)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub chain: Option<i64>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    pub struct Page {
+        pub input: String,
+        pub chain: i64,
+        /// Bytes this version of the input holds
+        pub size: u64,
+        pub offset: u64,
+        pub content_base64: String,
+        /// Where the next range starts; absent at the end
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_offset: Option<u64>,
+    }
+}
+
 pub mod import {
     //! Explicit file ingestion through the accepting daemon.
     use schemars::JsonSchema;

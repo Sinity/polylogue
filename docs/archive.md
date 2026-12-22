@@ -94,62 +94,9 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 - **Stored text is kept as written.** Polylogue stores and serves text like a text editor does, with no secret detection or masking. If a secret in history matters, the user (or an agent asked to) edits it out of the source file; both revisions of that file stay in the archive.
 - A conversation that disappears upstream (absent from a complete newer export, deleted in Drive) is marked `source: gone` and keeps its rows. Deleted in Drive is what the newest chain of the Drive collector's listing states ([capture.md](capture.md#ai-studio-through-drive)). A complete export is one that lists every conversation of its account (ChatGPT, claude.ai and Grok exports): one input, or every input of its import. It is newer than a conversation when it holds a message later than the conversation's last activity, so the mark depends on the exports' contents, never on the order they were imported.
 
-## Recovering the historical hook inputs
+## Bodies without an input
 
-Earlier builds compacted the hook event files into converted files; the
-compaction's maps list the original files, each an immutable import with one
-revision covering one whole blob. The offline `restore_hook_originals`
-example checks those maps with `--check MAPS` and can add the originals to
-an existing, stopped archive with `--restore MAPS ARCHIVE_HOME`. Check the
-map files against the record of their independent backup first. The inputs
-writer verifies each referenced body by size and digest before attaching
-it, writes ordinary input rows and keeps the original observation IDs and
-paths. A later sighting of the same revision is ordered after the original
-one, so readers still see where the revision was first read; both positions
-commit together. Repeating the exact run writes nothing, and an interrupted
-run resumes by reading the same maps again.
-
-The original hook files are parsed using the observation that first read
-them. Hook events with a producer ID are keyed by session and invocation ID.
-In the selected originals an invocation without one is identified by its
-input, chain and record position, since equal payloads and times can belong
-to different invocations. Seeing the same input again adds no events.
-
-To prove which converted line came from which original line, the preserved
-converter is run again over the original maps, and each converted file it
-produces (the *carrier*: the file that has carried the hook records until
-now) is compared with the archived revision. From that run,
-`restore_hook_originals --select` reads one JSON line per converted record:
-`carrier` (the converted file's content digest), `carrier_start` (the line's
-byte offset in it), `converted` (the full converted line), `original_path`
-(where the original was read), `original_start` and `original` (the exact
-source line). The selection takes whole ranges of converted lines whose
-session, event and data all have original lines. Where the converter wrote a
-different timestamp, the original's time is used. Converted lines whose
-original is unreadable, or which have no original, stay as they are. Both
-the original and the converted bytes stay individually addressable.
-
-On a stopped copy of the archive, `restore_hook_originals --replace MAPS
-CARRIER_SELECTION ARCHIVE_HOME` commits all the originals and the selected
-converted ranges in one capture transaction. Repeating the same selection
-writes nothing. Ordinary catch-up then parses the affected inputs again and
-withdraws converted statements that no longer contribute anything. Only the
-selected originals and converted files get a new interpretation version.
-
-Run the replacement on a disposable copy first to check the mapping and the
-resulting sessions. Doing it on the serving archive requires the hook
-transaction to be in that archive's own commit history: after a copy accepts
-its own writes, the same archive ID and commit number can name different
-contents.
-
-Take the copy used to build the new index after the serving archive has
-recorded commit identities for inputs and authored state. The serving
-archive can keep accepting writes while the new index is built: switching to
-it checks the commit identities the new index has taken in and applies the
-serving archive's later commits first. If the hook transaction comes after
-the copy, the check of those later commits must include its captures and
-the changes they cause. Keep the previous matching archive and index pair
-until the replacement and an independent restore both read back correctly.
+Earlier builds converted historical hook event files into day files, which are the inputs that are parsed. The converted files' originals stay stored as bodies that no input names. A body no input names is therefore still an original: nothing removes or reports it, and `status --verify` reads it like any other.
 
 ## Parses
 

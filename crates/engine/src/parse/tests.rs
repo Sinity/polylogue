@@ -793,7 +793,6 @@ fn a_document_longer_than_a_part_is_a_long_task_also_when_the_walk_found_it() {
             parse_from: 0,
             observed_at: Some(1),
             sidecar: None,
-            hook: Default::default(),
         };
         let task = super::Pending::of(pending, walked, 64)
             .expect("a pending chain")
