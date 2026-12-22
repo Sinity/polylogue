@@ -77,14 +77,8 @@ impl Atof {
             return;
         }
         sink.out.links.push(Link {
-            kind: LinkKind::Spawn,
-            copies_prefix: false,
-            reason: None,
-            parent,
-            child,
-            branch_point: None,
             call_id: call.map(str::to_owned),
-            evidence: evidence.into(),
+            ..Link::new(LinkKind::Spawn, parent, child, evidence)
         });
     }
 }
@@ -211,26 +205,9 @@ impl ExportParser for Atof {
         }
         let at = value.get("timestamp").and_then(crate::time::rfc3339);
         if value.get("timestamp").is_some_and(|time| !time.is_null()) && at.is_none() {
-            sink.push_event({ let (at,time_accuracy)=crate::time::parts(None); Event {
-                session: session.clone(), kind: "hermes_import_diagnostic".into(),
- at, at_quality:time_accuracy.quality, at_precision:time_accuracy.precision, at_until:time_accuracy.until, after: None, range: None,
-                data: serde_json::json!({"field":"timestamp","reason":"ATOF RFC3339 time unreadable; time remains unknown"}),
-            } });
+            sink.push_event(Event::new(session.clone(), "hermes_import_diagnostic", None, serde_json::json!({"field":"timestamp","reason":"ATOF RFC3339 time unreadable; time remains unknown"})));
         }
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(at);
-            Event {
-                session,
-                kind: kind.into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: value,
-            }
-        });
+        sink.push_event(Event::new(session, kind, at, value));
         sink.records.record("atof", &RecordOutcome::Used);
         Ok(())
     }

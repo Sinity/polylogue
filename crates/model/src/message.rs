@@ -127,6 +127,37 @@ pub struct Message {
     pub attrs: serde_json::Map<String, serde_json::Value>,
 }
 
+impl Message {
+    /// A message without content; a parser states what else its record says.
+    pub fn new(
+        id: MessageId,
+        session: SessionId,
+        role: Role,
+        at: Option<crate::SourceTime>,
+    ) -> Self {
+        let accuracy = at.map_or(crate::TimeAccuracy::UNKNOWN, crate::SourceTime::accuracy);
+        Self {
+            id,
+            session,
+            parent: None,
+            role,
+            at: at.map(crate::SourceTime::timestamp),
+            at_quality: accuracy.quality,
+            at_precision: accuracy.precision,
+            at_until: accuracy.until,
+            model: None,
+            prompt_kind: None,
+            blocks: Vec::new(),
+            usage: Usage::default(),
+            stop_reason: None,
+            reported_cost_usd: None,
+            duration_ms: None,
+            production: Production::default(),
+            attrs: serde_json::Map::new(),
+        }
+    }
+}
+
 /// Server tools are billed separately from model tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ServerToolUse {

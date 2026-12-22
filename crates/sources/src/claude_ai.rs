@@ -324,7 +324,7 @@ static CONVERSATION_FIELDS: Fields = Fields::new(
 
 /// One claude.ai conversation object, shared with browser captures.
 pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
-    let Some(native) = conv.str("uuid").filter(|s| !s.is_empty()) else {
+    let Some(native) = conv.text("uuid") else {
         sink.records
             .record("conversation", &RecordOutcome::unreadable("no uuid"));
         return;
@@ -342,16 +342,14 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         return;
     };
     let mut session = Session::new(sid.clone(), SessionKind::Main);
-    if let Some(name) = conv.str("name").filter(|s| !s.is_empty()) {
+    if let Some(name) = conv.text("name") {
         session.offer_title(name, TitleSource::Generated);
     }
-    if let Some(summary) = conv.str("summary").filter(|s| !s.is_empty()) {
+    if let Some(summary) = conv.text("summary") {
         session.offer_title(summary, TitleSource::Summary);
     }
     if let Some(at) = conv.get("created_at").and_then(time_of) {
-        session
-            .offer_start(at.timestamp(), at.accuracy())
-            .expect("decoded source time is valid");
+        session.offer_start(at);
     }
     sink.out.sessions.push(session);
     sink.records.record("conversation", &RecordOutcome::Used);
@@ -363,20 +361,12 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             .filter(|(k, _)| k.as_str() != "chat_messages")
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(conv.get("updated_at").and_then(time_of));
-            Event {
-                session: Some(sid.clone()),
-                kind: "conversation_settings".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: Json::Object(settings),
-            }
-        });
+        sink.push_event(Event::new(
+            Some(sid.clone()),
+            "conversation_settings",
+            conv.get("updated_at").and_then(time_of),
+            Json::Object(settings),
+        ));
     }
 
     sink.records.fields(
@@ -384,15 +374,12 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         &crate::fields::header(conv, &["chat_messages"]),
         &CONVERSATION_FIELDS,
     );
-    let model = conv
-        .str("model")
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let model = conv.text("model").map(str::to_owned);
     let mut stated_messages = HashSet::new();
     let mut refused = crate::document::RefusedMessages::default();
     for m in messages.iter() {
         if sender_role(m.str("sender").unwrap_or("")).is_none()
-            && let Some(uuid) = m.str("uuid").filter(|s| !s.is_empty())
+            && let Some(uuid) = m.text("uuid")
         {
             refused.insert(uuid, stated_parent(m));
         }
@@ -401,11 +388,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
         // A compaction summary occupies the place immediately before its
         // message. They can have the same content and need distinct positions.
         let position = i as u64 * 2;
-        let kind = m
-            .str("sender")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
+        let kind = m.text("sender").unwrap_or("?").to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
         match message(
             &sid,
@@ -426,11 +409,9 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                     let mut blocks: Vec<_> = summary
                         .iter()
                         .filter_map(|part| {
-                            part.str("text")
-                                .filter(|s| !s.is_empty())
-                                .map(|text| Block::Text {
-                                    text: text.to_owned(),
-                                })
+                            part.text("text").map(|text| Block::Text {
+                                text: text.to_owned(),
+                            })
                         })
                         .collect();
                     let summary_id = (!blocks.is_empty())
@@ -448,8 +429,7 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                             sid.clone(),
                             id.clone(),
                             msg.parent.clone(),
-                            msg.at,
-                            msg.time_accuracy(),
+                            msg.source_time(),
                             blocks,
                         );
                         let details = content_details(summary);
@@ -460,21 +440,18 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
                         }
                         sink.push_message(IdKind::Content, summary_message);
                     }
-                    let accuracy = msg.time_accuracy();
                     sink.push_event(Event {
-                        session: Some(sid.clone()),
-                        kind: "compaction".into(),
-                        at: msg.at,
-                        at_quality: accuracy.quality,
-                        at_precision: accuracy.precision,
-                        at_until: accuracy.until,
                         after: msg.parent.clone(),
-                        range: None,
-                        data: serde_json::to_value(polylogue_model::CompactionBoundary {
-                            summary: summary_id,
-                            ..Default::default()
-                        })
-                        .expect("boundary is JSON"),
+                        ..Event::new(
+                            Some(sid.clone()),
+                            "compaction",
+                            msg.source_time(),
+                            serde_json::to_value(polylogue_model::CompactionBoundary {
+                                summary: summary_id,
+                                ..Default::default()
+                            })
+                            .expect("boundary is JSON"),
+                        )
                     });
                 }
                 // Compaction boundaries are separate observations. Each
@@ -495,24 +472,12 @@ pub(crate) fn conversation(conv: &Json, sink: &mut Sink<'_>) {
             Err(d) => sink.records.record(&kind, &d),
         }
     }
-    if let Some(leaf) = conv
-        .str("current_leaf_message_uuid")
-        .filter(|s| !s.is_empty())
+    if let Some(leaf) = conv.text("current_leaf_message_uuid")
         && let Some(id) = message_id(ORIGIN, leaf)
     {
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid),
-                kind: "active_leaf".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: Some(id),
-                range: None,
-                data: Json::Null,
-            }
+        sink.push_event(Event {
+            after: Some(id),
+            ..Event::new(Some(sid), "active_leaf", None, Json::Null)
         });
     }
 }
@@ -533,9 +498,7 @@ fn sender_role(sender: &str) -> Option<(Role, Option<PromptKind>, AttachmentDire
 
 /// The parent a message names; the export's root placeholder names none.
 fn stated_parent(m: &Json) -> Option<&str> {
-    m.str("parent_message_uuid")
-        .filter(|s| !s.is_empty())
-        .filter(|p| *p != ROOT_PARENT)
+    m.text("parent_message_uuid").filter(|p| *p != ROOT_PARENT)
 }
 
 fn message(
@@ -547,14 +510,13 @@ fn message(
     stated_messages: &mut HashSet<MessageId>,
     blobs: &mut Vec<ExtractedBlob>,
 ) -> Result<(Message, IdKind, bool), RecordOutcome> {
-    let (role, prompt_kind, direction) = match m.str("sender").filter(|s| !s.is_empty()) {
+    let (role, prompt_kind, direction) = match m.text("sender") {
         Some(sender) => sender_role(sender)
             .ok_or_else(|| RecordOutcome::unreadable(format!("unknown role {sender}")))?,
         None => return Err(RecordOutcome::unreadable("no sender")),
     };
     let native = m
-        .str("uuid")
-        .filter(|s| !s.is_empty())
+        .text("uuid")
         .map(|uuid| {
             message_id(ORIGIN, uuid).ok_or_else(|| RecordOutcome::unreadable("unusable uuid"))
         })
@@ -581,39 +543,24 @@ fn message(
         .parent(stated_parent(m))
         .and_then(|p| message_id(ORIGIN, p));
     Ok({
-        let (at, time_accuracy) = crate::time::parts(m.get("created_at").and_then(time_of));
         let message = Message {
-            id,
-            session: sid.clone(),
             parent,
-            role,
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
             model: (role == Role::Assistant)
                 .then(|| {
-                    m.str("model")
-                        .filter(|s| !s.is_empty())
+                    m.text("model")
                         .map(str::to_owned)
                         .or_else(|| model.map(str::to_owned))
                 })
                 .flatten(),
             prompt_kind,
             blocks,
-            usage: Default::default(),
-            stop_reason: m
-                .str("stop_reason")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            reported_cost_usd: None,
-            duration_ms: None,
+            stop_reason: m.text("stop_reason").map(str::to_owned),
             attrs: if first_statement {
                 content_attrs(m)
             } else {
                 Default::default()
             },
-            production: Default::default(),
+            ..Message::new(id, sid.clone(), role, m.get("created_at").and_then(time_of))
         };
         (message, id_kind, first_statement)
     })
@@ -625,7 +572,7 @@ fn conversation_blocks(
     media: &InlineMedia,
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
-    if let Some(text) = m.str("content").filter(|s| !s.is_empty()) {
+    if let Some(text) = m.text("content") {
         blocks.push(Block::Text {
             text: text.to_owned(),
         });
@@ -647,7 +594,7 @@ fn conversation_blocks(
     // Older exports carry only the flat text, and content whose blocks all
     // hold nothing (an empty text block) does not hide it.
     if blocks.is_empty()
-        && let Some(text) = m.str("text").filter(|s| !s.is_empty()).map(str::to_owned)
+        && let Some(text) = m.text("text").map(str::to_owned)
     {
         blocks.push(Block::Text { text });
     }
@@ -693,10 +640,10 @@ fn content_details(parts: &[Json]) -> Vec<Json> {
 
 /// One content block. Provider-only kinds remain structured index blocks.
 fn content_block(b: &Json, direction: AttachmentDirection, media: &InlineMedia) -> Option<Block> {
-    let kind = b.str("type").filter(|s| !s.is_empty()).unwrap_or("");
+    let kind = b.text("type").unwrap_or("");
     Some(match kind {
         "text" | "voice_note" => Block::Text {
-            text: b.str("text").filter(|s| !s.is_empty()).map(str::to_owned)?,
+            text: b.text("text").map(str::to_owned)?,
         },
         "thinking" => {
             // Summaries are written for display; when the reasoning itself
@@ -705,31 +652,21 @@ fn content_block(b: &Json, direction: AttachmentDirection, media: &InlineMedia) 
                 .array("summaries")
                 .into_iter()
                 .flatten()
-                .filter_map(|s| {
-                    s.str("summary")
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| s.str("text").filter(|s| !s.is_empty()))
-                })
+                .filter_map(|s| s.text("summary").or_else(|| s.text("text")))
                 .collect();
             Block::Thinking {
-                text: b
-                    .str("thinking")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                text: b.text("thinking").map(str::to_owned),
                 summary: (!summaries.is_empty()).then(|| summaries.join("\n")),
-                signature: b
-                    .str("signature")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                signature: b.text("signature").map(str::to_owned),
                 redacted: b.bool("thinking_hidden") == Some(true),
             }
         }
         "tool_use" => Block::ToolCall {
             written_text: None,
             run_by_script: false,
-            call_id: b.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
-            tool: b.str("name").filter(|s| !s.is_empty()).map(str::to_owned),
-            action: action(b.str("name").filter(|s| !s.is_empty()).unwrap_or("")),
+            call_id: b.text("id").map(str::to_owned),
+            tool: b.text("name").map(str::to_owned),
+            action: action(b.text("name").unwrap_or("")),
             input: b.get("input").cloned().unwrap_or(Json::Null),
             command: b
                 .pointer("/input/command")
@@ -759,15 +696,9 @@ fn media_attachment(
 ) -> Attachment {
     let mut attachment = Attachment {
         name: block
-            .str("name")
-            .filter(|s| !s.is_empty())
+            .text("name")
             .map(str::to_owned)
-            .or_else(|| {
-                block
-                    .str("title")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            }),
+            .or_else(|| block.text("title").map(str::to_owned)),
         media_type: block
             .pointer("/source/media_type")
             .and_then(Json::as_str)
@@ -842,13 +773,9 @@ fn tool_result(b: &Json, direction: AttachmentDirection, media: &InlineMedia) ->
         Some(Json::String(s)) => texts.push(s.clone()),
         Some(Json::Array(items)) => {
             for item in items {
-                match item.str("type").filter(|s| !s.is_empty()) {
+                match item.text("type") {
                     Some("text") => {
-                        if let Some(t) = item
-                            .str("text")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                        {
+                        if let Some(t) = item.text("text").map(str::to_owned) {
                             texts.push(t);
                         }
                     }
@@ -872,10 +799,7 @@ fn tool_result(b: &Json, direction: AttachmentDirection, media: &InlineMedia) ->
 
     Block::ToolResult {
         reported_duration_ms: None,
-        call_id: b
-            .str("tool_use_id")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        call_id: b.text("tool_use_id").map(str::to_owned),
         outcome: if error {
             ToolOutcome::Error { reason: None }
         } else {
@@ -900,9 +824,7 @@ fn attachment_documents<'a>(
         .flatten()
         .enumerate()
         .filter_map(move |(position, value)| {
-            let text = value
-                .str("extracted_content")
-                .filter(|text| !text.is_empty())?;
+            let text = value.text("extracted_content")?;
             let session = message.session.native().as_str();
             let item = message.id.native().as_str();
             let name = format!(
@@ -912,13 +834,8 @@ fn attachment_documents<'a>(
             );
             let id = DocumentId::new(message.session.origin().clone(), NativeId::new(&name).ok()?);
             let mut document = Document::new(id, DocumentPurpose::Context);
-            document.title = value
-                .str("file_name")
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned);
-            document
-                .set_time(message.at, message.time_accuracy())
-                .expect("decoded message time");
+            document.title = value.text("file_name").map(str::to_owned);
+            document.set_time(message.source_time());
             document.metadata = serde_json::json!({
                 "session": message.session,
                 "message": (id_kind == IdKind::Native).then_some(&message.id),
@@ -939,28 +856,17 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
     let mut out = Vec::new();
     for a in m.array("attachments").into_iter().flatten() {
         out.push(Block::File(Attachment {
-            name: a
-                .str("file_name")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            media_type: a
-                .str("file_type")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            name: a.text("file_name").map(str::to_owned),
+            media_type: a.text("file_type").map(str::to_owned),
             size: a.u64("file_size"),
             source_id: a
-                .str("file_uuid")
-                .filter(|s| !s.is_empty())
-                .or_else(|| a.str("id").filter(|s| !s.is_empty()))
+                .text("file_uuid")
+                .or_else(|| a.text("id"))
                 .map(str::to_owned),
             direction,
             ..Attachment::default()
         }));
-        if let Some(text) = a
-            .str("extracted_content")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        {
+        if let Some(text) = a.text("extracted_content").map(str::to_owned) {
             // The text claude.ai read out of the file and gave the model.
             out.push(Block::Other {
                 type_name: "attachment_text".into(),
@@ -970,23 +876,14 @@ fn attachments(m: &Json, direction: AttachmentDirection) -> Vec<Block> {
     }
     for key in ["files", "files_v2"] {
         for f in m.array(key).into_iter().flatten() {
-            let image = f.str("file_kind").filter(|s| !s.is_empty()) == Some("image")
-                || f.str("file_type")
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|t| t.starts_with("image/"));
+            let image = f.text("file_kind") == Some("image")
+                || f.text("file_type").is_some_and(|t| t.starts_with("image/"));
             let attachment = Attachment {
-                name: f
-                    .str("file_name")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                media_type: f
-                    .str("file_type")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                name: f.text("file_name").map(str::to_owned),
+                media_type: f.text("file_type").map(str::to_owned),
                 source_id: f
-                    .str("file_uuid")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| f.str("uuid").filter(|s| !s.is_empty()))
+                    .text("file_uuid")
+                    .or_else(|| f.text("uuid"))
                     .map(str::to_owned),
                 size: f.u64("file_size").or_else(|| f.u64("size_bytes")),
                 direction,
@@ -1026,54 +923,32 @@ impl DocumentParser for Design {
 }
 
 fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
-    let Some(sid) = chat
-        .str("uuid")
-        .filter(|s| !s.is_empty())
-        .and_then(|u| session_id(DESIGN_ORIGIN, u))
-    else {
+    let Some(sid) = chat.text("uuid").and_then(|u| session_id(DESIGN_ORIGIN, u)) else {
         sink.records
             .record("chat", &RecordOutcome::unreadable("no uuid"));
         return;
     };
     let mut session = Session::new(sid.clone(), SessionKind::Main);
-    if let Some(title) = chat.str("title").filter(|s| !s.is_empty()) {
+    if let Some(title) = chat.text("title") {
         session.offer_title(title, TitleSource::Generated);
     }
     if let Some(at) = chat.get("created_at").and_then(time_of) {
-        session
-            .offer_start(at.timestamp(), at.accuracy())
-            .expect("decoded source time is valid");
+        session.offer_start(at);
     }
     sink.out.sessions.push(session);
     sink.records.record("chat", &RecordOutcome::Used);
     if let Some(project) = chat.get("project").filter(|p| !p.is_null()) {
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid.clone()),
-                kind: "design_project".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: project.clone(),
-            }
-        });
+        sink.push_event(Event::new(
+            Some(sid.clone()),
+            "design_project",
+            None,
+            project.clone(),
+        ));
     }
     let mut previous: Option<polylogue_model::MessageId> = None;
     for m in chat.array("messages").into_iter().flatten() {
-        let role_name = m
-            .str("role")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
-        let Some(id) = m
-            .str("uuid")
-            .filter(|s| !s.is_empty())
-            .and_then(|u| message_id(DESIGN_ORIGIN, u))
-        else {
+        let role_name = m.text("role").unwrap_or("?").to_owned();
+        let Some(id) = m.text("uuid").and_then(|u| message_id(DESIGN_ORIGIN, u)) else {
             sink.records
                 .record(&role_name, &RecordOutcome::unreadable("no uuid"));
             continue;
@@ -1110,12 +985,10 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
         }
         for a in body.array("attachments").into_iter().flatten() {
             let mut attachment = media_attachment(a, direction, &media);
-            attachment.source_id = a.str("id").filter(|id| !id.is_empty()).map(str::to_owned);
-            attachment.name = attachment.name.or_else(|| {
-                a.str("file_name")
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-            });
+            attachment.source_id = a.text("id").map(str::to_owned);
+            attachment.name = attachment
+                .name
+                .or_else(|| a.text("file_name").map(str::to_owned));
             attachment.media_type = attachment.media_type.or_else(|| {
                 a.str("type")
                     .or_else(|| a.str("mime_type"))
@@ -1132,31 +1005,18 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
                 Block::File(attachment)
             });
         }
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(
+        let message = Message {
+            parent: previous.replace(id.clone()),
+            prompt_kind,
+            blocks,
+            ..Message::new(
+                id,
+                sid.clone(),
+                role,
                 m.get("created_at")
                     .and_then(time_of)
                     .or_else(|| body.get("timestamp").and_then(time_of)),
-            );
-            Message {
-                id: id.clone(),
-                session: sid.clone(),
-                parent: previous.replace(id),
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: None,
-                prompt_kind,
-                blocks,
-                usage: Default::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                attrs: Default::default(),
-                production: Default::default(),
-            }
+            )
         };
         sink.out.blobs.extend(media.blobs);
         sink.push_message(polylogue_model::IdKind::Native, message);
@@ -1169,28 +1029,14 @@ fn context_summary(
     session: SessionId,
     id: MessageId,
     parent: Option<MessageId>,
-    at: Option<polylogue_model::Timestamp>,
-    accuracy: polylogue_model::TimeAccuracy,
+    at: Option<polylogue_model::SourceTime>,
     blocks: Vec<polylogue_model::Block>,
 ) -> polylogue_model::Message {
     polylogue_model::Message {
-        id,
-        session,
         parent,
-        role: polylogue_model::Role::User,
-        at,
-        at_quality: accuracy.quality,
-        at_precision: accuracy.precision,
-        at_until: accuracy.until,
-        model: None,
         prompt_kind: Some(polylogue_model::PromptKind::CompactionSummary),
         blocks,
-        usage: Default::default(),
-        stop_reason: None,
-        reported_cost_usd: None,
-        duration_ms: None,
-        attrs: Default::default(),
-        production: Default::default(),
+        ..polylogue_model::Message::new(id, session, polylogue_model::Role::User, at)
     }
 }
 

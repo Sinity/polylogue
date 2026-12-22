@@ -61,8 +61,7 @@ impl<'a> Line<'a> {
             return Ok(Self::Schema { schema, metadata });
         }
         let table = value
-            .str("t")
-            .filter(|table| !table.is_empty())
+            .text("t")
             .ok_or("row-dump record has no table identifier")?;
         if let Some(gone) = value.get("gone") {
             return if gone == &Json::Bool(true) {

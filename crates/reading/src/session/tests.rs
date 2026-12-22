@@ -14,7 +14,7 @@ fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
             text: "answer".into(),
         }],
     );
-    body.set_time(None, TimeAccuracy::UNKNOWN).unwrap();
+    body.set_time(None);
     let mut donor = message_in(
         "chatgpt:branch",
         "chatgpt:shared",

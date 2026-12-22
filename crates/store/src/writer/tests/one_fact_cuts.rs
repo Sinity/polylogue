@@ -30,9 +30,7 @@ fn shown_message(stop: Option<&str>) -> Message {
 /// `m` stated under `session` with no blocks and only its usage.
 fn usage_supplier(session: &str, offset: u64) -> MessageRow {
     let mut message = text_message("m", session, Role::Assistant, "", None);
-    message
-        .set_time(None, polylogue_model::TimeAccuracy::UNKNOWN)
-        .unwrap();
+    message.set_time(None);
     message.blocks.clear();
     message.usage.output = Some(USAGE);
     let mut claim = row(offset, message);

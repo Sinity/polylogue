@@ -40,7 +40,7 @@ struct SpaceCapture;
 fn activity_at(bytes: &[u8]) -> Option<i64> {
     let record = serde_json::from_slice::<Json>(bytes).ok()?;
     let at = source_time(record.get("structured_content")?.get("metadata")?)?;
-    crate::time::parts(Some(at)).0.map(|at| at.unix_ms())
+    Some(at.unix_ms())
 }
 
 impl ExportParser for SpaceCapture {
@@ -78,7 +78,7 @@ impl ExportParser for SpaceCapture {
         _: &mut dyn ExportState,
     ) -> Result<(), String> {
         let record = serde_json::from_slice::<Json>(bytes).map_err(|error| error.to_string())?;
-        let Some(tool) = record.str("tool").filter(|tool| !tool.is_empty()) else {
+        let Some(tool) = record.text("tool") else {
             return Err("capture record has no connector tool".into());
         };
         let args = record
@@ -148,7 +148,7 @@ impl<'a> PageRead<'a> {
     }
 
     fn requested_page(&self) -> Option<&str> {
-        self.args.str("page_id").filter(|id| !id.is_empty())
+        self.args.text("page_id")
     }
 
     fn native_page(&self) -> Option<&str> {
@@ -632,10 +632,7 @@ fn source_time(metadata: &Json) -> Option<SourceTime> {
 }
 
 fn set_time(document: &mut Document, time: Option<SourceTime>) {
-    let (at, accuracy) = crate::time::parts(time);
-    document
-        .set_time(at, accuracy)
-        .expect("decoded source time");
+    document.set_time(time);
 }
 
 #[cfg(test)]

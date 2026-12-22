@@ -3,87 +3,14 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
-use polylogue_model::{Json, Precision, TimeAccuracy, TimeAccuracyError, TimeQuality, Timestamp};
-use serde::{Deserialize, Serialize};
-
-/// A decoded source time remains paired with its accuracy through parser state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "TimeWire", into = "TimeWire")]
-pub struct SourceTime {
-    at: Timestamp,
-    accuracy: TimeAccuracy,
-}
-#[derive(Serialize, Deserialize)]
-struct TimeWire {
-    at: Timestamp,
-    accuracy: TimeAccuracy,
-}
-impl TryFrom<TimeWire> for SourceTime {
-    type Error = TimeAccuracyError;
-    fn try_from(value: TimeWire) -> Result<Self, Self::Error> {
-        Self::new(value.at, value.accuracy)
-    }
-}
-impl From<SourceTime> for TimeWire {
-    fn from(value: SourceTime) -> Self {
-        Self {
-            at: value.at,
-            accuracy: value.accuracy,
-        }
-    }
-}
-impl SourceTime {
-    pub fn new(at: Timestamp, accuracy: TimeAccuracy) -> Result<Self, TimeAccuracyError> {
-        accuracy.validate(Some(at))?;
-        Ok(Self { at, accuracy })
-    }
-    pub fn timestamp(self) -> Timestamp {
-        self.at
-    }
-    pub fn accuracy(self) -> TimeAccuracy {
-        self.accuracy
-    }
-    /// A source-declared interval end, never a guessed rounding boundary.
-    pub(crate) fn with_until(mut self, until: Timestamp) -> Option<Self> {
-        self.accuracy.precision = Some(Precision::Bounded);
-        self.accuracy.until = Some(until);
-        Self::new(self.at, self.accuracy).ok()
-    }
-    pub fn unix_ms(self) -> i64 {
-        self.at.unix_ms()
-    }
-    pub fn unix_ns(self) -> i128 {
-        self.at.unix_ns()
-    }
-    /// Only call for a field explicitly defined as a capture observation.
-    pub fn captured(mut self) -> Self {
-        self.accuracy.quality = TimeQuality::Captured;
-        self
-    }
-    /// Only call for a field explicitly defined as source file metadata time.
-    pub fn file_mtime(mut self) -> Self {
-        self.accuracy.quality = TimeQuality::FileMtime;
-        self
-    }
-}
-impl std::fmt::Display for SourceTime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.at.fmt(f)
-    }
-}
+pub use polylogue_model::SourceTime;
+use polylogue_model::{Json, Precision, TimeAccuracy, TimeQuality, Timestamp};
 
 pub(crate) fn parts(time: Option<SourceTime>) -> (Option<Timestamp>, TimeAccuracy) {
     time.map_or((None, TimeAccuracy::UNKNOWN), |time| {
-        (Some(time.at), time.accuracy)
+        (Some(time.timestamp()), time.accuracy())
     })
 }
-fn intrinsic(at: Timestamp, precision: Precision) -> SourceTime {
-    SourceTime {
-        at,
-        accuracy: TimeAccuracy::intrinsic(precision),
-    }
-}
-
 /// RFC 3339/ISO time with an explicit offset, preserving its stated resolution.
 pub(crate) fn rfc3339(value: &Json) -> Option<SourceTime> {
     let text = value.as_str()?;
@@ -108,7 +35,7 @@ pub(crate) fn rfc3339(value: &Json) -> Option<SourceTime> {
         )
         .ok();
     };
-    Some(intrinsic(at, precision))
+    Some(SourceTime::intrinsic(at, precision))
 }
 
 /// Integer epoch seconds state whole-second precision; a fractional encoding
@@ -122,12 +49,15 @@ pub(crate) fn epoch_seconds(value: &Json) -> Option<SourceTime> {
     } else {
         Precision::Instant
     };
-    Some(intrinsic(Timestamp::from_unix_ns(nanos)?, precision))
+    Some(SourceTime::intrinsic(
+        Timestamp::from_unix_ns(nanos)?,
+        precision,
+    ))
 }
 
 /// Integer epoch milliseconds are subsecond instants, including exact seconds.
 pub(crate) fn epoch_millis(value: &Json) -> Option<SourceTime> {
-    Some(intrinsic(
+    Some(SourceTime::intrinsic(
         Timestamp::from_unix_ms(value.as_number()?.as_i64()?)?,
         Precision::Instant,
     ))
@@ -140,7 +70,7 @@ pub(crate) fn epoch_nanos(value: &Json) -> Option<SourceTime> {
         Json::String(text) => text.clone(),
         _ => return None,
     };
-    Some(intrinsic(
+    Some(SourceTime::intrinsic(
         Timestamp::from_unix_ns(text.parse().ok()?)?,
         Precision::Instant,
     ))

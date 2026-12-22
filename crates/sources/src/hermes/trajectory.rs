@@ -172,7 +172,7 @@ impl ExportParser for Trajectory {
         )?;
         let mut ids = BTreeSet::new();
         for object in objects {
-            let native = object.fields.str("trajectory_id").filter(|s| !s.is_empty());
+            let native = object.fields.text("trajectory_id");
             let unique = native.is_none_or(|id| ids.insert((object.parent, id.to_owned())));
             let diagnostic = if object.fields.str("schema_version") != Some("ATIF-v1.7") {
                 Some("unsupported ATIF version; original trajectory kept")
@@ -212,27 +212,16 @@ impl ExportParser for Trajectory {
             if facts.valid {
                 let session = facts
                     .fields
-                    .str("session_id")
-                    .filter(|id| !id.is_empty())
+                    .text("session_id")
                     .zip(self.profile.as_deref())
                     .and_then(|(native, profile)| super::session_key(native, profile));
                 let mut data = data;
                 if let Some(metrics) = facts.fields.get("final_metrics") {
                     data["final_metrics"] = metrics.clone();
                 }
-                output.push_event({
-                    let (at, time_accuracy) = crate::time::parts(None);
-                    Event {
-                        session,
-                        kind: "hermes_trajectory".into(),
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        after: None,
-                        range: Some((facts.start, facts.end)),
-                        data,
-                    }
+                output.push_event(Event {
+                    range: Some((facts.start, facts.end)),
+                    ..Event::new(session, "hermes_trajectory", None, data)
                 });
                 records.record("atif_trajectory", &RecordOutcome::Used);
             } else {
@@ -312,8 +301,7 @@ impl ExportParser for Trajectory {
         };
         let trajectory = facts
             .fields
-            .str("trajectory_id")
-            .filter(|s| !s.is_empty())
+            .text("trajectory_id")
             .map(identity::component)
             .unwrap_or_else(|| format!("~at-{}", facts.start));
         let id = DocumentId::new(
@@ -326,11 +314,8 @@ impl ExportParser for Trajectory {
             .map_err(|e| e.to_string())?,
         );
         let mut document = Document::new(id, DocumentPurpose::Transcript);
-        let (at, accuracy) =
-            crate::time::parts(value.get("timestamp").and_then(crate::time::rfc3339));
-        document
-            .set_time(at, accuracy)
-            .expect("decoded source time is valid");
+
+        document.set_time(value.get("timestamp").and_then(crate::time::rfc3339));
         if value.get("timestamp").is_some_and(|v| !v.is_null()) && document.source_time.is_none() {
             limits.push("ATIF RFC3339 time unreadable; time remains unknown");
         }
@@ -388,20 +373,12 @@ impl ExportParser for Trajectory {
             serde_json::json!({"kind":"input_scoped","input":self.input});
         sink.push_document(document);
         if !limits.is_empty() {
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: None,
-                    kind: "hermes_import_diagnostic".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: None,
-                    range: None,
-                    data: serde_json::json!({"reason":limits}),
-                }
-            });
+            sink.push_event(Event::new(
+                None,
+                "hermes_import_diagnostic",
+                None,
+                serde_json::json!({"reason":limits}),
+            ));
         }
         let outcome = if limits.is_empty() {
             RecordOutcome::Used
