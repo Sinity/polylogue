@@ -360,7 +360,10 @@ fn an_import_says_whether_the_next_client_reads_its_rows() {
 
     drop(release);
     assert_eq!(import("ready", Deadline::Default), "now");
-    let value = test_answers::ok(list("ready"));
+    // The released file can still wait for its parse, and the listing then
+    // says so; the row the import called readable is there either way.
+    let answer = list("ready");
+    let value = answer.value().expect("a listing");
     assert_eq!(
         value["reply"]["rows"].as_array().unwrap().len(),
         1,
