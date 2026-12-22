@@ -161,13 +161,13 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     std::fs::write(&path, b"original body").unwrap();
     let metadata = std::fs::metadata(&path).unwrap();
     let facts = polylogue_store::FileFacts::of(&metadata);
-    let (bytes, observed) = read_source_range(&path, 0, facts.size, Some(facts)).unwrap();
-    assert_eq!(bytes, b"original body");
+    let source = Source::open(&path, facts, false, None).unwrap();
+    assert_eq!(source.range(0, facts.size).unwrap(), b"original body");
     {
         use polylogue_store::source_read::{FileSnapshot, FileTime};
         use std::os::unix::fs::MetadataExt;
         assert_eq!(
-            observed,
+            source.observed,
             FileSnapshot {
                 device: metadata.dev(),
                 inode: metadata.ino(),
@@ -186,7 +186,9 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let replacement = dir.path().join("replacement");
     std::fs::write(&replacement, b"different body").unwrap();
     std::fs::rename(replacement, &path).unwrap();
-    assert!(read_source_range(&path, 0, facts.size, Some(facts)).is_err());
+    let refused = source.range(0, facts.size).unwrap_err();
+    assert!(crate::EngineError::from(refused).source_changed());
+    assert!(Source::open(&path, facts, false, None).is_err());
 }
 
 /// A file removed after it was compared, or removed and not yet written
@@ -198,26 +200,31 @@ fn source_range_of_a_file_gone_since_planning_is_a_changed_source() {
     std::fs::write(&path, b"stored line\n").unwrap();
     let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
     std::fs::remove_file(&path).unwrap();
-    let refused = read_source_range(&path, 0, facts.size, Some(facts))
-        .expect_err("a file gone since planning cannot be read");
+    let refused = Source::open(&path, facts, false, None)
+        .err()
+        .expect("a file gone since planning cannot be read");
     assert!(crate::EngineError::from(refused).source_changed());
 }
 
+/// A version opened stops being read once the file is written, and is not
+/// opened again unless the file only grew. A grown one is read to the end it
+/// was found with, by a caller that compares its bytes first.
 #[test]
-fn source_range_refuses_a_file_changed_since_planning() {
+fn a_changed_file_is_opened_again_only_when_it_grew() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native");
     let original = b"stored line\nplanned line\n";
-    let rewrites: [&[u8]; 4] = [
-        b"stored line\n",
-        b"STORED LINE\nplanned line\n",
-        b"STORED LINE\nplanned line\nand more after it\n",
-        b"stored line\nplanned line\nand more after it\n",
+    let rewrites: [(&[u8], bool); 4] = [
+        (b"stored line\n", false),
+        (b"STORED LINE\nplanned line\n", false),
+        (b"STORED LINE\nplanned line\nand more after it\n", true),
+        (b"stored line\nplanned line\nand more after it\n", true),
     ];
-    for rewrite in rewrites {
+    for (rewrite, grew) in rewrites {
         std::fs::write(&path, original).unwrap();
         let planned = std::fs::metadata(&path).unwrap();
         let facts = FileFacts::of(&planned);
+        let source = Source::open(&path, facts, false, None).unwrap();
         std::fs::write(&path, rewrite).unwrap();
         // A rewrite within the filesystem's time granularity keeps the old
         // modification time; set a later one so only the change is tested.
@@ -227,12 +234,41 @@ fn source_range_refuses_a_file_changed_since_planning() {
             .unwrap()
             .set_modified(planned.modified().unwrap() + std::time::Duration::from_secs(1))
             .unwrap();
-        let now = FileFacts::of(&std::fs::metadata(&path).unwrap());
-        assert_eq!(now.inode, facts.inode);
-        assert_ne!(now.mtime_ns, facts.mtime_ns);
-        let refused = read_source_range(&path, 12, facts.size, Some(facts))
-            .expect_err("a changed source must be compared again");
+        let refused = source.range(12, facts.size).unwrap_err();
         assert!(crate::EngineError::from(refused).source_changed());
+        match Source::open(&path, facts, false, None) {
+            Ok(source) => {
+                assert!(grew);
+                assert_eq!(
+                    source.range(0, facts.size).unwrap(),
+                    rewrite[..original.len()]
+                );
+            }
+            Err(error) => {
+                assert!(!grew);
+                assert!(crate::EngineError::from(error).source_changed());
+            }
+        }
+        assert!(
+            Source::open(&path, facts, true, None).is_err(),
+            "a compressed file is read as found"
+        );
+    }
+}
+
+/// A clone keeps the version it was made of, whatever is written after.
+#[test]
+fn a_cloned_file_is_read_as_it_was() {
+    let dir = tempfile::tempdir_in(polylogue_sandbox::disk_scratch()).unwrap();
+    let path = dir.path().join("native");
+    std::fs::write(&path, b"original body").unwrap();
+    let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
+    let source = Source::open(&path, facts, false, Some(dir.path())).unwrap();
+    std::fs::write(&path, b"another body, longer").unwrap();
+    match source.range(0, facts.size) {
+        Ok(bytes) => assert_eq!(bytes, b"original body"),
+        // This file system shares no blocks: the file itself is read.
+        Err(error) => assert!(crate::EngineError::from(error).source_changed()),
     }
 }
 
@@ -242,35 +278,19 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     home.append("empty.jsonl", "");
     let path = home.home.join(".claude/projects/-proj/empty.jsonl");
     let facts = polylogue_store::FileFacts::of(&std::fs::metadata(&path).unwrap());
-    let (engine, _lock) = crate::import::tests::engine(&home, 64);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 64);
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let input = polylogue_store::InputKey {
-        id: "empty-native".into(),
-        format: origin.name.into(),
-        route: polylogue_model::Route::Live,
-    };
-    let file = crate::file_capture::FileCapture {
-        expected_head: None,
-        path: path.clone(),
-        input: input.clone(),
-        facts,
-        at_once: true,
-        change: polylogue_store::Change::First,
-        observation: engine.config.observation(&path, Some(facts)),
-        stored: 0,
-        chain: None,
-        frozen: None,
-        chunk: 64,
-        framing: crate::file_capture::Framing::Ranges,
-        context: engine.capture.source_read_context(&path, origin.name),
-        references: None,
-        collected: Default::default(),
-    };
-    let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
-    captured.answered();
+    let found = crate::collect::FoundFile { path, origin };
+    let file = engine
+        .capture
+        .compare_file(&found, facts, true, &mut crate::Report::default())
+        .unwrap()
+        .expect("a file never read is captured");
+    let input = file.input.clone();
+    let captured = file.run(&engine.worker_context(), engine.pool.shared());
     captured.result.unwrap();
     assert_eq!(captured.stored, 0);
-    assert!(captured.file.chain.is_some());
+    assert!(captured.reached.is_some());
     let hash = hashed_blobs::Hash(*blake3::hash(b"").as_bytes());
     assert_eq!(engine.blobs.extent(&hash).unwrap().decoded_len, 0);
     let reader = engine.reads.reader().unwrap();
@@ -516,6 +536,15 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
     }
 }
 
+fn matches(path: &Path, chain: &StoredChain, blobs: &Arc<Blobs>, work: &mut CaptureTimes) -> bool {
+    let mut file = File::open(path).unwrap();
+    let present = check_present(blobs);
+    matches!(
+        compare_stream(&mut file, chain, blobs, work, present).unwrap(),
+        Prefix::Matches { .. }
+    )
+}
+
 #[test]
 fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
     let home = polylogue_testkit::ClaudeHome::new();
@@ -527,18 +556,17 @@ fn a_prefix_ending_inside_a_blob_needs_every_selected_byte() {
     let input = engine.capture.location_id(&path);
     let length = line.len() as u64 - 1;
     let prefix = engine.archive.stored_chain(&input, 1, length).unwrap();
-    let mut file = File::open(&path).unwrap();
     let mut work = CaptureTimes::default();
-    assert!(compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+    assert!(matches(&path, &prefix, &engine.blobs, &mut work));
     assert_eq!(work.prefix_stored_bytes, length);
     let mut changed = line.into_bytes();
     changed[130_000] = b'b';
     std::fs::write(&path, &changed).unwrap();
-    assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+    assert!(!matches(&path, &prefix, &engine.blobs, &mut work));
     changed[130_000] = b'a';
     std::fs::write(&path, &changed).unwrap();
     let extents = prefix.extents().unwrap();
     let segment = extents[0].segment();
     std::fs::rename(engine.blobs.root().join(segment), home.root.join("aside")).unwrap();
-    assert!(!compare_stored(&mut file, &prefix, &engine.blobs, &mut work).unwrap());
+    assert!(!matches(&path, &prefix, &engine.blobs, &mut work));
 }

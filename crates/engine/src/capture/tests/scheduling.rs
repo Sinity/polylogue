@@ -12,7 +12,7 @@ fn admit(capture: &mut Capture, path: &Path, origin: &str, ahead: bool, report: 
     }
 }
 
-fn offer_one(capture: &mut Capture) -> (Queued, Rank) {
+fn offer_one(capture: &mut Capture) -> (FileCapture, Rank) {
     let mut room = true;
     let mut offered = None;
     capture
@@ -42,7 +42,10 @@ fn scheduling_rechecks_changes_after_failure_in_changed_file_order() {
         admit(capture, path, "claude-code", false, &mut report);
     }
     let (work, rank) = offer_one(capture);
-    assert_eq!((work.path(), rank), (running.as_path(), Rank::New(0)));
+    assert_eq!(
+        (work.path.as_path(), rank),
+        (running.as_path(), Rank::New(0))
+    );
 
     for (name, path) in [("running", &running), ("waiting", &waiting)] {
         home.append(
@@ -56,11 +59,8 @@ fn scheduling_rechecks_changes_after_failure_in_changed_file_order() {
 
     std::fs::write(&live, claude_user("first", "live", "written now")).unwrap();
     admit(capture, &live, "claude-code", true, &mut report);
-    let Queued::File(file) = work else {
-        panic!("an ordinary file");
-    };
-    let failed = crate::file_capture::FileWork::new(*file)
-        .finish(Some(crate::pool::Cut::Panicked("synthetic failure".into())));
+    let failed =
+        FileWork::new(work).finish(Some(crate::pool::Cut::Panicked("synthetic failure".into())));
     capture
         .captured
         .0
@@ -80,7 +80,7 @@ fn scheduling_rechecks_changes_after_failure_in_changed_file_order() {
     assert_eq!(
         offered
             .iter()
-            .map(|(work, rank)| (work.path(), *rank))
+            .map(|(work, rank)| (work.path.as_path(), *rank))
             .collect::<Vec<_>>(),
         [
             (live.as_path(), Rank::Changed),
@@ -91,7 +91,7 @@ fn scheduling_rechecks_changes_after_failure_in_changed_file_order() {
     );
     assert!(capture.changed.is_empty());
     for (work, _) in &offered {
-        capture.ended(work.input());
+        capture.ended(&work.input.id);
     }
     assert_eq!(
         capture.changed,
@@ -149,18 +149,21 @@ fn scheduling_a_backlog_serializes_copies_and_records_each_location() {
     }
     assert_eq!(report.inputs_changed, 35);
     let (first_work, rank) = offer_one(&mut engine.capture);
-    assert_eq!((first_work.path(), rank), (plain.as_path(), Rank::New(0)));
+    assert_eq!(
+        (first_work.path.as_path(), rank),
+        (plain.as_path(), Rank::New(0))
+    );
     let (next_work, next_rank) = offer_one(&mut engine.capture);
     assert_eq!(
-        (next_work.path(), next_rank),
+        (next_work.path.as_path(), next_rank),
         (home.file("backlog-0.jsonl").as_path(), Rank::New(1)),
         "waiting copies of the running input do not hold up another input",
     );
     for (work, rank) in [(first_work, rank), (next_work, next_rank)] {
-        assert!(engine.pool.has_room(work.kind(), rank).unwrap());
+        assert!(engine.pool.has_room(kind(&work), rank).unwrap());
         engine
             .pool
-            .submit(work.task(rank, engine.capture.captured.0.clone()));
+            .submit(task(work, rank, engine.capture.captured.0.clone()));
     }
     let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);

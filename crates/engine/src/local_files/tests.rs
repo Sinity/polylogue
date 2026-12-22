@@ -105,14 +105,14 @@ fn commit_rollout(engine: &mut Engine, path: &Path) -> String {
         origin: polylogue_sources::origin::by_name("codex").unwrap(),
     };
     let facts = FileFacts::of(&std::fs::metadata(path).unwrap());
-    let crate::compressed::RolloutStep::Capture(work) =
-        engine.capture.rollout_step(&found, facts).unwrap()
-    else {
-        panic!("a new rollout should be captured");
-    };
-    let mut captured = work.run(&engine.worker_context());
-    captured.answered();
-    let input = captured.input;
+    let work = engine
+        .capture
+        .compare_file(&found, facts, false, &mut crate::Report::default())
+        .unwrap()
+        .expect("a new rollout is captured");
+    let captured = work.run(&engine.worker_context(), engine.pool.shared());
+    captured.result.unwrap();
+    let input = captured.file.input.id;
     assert_eq!(
         engine
             .reads

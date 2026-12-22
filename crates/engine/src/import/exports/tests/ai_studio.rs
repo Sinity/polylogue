@@ -416,8 +416,10 @@ fn early_rewrite_with_an_unchanged_tail_keeps_both_export_chains() {
     );
 }
 
+#[cfg(feature = "faults")]
 #[test]
 fn missing_stored_export_prefix_captures_a_full_rewrite() {
+    use polylogue_store::fault::{self, Action};
     let w = ClaudeHome::new();
     let dir = w.config(8).spool_dir("ai-studio");
     fs::create_dir_all(&dir).unwrap();
@@ -440,17 +442,19 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     let segment = e.blobs.root().join(&extent.segment);
     let held = segment.with_extension("held-prefix");
     fs::write(&path, full).unwrap();
-    let facts = FileFacts::of(&fs::metadata(&path).unwrap());
     fs::rename(&segment, &held).unwrap();
-    let mut capture = crate::CaptureTimes::default();
-    let plan = e.capture.compare_with_archive(&path, facts, &mut capture);
-    // The original bytes become readable again before the worker stores
-    // and parses the replacement.
-    fs::rename(&held, &segment).unwrap();
-    let plan = plan.unwrap().unwrap();
-    assert_eq!(plan.change, Change::Rewritten);
-    let mut pass = Report::default();
-    e.execute_captures(vec![plan], &mut pass).unwrap();
+    // The original bytes become readable again before the replacement is
+    // stored and parsed.
+    fault::clear();
+    fault::arm("capture.writer_taken", "missing.json", Action::Hold, 0, 1);
+    let pass = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| e.run_until_idle().unwrap());
+        assert!(fault::wait_held_within(std::time::Duration::from_secs(60)));
+        fs::rename(&held, &segment).unwrap();
+        fault::release();
+        pass.join().unwrap()
+    });
+    fault::clear();
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(pass.bytes_stored, full.len() as u64);
     let (_, chain, length) = watched_input(&e, &path);
@@ -461,33 +465,6 @@ fn missing_stored_export_prefix_captures_a_full_rewrite() {
     assert_eq!(
         w.count("SELECT sum(length) AS n FROM inputs.extent"),
         (incomplete.len() + full.len()) as i64
-    );
-}
-
-#[test]
-fn replacement_during_prefix_comparison_is_refused() {
-    let scratch = tempfile::tempdir().unwrap();
-    let path = scratch.path().join("provider");
-    let replacement = scratch.path().join("replacement");
-    let original = vec![b'x'; 128 << 10];
-    fs::write(&path, &original).unwrap();
-    fs::write(&replacement, &original).unwrap();
-    let mut file = fs::File::open(&path).unwrap();
-    let expected = FileFacts::of(&file.metadata().unwrap());
-    let mut moved = false;
-    let length = original.len() as u64;
-    let result = read::prefix_matches(&mut file, &path, expected, length, |file| {
-        read::compare_prefix(file, length, std::io::Cursor::new(&original), |_| {
-            if !moved {
-                fs::rename(&replacement, &path).unwrap();
-                moved = true;
-            }
-        })
-    });
-    assert!(moved);
-    assert!(
-        result.is_err(),
-        "the old descriptor cannot vouch for its replacement path"
     );
 }
 

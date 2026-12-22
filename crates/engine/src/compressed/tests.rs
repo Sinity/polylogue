@@ -360,14 +360,15 @@ fn a_zstd_append_and_its_observation_survive_interruption_together() {
                 origin: polylogue_sources::origin::by_name("codex-compressed").unwrap(),
             };
             let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
-            let RolloutStep::Capture(work) = e.capture.rollout_step(&found, facts).unwrap() else {
-                panic!("append was missed");
-            };
+            let work = e
+                .capture
+                .compare_file(&found, facts, false, &mut Report::default())
+                .unwrap()
+                .expect("the append is seen");
             fault::arm(point, "", Action::Fail, 0, 1);
-            let mut result = work.run(&e.worker_context());
-            result.answered();
+            let captured = work.run(&e.worker_context(), e.pool.shared());
             fault::clear();
-            assert!(result.outcome.is_err(), "{point}");
+            assert!(captured.result.is_err(), "{point}");
             assert_eq!(
                 w.count("SELECT count(*) AS n FROM inputs.revision"),
                 1 + i64::from(committed)
@@ -1154,26 +1155,25 @@ fn a_rollout_that_moved_while_it_was_read_is_looked_at_again() {
     std::fs::write(&other.path, &other_bytes).unwrap();
     let (mut engine, _lock) = engine(&home, 1 << 20);
     let facts = FileFacts::of(&std::fs::metadata(&moving.path).unwrap());
-    let RolloutStep::Capture(first) = engine.capture.rollout_step(&moving, facts).unwrap() else {
-        panic!("new rollout needs capture");
-    };
+    let mut pass = Report::default();
+    let first = engine
+        .capture
+        .compare_file(&moving, facts, false, &mut pass)
+        .unwrap()
+        .expect("a new rollout is captured");
     // Invalidate the compared sample without a size increase: the changed
     // file needs a new sample.
     std::fs::write(&moving.path, &stable_bytes).unwrap();
-    let mut first = first.run(&engine.worker_context());
-    first.answered();
-    assert!(matches!(first.outcome, Ok(None)));
-    // A second change while checking a live sample can also arrive as a
-    // source-changed error. Either way nothing is stored, no failure is
-    // reported, and the path is looked at again.
-    first.outcome = Err(
-        std::io::Error::other(polylogue_store::StoreError::SourceChanged(
-            "rollout changed during retry",
-        ))
-        .into(),
+    let first = first.run(&engine.worker_context(), engine.pool.shared());
+    assert!(
+        first
+            .result
+            .as_ref()
+            .is_err_and(crate::EngineError::source_changed)
     );
-    let mut pass = Report::default();
-    engine.capture.stored_rollout(first, &mut pass);
+    // Nothing is stored, no failure is reported, and the path is looked at
+    // again.
+    engine.capture.stored_file(first, &mut pass);
     assert!(engine.capture.waits());
     assert!(pass.errors.is_empty(), "{pass:?}");
     assert_eq!(

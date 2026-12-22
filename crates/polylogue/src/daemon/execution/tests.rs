@@ -75,13 +75,14 @@ fn slow_reads_reach_status_with_the_journal_stage_times_and_stay_bounded() {
         .find(|read| read.operation == "kept read")
         .unwrap();
     assert_eq!(read.milliseconds, 1500.0);
-    assert_eq!(
+    // Longest first; a loaded machine can stretch either sleep.
+    assert!(
         read.stages
-            .iter()
-            .map(|stage| stage.stage.as_str())
-            .collect::<Vec<_>>(),
-        ["read resolve", "page"]
+            .is_sorted_by(|a, b| a.milliseconds >= b.milliseconds)
     );
+    let mut stages: Vec<_> = read.stages.iter().map(|s| s.stage.as_str()).collect();
+    stages.sort_unstable();
+    assert_eq!(stages, ["page", "read resolve"]);
     for stage in &read.stages {
         let printed = format!("{} {:.1} ms", stage.stage, stage.milliseconds);
         assert!(line.contains(&printed), "{printed} not in {line}");

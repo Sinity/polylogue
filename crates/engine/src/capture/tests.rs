@@ -1,4 +1,5 @@
 use super::*;
+use crate::file_capture::LONG_READ_BYTES;
 
 mod scheduling;
 
@@ -75,15 +76,14 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         };
         let facts = FileFacts::of(&fs::metadata(&path).unwrap());
         let mut report = Report::default();
-        let Some(Queued::File(file)) = engine
+        let Some(file) = engine
             .capture
             .compare_file(&found, facts, false, &mut report)
             .unwrap()
         else {
             panic!("the predecessor's observation should capture a side file");
         };
-        let mut captured = file.run(&engine.worker_context(), engine.pool.shared());
-        captured.answered();
+        let captured = file.run(&engine.worker_context(), engine.pool.shared());
         captured.result.unwrap();
         home.read(|r| r.last_source_observation(selector(side, &path)))
             .unwrap()
@@ -319,24 +319,17 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
         let path = home.file(name);
         let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-        let known = &engine.capture.locations[&path];
-        let file = crate::file_capture::FileCapture {
+        let found = FoundFile {
             path: path.clone(),
-            input: crate::parse::input_key(known.input_id.clone(), origin, false),
-            facts,
-            at_once: true,
-            change: Change::Rewritten,
-            observation: engine.config.observation(&path, Some(facts)),
-            stored: known.stored,
-            chain: known.chain,
-            expected_head: None,
-            frozen: None,
-            chunk: 64,
-            framing: crate::file_capture::Framing::Ranges,
-            context: engine.capture.source_read_context(&path, origin.name),
-            references: None,
-            collected: Default::default(),
+            origin,
         };
+        let named = Named::Location {
+            seen: true,
+            tail: false,
+            document: false,
+        };
+        let input = engine.capture.location_id(&path);
+        let file = engine.capture.capture_of(&found, facts, true, input, named);
         let mut captured = crate::file_capture::FileWork::new(file).finish(None);
         captured.result = Err(std::io::Error::new(kind, "a read that failed").into());
         engine.capture.in_flight.insert(
@@ -410,24 +403,17 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
     let path = home.file("one.jsonl");
     let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let known = &engine.capture.locations[&path];
-    let file = crate::file_capture::FileCapture {
+    let found = FoundFile {
         path: path.clone(),
-        input: crate::parse::input_key(known.input_id.clone(), origin, false),
-        facts,
-        at_once: true,
-        change: Change::Rewritten,
-        observation: engine.config.observation(&path, Some(facts)),
-        stored: known.stored,
-        chain: known.chain,
-        expected_head: None,
-        frozen: None,
-        chunk: 64,
-        framing: crate::file_capture::Framing::Ranges,
-        context: engine.capture.source_read_context(&path, origin.name),
-        references: None,
-        collected: Default::default(),
+        origin,
     };
+    let named = Named::Location {
+        seen: true,
+        tail: false,
+        document: false,
+    };
+    let input = engine.capture.location_id(&path);
+    let file = engine.capture.capture_of(&found, facts, true, input, named);
     let captured = crate::file_capture::FileWork::new(file)
         .finish(Some(crate::pool::Cut::Panicked("a defect".into())));
     engine.capture.in_flight.insert(
@@ -528,16 +514,12 @@ fn measure_small_append_beside_a_large_comparison() {
     }
 }
 
-/// A long stored prefix is compared by a worker, not in the loop's slice,
-/// and the append is stored once the whole prefix matched.
+/// An append behind a long stored prefix is long work, so short captures go
+/// beside it, and it is stored once the whole prefix matched.
 #[test]
-fn a_long_prefix_is_compared_by_a_worker() {
+fn an_append_behind_a_long_prefix_is_long_work() {
     let home = polylogue_testkit::ClaudeHome::new();
-    large_session(
-        &home,
-        "big.jsonl",
-        (LOOP_COMPARE_BYTES + (1 << 20)) as usize,
-    );
+    large_session(&home, "big.jsonl", (LONG_READ_BYTES + (1 << 20)) as usize);
     let path = home.file("big.jsonl");
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
@@ -555,14 +537,13 @@ fn a_long_prefix_is_compared_by_a_worker() {
         .capture
         .compare_file(&found, facts, false, &mut report)
         .unwrap();
-    assert!(matches!(queued, Some(Queued::Compare(_))));
-    assert_eq!(
-        report.file_capture.prefix_bytes, 0,
-        "nothing compared in the loop"
+    assert!(
+        queued.is_some_and(|capture| capture.one_long_part()),
+        "a small append behind a long prefix is long work"
     );
     let report = engine.run_until_idle().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
-    assert!(report.file_capture.prefix_bytes > LOOP_COMPARE_BYTES);
+    assert!(report.file_capture.prefix_bytes > LONG_READ_BYTES);
     assert_eq!(engine.capture.locations[&path].stored, facts.size);
 }
 
@@ -572,11 +553,7 @@ fn a_long_prefix_is_compared_by_a_worker() {
 fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     use std::io::{Seek as _, Write as _};
     let home = polylogue_testkit::ClaudeHome::new();
-    large_session(
-        &home,
-        "big.jsonl",
-        (LOOP_COMPARE_BYTES + (1 << 20)) as usize,
-    );
+    large_session(&home, "big.jsonl", (LONG_READ_BYTES + (1 << 20)) as usize);
     let path = home.file("big.jsonl");
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
