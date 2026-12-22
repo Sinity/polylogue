@@ -1,0 +1,41 @@
+{
+  "sessions": [
+    {
+      "id": "gemini-cli:s1/sub-1",
+      "kind": "subagent",
+      "messages": [
+        {
+          "id": "gemini-cli:sub-1",
+          "role": "user",
+          "at": "2026-08-01T10:00:01Z",
+          "parent": null,
+          "text": "Count the crates."
+        },
+        {
+          "id": "gemini-cli:sub-2",
+          "role": "assistant",
+          "at": "2026-08-01T10:00:02Z",
+          "parent": "gemini-cli:sub-1",
+          "text": "Twelve crates."
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "kind": "spawn",
+      "parent": "gemini-cli:s1",
+      "child": "gemini-cli:s1/sub-1"
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "gemini": 1,
+      "session": 1,
+      "user": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}
