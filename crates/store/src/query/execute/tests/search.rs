@@ -325,7 +325,8 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     assert_eq!(reader.query_count(&program).unwrap(), Some((2, 0)));
     // The word alone: its hits could be counted without reading a message.
     let program = crate::query::compile(r#"messages where "needle""#, &options).unwrap();
-    let shown = ids(&pages(&reader, &program));
+    let rows = pages(&reader, &program);
+    let shown = ids(&rows);
     assert!(
         !shown.iter().any(|id| *id == "test:hidden-hit"),
         "{shown:?}"

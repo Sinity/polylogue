@@ -194,7 +194,7 @@ impl crate::Archive {
             ]
             .map(|(name, limit_bytes)| Component {
                 name: name.to_owned(),
-                limit_bytes,
+                limit_bytes: Some(limit_bytes),
                 used_bytes: None,
             }),
         );

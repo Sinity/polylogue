@@ -2556,6 +2556,7 @@ dependencies = [
  "hex",
  "jiff",
  "libc",
+ "memmap2",
  "polylogue-model",
  "polylogue-query",
  "polylogue-sandbox",
