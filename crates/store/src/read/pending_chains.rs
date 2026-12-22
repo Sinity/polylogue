@@ -355,11 +355,12 @@ impl Reader<'_> {
             .query_row(params![input, origin], |row| {
                 row.get::<_, Option<Vec<u8>>>(0)
             })
-            .optional()?
-            .flatten()
-            .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+            .optional()?;
         token.check()?;
-        Ok(path.is_some_and(|path| reads_path(origin, Some(&path))))
+        Ok(path.is_some_and(|path| {
+            let path = path.map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+            reads_path(origin, path.as_deref())
+        }))
     }
 
     /// Like [`Self::pending_chains`] for a page of known inputs.
