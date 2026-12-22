@@ -2,6 +2,7 @@
 // Polylogue host behind native messaging and fake chat pages behind tab
 // ports. The host speaks the real native messaging frames, so the
 // extension's transport runs unchanged.
+import "../../src/providers.js";
 
 export function event() {
   const listeners = [];
@@ -150,6 +151,16 @@ function pagePort(answer) {
   return extension;
 }
 
+const EXTENSION = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/";
+
+// Chrome gives a tab's address only for sites the extension has permission
+// for, unless it asks for the `tabs` permission, which it does not.
+function visible(tab) {
+  const { url, ...rest } = tab;
+  const permitted = Object.values(globalThis.polylogueProviders).some((site) => site.hosts.includes(new URL(url).hostname));
+  return permitted ? { ...rest, url } : rest;
+}
+
 export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed = true, disconnectWith = null } = {}) {
   const calls = [];
   const created = [];
@@ -166,6 +177,7 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
       onMessage: event(),
       onInstalled: event(),
       onStartup: event(),
+      getURL: (path) => EXTENSION + path,
       getManifest: () => ({
         version: "9.9.9",
         content_scripts: [{ matches: ["https://chatgpt.com/*"], js: ["src/content/chatgpt.js", "src/content/page.js"] }],
@@ -186,12 +198,18 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
         return hostPort(operations, calls);
       },
       // Resolves with the first response a listener sends, as Chrome does.
-      sendMessage: (message, sender = {}) => new Promise((resolve) => {
-        const answers = chrome.runtime.onMessage.fire(message, sender, resolve);
+      // Without a tab the sender is the popup.
+      sendMessage: (message, sender = { url: `${EXTENSION}src/popup.html` }) => new Promise((resolve) => {
+        const answers = chrome.runtime.onMessage.fire(message, { id: chrome.runtime.id, url: sender.tab?.url, ...sender }, resolve);
         if (!answers.includes(true)) resolve(undefined);
       }),
     },
     storage: { local: storageArea(), session: storageArea(), onChanged: event() },
+    // Each tab's badge, as the toolbar shows it.
+    badges: {},
+    action: Object.fromEntries([["setBadgeText", "text"], ["setBadgeBackgroundColor", "color"], ["setTitle", "title"]].map(([name, field]) => [
+      name, async ({ tabId, [field]: value }) => { chrome.badges[tabId] = { ...chrome.badges[tabId], [field]: value }; },
+    ])),
     alarms: { created: [], create: async (name, info) => { chrome.alarms.created.push([name, info]); }, onAlarm: event() },
     tabs: {
       onUpdated: event(),
@@ -199,9 +217,10 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
       get: async (id) => {
         const tab = tabList.find((t) => t.id === id);
         if (!tab) throw new Error(`No tab with id: ${id}`);
-        return { ...tab };
+        return visible(tab);
       },
-      query: async ({ url } = {}) => tabList.filter((t) => !url || [url].flat().some((pattern) => t.url.startsWith(pattern.replace("/*", "/")))),
+      query: async ({ url } = {}) => tabList.map(visible)
+        .filter((t) => !url || [url].flat().some((pattern) => t.url?.startsWith(pattern.replace("/*", "/")))),
       create: async ({ url, active }) => {
         const tab = { id: nextTab++, url, active, status: "complete" };
         tabList.push(tab);

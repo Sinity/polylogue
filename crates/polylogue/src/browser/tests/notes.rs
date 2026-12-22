@@ -100,6 +100,12 @@ fn missing_or_malformed_browser_note_targets_never_acknowledge_a_save() {
     let input = selection();
     let missing = save_note(&host, input.to_string().as_bytes());
     assert_eq!(missing.status, 409, "{}", missing.json());
+    // A project's conversation page names the same conversation, so it gets
+    // as far as looking for the message.
+    let mut project = input.clone();
+    project["source"]["page_url"] =
+        "https://chatgpt.com/g/g-p-synthetic/c/selection-session".into();
+    assert_eq!(save_note(&host, project.to_string().as_bytes()).status, 409);
     for field in ["message_id", "conversation_id", "page_url"] {
         let mut bad = input.clone();
         bad["source"][field] = "".into();

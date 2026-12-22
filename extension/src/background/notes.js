@@ -3,7 +3,9 @@
 // about another conversation; the daemon then checks the message belongs to
 // that archived conversation.
 
-import { PROVIDERS } from "./providers.js";
+import "../providers.js";
+
+const PROVIDERS = globalThis.polylogueProviders;
 
 export function notePayload(note, sender) {
   if (!sender?.tab || (sender.frameId !== undefined && sender.frameId !== 0)) throw new Error("note_not_from_a_chat_page");
