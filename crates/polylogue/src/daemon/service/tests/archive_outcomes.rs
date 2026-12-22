@@ -316,3 +316,62 @@ fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
     drop(release);
     fault::clear();
 }
+
+/// Import and reads arrive on connections of their own, as separate command
+/// lines send them. What the import says about its rows holds for the reads
+/// after it.
+#[test]
+fn an_import_says_whether_the_next_client_reads_its_rows() {
+    use command_surface::Deadline;
+
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let address = d.daemon.address();
+    let send = |operation: &str, arguments: serde_json::Value, deadline| {
+        let mut request = command_surface::RunnableRequest::new(
+            operation,
+            arguments,
+            polylogue_store::user_writes::new_request_id(),
+        );
+        request.deadline = deadline;
+        crate::client::call_ready(&address, &request).unwrap()
+    };
+    let import = |name: &str, deadline| {
+        let path = scratch.path().join(format!("{name}.jsonl"));
+        std::fs::write(&path, polylogue_testkit::claude_user(name, name, name)).unwrap();
+        let answer = send(
+            "import",
+            json!({"paths": [path], "origin": "claude-code"}),
+            deadline,
+        );
+        answer.value().expect("a receipt")["readable"]["when"].clone()
+    };
+    let list = |name: &str| {
+        let selection = format!("sessions where id:claude-code:{name}");
+        send("rows", json!({ "selection": selection }), Deadline::Default)
+    };
+
+    fault::arm("parse", "", Action::Hold, 0, u32::MAX);
+    let release = fault::ReleaseOnDrop;
+    assert_eq!(import("held", Deadline::Milliseconds(2_000)), "incomplete");
+    let (value, missing) = test_answers::degraded(list("held"));
+    assert_eq!(value["reply"]["rows"], json!([]), "{value}");
+    assert!(!missing.is_empty());
+
+    drop(release);
+    assert_eq!(import("ready", Deadline::Default), "now");
+    let value = test_answers::ok(list("ready"));
+    assert_eq!(
+        value["reply"]["rows"].as_array().unwrap().len(),
+        1,
+        "{value}"
+    );
+    d.wait_for(|status| status["caught_up"] == true);
+    let value = test_answers::ok(list("held"));
+    assert_eq!(
+        value["reply"]["rows"].as_array().unwrap().len(),
+        1,
+        "{value}"
+    );
+    fault::clear();
+}

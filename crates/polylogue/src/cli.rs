@@ -16,6 +16,7 @@ pub(crate) mod run_line;
 pub(crate) mod schema;
 pub(crate) mod staged_file;
 pub(crate) mod status_view;
+pub(crate) mod stored_input;
 pub(crate) mod write_out;
 
 use crate::commands::{COMMANDS, Cli, Command, CommandRunner, GROUPS, Prepared};

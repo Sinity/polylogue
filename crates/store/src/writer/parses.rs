@@ -165,17 +165,16 @@ pub(crate) fn link_statement(link: &Link) -> Result<Vec<u8>> {
     ))?)
 }
 
-/// A session event otherwise named by its content can explicitly use the
-/// occurrence in the source record. An event about its input always does.
+/// A session event is named by its content, an event about its input by its
+/// occurrence in the source record.
 pub(crate) fn event_id(
     input: &str,
     chain: i64,
     event: &EventFacts,
     content_id: &str,
     occurrence: u64,
-    record_identity: bool,
 ) -> Result<String> {
-    if event.session.is_some() && !record_identity {
+    if event.session.is_some() {
         return Ok(content_id.to_owned());
     }
     let (start, end) = event
@@ -189,20 +188,14 @@ pub(crate) fn event_id(
             "an input event needs its input identity and cannot follow a message".into(),
         ));
     }
-    let mut hash = blake3::Hasher::new_derive_key(if record_identity {
-        "polylogue recorded event v1"
-    } else {
-        "polylogue input event v1"
-    });
+    let mut hash = blake3::Hasher::new_derive_key("polylogue input event v1");
     hash.update(&(input.len() as u64).to_le_bytes());
     hash.update(input.as_bytes());
     hash.update(&chain.to_le_bytes());
     hash.update(&start.to_le_bytes());
     hash.update(&end.to_le_bytes());
     hash.update(&occurrence.to_le_bytes());
-    if !record_identity {
-        hash.update(content_id.as_bytes());
-    }
+    hash.update(content_id.as_bytes());
     Ok(hash.finalize().to_hex().to_string())
 }
 
