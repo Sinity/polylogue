@@ -73,44 +73,9 @@ pub struct FileImport {
 pub struct ReceivedFiles {
     pub(crate) through: u64,
     pub(crate) inputs: Vec<String>,
-    pub(crate) retry_authored: bool,
 }
 
 impl Engine {
-    /// A stopped import can leave its original bundle committed before
-    /// restoring its authored records. Reopen that capture from the
-    /// archive's record of it.
-    /// Index-only workers never restore authored state.
-    pub(crate) fn resume_bundle_imports(&mut self, report: &mut Report) -> Result<(), EngineError> {
-        if !self.bundles_to_restore {
-            return Ok(());
-        }
-        let receiver = self.file_import();
-        let pending = self.reads.reader()?.authored_bundles()?;
-        let mut authored_position = 0;
-        for (input, chain, length) in pending {
-            self.archive.stop().check()?;
-            match receiver.restore_bundle_records(
-                &input,
-                chain,
-                length,
-                report,
-                &mut authored_position,
-            ) {
-                Ok(()) => {}
-                Err(EngineError::Chain(failure)) => {
-                    report.errors.push(
-                        polylogue_model::Failure::new(&input, &failure)
-                            .doing("restore authored records"),
-                    );
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        self.bundles_to_restore = false;
-        Ok(())
-    }
-
     /// Imports immutable content identified by the BLAKE3 of its original
     /// bytes. The writer confirms a matching stored extent or commits the
     /// newly prepared bytes before they are parsed.
@@ -186,7 +151,6 @@ impl Engine {
     }
 
     pub(crate) fn received_files(&mut self, group: ReceivedFiles) {
-        self.bundles_to_restore |= group.retry_authored;
         self.catch_up.judge(group.inputs);
     }
 }
@@ -679,7 +643,6 @@ impl FileImport {
         let mut group = ReceivedFiles {
             through: report.position.inputs,
             inputs: Vec::new(),
-            retry_authored: false,
         };
         let mut any = false;
         for (at, member) in paths.into_iter().zip(stored) {
@@ -697,7 +660,6 @@ impl FileImport {
                     &mut report.position.authored,
                 )
             {
-                group.retry_authored = true;
                 report.work.errors.push(
                     polylogue_model::Failure::new(member.path.display(), &error)
                         .doing("restore authored records"),
@@ -830,6 +792,8 @@ impl FileImport {
         Ok(accepted)
     }
 
+    /// Restores a stored bundle's authored records. Nothing resumes this after
+    /// an interruption: importing the bundle again restores what is missing.
     fn restore_bundle_records(
         &self,
         input: &str,

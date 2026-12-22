@@ -41,11 +41,6 @@ impl Verb for Save {
             .transpose()?;
         let receipt = accepted.receipt(&call.reader()?, call)?;
         if let Some(receipt) = receipt {
-            if !receipt.bound {
-                // An old Save record does not establish the accepted saved rows
-                // and values. Its frozen result remains readable through its own ID.
-                return Err(super::annotate::unproven_retry(call));
-            }
             return reply(
                 command_surface::Answer::ok(receipt.committed),
                 call,

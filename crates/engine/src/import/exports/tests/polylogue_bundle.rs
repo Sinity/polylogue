@@ -158,35 +158,25 @@ fn interrupt_authored_import(w: &ClaudeHome, point: &str) {
 
 #[cfg(feature = "faults")]
 #[test]
-fn open_restores_stored_authored_state_after_real_interruption() {
-    for point in [
-        "import.before_authored_restore",
-        "import.after_authored_restore",
+fn importing_again_finishes_an_interrupted_import() {
+    for (point, restored) in [
+        ("import.before_authored_restore", 0),
+        ("import.after_authored_restore", 1),
     ] {
         let w = ClaudeHome::new();
         let path = w.dir.path().join("records.jsonl");
         fs::write(&path, authored_bundle()).unwrap();
         interrupt_authored_import(&w, point);
-        fs::remove_file(&path).unwrap();
-        // Index preparation may interpret the stored bundle, but only the
-        // serving owner may finish its interrupted authored import.
-        {
-            let (copy, _lock) = engine(&w, 64);
-            let summary = copy.prepare_index().unwrap();
-            assert!(summary.work.errors.is_empty(), "{summary:?}");
-            assert_eq!(
-                w.count("SELECT count(*) AS n FROM authored.request"),
-                if point == "import.before_authored_restore" {
-                    0
-                } else {
-                    1
-                }
-            );
-        }
         let (mut engine, _lock) = engine(&w, 64);
         let pass = engine.run_until_idle().unwrap();
         assert!(pass.errors.is_empty(), "{pass:?}");
-        assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
+        let requests = || w.count("SELECT count(*) AS n FROM authored.request");
+        assert_eq!(requests(), restored, "{point}: a start restores nothing");
+        let report = engine.import(&[path]).unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert!(report.work.errors.is_empty(), "{report:?}");
+        assert_eq!(report.user_state.applied, 1 - restored as u64);
+        assert_eq!(requests(), 1);
         assert_eq!(
             w.count(
                 "SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"
