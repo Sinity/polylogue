@@ -20,7 +20,7 @@ fn bound(text: &str) -> QueryBinding {
         )
         .unwrap(),
     );
-    prepare(text, &bindings, |_| Ok(()))
+    prepare(text, &bindings)
         .unwrap()
         .bound(&Options::fixture(clock, origins))
         .unwrap()

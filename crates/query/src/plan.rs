@@ -176,31 +176,20 @@ impl Plan {
     }
 }
 
-/// Product reference resolution is explicit and happens against the caller's pinned read.
-pub fn prepare(
-    text: &str,
-    options: &Bindings,
-    mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
-) -> Result<Plan, QueryError> {
+pub fn prepare(text: &str, options: &Bindings) -> Result<Plan, QueryError> {
     let query = crate::parse::with_catalog(text, &options.catalog())?;
-    prepare_parsed(text, query, options, &mut resolve)
+    prepare_parsed(text, query, options)
 }
 
 /// Bind the syntax whose names were resolved on the supplying snapshot.
 /// Keep the original text for diagnostics, including inside saved definitions.
-pub fn prepare_parsed(
-    text: &str,
-    query: Query,
-    options: &Bindings,
-    mut resolve: impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
-) -> Result<Plan, QueryError> {
-    prepare_inner(text, query, options, &mut resolve, &mut Vec::new())
+pub fn prepare_parsed(text: &str, query: Query, options: &Bindings) -> Result<Plan, QueryError> {
+    prepare_inner(text, query, options, &mut Vec::new())
 }
 fn prepare_inner(
     text: &str,
     mut query: Query,
     options: &Bindings,
-    resolve: &mut impl FnMut(&mut ConditionKind) -> Result<(), QueryError>,
     stack: &mut Vec<String>,
 ) -> Result<Plan, QueryError> {
     query_language::depth::deeper(|| {
@@ -261,9 +250,6 @@ fn prepare_inner(
             crate::reads::bind(&query, &catalog).map_err(|e| QueryError::language(e, text))?;
         let (mut query, typing) = bound.into_parts();
         values::normalize(&mut query, &typing, &options.origins)?;
-        walk(&mut query, &mut |_| Ok(()), &mut |condition, _| {
-            resolve(&mut condition.kind)
-        })?;
         normalize_references(&mut query, &options.origins)?;
         // Every AND, OR and set in the order the canonical text parses to,
         // so every spelling of a query is one tree. The nodes keep the
@@ -309,7 +295,7 @@ fn prepare_inner(
             stack.push(name.clone());
             let body = definition.executable_text()?;
             let syntax = crate::parse::with_catalog(body, &options.catalog())?;
-            let nested = prepare_inner(body, syntax, options, resolve, stack)?;
+            let nested = prepare_inner(body, syntax, options, stack)?;
             stack.pop();
             if nested.query_id != definition.hash {
                 return Err(QueryError::invalid(format!(

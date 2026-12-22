@@ -18,7 +18,7 @@ use query_language::{
 };
 
 pub(crate) fn sample_object(text: &str) -> QueryObject {
-    polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default(), |_| Ok(()))
+    polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default())
         .unwrap()
         .query_object()
         .unwrap()
@@ -394,12 +394,12 @@ fn result_output_schemas_require_the_kept_columns() {
             match_columns: vec![],
         },
     );
-    let genuine = polylogue_query::plan::prepare("result:kept", &bindings, |_| Ok(()))
+    let genuine = polylogue_query::plan::prepare("result:kept", &bindings)
         .unwrap()
         .query_object()
         .unwrap();
     bindings.saved_results.get_mut("kept").unwrap().columns[0].name = "invented".into();
-    let forged = polylogue_query::plan::prepare("result:kept", &bindings, |_| Ok(()))
+    let forged = polylogue_query::plan::prepare("result:kept", &bindings)
         .unwrap()
         .query_object()
         .unwrap();
@@ -783,12 +783,11 @@ fn composition_edges_are_read_from_the_stored_source() {
     let archive = WriterArchive::new();
     let mut bindings = polylogue_query::Bindings::default();
     let definition =
-        polylogue_query::plan::prepare("sessions where title:focus", &bindings, |_| Ok(()))
-            .unwrap();
+        polylogue_query::plan::prepare("sessions where title:focus", &bindings).unwrap();
     bindings
         .add_saved("focus", &definition, "revision-one", "definition-root")
         .unwrap();
-    let object = polylogue_query::plan::prepare("query:focus", &bindings, |_| Ok(()))
+    let object = polylogue_query::plan::prepare("query:focus", &bindings)
         .unwrap()
         .query_object()
         .unwrap();
@@ -822,10 +821,7 @@ fn question_saved_before_first_run_is_pre_registered() {
     let archive = WriterArchive::new();
     let pool = archive.reads().unwrap();
     let plan =
-        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
-            Ok(())
-        })
-        .unwrap();
+        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default()).unwrap();
     let object = plan.query_object().unwrap();
     let witness = archive.restore_saved_query("population", &plan);
     let position = pool.reader().unwrap().read_position().unwrap();
@@ -875,12 +871,11 @@ fn question_saved_before_first_run_is_pre_registered() {
 #[test]
 fn a_question_stored_under_an_earlier_catalog_is_asked_again() {
     let mut bindings = polylogue_query::Bindings::default();
-    let saved = polylogue_query::plan::prepare("sessions where title:focus", &bindings, |_| Ok(()))
-        .unwrap();
+    let saved = polylogue_query::plan::prepare("sessions where title:focus", &bindings).unwrap();
     bindings
         .add_saved("focus", &saved, "revision", "root")
         .unwrap();
-    let current = polylogue_query::plan::prepare("query:focus | limit 5", &bindings, |_| Ok(()))
+    let current = polylogue_query::plan::prepare("query:focus | limit 5", &bindings)
         .unwrap()
         .query_object()
         .unwrap();

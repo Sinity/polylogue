@@ -395,7 +395,6 @@ impl Engine {
         self.catch_up.walk_again();
         let stop = self.archive.stop().clone();
         let result = polylogue_store::cancellation::under(&stop, || {
-            self.resume_bundle_imports(&mut report)?;
             self.drive(&mut report, None, Self::quiet)?;
             self.commit(&mut report);
             if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {
@@ -454,7 +453,6 @@ impl Engine {
     /// or interrupted authored imports may advance its recorded histories.
     pub fn prepare_index(mut self) -> Result<RunSummary, EngineError> {
         self.config.captures = false;
-        self.bundles_to_restore = false;
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(SharedLoopStatus::new(LoopStatus::default()));
         self.run(tx, rx, &status, Lifetime::UntilIdle, || {})
@@ -515,11 +513,6 @@ impl Engine {
         let mut was_building = false;
         let mut summaries = None;
         status.update(|status| status.busy = true);
-        if let Err(error) = self.resume_bundle_imports(&mut report) {
-            report
-                .errors
-                .push(Failure::new("restoring imported records", &error));
-        }
         loop {
             if self.archive.stop().is_cancelled() {
                 self.end_tasks(&mut report);

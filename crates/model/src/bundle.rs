@@ -10,12 +10,6 @@ use serde::{Deserialize, Serialize};
 mod union;
 pub use union::BlockUnion;
 
-pub mod fragments;
-pub use fragments::{
-    TextFragment, TextFragmentError, TextFragmentRange, TextFragmentRecord, TextFragmentSource,
-    TextSourceVersion, TextSpanOrigin,
-};
-
 pub const FORMAT: &str = "polylogue-bundle";
 pub const VERSION: u32 = 3;
 
@@ -169,8 +163,7 @@ impl Counts {
         Ok(())
     }
 
-    /// A read can report received fragment evidence but cannot issue a
-    /// fragment as a new original.
+    /// Counts a record a reading writes.
     pub fn count_output(&mut self, record: &Record) -> Result<(), &'static str> {
         if matches!(record, Record::TextFragment(_)) {
             return Err("text fragment records are import-only");
@@ -411,7 +404,8 @@ pub enum Record {
     Document(DocumentRecord),
     Authored(Box<AuthoredRecord>),
     Annotation(Box<crate::annotation::AnnotationRecord>),
-    /// A received source observation retained with the original bundle.
+    /// A selected range of a text, which no build writes any more. Import
+    /// counts and skips it; the archived bundle keeps it.
     TextFragment(Box<TextFragmentRecord>),
     Vector(Box<VectorRecord>),
     Blob(BlobRecord),
@@ -472,11 +466,20 @@ impl Record {
                     .map_err(|error| BundleError::Annotation(error.to_string()))?;
                 Ok(())
             }
-            Self::TextFragment(r) => r.validate().map_err(BundleError::from),
+            Self::TextFragment(_) => Ok(()),
             Self::Vector(r) => r.validate(),
             Self::Blob(r) => r.validate(),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TextFragmentRecord {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub commit: u64,
+    pub fragment: serde_json::Value,
 }
 
 /// Projection metadata transported through parse and primary projection. It
@@ -530,8 +533,6 @@ pub enum BundleError {
     InvalidVector,
     #[error("invalid annotation: {0}")]
     Annotation(String),
-    #[error(transparent)]
-    TextFragment(#[from] TextFragmentError),
     #[error("not a current Polylogue bundle (format {0:?})")]
     WrongFormat(String),
     #[error(

@@ -165,12 +165,6 @@ exec = ["cargo", "xtask", "coverage"]
 arguments = "required"
 result = "exit"
 
-[operations.bench]
-description = "Run benchmarks"
-exec = ["cargo", "xtask", "bench"]
-arguments = "required"
-result = "exit"
-
 [operations.gen_check]
 source = "snapshot"
 description = "Check generated files without writing"

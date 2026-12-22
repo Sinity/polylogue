@@ -4,31 +4,5 @@
     "inputs": 6,
     "queries": 1,
     "vectors": 2
-  },
-  "rules": [
-    [
-      "base",
-      1
-    ],
-    [
-      "parse",
-      11
-    ],
-    [
-      "summary",
-      3
-    ],
-    [
-      "live",
-      1
-    ],
-    [
-      "capture_facts",
-      2
-    ],
-    [
-      "search",
-      1
-    ]
-  ]
+  }
 }

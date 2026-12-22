@@ -159,7 +159,7 @@ impl Compiler<'_> {
             not_null: true,
             ..OrderKey::ascending("_pk")
         }];
-        if self.explain {
+        if self.explains {
             self.why.1 = format!(
                 "SELECT count(*) FROM authored.saved_result_row j WHERE j.result={id_param} AND j.part='{part}'"
             );

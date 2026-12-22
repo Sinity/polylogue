@@ -424,6 +424,7 @@ fn restart_after_kill_at_other_points() {
             "search.before_pin",
             "search.before_queue",
             "search.read_queue",
+            "search.sync",
             "search.wait_settle",
             "source.walk",
             "watch.event",

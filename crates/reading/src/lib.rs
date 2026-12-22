@@ -1,4 +1,4 @@
-//! ResolvedRead stored sessions and records as pages and streams.
+//! Reads stored sessions and records as pages and streams.
 mod error;
 pub mod execution;
 pub mod operation;

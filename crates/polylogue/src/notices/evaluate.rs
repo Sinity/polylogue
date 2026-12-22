@@ -81,9 +81,9 @@ fn confirmed(
             Channel::Import | Channel::Hook | Channel::Daemon
         )
         || !reader.owns_line_execution(&step.line)?
-        || !reader
+        || reader
             .line_step_result(&step, machine, &request.authorship)?
-            .is_some_and(|s| s.bound)
+            .is_none()
     {
         return Ok(None);
     }

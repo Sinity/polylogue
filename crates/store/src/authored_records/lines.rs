@@ -111,18 +111,15 @@ fn binding(conn: &Connection, association: &LineStep) -> Result<Option<Vec<u8>>>
     )
 }
 
-pub(crate) enum Step {
-    Missing,
-    Bound(Box<PreparedRequest>),
-    Historical(Box<PreparedRequest>),
-}
-
+/// The stored result of a line's step, or `None` when this archive accepted
+/// the line and the step has not run. A result its line does not own (lines
+/// accepted before the ownership rows of December 2026) is a conflict.
 pub(crate) fn step(
     conn: &Connection,
     association: &LineStep,
     machine: &str,
     authorship: &Authorship,
-) -> Result<Step> {
+) -> Result<Option<Box<PreparedRequest>>> {
     let id = association.request_id();
     let line = stored_request(conn, &association.line)?
         .ok_or_else(|| StoreError::Conflict(association.line.clone()))?;
@@ -141,15 +138,12 @@ pub(crate) fn step(
     }
     match (binding, receipt) {
         (Some(digest), Some(receipt)) if proof(&receipt)?.0.as_slice() == digest => {
-            Ok(Step::Bound(Box::new(receipt)))
+            Ok(Some(Box::new(receipt)))
         }
         (Some(_), Some(_)) => Err(StoreError::Conflict(id)),
         (Some(_), None) => Err(StoreError::NotFound(format!("recorded receipt for {id}"))),
-        (None, None) if continues_here(conn, &association.line)? == Some(true) => Ok(Step::Missing),
+        (None, None) if continues_here(conn, &association.line)? == Some(true) => Ok(None),
         (None, None) => Err(StoreError::NotFound(format!("recorded receipt for {id}"))),
-        (None, Some(receipt)) if continues_here(conn, &association.line)?.is_none() => {
-            Ok(Step::Historical(Box::new(receipt)))
-        }
         (None, Some(_)) => Err(StoreError::Conflict(id)),
     }
 }

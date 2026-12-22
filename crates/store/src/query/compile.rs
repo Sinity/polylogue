@@ -111,6 +111,23 @@ pub struct WhyClause {
     pub nearest_sql: Option<String>,
 }
 
+/// The counts that explain a query's answer, compiled from its plan when
+/// `--why` or an empty answer asks for them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Explanations {
+    /// The query as written.
+    pub query: String,
+    /// Each top-level condition counted alone.
+    pub clauses: Vec<WhyClause>,
+    /// The rows the defaults alone keep.
+    pub of: String,
+    /// Each default the unit applied, with the count of rows without that
+    /// one default, so an answer names what its defaults hid.
+    pub defaults: Vec<WhyClause>,
+    pub params: Vec<Param>,
+    pub clock: query_language::time::Clock,
+}
+
 /// A `similar:` term to rank by: the text whose similarity to each stored
 /// text the caller computes and supplies while the query runs
 /// (`pl_similarity`).
@@ -167,13 +184,6 @@ pub struct Program {
     pub notes: Vec<String>,
     /// Parts that could not run; the outcome is then `incomplete`.
     pub incomplete: Vec<String>,
-    /// `--why`: each top-level condition counted alone, and `why_of`, the
-    /// rows the defaults alone keep.
-    pub why: Vec<WhyClause>,
-    pub why_of: String,
-    /// `--why`: each default the unit applied, with the count of rows
-    /// without that one default, so an answer names what its defaults hid.
-    pub why_defaults: Vec<WhyClause>,
     pub page_size: u64,
     /// The part of the selection's ordered rows the answer holds, when
     /// `limit`, `first` or `offset` stages cut it: the keys and count
@@ -409,6 +419,26 @@ pub(crate) fn lower_with_methods(
     opts: &Options,
     methods: Methods<'_>,
 ) -> Result<Program, QueryError> {
+    compile_plan(plan, bound, opts, methods, false).map(|(program, _)| program)
+}
+
+/// The counts that explain the answer `plan` gives under `opts`.
+pub(crate) fn explanations(
+    plan: &polylogue_query::plan::Plan,
+    bound: Option<&QueryBinding>,
+    opts: &Options,
+    methods: Methods<'_>,
+) -> Result<Explanations, QueryError> {
+    compile_plan(plan, bound, opts, methods, true).map(|(_, explanations)| explanations)
+}
+
+fn compile_plan(
+    plan: &polylogue_query::plan::Plan,
+    bound: Option<&QueryBinding>,
+    opts: &Options,
+    methods: Methods<'_>,
+    explains: bool,
+) -> Result<(Program, Explanations), QueryError> {
     let mut captured = opts.clone();
     captured.saved = plan.bindings().saved.clone();
     captured.saved_results = plan.bindings().saved_results.clone();
@@ -440,10 +470,12 @@ pub(crate) fn lower_with_methods(
     };
     let mut compiler = Compiler::new(plan.diagnostic_text(), opts);
     compiler.methods = methods;
-    compiler.explain = true;
+    compiler.counts = true;
+    compiler.explains = explains;
     let relation = compiler
         .lower_relation(bound, RowPurpose::answer())
         .map_err(|error| plan.locate_diagnostic(error))?;
+    let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
     let mut program = compiler.finish_answer(relation);
     let mut used: Vec<Definition> = plan
         .definitions()
@@ -481,7 +513,15 @@ pub(crate) fn lower_with_methods(
         });
     }
     program.query = plan.text().to_owned();
-    Ok(program)
+    let explanations = Explanations {
+        query: program.query.clone(),
+        clauses,
+        of,
+        defaults,
+        params: program.params.clone(),
+        clock: program.clock.clone(),
+    };
+    Ok((program, explanations))
 }
 
 /// The unit a query's rows currently are, and the aliases they are read
@@ -542,9 +582,10 @@ pub(crate) struct Compiler<'a> {
     /// Whether a `since:` or `until:` in an enclosing conjunction bounds
     /// the rows being lowered, so a condition below it reads few rows.
     time_windowed: bool,
-    /// Membership and its isolated explanation read the same lowered operand.
-    lowered_queries: std::collections::HashMap<*const QueryBinding, Relation>,
-    explain: bool,
+    /// Whether this compiler's rows are the answer, which has a count.
+    counts: bool,
+    /// Whether to compile the counts that explain the answer.
+    explains: bool,
     why: (Vec<WhyClause>, String, Vec<WhyClause>),
     attach: Vec<AttachedRowsPlan>,
     /// The last relation slot or step number given out, shared by every
@@ -578,8 +619,8 @@ impl<'a> Compiler<'a> {
             definitions: vec![],
             session_window: (None, None),
             time_windowed: false,
-            lowered_queries: Default::default(),
-            explain: false,
+            counts: false,
+            explains: false,
             why: Default::default(),
             attach: Vec::new(),
             slots: Default::default(),
@@ -694,7 +735,6 @@ impl<'a> Compiler<'a> {
             statements.hydration.is_none() || statements.count.is_some(),
             "a keyed answer has a count"
         );
-        let (why, why_of, why_defaults) = self.why;
         Program {
             query: self.text.to_owned(),
             row_kind: relation.row_kind,
@@ -719,9 +759,6 @@ impl<'a> Compiler<'a> {
             attach: self.attach,
             notes: self.notes,
             incomplete: self.incomplete,
-            why,
-            why_of,
-            why_defaults,
             page_size: self
                 .opts
                 .page_size

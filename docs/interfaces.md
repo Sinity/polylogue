@@ -2,7 +2,9 @@
 
 Polylogue has one table of operations, and every surface is generated from it: the command line, the daemon's socket, HTTP and MCP. This page owns that table, the line grammar (selections, verbs, steps and commands), each verb's words, the rule that keeps the set of words small, option names, and failure kinds and exit codes. Latency classes, deadlines, the daemon's states as the command line sees them and the daemon's cache are [operations.md](operations.md#latency-classes-and-deadlines).
 
-The [terminal interface](terminal.md) owns what a person sees: the start screen, the picker, row numbers, footers, refusals, output, `help` and `--explain`. [Completion](completion.md) owns completion and where its values come from. Selections and the query language are [query.md](query.md), references [references.md](references.md), reading [reading.md](reading.md), annotations and the write path [annotations.md](annotations.md), live sessions [session-control.md](session-control.md), `brief` [agent-context.md](agent-context.md), the three MCP tools [agents.md](agents.md#mcp-server) and the web [web.md](web.md). The generic mechanics (the `Operation` trait, the failure-to-exit-and-HTTP table, request and reply envelopes, deadline classes, SSE framing) are the common [`command-surface`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md) crate's.
+The [terminal interface](terminal.md) owns what a person sees: the picker, row numbers, footers, refusals, output, `help` and `--explain`. [Completion](completion.md) owns completion and where its values come from. Selections and the query language are [query.md](query.md), references [references.md](references.md), reading [reading.md](reading.md), annotations and the write path [annotations.md](annotations.md), live sessions [session-control.md](session-control.md), `brief` [agent-context.md](agent-context.md), the three MCP tools [agents.md](agents.md#mcp-server) and the web [web.md](web.md). The generic mechanics (the `Operation` trait, the failure-to-exit-and-HTTP table, request and reply envelopes, deadline classes, SSE framing) are the common [`command-surface`](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/command-surface/README.md) crate's.
+
+Options and rules designed and not built are in [unbuilt.md](unbuilt.md#interfaces).
 
 ## Principles
 
@@ -16,7 +18,7 @@ The [terminal interface](terminal.md) owns what a person sees: the start screen,
 
 - **One typed operation table** drives every surface. Each row declares the operation's words, latency class, failure kinds, one-sentence help, its reason for existing ([Discipline](#discipline)), its affordances (the next lines offered after it, [terminal.md](terminal.md#footers-and-next-lines)) and one to four examples on the Morrow archive, and names the operation that answers it. The operation carries the request and reply types and decides from the typed arguments how a request is treated, so the row is declared once with its operation and a row without one cannot be written. A new operation is a row and its operation, not code on each surface.
 - **Arguments are declared on request types.** Each field of a row's request type is one argument on every surface: its doc comment is its help, its serde default its default, and its type gives the value kind, requiredness and choices. The schema key `argument_form` (`positional`, `words` or `rest`) places a field on the command line; without it a boolean is a flag, a list a repeated `--name` whose values may be comma-separated, and anything else `--name VALUE`. The key `unlisted` leaves a field out of the MCP tool list; `help capabilities` lists every command's and verb's unlisted arguments with each command's answer schema. Options acting on the calling machine (`--to`, `--exec`) are typed structs declared the same way and never enter the request. Help shows a row's examples under "Examples:". `--cursor` and `--budget` are envelope options on every command.
-- **The types hold what is built.** An option this page or another designs that the build does not have has no field on its type, so help, completion, the MCP tool schemas and `help --all` offer only what the build does, and every reader of arguments refuses such an option as an unknown option. A use that a built option or verb does not take yet (`read --format citation`, `judge` over several rows) is refused `not_built` by the branch of its handler that meets it, naming the page that designs it. Building an option adds its field; building a use replaces that branch.
+- **The types hold what is built.** An option that is designed and not built has no field on its type, so help, completion, the MCP tool schemas and `help --all` offer only what the build does, and every reader of arguments refuses such an option as an unknown option. A use that a built option or verb does not take (`read --format citation`) is refused `not_built` by the branch of its handler that meets it, naming the page it extends. Building an option adds its field; building a use replaces that branch.
 - **One request format.** The socket, HTTP, MCP and browser host carry the shared request: the operation, its typed arguments, the request ID, the deadline and the options beside them. One function answers it on every transport, on the thread that accepted it: it checks the envelope (a request ID, only the options Polylogue takes, well-formed steps), decodes the arguments once, decides the request's policy from them (the smallest tool that may run it, whether it changes the archive, how long it may read, which readers it may take, whether it pages or takes a token budget), computes its one read limit, and runs it. The hooks and the browser extension's host send the same requests for rows nobody types; these sit under the hidden `internal` command (`internal hook`, `internal host`, `internal browser-host`, `internal complete`, `internal advisory`, `internal delivery-event`, `internal mail-claim`, `internal permission`, `internal chat claim|report|answer|attachment`, `internal import claim|report`, `internal conversations`, `internal reader-url`, `internal selection-note`) and never appear in help or completion.
 - **CLI values have one parser.** The shared `command-surface` argument declarations supply value kinds, required fields and choices for each operation. The line parser of this page builds the request envelope, the JSON output selection and the calling-process options from them. Domain catalogs keep the choices of named measures, help topics and hosted harnesses. File preparation, stream framing and daemon peer negotiation remain product behaviour. Local commands and calling-process options do not become daemon operations or request fields. The global options (`--json`, `--request`, `--request-id`, `--deadline`, `--cursor`, `--budget` and the deployment selections of [installing.md](installing.md#configuration)) are declared once, and one scan of the process arguments reads them and the invocation's shape (a line, a command, a ready request, help, a hook, the browser host or a completion callback) for the command line, completion and the daemon's reading of a caller's command line ([annotations.md](annotations.md#authorship)).
 - **Archive selection preserves path aliases.** An explicit archive path is made absolute without expanding its symlinks; the archive's identity is resolved separately, so a short Unix-socket path stays usable.
@@ -40,7 +42,7 @@ The [terminal interface](terminal.md) owns what a person sees: the start screen,
 ## Grammar
 
 ```text
-polylogue                                       the start screen (terminal.md)
+polylogue                                       the status block (operations.md)
 polylogue COMMAND [ARGS] [OPTIONS]
 polylogue --request JSON|- [--json] [--read-only [--socket PATH]]
 polylogue SELECTION [OPTIONS] [VERB [WORD] [OPTIONS]]…
@@ -83,17 +85,17 @@ polylogue session:claude-code:example resume --in codex
 
 The CLI decides from its own tables (local class) whether the first argument is nothing, `-`, a command, a verb or row numbers, since those are words of the command line. Every other first argument is the line's selection and goes to the daemon as typed. The daemon reads the selection by rules 5 to 9, so the same text is the same rows in a `selection` over MCP, in the web's query field and on the command line. The first matching rule wins:
 
-1. **Nothing**: the start screen on a terminal, the `status` block otherwise ([terminal.md](terminal.md#the-start-screen)).
+1. **Nothing**: the `status` block ([terminal.md](terminal.md#the-start-screen)).
 2. **`-`**: references read from standard input, one per line.
 3. **A command name** (the fourteen [commands](#commands) and `internal`): that command. `--help` and `-h` are `help`.
 4. **A verb name**: `read` and `resume` act on their default selection through the picker, and `brief` gives the brief for this directory ([A verb with no selection](#a-verb-with-no-selection)); any other verb is refused with the forms that work, exit 2.
 5. **A saved query name**, your own first, then the built-in ones ([saved-queries.md](saved-queries.md#built-in-saved-queries)): `polylogue waiting` is `polylogue query:waiting`, and so is the selection `waiting` on every other surface. A saved query with parameters is written `'query:NAME(key=value)'`.
-6. **A unit name** (`sessions`, `messages`, `tool_calls`, `annotations`, `results`, …): every row of that unit, with its defaults. A unit the design names and the build does not have (`pastes`, `attachments`, `prices`, `commits`, …; [query.md](query.md#units-and-fields)) is refused as `not_built` with the units that exist and the quoted form that searches for the word. The query language refuses it, so the refusal is the same over MCP, HTTP and the command line, and also when the bare name starts a longer query (`prices since:1d`).
-7. **A reference shape**: a typed prefix (`session:`, `codex:`, `annotation:`, `page:` with an optional `#ANCHOR` such as `page:flaky-ci#findings`, `query:`, `result:`, `run:`, `role:`, `file:`, …), a pasted provider URL, a bare ID prefix of at least eight hexadecimal characters and dashes, a row number form (`@3`, `@3.2`, `@2-5`, `@1,4`, `@all`), a member alias (`@reviewer`: `@` and a name starting with a letter, `all` excepted; [pages.md](pages.md#members)), or a reserved word (`latest`, `self`, `here`) ([references.md](references.md#forms)).
+6. **A unit name** (`sessions`, `messages`, `tool_calls`, `annotations`, `results`, …): every row of that unit, with its defaults. A unit the design names and the build does not have (`pastes`, `attachments`, `commits`; [query.md](query.md#units-and-fields)) is refused as `not_built` with the units that exist and the quoted form that searches for the word. The query language refuses it, so the refusal is the same over MCP, HTTP and the command line, and also when the bare name starts a longer query (`pastes since:1d`).
+7. **A reference shape**: a typed prefix (`session:`, `codex:`, `annotation:`, `page:`, `query:`, `result:`, `run:`, `role:`, `file:`, …), a pasted provider URL, a bare ID prefix of at least eight hexadecimal characters and dashes, a row number form (`@3`, `@3.2`, `@2-5`, `@1,4`, `@all`), a member alias (`@reviewer`: `@` and a name starting with a letter, `all` excepted; [pages.md](pages.md#members)), or a reserved word (`latest`, `self`, `here`) ([references.md](references.md#forms)).
 8. **Query text**: an argument holding whitespace, a field condition (`word:…`) or query punctuation (`|`, `"`, `(`, `)`, `~`, `*`, `,`).
-9. **Any other single word**: a search for that word in prose and tool input and output, ranked; the footer says `searched the word "chrono"`.
+9. **Any other single word**: a search for that word in prose and tool input and output, ranked.
 
-Only the fourteen command names, the thirteen verb names, the unit names and saved names are taken from plain-word search. A word that is also a command runs the command; searching for it, or for a word that names a saved query, needs inner quotes: `polylogue '"status"'`. Saving a name that an earlier rule would capture is refused with the reason, so a saved name is always reachable as a first word. Completion groups first-word candidates by rule and says which rule a typed word meets ([completion.md](completion.md#positions)); `--explain` names the rule ([terminal.md](terminal.md#explain)).
+Only the fourteen command names, the verb names, the unit names and saved names are taken from plain-word search. A word that is also a command runs the command; searching for it, or for a word that names a saved query, needs inner quotes: `polylogue '"status"'`. Saving a name that an earlier rule would capture is refused with the reason, so a saved name is always reachable as a first word. `--explain` names the rule ([terminal.md](terminal.md#explain)).
 
 ### A verb with no selection
 
@@ -108,23 +110,24 @@ The picker never takes a row silently and never opens for a single match: one ma
 
 ## Verb words
 
-Each verb takes a fixed number of words after it, then its options; only `save`'s name and `edit`'s text are optional. A verb's words always complete, so a person learns them by pressing Tab. The options column lists what this build accepts; options after "planned:" are designed and not built, and every surface refuses them as unknown options. `polylogue help VERB` lists the built options with their help.
+Each verb takes a fixed number of words after it, then its options; only `save`'s name and `edit`'s text are optional. Every surface refuses any other option as an unknown option. `polylogue help VERB` lists the options with their help.
 
 | Verb | Words after it | Options |
 |---|---|---|
-| `read` | 0 | `--view`, `--show`, `--hide`, `--from`, `--until`, `--first`, `--last`, `--around`, `--diff`, `--alternate`, `--physical`, `--neutral-names`, `--follow`, `--at`, `--format`, `--to`, `--budget`, `--cursor`, `--input`; planned: `--beside`, `--blind`, `--seed`, `--until-idle`, `--align` |
+| `read` | 0 | `--view`, `--show`, `--hide`, `--from`, `--until`, `--first`, `--last`, `--around`, `--diff`, `--align prompt`, `--blind`, `--seed`, `--alternate`, `--beside`, `--physical`, `--neutral-names`, `--follow`, `--at`, `--format`, `--to`, `--budget`, `--cursor`, `--input` |
 | `pick` | 0 | — |
 | `brief` | 0 | `--cwd`, `--for`, `--budget`, `--cursor`, `--compact`, `--to` |
-| `note` | 1: `TEXT` | `--as KIND`, `--key`, `--evidence`, `--replies-to`, `--supports`, `--challenges`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks`, `--scope`, `--valid-until`; pages: `--section`, `--level`, `--layout`, `--brief`; planned: `--parts FILE\|-`, `--check`, `--expect`, `--page`, `--template`, `--param`, `--about`, `--role`, `--rename` |
+| `note` | 1: `TEXT` | `--as KIND`, `--key`, `--check`, `--expect`, `--evidence`, `--replies-to`, `--supports`, `--challenges`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks`, `--scope`, `--valid-until`; pages: `--section`, `--level`, `--layout`, `--brief` |
+| `import-lines` | 1: `LINES`, JSON lines, or `-` for standard input | — |
 | `tag` | 1: `NAME` or `NAME:VALUE` | — |
 | `edit` | 0 or 1: `TEXT` | `--key` |
 | `withdraw` | 0 | `--reason` |
-| `judge` | 1: `accept`, `reject`, `defer`; on several rows the preferred row (a reference, a row number, or a blind label `A`, `B`, …), an order (`'B>A>C'`), `tie`, `incomparable`, `abstain` or `insufficient-evidence` | `--reason`; planned: `--on DIMENSION`, `--seed` |
-| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; on a page: `--section`, `--fixed`, `--live`, `--as FORM` (`card`, `excerpt`, `text`, `full`, `table`, `list`, `count`, `value`, `chart`, `compare`), `--x`, `--y`, `--w`, `--h` (the slot's place in the board layout); planned: `--after`, `--kept`, `--template` |
-| `send` | 1: `TEXT` | `--about`, `--attach`, `--hosted-before TIME` (submit at once to one exact hosted session before that RFC 3339 instant); planned: `--page`, `--section` |
+| `judge` | 1: `accept`, `reject`, `defer`; on several rows the preferred row (a reference, a row number, or a blind label `A`, `B`, …), an order (`'B>A>C'`), `tie`, `incomparable`, `abstain` or `insufficient-evidence` | `--reason`, `--on DIMENSION`, `--seed` |
+| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; on a page: `--section`, `--fixed`, `--live`, `--as FORM` (`card`, `excerpt`, `text`, `table`), `--x`, `--y`, `--w`, `--h` (the slot's place in the board layout) |
+| `send` | 1: `TEXT` | `--about`, `--attach`, `--hosted-before TIME` (submit at once to one exact hosted session before that RFC 3339 instant) |
 | `answer` | 1: `allow`, `deny`, or quoted text | `--reason`, `--standing` |
 | `interrupt` | 0 | — |
-| `resume` | 0 | `--in HARNESS`, and with it `--at`, `--cwd`, `--stop-source`; with no selection `--cwd`, `--for`, `--page-size`, `--cursor`; `--fork`; planned: `--anyway` |
+| `resume` | 0 | `--in HARNESS`, and with it `--at`, `--cwd`, `--stop-source`; with no selection `--cwd`, `--for`, `--page-size`, `--cursor`; `--fork` |
 
 Line options on every line: `--json`, `--deadline MS|none`, `--request-id ID`, `--dry-run`, `--explain`, `--wait D`, `--all`. Listing options, before the first verb: `--page-size N`, `--fields a,b`, `--why`, `--to`, `--cursor`, `--budget`. The same concept has the same option name on every verb and command that has it ([Option names](#option-names)). Boolean line and listing flags accept explicit values, such as `--all=false` and `--why=true`. `--deadline` takes milliseconds or `none` on every surface; a value written as a duration (`--deadline 40s`) is refused with the milliseconds it is and, on a line, the line with that value.
 
@@ -154,18 +157,19 @@ Verbs act on the selected rows. Each row states why it exists.
 | `read` | show the rows' content (sessions, pages, anything); `--follow` keeps printing what their sessions do; `--view trace` shows where something came from | rendering is not a query; every view, range and destination is an option of the one verb | [reading.md](reading.md), [pages.md](pages.md#reading), [session-control.md](session-control.md#following) |
 | `pick` | choose rows in the picker; the verbs after it act on the chosen ones | a person's choice cannot be written as a query | [terminal.md](terminal.md#the-picker) |
 | `brief` | packaged context: alone, for this directory; of a session, to take it over; of search words, what is already known; of a page, the page; of other rows, what matters in them | it packages under a budget, which no view does | [agent-context.md](agent-context.md#brief) |
-| `note TEXT` | write text about each row, of a kind (`--as decision`, `finding`, `translation:pl`, `page`, `heading`, …); on a page selection it writes discussion about the page unless `--section` places it on the page or it is `--as heading` or `--as page` | a write | [annotations.md](annotations.md#note), [pages.md](pages.md#writing) |
+| `note TEXT` | write text about each row, of a kind (`--as decision`, `finding`, `page`, `heading`, …); on a page selection it writes discussion about the page unless `--section` places it on the page or it is `--as heading` or `--as page` | a write | [annotations.md](annotations.md#note), [pages.md](pages.md#writing) |
+| `import-lines LINES` | write annotation lines, the selection being the saved result or rubric run they belong to | a write of many annotations in one request | [annotations.md](annotations.md#annotation-lines) |
 | `tag NAME` | label each row (`NAME` or `NAME:VALUE`) | the most common write, with its own completion of tags in use | [annotations.md](annotations.md#tag) |
 | `edit [TEXT]` | write a new revision of each annotation; with no text on a terminal, open them, or a page, in your editor and check in what you save | a write on annotations | [annotations.md](annotations.md#edit), [page-working-copy.md](page-working-copy.md#editing-in-your-editor) |
 | `withdraw` | take each annotation back; nothing is deleted | a write on annotations | [annotations.md](annotations.md#withdraw) |
 | `judge VERDICT` | accept, reject or defer each annotation; or record which of several rows is better, or their order | a write on annotations or rows | [judging.md](judging.md) |
-| `save [NAME]` | name the query and keep this line's rows; put the rows on a page (`save page:NAME`, `--as FORM` for how they show); checkpoint a page; `--watch` tells you of changes | it acts on the query as well as the rows | [saved-queries.md](saved-queries.md#save), [pages.md](pages.md#writing) |
+| `save [NAME]` | name the query and keep this line's rows; put the rows on a page (`save page:NAME`, `--as FORM` for how they show); `--watch` tells you of changes | it acts on the query as well as the rows | [saved-queries.md](saved-queries.md#save), [pages.md](pages.md#writing) |
 | `send TEXT` | send text to each session, web chats and member aliases included | an act that reaches a session | [session-control.md](session-control.md#send) |
 | `answer VALUE` | respond to what a session is waiting for: `allow`, `deny` or quoted text | an act | [session-control.md](session-control.md#answer) |
 | `interrupt` | stop a session's current turn | an act | [session-control.md](session-control.md#interrupt) |
-| `resume` | reopen a session where it ran (`--fork`, planned, forks it); `--in HARNESS` continues its work in another harness | an act that starts a harness | [session-control.md](session-control.md#resume) |
+| `resume` | reopen a session where it ran (`--fork` forks it); `--in HARNESS` continues its work in another harness | an act that starts a harness | [session-control.md](session-control.md#resume) |
 
-Listing is the selection alone; the running list, the waiting list, notices and the sessions that ended open are built-in saved queries; a day is a query with a time condition; reports are queries with `| measure`; writing out is `read --to` (a file replaces its target only once complete; a new file gets the mode a new file normally gets under the caller's umask, and an existing file keeps its mode); citing will be `read --format citation` and opening in the browser `read --to browser` (both planned, not built); attachment bytes are `attachment:MESSAGE#N read --to FILE`; the stored records behind a row are `read --view raw`, and where a quote, a paste or a file line came from is `read --view trace`; the table of contents of a page will be `read --view contents` (planned, not built); pinning is `save page:pinned`. Derived work is the daemon's, so there are no build or repair commands; `rebuild-index` replaces the whole installed index from the archive's originals ([installing.md](installing.md)) ([architecture.md](architecture.md#principles)).
+Listing is the selection alone; the running list, the waiting list, notices and the sessions that ended open are built-in saved queries; a day is a query with a time condition; reports are queries with `| measure`; writing out is `read --to` (a file replaces its target only once complete; a new file gets the mode a new file normally gets under the caller's umask, and an existing file keeps its mode); attachment bytes are `attachment:MESSAGE#N read --to FILE`; the stored records behind a row are `read --view raw`, and where a message, a span or a file line came from is `read --view trace`; the table of contents of a page is `read --view contents`. Derived work is the daemon's, so there are no build or repair commands; `rebuild-index` replaces the whole installed index from the archive's originals ([installing.md](installing.md)) ([architecture.md](architecture.md#principles)).
 
 ## Commands
 
@@ -174,7 +178,7 @@ Commands are not about selected rows.
 | Command | Form | Why it is a command |
 |---|---|---|
 | *(bare)* | `polylogue` | where things stand and what to type next ([terminal.md](terminal.md#the-start-screen)) |
-| `help` | `help [VERB\|TOPIC] [--all] [--to FILE]` (`--to browser` and `--format html\|markdown` planned, not built) | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
+| `help` | `help [VERB\|TOPIC] [--all] [--unit UNIT] [--page-size N]` | teaches the words; local and generated ([terminal.md](terminal.md#help)) |
 | `status` | `status [--line] [--vectors] [--verify [--index \| --manifest FILE]] [--log] [--details] [--watch] [--wait D [--after-changes N]]` | health of the daemon and archive, not rows ([operations.md](operations.md#status)) |
 | `assistant-event` | `polylogue --json assistant-event < FRAME` | records one versioned shell assistant event and returns the stored record of it |
 | `start` | `start TEXT [--in HARNESS\|WEBCHAT \| --role NAME] [--cwd DIR] [--attach FILE]… [--model M] [--effort E] [--project P] [--submit]` | starts something that has no row yet ([session-control.md](session-control.md#start)) |
@@ -214,10 +218,10 @@ One name per concept, on every verb and command that has the concept.
 | act on every row of a query | `--all` | lines with a write or act |
 | show what would happen | `--dry-run` | every line; `install` |
 | how a line is read | `--explain` | every line and command |
-| where the CLI writes | `--to stdout\|pager\|FILE\|DIR` (`clipboard`, `browser` planned, not built) | the listing, `read`, `brief`, `help` |
-| document encoding | `--format F` | `read`, `help` |
+| where the CLI writes | `--to stdout\|pager\|FILE\|DIR` | the listing, `read`, `brief` |
+| document encoding | `--format F` | `read` |
 | the reply as JSON | `--json` | everything |
-| keep printing as it happens | `--follow`, with `--until-idle` | `read` |
+| keep printing as it happens | `--follow` | `read` |
 | who will continue | `--for SESSION` | `brief` |
 | directory | `--cwd DIR` | `brief`, `start`, `resume --in` |
 | where a session runs | `--in HARNESS\|WEBCHAT` | `start`, `resume` |
@@ -240,18 +244,16 @@ One name per concept, on every verb and command that has the concept.
 | labels for excerpts | `--neutral-names` | `read` |
 | as it stood | `--at TIME\|POSITION` | `read` |
 | where this reader stopped | `--from seen`, and `since:seen` in queries | `read` |
-| other compare alignments | `--align prompt\|lineage\|time\|file` (planned, not built) | `read --view compare` |
+| other compare alignments | `--align prompt` (the other alignments are refused `not_built`) | `read --view compare` |
 | wait for rows, an import or the daemon | `--wait D` | every listing; `import PROVIDER`; `status` |
-| a page's place | `--page NAME`, `--section S`, `--after SLOT`, `--level N` | `note`, `save`, `send` |
-| a page's shape | `--template T`, `--param KEY=VALUE`, `--layout linear\|board\|table` | `note --as page`; `--template` also on `save page:NAME` |
-| slot modes | `--fixed`, `--live`, `--saved` | `save page:NAME` |
-| the subject or topic | `--about REF` | `note --as page`, `send` |
-| check-in deletions | `--withdraw-missing` (planned, not built) | `import` of a page's working copy |
-| reopen differently | `--fork`, `--anyway` (planned, not built) | `resume` |
+| a page's place | `--section S`, `--level N` | `note`, `save` |
+| a page's shape | `--layout linear\|board\|table` | `note --as page` |
+| slot modes | `--fixed`, `--live` | `save page:NAME` |
+| the subject or topic | `--about REF` | `send` |
+| fork a session | `--fork` | `resume` |
 | send a new web chat | `--submit` | `start --in WEBCHAT` |
 | scope a setting | `--machine NAME` | `set` |
 | also the instructions | `--instructions` | `install` |
-| rename in the provider | `--rename` | `note --as title` on a web-chat session |
 
 `--since TIME` is named like the query's `since:` field and means the same thing: a time. `--json` is the typed reply itself; `--format json` is the bundle encoding of a reading ([reading.md](reading.md#formats-and-destinations)).
 

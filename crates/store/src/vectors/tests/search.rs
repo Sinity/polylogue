@@ -242,20 +242,21 @@ fn the_search_file_follows_the_store_and_a_torn_or_foreign_one_reads_as_absent()
     assert_eq!((read.vectors(), read.revision), (4, 4));
     assert_eq!(scores(read.clone()), scores(extended));
 
-    // A replaced vector makes the store's set a different one: the file is
+    // A store whose rows changed in place is a different set: the file is
     // written whole again and holds the new value.
-    v.restore(&[StoredVector {
-        text_hash: vec![1; 32],
-        model: key.into(),
-        chunk: 0,
-        dims: 3,
-        vector: [0f32, 0., 1.]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect(),
-        embedded_at: 10,
-    }])
-    .unwrap();
+    v.conn
+        .execute(
+            "UPDATE vectors.vector SET vector = ?1 WHERE text_hash = ?2",
+            params![
+                [0f32, 0., 1.]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>(),
+                [1u8; 32]
+            ],
+        )
+        .unwrap();
+    raise_revision(&v.conn, key, 1).unwrap();
     let replaced = v.bring(&read).unwrap();
     assert_eq!((replaced.vectors(), replaced.rows_read), (4, 4));
     third.save(&replaced).unwrap();

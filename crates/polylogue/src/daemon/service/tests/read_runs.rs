@@ -281,7 +281,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     let mut d = test_daemon::start("missing question object");
     d.pause_notices();
     let (mut run, _) = captured(&d.daemon, "sessions");
-    let object = polylogue_query::plan::prepare("messages", &Default::default(), |_| Ok(()))
+    let object = polylogue_query::plan::prepare("messages", &Default::default())
         .unwrap()
         .query_object()
         .unwrap();

@@ -13,8 +13,6 @@ use polylogue_model::{
 pub struct StepResult {
     pub request: UserRequest,
     pub committed: Committed<WriteResult>,
-    /// Older requests may only be resumed after reconstructing their intent.
-    pub bound: bool,
 }
 
 pub(crate) fn committed(
@@ -56,26 +54,23 @@ impl Reader<'_> {
     }
 
     /// A committed child, checked against its native owner and complete
-    /// accepted result, or an older child with no recorded association.
+    /// accepted result.
     pub fn line_step_result(
         &self,
         association: &LineStep,
         machine: &str,
         author: &Authorship,
     ) -> Result<Option<StepResult>> {
-        use crate::authored_records::lines::Step;
         let conn = self.conn()?;
-        let (record, bound) =
-            match crate::authored_records::lines::step(conn, association, machine, author)? {
-                Step::Missing => return Ok(None),
-                Step::Bound(record) => (record, true),
-                Step::Historical(record) => (record, false),
-            };
+        let Some(record) =
+            crate::authored_records::lines::step(conn, association, machine, author)?
+        else {
+            return Ok(None);
+        };
         let committed = committed(conn, &record)?;
         Ok(Some(StepResult {
             request: record.request,
             committed,
-            bound,
         }))
     }
 }

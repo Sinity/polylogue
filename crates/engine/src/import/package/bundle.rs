@@ -55,15 +55,10 @@ fn stage_record(
         return Err("a bundle contains a second manifest".into());
     };
     let mut key = format!("{}:{}", record.commit().unwrap_or(0), reference);
-    if let Record::TextFragment(fragment) = &record {
-        // A span is shared by source versions and independent declarations.
-        // Keep distinct stated totals and provenance in receiving accounting.
+    if matches!(record, Record::TextFragment(_)) {
+        // Fragments of several versions of a text can share a reference.
         let raw = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
-        key.push_str(&format!(
-            ":{}:{}",
-            fragment.fragment.content_key(),
-            polylogue_model::BlobHash::of(&raw)
-        ));
+        key.push_str(&format!(":{}", polylogue_model::BlobHash::of(&raw)));
     }
     if let Some(previous) = items.source_item(&key).map_err(|error| error.to_string())? {
         let previous: Record =

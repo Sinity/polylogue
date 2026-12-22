@@ -51,12 +51,10 @@ fn accepting_preparation_uses_original_rows() {
         )],
     );
     let object =
-        polylogue_query::plan::prepare("sessions where repo:scratch", &Bindings::default(), |_| {
-            Ok(())
-        })
-        .unwrap()
-        .query_object()
-        .unwrap();
+        polylogue_query::plan::prepare("sessions where repo:scratch", &Bindings::default())
+            .unwrap()
+            .query_object()
+            .unwrap();
     let archive = rusqlite::Connection::open_in_memory().unwrap();
     crate::source::attach_writable(
         &archive,
@@ -67,12 +65,10 @@ fn accepting_preparation_uses_original_rows() {
 
     crate::query_objects::apply_object(&archive, &object, 1).unwrap();
     let unnamed =
-        polylogue_query::plan::prepare("sessions where repo:unnamed", &Bindings::default(), |_| {
-            Ok(())
-        })
-        .unwrap()
-        .query_object()
-        .unwrap();
+        polylogue_query::plan::prepare("sessions where repo:unnamed", &Bindings::default())
+            .unwrap()
+            .query_object()
+            .unwrap();
     crate::query_objects::apply_object(&archive, &unnamed, 1).unwrap();
     drop(archive);
     let pool = fixture.reads().unwrap();
@@ -126,10 +122,7 @@ fn accepting_preparation_uses_original_rows() {
     };
     // Untrusted supplied dynamic definitions cannot replace either stored view.
     let forged =
-        polylogue_query::plan::prepare("sessions where repo:forged", &Bindings::default(), |_| {
-            Ok(())
-        })
-        .unwrap();
+        polylogue_query::plan::prepare("sessions where repo:forged", &Bindings::default()).unwrap();
     supplied
         .add_saved("focus", &forged, "forged", "forged")
         .unwrap();
@@ -162,8 +155,7 @@ fn accepting_preparation_uses_original_rows() {
         polylogue_model::Code::NotFound
     );
     let new_plan =
-        polylogue_query::plan::prepare("sessions where repo:new", &Bindings::default(), |_| Ok(()))
-            .unwrap();
+        polylogue_query::plan::prepare("sessions where repo:new", &Bindings::default()).unwrap();
     crate::annotations::apply(
         &tx,
         &[definition(
@@ -220,14 +212,11 @@ fn accepting_preparation_uses_original_rows() {
 #[test]
 fn hash_prefix_resolves() {
     let fixture = WriterArchive::new();
-    let object = polylogue_query::plan::prepare(
-        "sessions where repo:prefixed",
-        &Bindings::default(),
-        |_| Ok(()),
-    )
-    .unwrap()
-    .query_object()
-    .unwrap();
+    let object =
+        polylogue_query::plan::prepare("sessions where repo:prefixed", &Bindings::default())
+            .unwrap()
+            .query_object()
+            .unwrap();
     let archive = rusqlite::Connection::open_in_memory().unwrap();
     crate::source::attach_writable(
         &archive,
@@ -273,17 +262,11 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
     use polylogue_model::annotation::{AnnotationLink, LinkRole};
     let fixture = WriterArchive::new();
     let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
-    let first =
-        polylogue_query::plan::prepare("sessions where repo:first", &Bindings::default(), |_| {
-            Ok(())
-        })
+    let first = polylogue_query::plan::prepare("sessions where repo:first", &Bindings::default())
         .unwrap()
         .query_object()
         .unwrap();
-    let later =
-        polylogue_query::plan::prepare("sessions where repo:later", &Bindings::default(), |_| {
-            Ok(())
-        })
+    let later = polylogue_query::plan::prepare("sessions where repo:later", &Bindings::default())
         .unwrap()
         .query_object()
         .unwrap();
@@ -358,8 +341,7 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
 
 #[test]
 fn provisional_prefix_counts_distinct_hashes_across_both_sources() {
-    let plan =
-        |text| polylogue_query::plan::prepare(text, &Bindings::default(), |_| Ok(())).unwrap();
+    let plan = |text| polylogue_query::plan::prepare(text, &Bindings::default()).unwrap();
     let first = plan("sessions | limit 27438");
     let second = plan("sessions | limit 90630");
     let prefix = "de3cc785";

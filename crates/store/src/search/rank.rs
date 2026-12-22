@@ -23,13 +23,17 @@ use rusqlite::ffi;
 use rusqlite::functions::{Aggregate, Context, FunctionFlags};
 use std::ffi::{CStr, c_int, c_void};
 
+/// The function that ranks a row, as statements name it.
+pub(super) const NAME: &str = "pl_bm25";
+const NAME_C: &CStr = c"pl_bm25";
+
 /// Registers the ranking functions on `conn`.
 pub(super) fn register(conn: &Connection) -> Result<()> {
     // SAFETY: the handle belongs to `conn`, which is open for the whole
     // call; FTS5 keeps the functions with the connection.
     unsafe {
         let api = fts5_api(conn.handle())?;
-        create(api, c"pl_bm25", bm25)?;
+        create(api, NAME_C, bm25)?;
         create(api, c"pl_search_stats", stats)?;
     }
     conn.create_aggregate_function(

@@ -101,10 +101,7 @@ fn closing_wakes_enqueue_and_keeps_queued_writes() {
 fn receiver_exit_drops_replies_and_refuses_new_writes() {
     let queue = Arc::new(UserQueue::default());
     let (reply, received) = std::sync::mpsc::sync_channel(1);
-    let object =
-        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
-            Ok(())
-        })
+    let object = polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default())
         .unwrap()
         .query_object()
         .unwrap();

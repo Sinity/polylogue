@@ -69,7 +69,7 @@ fn matches_declarations_follow_the_producer_columns() {
         ),
     ] {
         let options = opts(&[("matching", definition)]);
-        let plan = polylogue_query::plan::prepare(text, &options.bindings(), |_| Ok(())).unwrap();
+        let plan = polylogue_query::plan::prepare(text, &options.bindings()).unwrap();
         let object = plan.query_object().unwrap();
         let bytes = serde_json::to_vec(&object).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
@@ -146,7 +146,6 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
     let plan = polylogue_query::plan::prepare(
         "query:failing session.repo:morrow | sort by command",
         &options.bindings(),
-        |_| Ok(()),
     )
     .unwrap();
     let object = plan.query_object().unwrap();
@@ -185,7 +184,6 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
     let changed = polylogue_query::plan::prepare(
         "sessions where repo:other",
         &polylogue_query::Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap();
     let mut current = options.bindings();
@@ -210,7 +208,6 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
     let scoped = polylogue_query::plan::prepare(
         "query:scoped | where session.repo:morrow",
         &options.bindings(),
-        |_| Ok(()),
     )
     .unwrap();
     let scoped_object = scoped.query_object().unwrap();
@@ -241,8 +238,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             match_columns: vec![],
         },
     );
-    let artifact =
-        polylogue_query::plan::prepare("result:artifact", &options.bindings(), |_| Ok(())).unwrap();
+    let artifact = polylogue_query::plan::prepare("result:artifact", &options.bindings()).unwrap();
     let mut current = options.bindings();
     current
         .add_saved(
@@ -373,8 +369,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
             row_identity: false,
         },
     );
-    let base =
-        polylogue_query::plan::prepare("result:kept", &options.bindings(), |_| Ok(())).unwrap();
+    let base = polylogue_query::plan::prepare("result:kept", &options.bindings()).unwrap();
     let mut bindings = options.bindings();
     bindings
         .add_saved("kept", &base, "kept-revision", "kept-root")
@@ -383,8 +378,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
     for source in ["result:kept", "query:kept"] {
         for field in ["body", "payload"] {
             let text = format!("{source} | where {field}:needle");
-            let plan =
-                polylogue_query::plan::prepare(&text, &options.bindings(), |_| Ok(())).unwrap();
+            let plan = polylogue_query::plan::prepare(&text, &options.bindings()).unwrap();
             let encoded = serde_json::to_vec(&plan.query_object().unwrap()).unwrap();
             let object = serde_json::from_slice(&encoded).unwrap();
             let replay = polylogue_query::plan::rerun(&object).unwrap();

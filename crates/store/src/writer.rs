@@ -82,7 +82,6 @@ pub(crate) mod capture;
 pub(crate) mod chain;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
-pub(crate) mod fragment;
 mod hook_fields;
 pub(crate) mod identity;
 mod log_copy;

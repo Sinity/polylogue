@@ -7,12 +7,9 @@ fn explanation_uses_the_same_closed_saved_binding_as_lowering() {
         random_seed: Some(7),
         saved: {
             let mut bindings = polylogue_query::Bindings::default();
-            let plan = polylogue_query::plan::prepare(
-                "sessions | group by origin | count",
-                &bindings,
-                |_| Ok(()),
-            )
-            .unwrap();
+            let plan =
+                polylogue_query::plan::prepare("sessions | group by origin | count", &bindings)
+                    .unwrap();
             bindings
                 .add_saved("daily", &plan, "revision", "family")
                 .unwrap();

@@ -1,10 +1,12 @@
 # Derived data and measures
 
-Everything Polylogue computes from parsed sessions: the rules every derived product follows, the catalog of products, and the measures over them (usage and cost, quota and plans, time, tool behaviour, comparison, reports, rankings, agreement and experiments). The parsed rows these products read are [sessions.md](sessions.md); query grammar and paging are [query.md](query.md), `group by` and `agg` are [query.md](query.md#related-rows-and-transforms); saved results, figures and findings are [saved-queries.md](saved-queries.md) and judgment notes [annotations.md](annotations.md), and how rankings and agreement are used in judging [judging.md](judging.md); semantic ranking is [search.md](search.md#semantic-ranking); how figures appear in a read is [reading.md](reading.md); chart and page layout is [web.md](web.md); the brief is [agent-context.md](agent-context.md#brief).
+Everything Polylogue computes from parsed sessions: the rules every derived product follows, the catalog of products, and the measures over them (usage and cost, quota and plans, time, tool behaviour, comparison, reports, rankings and agreement). The parsed rows these products read are [sessions.md](sessions.md); query grammar and paging are [query.md](query.md), `group by` and `agg` are [query.md](query.md#related-rows-and-transforms); saved results, figures and findings are [saved-queries.md](saved-queries.md) and judgment notes [annotations.md](annotations.md), and how rankings and agreement are used in judging [judging.md](judging.md); semantic ranking is [search.md](search.md#semantic-ranking); how figures appear in a read is [reading.md](reading.md); chart and page layout is [web.md](web.md); the brief is [agent-context.md](agent-context.md#brief).
+
+Designs not built are in [unbuilt.md](unbuilt.md#measures).
 
 Measurement addresses four questions for someone who runs many agents on subscriptions: how much of the subscription is left and when it runs out; what something cost, and would have cost at API prices; where an agent's time went and how agents behave; what one set of sessions looks like beside another. Every figure is computed from records, never guessed from prose, and says what it counts and what it could not count.
 
-A measure is the last transform of a query, `| measure NAME`, so every measure, report, day and cost figure is a query: `polylogue 'repo:sinex since:30d | measure usage'`. Options follow the name after colons, and the whole is one query scalar: quote an option containing commas, for example `sessions | measure "contrast:origin,words"`. `help transforms` lists the measures with their options.
+A measure is the last transform of a query, `| measure NAME`, so every measure, report, day and cost figure is a query: `polylogue 'repo:sinex since:30d | measure usage'`. Options follow the name after colons, and the whole is one query scalar: quote an option containing commas, for example `sessions | measure "compare:origin,words"`. `help transforms` lists the measures with their options.
 
 ## Principles
 
@@ -14,7 +16,7 @@ A measure is the last transform of a query, `| measure NAME`, so every measure, 
 - **Denominators and grain are part of the reply.** Every rate names its denominator, every count names its unit, and figures from different definitions are labelled not comparable.
 - **Computed, not interpreted.** Counts, sums, durations, joins and statistics over recorded structure are in scope. Labels inferred from prose (work kind, phases, success, abandonment) are not, because they would claim what the records do not show.
 - **No umbrella category.** Users see fields, units, measures and reports. The code's name for a stored or computed product is *derivation*, and the current generated reference page is `polylogue help derived`.
-- **Measurement is the query language plus named computations.** Anything a pipeline can express is a pipeline. A measure exists only for what pipelines cannot express: windows, forecasts, survival, level changes, transitions, ranking.
+- **Measurement is the query language plus named computations.** Anything a pipeline can express is a pipeline. A measure exists only for what pipelines cannot express: windows, forecasts, survival, level changes, call sequences, ranking.
 - **Every number reaches every surface the same way,** through the operation table; `--explain` prints the pipeline behind a report.
 - **Precise accounting with existing libraries.** Use established libraries for token counting and cost tracking.
 - **Reports are general.** No report is specific to one person's own tools or setup.
@@ -23,16 +25,14 @@ A measure is the last transform of a query, `| measure NAME`, so every measure, 
 
 ### Validity
 
-Each product declares one validity kind, which decides the evidence it needs before it ships.
+Each product has one validity kind, which decides the evidence it needs before it ships. A declaration names the first two; the [catalog](#catalog) also marks products that are read by patterns or stand for a judgment.
 
 | Kind | What it is | Evidence required before it ships |
 |---|---|---|
 | **exact** | a count, sum, join or ordering over recorded fields; its name states its definition | properties checked by property tests, and hand-checked values on Morrow |
-| **parameterized** | exact once a declared constant is fixed | as exact, plus the constant printed wherever the value is shown, and a sensitivity figure (the value at the constant and at one other value on a real-shaped sample) |
-| **extracted** | read from tool output or command text by declared per-tool patterns | coverage (share of candidates recognized) and precision and recall on a hand-checked real sample, with `n` and date, recorded in the declaration |
-| **judged** | a label, segment or ranking standing for something the records do not state | agreement with operator-labelled examples or a structural ground truth, with `n`, recorded before shipping; without it the product is not exposed |
-
-Labelled samples are private judgment notes and saved results in the operator's archive; only the figures appear in declarations and docs.
+| **parameterized** | exact once a declared constant is fixed | as exact, plus the constant printed wherever the value is shown |
+| **extracted** | read from tool output or command text by declared per-tool patterns | no coverage or precision figure is recorded |
+| **judged** | a label, segment or ranking standing for something the records do not state | no agreement figure is recorded |
 
 ### Grain and storage
 
@@ -106,21 +106,22 @@ struct Construct {
     unit: &'static str,
     denominator: Option<&'static str>,
     unknown: &'static str,             // how unknown and partial inputs count
-    params: &'static [Param],          // printed wherever the value is shown
-    validity: Validity,                // Exact | Parameterized | Extracted | Judged
-    evidence: &'static [Evidence],     // test names; recorded figures with n and date
+    parameters: &'static [Parameter],  // printed wherever the value is shown
+    validity: Validity,                // Exact | Parameterized
+    tests: &'static [&'static str],     // where it is tested
+    figures: &'static [&'static str],   // recorded figures
 }
 ```
 
 - Read-time fields, units, measures and aggregates carry the same `Construct` in their registries.
 - The current derived-data reference (`polylogue help derived`) is rendered from the declarations and registries; a test fails when a stored table has no declaration or a declaration has no entry.
-- A registration test refuses an `Extracted` or `Judged` declaration without a recorded figure, and an `Exact` or `Parameterized` one without a named test.
+- A registration test refuses a declaration without a named test.
 - `help fields [UNIT]` and `help --all` serve the catalog to people and agents through the CLI and MCP `help`. Each field's help is its `represents` sentence; its unknown word is its `unknown` rule. A field names its construct, and the first field computed by a construct carries its declaration (`construct_declaration`) without the test and figure references, which belong to `polylogue help derived`.
 
 ### Citation and figures
 
 - A saved result records the query hash, resolved bounds, rows and the version of every derivation it read. Reading it later shows "computed under prices `<hash>`, now `<hash>`" when they differ.
-- A **figure** is a saved `| measure` or `| agg` query with a declared denominator query ([saved-queries.md](saved-queries.md#figures)). Built-in figure definitions (cost, tokens by token kind, tool error rate, turn latency) are saved queries.
+- A **figure** is a saved `| measure` or `| agg` query with a declared denominator query ([saved-queries.md](saved-queries.md#figures)).
 - Every figure a measure or report returns names its definition (measure or pipeline text), population, unit, and its unknown, partial, pending and untimed counts.
 
 ### The default unit
@@ -141,43 +142,31 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Logical session | `root`, `depth`, `root_pending` | session | exact |
 | Session counts | messages, prompts, words, tool calls, errors, … | session | exact |
 | Message cost | `cost` on a response | row | exact |
-| Session cost | `session_cost`: `cost`, `cost_with_parents`, `tree_cost`, `subagent_cost`, `cost_complete` | session | exact |
+| Session cost | `cost`, `cost_with_parents`, `tree_cost`, `subagent_cost`, `cost_complete` | session | exact |
 | Usage over a selection | `measure usage` | read | exact |
 | Responses behind usage | `measure responses` | read | exact |
-| Quota readings | `quota_reading` | row | extracted |
-| Subscription windows, burn, forecast, spend at past limit hits | `measure quota` | read | parameterized |
+| Quota readings | one row for each distinct sample | row | extracted |
+| Subscription windows, burn, forecast | `measure quota` | read | parameterized |
 | Billing-cycle outlook | `measure outlook` | read | parameterized |
 | Daily series, baselines, level changes, rhythm | `group by day(at)`, `measure daily`, `measure rhythm` | read | parameterized |
 | Context pressure | `context_tokens` | row, read | exact |
-| Cache economics | cache shares and costs | read | exact |
 | Tool-call result time and duration | `result_at`, `duration`, `reported_duration` | row | exact |
 | Session span | `session_span`: `wall_span`, `clustered_time`, `ends_with`, … | session | parameterized |
 | Where the time went | `session_time`; `waiting_model`, `waiting_human`; `measure time` | session | parameterized |
 | Turn fields | the `turns` unit | read | exact |
-| Concurrency | sessions active at once | read | parameterized |
-| Normalized command and command class | `command_norm`, `command_class` | row | extracted |
-| Outcome counts, failure-rate bounds, transitions | `agg failure_rate`, `measure outcomes`, `measure transitions` | read | exact |
+| Normalized command | `command_norm` | row | extracted |
+| Outcome counts, call sequences | `measure outcomes`, `measure process` | read | exact |
 | Reruns | failed commands, next attempts and intervening edits | read | exact |
 | Failing checks | `measure failing` | read | exact |
-| Survival | `measure survival` | read | parameterized |
-| Operator interventions | row marks and events; sums | row, read | extracted |
+| Survival | `measure survival`, `measure survival-turns`, `measure unanswered` | read | parameterized |
 | Service interruptions | `api_error` events | row, read | extracted |
-| Cost of a failure | per fail-then-pass pair | read | exact |
 | Commit and pull-request links | `commit_link`, `pull_request_link`; `commit:`, `pr:` | session | extracted |
-| Landed work | landed and not landed commits | read | exact |
-| Delegations | per `spawn` link | read | exact |
 | Live state | rank, waiting state, open call, task, peers | read | exact |
-| Hook coverage | `measure hooks` | read | exact |
-| Open items | the `open_items` unit | read | exact or extracted per item kind |
-| Repeated instructions | repeated sentences | read | exact |
-| Rework | re-edits, re-reads | read | parameterized |
-| Related sessions | `related:REF` | read | judged |
 | Facet counts with IDF and lift | `measure facets` | read | exact |
-| Contrast | `measure contrast` | read | exact |
+| Comparison | `measure compare` | read | exact |
 | Distributions and correlation | `p50`, `p90`, `histogram`, `corr` | read | exact |
 | Rankings over comparisons | `measure ranking` | read | parameterized |
 | Agreement of a pass | `measure agreement` | read | exact |
-| Experiment intervals | `measure experiment` | read | exact |
 | Reports | queries joining the above | read | exact |
 | Embeddings | vectors in the embeddings store | row | judged |
 
@@ -223,7 +212,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 - **Codex per-response usage:** a rollout that records each response's usage (`token_usage_record`, with its response ID) is counted from those records, one report per response ID, so a response a fork inherits in its copied history is counted once, in the session that made it. From the first such record on, the rollout's running-total reports add nothing. A model the catalog does not price leaves that response's cost unknown.
 - **Codex completeness by reconciliation:** `token_count` reports are validated per request (the running total grew by exactly the last counts). A session whose validated reports cover its final running total, with no unconfirmed report, has complete usage and an API-equivalent cost at grain "usage reports"; otherwise it is partial, with the gap in tokens.
 - **Time bounds** select response times (`timed_by: source_record_time`), not session activity. Untimed rows are counted as `untimed` and excluded from bounded sums.
-- A measure that counts messages (`usage`, `outcomes`, `failing`, `transitions`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.
+- A measure that counts messages (`usage`, `outcomes`, `failing`, `process`, `daily`, `rhythm`) counts only the messages inside the query's top-level `since:` and `until:`, and a selected session's figures include its whole logical session; each response still counts once.
 - `measure responses` lists the responses `measure usage` sums over the same selection and bounds, one row each (ID, session, time, model, tokens per token kind, API-equivalent and provider-reported cost), in time order with untimed responses last, paged like any listing; `responses:MODEL` narrows the rows to one model and `responses:unknown` to responses naming none.
 - `measure usage` returns: population, `timed_by`, sessions, responses (known, and items with unknown boundaries), tokens per token kind (known, and unknown responses), money by kind and by model, unpriced models with counts and the reason ([unpriced responses](#unpriced-responses)), recorded reports, the price catalog hash and label, and untimed items.
 - A provider's own total for a child (Claude `toolUseResult.totalTokens`) is kept for comparison only and is never added. A token kind the provider does not charge is NULL, adds nothing and does not make the response partial (`n/a`).
@@ -272,7 +261,6 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 - **Quota samples.** One row per distinct sample: origin, account, limit, window length, used percent, reset time, status, plan, credits, observed time, source row. Sources: Codex `rate_limits` on `token_count` events; Claude Code refusals (`quotaLimits`, 100% only when rejected); Claude Code status-line samples (`rate_limits.five_hour` and `seven_day`) through a status-line hook tap, which is official and local and needs no credential. A sample copied into a forked session is not new (deduplicated by report ID). A relative reset without an observed time cannot be placed. Written with its source row. The status snapshot reads each limit's newest sample within the longest window after each commit, so `status --line` shows it with no read at answer time ([operations.md#status](operations.md#status)).
 - **Windows** are computed at read per account and limit: *reported* (a sample gives its reset), *projected* (whole window lengths from the last reported reset, for fixed schedules), *inferred* (a limit that starts at the first response after the previous window ended, labelled `≈`). Window usage: start, end, source, usage by token kind, API-equivalent cost and active sessions; "at least" when it holds unknown usage.
 - **Burn and forecast:** percent burn per hour between the first and last samples at least 5 minutes apart; the exhaustion time if before the reset, else "lasts to reset", labelled as a linear projection; token and money burn per hour; projected tokens at reset. A sample lower than the previous one restarts burn; samples whose reset precedes their observation time are ignored and counted in `stale_samples`; quota at 0% or 100% at the first sample never divides by zero.
-- **Spend at past limit hits:** when no sample in the window carries a percent, the API-equivalent spend in earlier windows of the same limit at the moment a rejection was recorded, with `n` and range; absent when `n = 0`. The name says what is measured, not a capacity.
 - Each rejected sample is an event (`events where kind:rate_limit`). `| measure quota` lists past windows newest first, with usage, peak percent and whether the limit was hit.
 - Untimed reports are listed as `unplaced` and affect only windows they could belong to. Accounts are separated by recorded identity, else stated as one.
 - **Lead position:** status and the overview show, per subscribed account, one line per active limit: used percent or tokens, reset, burn, exhaustion or "lasts to reset", with inferred values marked.
@@ -294,10 +282,9 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 - **Rhythm:** a 7 × 24 grid by logical weekday and clock hour, of any countable unit.
 - Calendar and this-day views read the same series. Nothing per day is stored, so a setting change re-buckets at the next read. A 23- or 25-hour day is one day. One daily path serves outlooks, `| measure daily`, the web cost and calendar pages and reports by day. A day's activity and usage are queries with a time condition (`polylogue 'sessions since:today | measure usage'`); the same day across years uses `month_day` ([query.md](query.md#units-and-fields)). The records of a month by logical day are `polylogue 'messages where since:2026-11-01 until:2026-11-30 active:* | group by day(at) | count'` (any timed unit: `events`, `annotations`); the known cost of a selection per day is `| measure daily:api_cost`; the responses behind a selection's usage, with their tokens and cost, are `polylogue 'repo:morrow since:2026-11-09 until:2026-11-09 | measure responses'`, narrowed to one model with `responses:MODEL` or to responses naming none with `responses:unknown`; records with no representable time are `messages where at:unknown`.
 
-### Context pressure and cache economics
+### Context pressure
 
-- **Context pressure.** `context_tokens` per response is uncached input + cache read + cache write, as reported (a row column; NULL when a token kind is unreported). Per session at read: the maximum, the series, responses above declared fractions of the model's context window (from the catalog), compactions with tokens before and after (from the boundary event), and the operator prompts before each compaction. Evidence: Morrow #4 (182,000 → 14,500).
-- **Cache economics.** Per selection: the cache-read share of input tokens; the cost of cache writes (default and longer-lived) and of the reads that followed in the same session; reads per write. Labelled API-equivalent, since on subscriptions cache reads are not billed.
+- **Context pressure.** `context_tokens` per response is uncached input + cache read + cache write, as reported (a row column; NULL when a token kind is unreported). Per session at read: the maximum, the series, compactions with tokens before and after (from the boundary event), and the operator prompts before each compaction. Evidence: Morrow #4 (182,000 → 14,500).
 
 ## Time
 
@@ -312,28 +299,25 @@ A response whose cost the catalog leaves unknown is unpriced, and the function t
 | `clustered_ms` | union of intervals between consecutive own active-path messages at most 5 minutes apart, extended across any tool call to its result | NULL with fewer than two timed messages; `unordered_gaps` counted |
 | `tool_sum_ms`, `tool_union_ms` | sum and union of tool-call durations | `tool_untimed` counted |
 | `first_failure_at`, `prompts_before_failure` | first tool call with outcome `error`; human prose prompts up to it | NULL when none failed |
-| `first_check_pass_at` | first `ok` run of a `test`-class command | NULL |
 | `ends_with`, `last_stop_reason` | kind of the last own item: `human_prompt`, `human_command`, `model_text`, `tool_call_open`, `tool_result`, `harness`; the last model message's recorded stop reason | `unknown` for an empty or untimed session |
 
 The clustered intervals themselves are stored per session (`session_active`, sorted and disjoint). `| measure time` reports `together` for each logical session of the page, over its members by stored root: `active_ms`, each moment any selected session was active counted once; `summed_ms`, the per-session sum; `overlap_ms`, their difference; and how many members are timed, untimed (fewer than two timed messages) or pending, which add nothing rather than zero. Concurrent subagents therefore never double a logical session's time. It also reports `commands`: per time key over the page's sessions, the calls timed from start to recorded result, their total and longest, and those without a result or with unusable clocks, counted apart. A compound call stays one interval under its stages' names; no stage is given a duration of its own. Briefs list the same figures for their recent sessions.
 
-`ends_with` describes the last item and never claims success, failure or abandonment. Only times of quality `intrinsic` or `captured` ([sessions.md](sessions.md#times)) enter these clocks; others are counted apart. Fields `wall_span`, `clustered_time`, `tool_time`, `tool_time_union`, `ends_with`, `last_stop_reason`. Parameterized: the 5-minute gap is printed in field help and read headers, with a sensitivity figure for 5 against 10 minutes.
+`ends_with` describes the last item and never claims success, failure or abandonment. Only times of quality `intrinsic` or `captured` ([sessions.md](sessions.md#times)) enter these clocks; others are counted apart. Fields `wall_span`, `clustered_time`, `tool_time`, `tool_time_union`, `ends_with`, `last_stop_reason`. Parameterized: the 5-minute gap is printed in field help and read headers.
 
 **Where the time went.** Every instant of a session's wall span is attributed to exactly one party: `tool`, keyed by normalized command for a single shell stage, by its stages' command names in order (program, and the subcommand of a multi-command program: `cd && cargo test`) for a compound shell call, which is timed as one interval, and by action otherwise, so calls that differ only in their arguments share a key; `model` (from a human prompt or a tool result to the next model message); `human` (from a model message ending a turn to the next human prompt; unknown, with no value rather than 0, for a session none of whose model messages states a stop reason, since its provider reports no turn end, and that time is unattributed); `unattributed` (missing or reversed times), never merged into another party. Overlapping tool calls share their union proportionally, and the overlap is reported. Unit: milliseconds per party and key; denominator: the session's `wall_ms`. Stored as `session_party_time(session, party, key, ms)`. Fields `waiting_model`, `waiting_human`; `| measure time`; the read header names the four largest parties from the stored reply ("1h 15m wall, 41m clustered: model 18m, cargo test 12m, edit 6m, you 5m"); a session whose span is behind shows none. Evidence: Morrow #2 (10:00–11:15).
 
-**Turn fields** (the `turns` unit, at read): `latency` (last prompt to first model message), `reply_gap` (turn end to next human prompt), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, `interrupted` (the harness's interrupt record), `corrected` (a current correction annotation), and `unanswered` (the turn ended the session with no reply). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
-
-**Concurrency.** For each instant, the number of sessions whose clustered intervals contain it, split by main and spawned sessions and by repository; per hour, the time-weighted mean and the maximum. Sessions without intervals are counted apart. Parameterized by the clustering gap.
+**Turn fields** (the `turns` unit, at read): `latency` (last prompt to first model message), `attempts` (replies under the last prompt, branches included), `burst`, tool calls, errors, tokens and cost, and `abandoned` (off the active path). Per-session latency medians are aggregates (`turns where session:X | agg p50(latency)`).
 
 **Censoring.** A call or session with no observed end is unfinished as of its last observation; its duration is censored and shown apart, never averaged as ended.
 
 ## Tool behaviour
 
-**Normalized command and command class.** `command_norm` is the shell command normalized for comparison across sessions. Inline function headers and calls through a defined function name or shell variable are removed, leaving the commands in the function body; `command_class` comes from one declared table mapping normalized prefixes and subcommands, per tool family (cargo, nix, make and just, npm and pnpm, pytest, go, git, gh, bd, read-only probes), to `test`, `build`, `lint`, `format`, `vcs`, `package`, `probe` or `other`. A call with no command has NULL. The table is general. It is Polylogue's one command classifier, labelled **extracted**, and it serves only the analysis of agent tool use (outcome counts, reruns, failing checks, survival, cost of a failure, `group by command_class`). No brief section, advisory, notice or verification state reads it, because deciding what a command means from its name is brittle. A row column whose version is the table's hash. **Precision evidence** is required before any class-based figure ships and is shown with it: coverage weighted by time, and precision on the 200 most frequent normalized commands, checked by hand. Each class-based figure is labelled "by command class (extracted)".
+**Normalized command and command class.** `command_norm` is the shell command normalized for comparison across sessions. Inline function headers and calls through a defined function name or shell variable are removed, leaving the commands in the function body. A call with no command has NULL. No brief section, advisory, notice or verification state reads it, because deciding what a command means from its name is brittle.
 
 **Submitted shell stages.** `sessions | measure shell-stages` extracts the normalized stages in recorded shell calls over the selected sessions and message times. A supported wrapper contributes the stages inside it. Each occurrence counts, including repeated commands and conditional branches. Each stage also reports its distinct call and session counts. The report gives the total recorded shell calls and how many yielded no recognized stages, including missing command text and unsupported scripts. The counts describe submitted text. A call's outcome and timing belong to the call as a whole. A stage has its own duration only when the archive has timing evidence for its execution.
 
-**Outcome counts, failure-rate bounds, transitions.** Outcomes `ok`, `error`, `unknown` (with reason) and `pending` (at read). Pairing a call with its result or a background outcome writes its outcome and reason with its row, and nothing else writes them. The reason of a call with neither is read from the rows after it: `passed_without_result` once a later model response in its session marks where its response ends (its boundaries known, and the call's own response's too), `no_result` otherwise. It is a per-call computation at read, so composing a session again never changes a call's reason for a moment and back. `| agg failure_rate` returns `[error/n, (error + unknown + pending)/n]` with all counts; `n = 0` is unmeasured. The harness verdict and `exit_code != 0` are two definitions, never mixed. `| measure outcomes` reports the counts. Directly-follows transitions between calls (`| measure transitions`), with counts after failure and common three-call sequences, are paged, never cut at a fixed count. An origin that records no tool calls shows "no tool data", never 0. A wrapper call has its own outcome.
+**Outcome counts and call sequences.** Outcomes `ok`, `error`, `unknown` (with reason) and `pending` (at read). Pairing a call with its result or a background outcome writes its outcome and reason with its row, and nothing else writes them. The reason of a call with neither is read from the rows after it: `passed_without_result` once a later model response in its session marks where its response ends (its boundaries known, and the call's own response's too), `no_result` otherwise. It is a per-call computation at read, so composing a session again never changes a call's reason for a moment and back. The harness verdict and `exit_code != 0` are two definitions, never mixed. `| measure outcomes` reports the counts. `| measure process` counts which call directly follows which, and what follows a failure. A wrapper call has its own outcome.
 
 **Reruns.** `| measure reruns` pairs each failed normalized command with its next decided attempt in the same session. It shows the session directory when recorded. Consecutive failures form a chain. A pass ends it. The report cites both calls and the message, block position and path of each intervening edit. It makes no claim about what fixed a failure.
 
@@ -343,15 +327,11 @@ An optional argument supplies words to match against the normalized command and 
 
 On Morrow the independent label for this query is #2, `toolu_0206` followed by `toolu_0208`, with one edit of `src/parse.rs`. The CLI, socket and MCP returned that one pair at rank 1. Precision at 5 is 1/5 with four unfilled places. This single case checks attribution and gives no broader estimate of retrieval quality.
 
-**Failing checks.** Per repository, the check-class runs whose latest run failed with no later `ok` run of the same normalized command, with the failures since the last success. Exit code 1 from `grep`, `egrep`, `fgrep`, `rg`, `ag`, `which`, `test`, `[`, or `git grep` means no match: that run counts as neither success nor failure and does not resolve an earlier failure. Other nonzero exit codes remain failures, including `cargo test` exit code 101. Read by `| measure failing` and reports only, labelled extracted through the command class.
+**Failing checks.** Per repository, the commands whose latest run failed with no later `ok` run of the same normalized command, with the failures since the last success. Exit code 1 from `grep`, `egrep`, `fgrep`, `rg`, `ag`, `which`, `test`, `[`, or `git grep` means no match: that run counts as neither success nor failure and does not resolve an earlier failure. Other nonzero exit codes remain failures, including `cargo test` exit code 101. Read by `| measure failing`.
 
-**Survival.** `| measure survival` gives Kaplan-Meier estimates with Greenwood error over session spans, with one option naming the event: `survival:failure` (the default; time to the first failed tool call, in minutes), `survival:failure-turns` (the same, in human prompts) and `survival:unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Time to the first passing test-class run is, labelled "first ok run of a test command", never "solved". Live sessions are censored at now; untimed sessions are unmeasured.
+**Survival.** Three measures give Kaplan-Meier estimates with Greenwood error over session spans: `| measure survival` (time to the first failed tool call, in minutes), `| measure survival-turns` (the same, in human prompts) and `| measure unanswered` (time to ending on an unanswered prompt: `ends_with: human_prompt` and quiet for 6 hours at reading, censored otherwise). Live sessions are censored at now; untimed sessions are unmeasured.
 
-**Operator interventions.** Per turn and session: interrupts (harness interrupt records), rejected tool calls (with the operator's typed reason when present), prompts queued while the agent was busy (Claude Code `queue-operation` enqueue records), permission answers (hook events) and corrections (correction annotations, at read). Each marker is a row flag or event kind set by the parser, declared per harness version beside it; sums are computed at read. Rates are per clustered agent hour and per 100 model turns, each named; they are figures in reports and on the web cost and contrast pages, not brief content. A harness that records none of the markers reports "not recorded" from its origin declaration. Evidence: a recorded example of each marker per harness, and marker counts by harness version, so a version that stopped writing one shows as a gap rather than a quiet month.
-
-**Service interruptions.** Events of kind `api_error` with the provider's error kind (overload, rate-limit refusals, API errors), and per session the wall time from each error to the next successful model message. They feed spend at past limit hits.
-
-**Cost of a failure.** For each fail-then-pass pair: the API-equivalent cost and the time per party between the failing and the passing run, with unpriced counts.
+**Service interruptions.** Events of kind `api_error` with the provider's error kind (overload, rate-limit refusals, API errors).
 
 ## Sessions, work and comparison
 
@@ -359,47 +339,33 @@ On Morrow the independent label for this query is #2, `toolu_0206` followed by `
 
 **Commit and pull-request links.** From `git commit` output, commit trailers, Codex git records, `gh pr` output and pull-request link records; session-keyed, behind the `commit:` and `pr:` filters. A commit several calls report keeps the earliest call in session order as its source, and a pull request's URL is its normal `https://github.com/<owner>/<repo>/pull/<number>`, so neither depends on the order the calls arrived in. Evidence: precision and recall of commit hashes against `git log` for one month of sessions.
 
-**Landed work.** For each linked commit, whether it is reachable from the repository's default branch at the time of reading, and each pull request's state from a captured forge record; per session and repository, commits landed and not yet landed. Read-time, cached per commit hash with the default-branch head it was checked against. Polylogue reads the repository itself.
-
-**Delegations.** Per `spawn` link: the parent and its spawning call, the child, the instruction, the model requested and used, the child's final message and the parent's tool result, the outcome, the child's cost and wall time, `retry_of`, `result_use`, and how the link was made. Read-time; [agents.md](agents.md) and the delegation card read it.
-
 **Live state.** From the live columns the writer holds and the time of reading: rank, waiting state, open call, live task, peers. Never stored, because it depends on the clock.
-
-**Hook coverage.** `| measure hooks`: per harness and hook event, whether the event is declared in the harness's settings, whether it was seen recently, and when it was last seen, so a hook that stopped firing shows as a gap. How hooks are installed is [installing.md](installing.md#installing).
-
-**Open items.** Per repository: tasks claimed and not closed (task linkage, [agents.md](agents.md)); todo and plan items whose last recorded state is not completed; sessions ending on an unanswered prompt; calls without results in ended sessions; background tasks never reported. Each item has `opened_by`, `state` (`open`, `resolved`, `superseded`) and `resolved_by` (the later structural record: the explicit task close or release, the later todo state, the reply to the prompt). Read-time, so a later arrival resolves an item with nothing to invalidate. Every form of the brief reads this one unit. Each item kind declares its own validity.
-
-**Repeated instructions.** Human prose prompts split into sentences and normalized (case, whitespace, punctuation, numbers); a sentence of at least six words seen in at least three logical sessions is listed with its sessions, first and last dates and repositories. Only normalized matches count.
-
-**Rework.** *Re-edit*: a repository-relative path edited in a session and again in a different logical session within 7 days. *Re-read*: a path read again in one session with no edit between. Labelled a count of edits, never wasted work, because a planned follow-up is also a re-edit.
-
-**Related sessions.** One query term `related:REF`, ranked by a declared weighted sum over named reasons, each reported in `why` with its value: same logical session; same task; shared edited files (count and Jaccard); same repository; shared attachment identity; same display title; start times within 24 hours; an explicit link (shown, never needed). Every eligible session is scored before paging. Semantic similarity is `similar:session:REF` ([search.md](search.md#semantic-ranking)); `fuse` combines them. Judged: the term is exposed only with a recorded recall at 10 over held-out pairs joined by a continuation link or one task (each held-out reason removed from scoring), followed by a second figure from operator-judged rankings when they exist.
 
 A terminal measure uses the sessions left by the preceding pipeline, including any sort and window. Hidden sessions remain eligible. Transfer pages preserve the selected order and share the population used for the summary. A change to the supplying index, inputs or authored state requires starting the measurement again. Message measures count each structural descendant once even when several selected sessions reach it. Source-time bounds include the lower endpoint and exclude the upper endpoint.
 
 **Facet counts with IDF and lift.** Per facet family, `group by F | count` over the selection beside the same count under the unit's defaults alone; IDF = ln(global sessions ÷ global sessions with the value); lift = selected share ÷ global share. A logical session counts once per value that any of its physical sessions carries; a `physical:true` listing counts physical sessions one by one. Values are paged per family. Default families: origin, model, repository, project, tag, logical month, `ends_with`; deep families add every directory's repository, author, block kind, action and flags. An empty selection returns zero counts with outcome `empty`.
 
-**Contrast.** `| measure contrast[:FIELDS]` renders chosen fields of two or more sessions with a "varies" mark per field; reading the sessions themselves side by side is the `compare` view ([reading.md](reading.md)). With a second population in parentheses, `| measure contrast (QUERY)`, it puts the two populations side by side, each component (cost per session median and p90, failure bounds, clustered time, prompts, the `ends_with` distribution) with its own denominator and unknown count, labelled with both populations: never one score, and no component can be hidden.
+**Comparison.** `| measure compare[:FIELDS]` renders chosen fields of two or more sessions with a "varies" mark per field; reading the sessions themselves side by side is the `compare` view ([reading.md](reading.md)).
 
 **Distributions and correlation.** Aggregates over any numeric field: `p50(F)`, `p90(F)`, `max(F)`, `histogram(F)` (equal-width or explicit edges, with the unknown count), `corr(X, Y)` (Pearson r with pairs, missing pairs, and a reason below 2 pairs or at zero variance). Percentiles are nearest-rank, one definition. Unknowns are excluded and counted; zeros take part.
 
-**Reports.** A report is a query: plain pipelines and measures over a selection, grouped by a key, which `--explain` prints. Keys: `origin`, `model`, `day`, `week`, `month`, `repo`, `project`, `root`, `tool`, `action`, `command_class` (extracted). Rows carry unknown, partial and pending counts and a `total` row computed before rounding; a two-model session counts under each model and once in the total. Counting is by item time within `since:` and `until:`.
+**Reports.** A report is a query: plain pipelines and measures over a selection, grouped by a key, which `--explain` prints. Keys: `origin`, `model`, `day`, `week`, `month`, `repo`, `project`, `root`, `tool`, `action`. Rows carry unknown, partial and pending counts and a `total` row computed before rounding; a two-model session counts under each model and once in the total. Counting is by item time within `since:` and `until:`.
 
 | Report | Query |
 |---|---|
 | sessions, prompts, tool calls and API-equivalent cost per key | `'repo:sinex since:30d \| group by origin \| agg count(), sum(prompts), sum(tool_calls), sum(cost)'` |
 | direct API spend by calendar month and model, against a monthly allowance | `'messages where origin:direct-llm-api role:assistant \| group by month(at), model \| agg sum(cost)'` |
 | cost | `\| measure outlook` for the quota and plan outlook first, then `\| measure usage`: per key the five token kinds, API-equivalent and provider-reported; recorded reports apart |
-| tools | `\| measure outcomes`: calls, ok, error, unknown, pending, failure bounds, exit ≠ 0 |
+| tools | `\| measure outcomes`: calls by outcome, never one rate |
 | time | `\| measure time`: wall span, clustered time, tool time by command, waiting for model, waiting for human |
 | windows | `\| measure quota`: window history |
-| two selections | `\| measure contrast (QUERY)` |
+| sessions side by side | `\| measure compare` |
 
 An empty selection gives zero counts with outcome `empty`; a failed component gives `degraded` with that component's error while the other columns stay. Any report can be saved like any query (`save NAME`, [saved-queries.md](saved-queries.md#save)); a kept report records its pipelines, scope, clock, unknowns and derivation versions, and renders to a file through `read --to` like any saved result ([reading.md](reading.md#formats-and-destinations)).
 
 **Embeddings.** A vector per prose text or chunk, used as a ranking score, never as a filter. While model calls are on (`polylogue set embed.calls on`) the daemon embeds prose that has no vector, newest first, within each model's one-time free tokens and then the monthly limit ([search.md](search.md#spending)); turning calls on is the user's one authorization. Model calls are off by default; stored and purchased vectors are kept and used. What the measure costs is itself measured: `status` and the preview of `polylogue embed` show the tokens sent to each model against its free allowance and the month's spending against the limit, from the requests recorded in the archive. **Which model a text is sent to** follows from that count: a text of one chunk and a query go to `embed.model` while its free tokens cover the request, then to the cheapest model of the space while its free tokens do; a longer text goes to the cheapest model's free tokens first and then to `embed.model`'s; a request neither covers is sent to the cheapest model at its price, within the monthly limit. So no paid token is sent while a free one would do. An answer that was paid for is counted even when its vectors cannot be stored, and the fill then stops rather than pay for the same text again ([search.md](search.md#model-calls)). The month is the UTC calendar month by the daemon's clock, which need not be the provider's billing period, and a clock set back across a month's start counts the earlier month again. The free allowance is the one figure that is not measured: it is the provider account's state, stated by `embed.free_tokens.MODEL` or else assumed (the published amount for `voyage-4-large` and `voyage-4-lite`, zero for `voyage-4` and every other model, whose earlier use cannot be known), and `status` says which. Judged: recall at 10 on known pairs before it is relied on. Search behaviour and providers are search.md's.
 
-## Judging and experiments
+## Judging
 
 ### Rankings and agreement
 
@@ -408,7 +374,3 @@ Both measures use current annotation revisions in the selection.
 **Ranking.** `| measure ranking` reads current comparisons ([judging.md](judging.md#the-better-of-several-rows)); a selection holding several dimensions is ranked per dimension. Each comparison adds pairwise outcomes: `prefer:X` is a win for X over each other row; an order is a win for each row over every row after it; `tie` is half a win each way for every pair; `incomparable`, `abstain` and `insufficient_evidence` add none and are counted per row. A row's win rate is its wins over its pairwise outcomes, with that count. Bradley-Terry strengths are fitted by maximum likelihood with a weak prior, so a row that won every comparison still gets a finite strength; the result reports the prior variance of four on each independent, zero-centred log strength. Intervals use a conservative 95% normal approximation on log strength, retaining each row’s direct comparisons and the prior when estimating its uncertainty. Each rank shows its strength with an interval and the number of comparisons behind it; rows the comparisons do not connect are ranked in separate groups, never against each other. **Uncertain pairs** are neighbouring ranks whose intervals overlap, fewest direct comparisons first, each given as a ready `judge` line that selects the two rows with the dimension.
 
 **Agreement.** `| measure agreement` compares a pass's `rubric_value`s with a reference judge: the operator unless the option names another judge, in the forms `judged_by:` takes ([query.md](query.md#units-and-fields)). A value's reference item is the reference judge's current judgment of that exact revision (accept agrees, reject disagrees) or the judge's own value for the same row and field under the same rubric revision (equal values agree). **Excluded:** abstentions, deferrals and values with no reference item. **Incompatible:** a reference item about another revision of the value or under another rubric revision. **Conflicting:** two current reference items that differ. Agreement is agreeing items over compared items, overall and per field, with the compared count as its denominator and the three other counts beside it.
-
-### Experiment
-
-`polylogue 'slots where page:exp-1 | measure experiment'` reads the page's assignment and the outcomes of its units ([page-templates.md](page-templates.md#experiments)). For each arm, with n the units assigned to it, satisfied the units whose current outcome meets the declared outcome, and unresolved the units with no current outcome, an abstention or a conflict, the result is the interval `[satisfied/n, (satisfied+unresolved)/n]`. Unresolved units stay in the denominator: there is no point estimate that drops them. An arm with n = 0 is unmeasured. Units whose recorded exposure differs from their assignment are counted per arm. Causal words ("caused", "because of the arm") appear only for a page whose assignment was written before any exposure and never revised after it; otherwise the reply speaks of association.

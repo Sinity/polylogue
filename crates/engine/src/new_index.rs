@@ -212,8 +212,6 @@ impl Engine {
         let mut engine = Self::with_writer(config, archive, writer)?;
         let stop = engine.archive.stop().clone();
         polylogue_store::cancellation::under(&stop, || {
-            let mut report = Report::default();
-            engine.resume_bundle_imports(&mut report)?;
             polylogue_store::fault::check(
                 "index.new.before_reading",
                 &engine.archive.root.to_string_lossy(),
@@ -225,6 +223,7 @@ impl Engine {
                 state: State::Prepared,
                 settling: None,
             });
+            let mut report = Report::default();
             engine.drive_catch_up(&mut report, None, |engine| Ok(engine.new_index.is_none()))
         })?;
         Ok(engine)

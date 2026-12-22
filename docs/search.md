@@ -2,13 +2,15 @@
 
 Search matches sessions, messages and annotations by their words, by fragments of text, and by meaning. It is part of the query language, not a separate tool: a single plain word on the command line is a search, a text term is one more condition, `similar:` is a ranking, and the brief of a search is a plain query the daemon builds. This page owns the plain word, full-text and substring search, hits and ranking, the search plans, counts, index maintenance, semantic ranking and `embed`, fusion, and the lists the brief of a search fuses.
 
-The language, units, defaults, paging and replies are in [query.md](query.md); `related:` rankings derived from sessions are in [measures.md](measures.md); the web search view is in [web-views.md](web-views.md#search-searchq).
+Designs not built are in [unbuilt.md](unbuilt.md#search).
+
+The language, units, defaults, paging and replies are in [query.md](query.md); the web search view is in [web-views.md](web-views.md#search-searchq).
 
 The search index has no legitimately incomplete state: it follows the archive, and texts not yet searchable appear in the reply's `missing` list with a degraded outcome, never as a different reply.
 
 ## The plain word
 
-A single plain word as the first argument of a line is a search for that word ([interfaces.md](interfaces.md#the-first-word), rule 9): `polylogue chrono` searches prose, tool input and tool output for "chrono", each as [Terms](#terms) describes, and ranks the sessions by relevance fused with recency ([Fusion](#fusion)). The footer says `searched the word "chrono"` and names the ranking; `--explain` and the reply's `read_as` show the query it ran. A plain word is a selection like any other, so verbs follow it: `polylogue chrono read` reads the first match starting at its first hit, and `polylogue chrono brief` is the brief of that search ([Recall](#recall)). When pages match the word, one line above the hits names them with the line that lists them: `2 pages mention "chrono": polylogue 'pages where "chrono"'` ([pages.md](pages.md#finding-pages)).
+A single plain word as the first argument of a line is a search for that word ([interfaces.md](interfaces.md#the-first-word), rule 9): `polylogue chrono` searches prose, tool input and tool output for "chrono", each as [Terms](#terms) describes, and ranks the sessions by relevance fused with recency ([Fusion](#fusion)). `--explain` and the reply's `read_as` show the query it ran. A plain word is a selection like any other, so verbs follow it: `polylogue chrono read` reads the first match starting at its first hit, and `polylogue chrono brief` is the brief of that search ([Recall](#recall)).
 
 Command, verb and unit names and saved query names are not searched as plain words. Searching for one takes inner quotes, which make it a phrase term in a query: `polylogue '"status"'` searches prose for the word "status".
 
@@ -24,8 +26,7 @@ Command, verb and unit names and saved query names are not searched as plain wor
 ## Hits and ranking
 
 - Text is stored once per distinct content. A hit expands to every block using that text; then the defaults and the rest of the query apply. A subagent's hit makes its logical session match and names the subagent (`via: subagent`).
-- Session rows of a text query carry `hits: [{message, session, via, written_by, at, snippet, marks}]`: the best `hits_per_row` (default 3) plus `more_hits`. `snippet` is about 12 words around the first match (a phrase matches where its words follow one another, folded as the index folds them), shown as stored and cut to at most 400 characters, ellipses included (a word longer than that is cut itself); `marks` are character offsets of the matched words.
-- When a term matches fewer than three prose messages, `notes` give counts and runnable queries for the same words in commands, tool output and thinking (`also in 14 tool commands: tool_calls where command ~ "nextest --partition"`).
+- Session rows of a text query carry `hits`, their best matching messages. `snippet` is about 12 words around the first match (a phrase matches where its words follow one another, folded as the index folds them), shown as stored and cut to at most 400 characters, ellipses included (a word longer than that is cut itself); `marks` are character offsets of the matched words.
 - Every other condition restricts first; ranking orders only the survivors. The words that rank are the top-level prose words when the query has any, else its top-level `output:` terms; words under OR or NOT, `thinking:` and substring terms filter without ranking. Relevance is bm25 with no column weights; a session ranks by its best message; ties go to the more recent message, then identity. Relevance is the default order when a term that ranks is present (a top-level prose word, else a top-level `output:` term); a query whose words are all under OR or NOT is ordered by recency; `sort by` replaces it. A plain word is the exception: it fuses this relevance order with recency ([Fusion](#fusion)). The chosen source also supplies the snippet when it searches the same terms; a different snippet term set selects its own best source.
 
 ## The search leg
@@ -138,24 +139,17 @@ A plain word fuses its relevance order with a recency order the same way. A quer
 
 ## Recall
 
-Recall is the brief of a search: `polylogue 'WORDS' brief`, where the query holds only search words or quoted phrases (no field, unit or transform), a single plain word included. It replies to "what do I already know that bears on this", across every repository, ranked toward `--cwd DIR` (default the current directory). Over MCP it is the `brief` step with that selection: `polylogue_read {"arguments": {"selection": "retry after rate limit", "steps": [{"verb": "brief"}]}}`. What the brief contains, its budget and `--for` are [agent-context.md](agent-context.md#brief); this section owns the search under it. It is one plain query the daemon builds and shows in the reply, paged by its cursor, fusing five lists:
+A brief of a search fuses these ranked lists of messages:
 
-1. prose messages containing any of the words, by bm25 over an OR, so more words rank higher;
-2. tool output, the same way;
-3. annotations (claims, decisions, findings, lessons) whose value has any of the words;
-4. `similar:` to the whole text, when a vector for it exists;
-5. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
+1. prose messages holding every word;
+2. tool output holding every word;
+3. with three words or more, prose holding all but one of them, one list for each word left out, so that a message holding more of the words is in more lists and fuses higher, and a message one word short of the question is still found;
+4. with three words or more, the messages a person submitted (`written_by:human`) that hold every word, and with four or more also those holding all but one: an agent restating a person outranks the person's own shorter message in a list of everything. Full text cannot filter by writer, so such a list reads every message that holds its words; a conjunction of three words keeps that small, and two common words do not, which is why shorter queries have no such list;
+5. `similar:` to the whole text, when a vector for it exists;
+6. the hits of lists 1 and 2 that lie in sessions of the `--cwd` directory, as one `fuse` list each. A directory list ranks hits only, so its cost follows the hits and not the directory's history.
 
-Words found in more than 20% of texts are dropped from the OR lists when the text has other words, and `notes` name them. Built today for the word lists: prose and tool output holding every word, and, with three words or more, prose holding all but one of them, one list per word left out, so that a message holding more of the words is in more lists and fuses higher, and a message one word short of the question is still found. With three words or more, the messages a person submitted (`written_by:human`) that hold every word are a list of their own, and with four or more so are those holding all but one: an agent restating a person outranks the person's own shorter message in a list of everything. Full text cannot filter by writer, so such a list reads every message that holds its words; a conjunction of three words keeps that small, and two common words do not, which is why shorter queries have no such list. Lists ranked over any of the words and the drop of common words are not built yet. The brief orders what the lists found ([agent-context.md](agent-context.md#the-brief-of-a-search)): what people submitted first, then by distinct query words held, then by this fused order; each entry carries its `found_in`, and text not written by the operator is labelled with its writer. A budget cuts what is shown, never what is ranked. When exact search matches nothing and the semantic list did not run, the reply says so: "semantic search is off, so related work under other wording may exist". The query the brief shows can itself be run or saved like any query.
+The brief orders what the lists found ([agent-context.md](agent-context.md#the-brief-of-a-search)): what people submitted first, then by distinct query words held, then by this fused order; each entry carries its `found_in`, and text not written by the operator is labelled with its writer. A budget cuts what is shown, never what is ranked. When exact search matches nothing and the semantic list did not run, the reply says so: "semantic search is off, so related work under other wording may exist". The query the brief shows can itself be run or saved like any query.
 
-**Keeping, narrowing and the reader.** `polylogue 'retry after rate limit' brief save` keeps the search's rows as a saved result in the same line, since `save` acts on the selection the brief read ([saved-queries.md](saved-queries.md#save)). A condition in the selection narrows: `polylogue 'retry after rate limit repo:sinex since:30d' brief` is the brief of the rows that query selects, ranked by the same words over those rows only. `word~` makes a word approximate ([Fuzzy recall](#fuzzy-recall)). `--for operator` writes the brief for the operator to read ([agent-context.md](agent-context.md#briefs-for-the-operator)); `--for SESSION` leaves out what that session already has.
+**Keeping, narrowing and the reader.** `polylogue 'retry after rate limit' brief save` keeps the search's rows as a saved result in the same line, since `save` acts on the selection the brief read ([saved-queries.md](saved-queries.md#save)). A condition in the selection narrows: `polylogue 'retry after rate limit repo:sinex since:30d' brief` is the brief of the rows that query selects, ranked by the same words over those rows only. `--for SESSION` leaves out what that session already has.
 
-### Fuzzy recall
-
-Fuzzy recall locates a half-remembered conversation by explicit, explained tolerances:
-
-- `word~` also matches index words within edit distance 1 (4–6 letters) or 2 (7 or more), and words sharing its first four letters, from the daemon's vocabulary. Exact matches outrank approximate ones; `notes` list each substitution (`backpu → backup (312 texts)`). A `word~` term is a search word, so `polylogue 'backpu~ restic' brief` is still the brief of a search.
-- `around:<date|month|"spring 2026">` adds closeness to a time window as one more fusion list; `since:` and `until:` stay filters. `around:` is a field condition, so `polylogue 'backpu~ around:"spring 2026"'` lists ranked sessions, and its brief is the brief of those rows.
-- `similar:` on the text, when vectors exist.
-
-Field names and values never match approximately; a mistyped field is an error with a suggestion.
+Field names and values never match approximately; a mistyped field is an error with a suggestion. `word~` is refused as not built.

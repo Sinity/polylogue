@@ -31,37 +31,9 @@ pub(super) fn start(
 ) -> Result<StepDone, Failure> {
     let result = population(step, selection)?;
     let name = &step.text;
-    write_once(call, |reader, previous| {
+    write_once(call, |reader| {
         let mut annotations = Vec::new();
-        let reference = if let Some(previous) = previous {
-            // Replaying a run after a local override must still refer to the
-            // originally selected definition. Prove its name and population.
-            let UserWrite::Assert {
-                annotations: stored,
-            } = previous.write
-            else {
-                return Err(unproven_retry(call));
-            };
-            let run = stored
-                .last()
-                .and_then(|a| a.value.as_ref())
-                .ok_or_else(|| unproven_retry(call))?;
-            let run: RubricRun = serde_json::from_value(run.clone()).map_err(Failure::internal)?;
-            let Some(reference @ Reference::Annotation(_)) = run.rubric else {
-                return Err(unproven_retry(call));
-            };
-            let Reference::Annotation(revision) = &reference else {
-                unreachable!()
-            };
-            let fact = stored_annotation(reader, revision)?.fact;
-            if fact.kind != AnnotationKind::Rubric || fact.key.as_ref() != Some(name) {
-                return Err(unproven_retry(call));
-            }
-            if let [definition, _] = stored.as_slice() {
-                annotations.push(definition.clone());
-            }
-            reference
-        } else if let Some(local) = reader.named_rubric(name)? {
+        let reference = if let Some(local) = reader.named_rubric(name)? {
             local.fact.reference()
         } else {
             let definition = polylogue_model::rubrics::named(name)

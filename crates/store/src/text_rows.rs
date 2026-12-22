@@ -246,13 +246,16 @@ pub(crate) fn write_file_entries(
         written.push((entry.text_id, entry.role, entry.text.map(|text| text.hash)));
     }
     crate::search::publication::commit(tx, paths)?;
+    if let Some(file) = conn.path().filter(|path| !path.is_empty()) {
+        crate::snapshot_lock::sync_full_text(std::path::Path::new(file))?;
+    }
     Ok(WrittenEntries { entries: written })
 }
 
 /// Removes the queue rows the written entries answer, those still current
 /// ([`current`]), in one index transaction; returns how many. The full-text
-/// file committed first, so a crash between the two leaves the rows, and
-/// writing them again writes the same entries.
+/// file committed and synced first, so a crash or power cut between the two
+/// leaves the rows, and writing them again writes the same entries.
 pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Result<u64> {
     if written.is_empty() {
         return Ok(0);

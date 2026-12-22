@@ -101,7 +101,10 @@ pub mod import {
         pub state: polylogue_model::chain::ChainStatusName,
         /// What the checkpoint read, skipped or could not read.
         pub records: polylogue_store::read::ImportRecordOutcomes,
-        /// The parser read the stored bytes without unreadable records and their transcript summaries are ready.
+        /// Why the attachments this input describes are not resolved: `pending`, or the error reading it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub assets: Option<String>,
+        /// Everything the import's own reply waits for is ready: the stored bytes were read without unreadable records (or need no parser), and their attachments and transcript summaries are ready.
         pub readable: bool,
     }
 

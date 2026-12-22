@@ -229,7 +229,7 @@ impl Options {
     }
 }
 pub fn compile(text: &str, options: &Options) -> Result<crate::plan::Plan, QueryError> {
-    crate::plan::prepare(text, &options.bindings(), |_| Ok(()))
+    crate::plan::prepare(text, &options.bindings())
 }
 
 /// Immutable definition metadata, usable without a configured execution clock.

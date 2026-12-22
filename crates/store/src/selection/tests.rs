@@ -326,9 +326,7 @@ fn group_identity_excludes_counts_and_unknown_observation_stays_unknown() {
 #[test]
 fn pure_bindings_preserve_closed_group_values_without_a_clock() {
     let mut bindings = polylogue_query::Bindings::default();
-    let plan =
-        polylogue_query::plan::prepare("tool_calls | group by outcome", &bindings, |_| Ok(()))
-            .unwrap();
+    let plan = polylogue_query::plan::prepare("tool_calls | group by outcome", &bindings).unwrap();
     bindings
         .add_saved("by-outcome", &plan, "rev", "root")
         .unwrap();

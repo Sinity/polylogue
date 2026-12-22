@@ -56,7 +56,7 @@ pub fn saved_bindings(
     }
     for _ in 0..definitions.len() {
         for (name, text) in definitions {
-            if let Ok(plan) = polylogue_query::plan::prepare(text, &bindings, |_| Ok(())) {
+            if let Ok(plan) = polylogue_query::plan::prepare(text, &bindings) {
                 bindings.saved.remove(*name);
                 bindings
                     .add_saved(

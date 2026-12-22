@@ -305,21 +305,9 @@ fn each(
         .ok_or_else(|| Failure::internal("annotation has no accepted line"))?;
     let selected = selection.references()?;
     if let Some(receipt) = accepted.receipt(&reader, call)? {
-        let UserWrite::AssertQuery {
-            query: stored_query,
-            annotation: stored,
-            resolved,
-        } = &receipt.request.write
-        else {
-            return Err(unproven_retry(call));
+        let UserWrite::AssertQuery { resolved, .. } = &receipt.request.write else {
+            return Err(polylogue_store::StoreError::Conflict(call.request_id.into()).into());
         };
-        if !receipt.bound
-            && (query != *stored_query
-                || annotation != *stored
-                || !super::page::recorded_references_match(&reader, selected, resolved)?)
-        {
-            return Err(unproven_retry(call));
-        }
         return query_annotation_reply(
             call,
             command_surface::Answer::ok(receipt.committed),
@@ -394,15 +382,7 @@ impl Verb for Edit {
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         validate_replacements(&step, selection)?;
         let missing = std::cell::Cell::new(0);
-        let mut done = write_once(call, |reader, previous| {
-            let recorded = match previous {
-                Some(PreviousWrite {
-                    write: UserWrite::ReviseAnnotations { bases, .. },
-                    written,
-                }) => Some((bases.as_slice(), written)),
-                Some(_) => return Err(unproven_retry(call)),
-                None => None,
-            };
+        let mut done = write_once(call, |reader| {
             if let Some(page) = super::page::selected(selection)?
                 && let Some(copy) = step
                     .text
@@ -414,34 +394,10 @@ impl Verb for Edit {
                 return Ok(write);
             }
             if let Some(page) = super::page::selected(selection)? {
-                if let Some(([base], written)) = recorded
-                    && !reader.historical_annotation_base_is_unique(base, written)?
-                {
-                    return Err(unproven_retry(call));
-                }
-                return super::page::edit(&step, page, reader, recorded.map(|(bases, _)| bases));
+                return super::page::edit(&step, page, reader);
             }
             let text = texts(&step, selection)?;
-            let mut annotations = annotations("edit", selection)?;
-            if let Some((bases, written)) = recorded {
-                if annotations.len() != bases.len()
-                    || !annotations.iter().zip(bases).all(|(selected, base)| {
-                        base.revision.is_some()
-                            && selected.root == base.root
-                            && (selected.revision.is_none() || selected == base)
-                    })
-                {
-                    return Err(unproven_retry(call));
-                }
-                for (selected, base) in annotations.iter().zip(bases) {
-                    if selected.revision.is_none()
-                        && !reader.historical_annotation_base_is_unique(base, written)?
-                    {
-                        return Err(unproven_retry(call));
-                    }
-                }
-                annotations.clone_from_slice(bases);
-            }
+            let annotations = annotations("edit", selection)?;
             edit_write(
                 annotations,
                 step.key.clone(),
@@ -521,63 +477,30 @@ fn edit_write(
     })
 }
 
-pub(super) fn unproven_retry(call: &Call<'_>) -> Failure {
-    polylogue_store::StoreError::Conflict(call.request_id.into()).into()
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PreviousWrite<'a> {
-    pub(super) write: &'a UserWrite,
-    pub(super) written: &'a [Reference],
-}
-
-/// Resolve a new step's targets once. On retry, prove the complete stored
-/// write from the command and the original transaction's bound subjects
-/// before returning its immutable effect and undo.
+/// Resolve a new step's targets once. A retry returns the effect and undo
+/// its line recorded.
 pub(super) fn write_once<W: Into<StepWrite>>(
     call: &Call<'_>,
-    prepare: impl Fn(&polylogue_store::Reader<'_>, Option<PreviousWrite<'_>>) -> Result<W, Failure>,
+    prepare: impl FnOnce(&polylogue_store::Reader<'_>) -> Result<W, Failure>,
 ) -> Result<StepDone, Failure> {
     let reader = call.reader()?;
     let scope = reader.scope_token();
     let accepted_line = call
         .accepted_line
         .ok_or_else(|| Failure::internal("authored step has no accepted line"))?;
-    let committed = |reader: &polylogue_store::Reader<'_>| {
-        let Some(receipt) = accepted_line.receipt(reader, call)? else {
-            return Ok(None);
-        };
-        if receipt.bound {
-            return Ok(Some(receipt.committed));
-        }
-        let previous = &receipt.request.write;
-        let expected = prepare(
-            reader,
-            Some(PreviousWrite {
-                write: previous,
-                written: &receipt.committed.outcome.written,
-            }),
-        )?;
-        let StepWrite::Ready(expected) = expected.into() else {
-            return Err(unproven_retry(call));
-        };
-        if expected.intent() != previous.intent() {
-            return Err(unproven_retry(call));
-        }
-        Ok(Some(receipt.committed))
+    let reply = |receipt: polylogue_store::StepResult| {
+        written_step(command_surface::Answer::ok(receipt.committed), call)
     };
-    let reply = |receipt| written_step(command_surface::Answer::ok(receipt), call);
-    if let Some(receipt) = committed(&reader)? {
+    if let Some(receipt) = accepted_line.receipt(&reader, call)? {
         drop(reader);
         return reply(receipt);
     }
-    let write = prepare(&reader, None)?;
+    let write = prepare(&reader)?;
     drop(reader);
     match wrote(write.into(), call, Some(scope)) {
         Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
             // Equal lines can prepare in parallel; whichever commits first owns the result.
-            let raced = committed(&call.reader()?)?;
-            match raced {
+            match accepted_line.receipt(&call.reader()?, call)? {
                 Some(receipt) => reply(receipt),
                 None => Err(failure),
             }
@@ -742,18 +665,8 @@ impl Verb for Withdraw {
         selection: &Selection,
         call: &Call<'_>,
     ) -> Result<StepDone, Failure> {
-        write_once(call, |reader, previous| {
-            let selected = withdrawn(&step, selection)?;
-            let targets = match previous.map(|previous| previous.write) {
-                Some(UserWrite::WithdrawAnnotations { targets, .. }) => {
-                    if !super::page::withdrawal_matches(reader, &selected, targets)? {
-                        return Err(unproven_retry(call));
-                    }
-                    targets.clone()
-                }
-                Some(_) => return Err(unproven_retry(call)),
-                None => super::page::withdrawn(selected, reader)?,
-            };
+        write_once(call, |reader| {
+            let targets = super::page::withdrawn(withdrawn(&step, selection)?, reader)?;
             if targets.is_empty() {
                 return Err(Failure::bad_request("targets must not be empty"));
             }
@@ -811,22 +724,19 @@ impl Verb for Judge {
     fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if step.on.is_some() || step.seed.is_some() {
             let comparison = super::compare::judgment(&step, selection)?;
-            return write_once(call, |_, _| {
+            return write_once(call, |_| {
                 Ok(UserWrite::Assert {
                     annotations: vec![comparison.clone()],
                 })
             });
         }
         let (notes, key) = verdict(&step, selection)?;
-        write_once(call, |reader, previous| {
+        write_once(call, |reader| {
             let mut annotations = Vec::with_capacity(notes.len());
             for note in notes {
                 let Reference::Annotation(reference) = note else {
                     unreachable!("verdict checks the selection")
                 };
-                if previous.is_some() && reference.revision.is_none() {
-                    return Err(unproven_retry(call));
-                }
                 let found = stored_annotation(reader, reference)?;
                 if found.fact.author == polylogue_model::Author::Operator {
                     return Err(Failure::bad_request(

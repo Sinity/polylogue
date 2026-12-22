@@ -832,9 +832,6 @@ pub struct Engine {
     phases: run::Phases,
     /// The failure of the loop's last step, until a step works.
     loop_failure: Option<polylogue_model::Failure>,
-    /// Authored records of imported bundles are restored once at open and
-    /// after an import that could not finish restoring them.
-    bundles_to_restore: bool,
     /// Index files no reader holds any more wait to be collected.
     collect_indexes: bool,
     /// A table group may wait to be recomputed: looked at when no input
@@ -904,7 +901,6 @@ impl Engine {
             blobs,
             phases: Default::default(),
             loop_failure: None,
-            bundles_to_restore: true,
             // An earlier run may have left unused index files.
             collect_indexes: true,
             recomputing: true,

@@ -934,7 +934,6 @@ fn queries_runs_results_units_list_rows() {
             origins: vec!["test".into()],
             ..Default::default()
         },
-        |_| Ok(()),
     )
     .unwrap();
     f.saved_query("example", &plan);
@@ -1368,7 +1367,6 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     let plan = polylogue_query::plan::prepare(
         "sessions where since:1d",
         &polylogue_query::Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap();
     let object = plan.query_object().unwrap();
@@ -1742,7 +1740,6 @@ fn shipped_queries_find_their_expected_populations() {
             origins: vec!["test".into()],
             ..Default::default()
         },
-        |_| Ok(()),
     )
     .unwrap();
     fixture.saved_query("demo-saved", &saved);
@@ -1829,10 +1826,8 @@ fn resolved_result_name_is_disclosed_with_its_immutable_id() {
     bindings
         .saved_result_names
         .insert("latest-report".into(), id.into());
-    let named =
-        polylogue_query::plan::prepare("result:latest-report", &bindings, |_| Ok(())).unwrap();
-    let direct =
-        polylogue_query::plan::prepare(&format!("result:{id}"), &bindings, |_| Ok(())).unwrap();
+    let named = polylogue_query::plan::prepare("result:latest-report", &bindings).unwrap();
+    let direct = polylogue_query::plan::prepare(&format!("result:{id}"), &bindings).unwrap();
     assert_eq!(named.query_id(), direct.query_id());
     let program = reader.lower_plan(&named, &opts).unwrap();
     assert!(program.definitions.contains(&polylogue_query::Definition {

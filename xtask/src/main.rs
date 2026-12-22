@@ -2,15 +2,13 @@ mod bench;
 mod development;
 mod nix;
 mod schema_history;
-mod selection;
 
 use clap::Parser;
 use devkit::cli::tools;
 const PROJECT: &str = "polylogue";
 
-use devkit::select::{Changes, Workspace};
+use devkit::select::Changes;
 use devkit::{Nextest, Run, TestStatus};
-use selection::{AffectedTests, Base, Selection};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -52,16 +50,13 @@ enum Cli {
     /// has a free port. Prints where it serves and the CLI script that
     /// reaches it; stopping the command stops the daemon.
     Run(development::Development),
-    /// Tests only: everything, the tests changes can affect, or a selection.
+    /// Tests only: every test, or what the `cargo nextest run` arguments
+    /// select. `--changed`, or `--base REF`, keeps the tests that the changes
+    /// since the merge base with origin/master, or with REF, can affect.
+    /// `--no-run` alone builds every test binary.
     Test {
-        /// Build every test binary without running any (a cloud
-        /// environment's warm build); selection does not apply.
-        #[arg(long, conflicts_with_all = ["rest", "partition", "packages", "filtersets"])]
-        no_run: bool,
-        #[command(flatten)]
-        base: Base,
-        #[command(flatten)]
-        selection: Box<Selection>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Check that schema numbers move forward from `--base` to HEAD,
     /// or at every first-parent transition of a landing queue batch.
@@ -124,46 +119,66 @@ fn nextest(args: Vec<String>) -> Nextest {
     }
 }
 
-/// How nextest runs a selection, or `None` when it selects no package. A
-/// partition may hold none of the selected tests.
-fn test_options(
-    root: &Path,
-    changes: Option<&Changes>,
-    selection: &Selection,
-) -> Result<Option<Nextest>, String> {
-    let workspace = Workspace::read(root)?;
-    let affected = changes
-        .map(|changes| AffectedTests::capture(&workspace, changes))
-        .transpose()?;
-    let workspace = selection::Workspace::from_workspace(&workspace);
-    let arguments = selection.nextest_arguments(&workspace, affected.as_ref())?;
-    let Some(arguments) = arguments else {
-        return Ok(None);
-    };
-    let mut options = nextest(arguments);
-    options.allow_no_tests = selection.is_partitioned();
-    options.junit = selection.junit();
-    Ok(Some(options))
+/// The nextest arguments of a test command: without a package it runs the
+/// workspace, and without a target the targets marked `test = true`.
+fn test_arguments(args: &[String]) -> Vec<String> {
+    const TARGETS: &[&str] = &[
+        "--lib",
+        "--bins",
+        "--bin",
+        "--tests",
+        "--test",
+        "--examples",
+        "--example",
+        "--benches",
+        "--bench",
+        "--all-targets",
+    ];
+    let own = args.split(|arg| arg == "--").next().unwrap_or_default();
+    let mut all = vec!["--locked".to_owned()];
+    if !own
+        .iter()
+        .any(|arg| TARGETS.contains(&arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag)))
+    {
+        all.push("--tests".into());
+    }
+    all.extend_from_slice(args);
+    all
 }
 
-/// The selected tests under nextest; their packages' test targets and what
-/// those depend on are all that builds.
-fn test(run: &mut Run, changes: Option<&Changes>, selection: &Selection) -> devkit::Result {
-    let options = run.step("test plan", |run| {
-        Ok(test_options(&run.root, changes, selection)?)
-    })?;
-    match options {
-        Some(options) => {
-            if changes.is_some() {
-                eprintln!("Affected test arguments: {:?}", options.args);
-            }
-            run.nextest("test", &options)
-        }
-        None => {
-            eprintln!("No packages match the test selection");
-            Ok(())
-        }
+fn test(run: &mut Run, args: &[String]) -> devkit::Result {
+    let mut options = nextest(test_arguments(args));
+    // One shard of a selection, or the changes, may leave none of its tests.
+    options.allow_no_tests = args.iter().any(|arg| {
+        ["--partition", "--changed", "--base"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    });
+    run.nextest("test", &options)
+}
+
+/// The changes a check selects tests from; neither flag runs every test.
+#[derive(clap::Args, Debug, Default, Clone)]
+struct Base {
+    /// Select the tests the changes since the merge base with origin/master
+    /// can affect.
+    #[arg(long, conflicts_with = "base")]
+    changed: bool,
+    /// Select the tests the changes since the merge base with REF can affect.
+    #[arg(long, value_name = "REF")]
+    base: Option<String>,
+}
+
+impl Base {
+    fn reference(&self) -> Option<&str> {
+        self.base
+            .as_deref()
+            .or(self.changed.then_some("origin/master"))
     }
+}
+
+fn base_arguments(reference: Option<&str>) -> Vec<String> {
+    reference.map_or_else(Vec::new, |base| vec!["--base".into(), base.into()])
 }
 
 fn affected_changes(run: &mut Run, base: &Base) -> devkit::Result<Option<Changes>> {
@@ -297,27 +312,15 @@ fn exit_code(result: Result<(), String>) -> ExitCode {
     }
 }
 
-fn parse(args: Vec<String>) -> Result<Cli, clap::Error> {
-    if args.get(1).is_none_or(|command| command != "test") {
-        return Cli::try_parse_from(args);
-    }
-    // What follows `--` passes to nextest as written.
-    let (mut cli, after) = devkit::cli::parse_with_pass_through::<Cli>(args, &["-p", "-E", "-j"])?;
-    if let (Cli::Test { selection, .. }, Some(after)) = (&mut cli, after) {
-        selection.pass_through(after);
-    }
-    Ok(cli)
-}
-
 fn main() -> ExitCode {
-    let cli = parse(std::env::args().collect()).unwrap_or_else(|error| error.exit());
+    let cli = Cli::parse();
     match cli {
         Cli::Lint => run("lint", &[], |run| {
             fmt_check(run)?;
             workspace_hack(run)?;
             clippy(run)
         }),
-        Cli::Check { base } => run("check", &base.arguments(), |run| {
+        Cli::Check { base } => run("check", &base_arguments(base.reference()), |run| {
             let changes = affected_changes(run, &base)?;
             fmt_check(run)?;
             run.step("generated files", |_| Ok(generate(true)?))?;
@@ -340,7 +343,12 @@ fn main() -> ExitCode {
                 !files.is_empty() && files.iter().all(|file| nix::is_nix_source(file))
             }) {
                 clippy(run)?;
-                test(run, changes.as_ref(), &Selection::default())?;
+                // The commit compared above, also if the branch has moved.
+                let mut options = nextest(test_arguments(&base_arguments(
+                    changes.as_ref().map(Changes::base),
+                )));
+                options.allow_no_tests = changes.is_some();
+                run.nextest("test", &options)?;
             }
             Ok(())
         }),
@@ -350,22 +358,10 @@ fn main() -> ExitCode {
             clippy(run).and(tests)
         }),
         Cli::Scenarios => run("scenarios", &[], |run| {
-            test(
-                run,
-                None,
-                &Selection::of(&["polylogue"], "kind(test)", &[]).with_test_target("e2e"),
-            )
+            test(run, &["-p", "polylogue", "--test", "e2e"].map(String::from))
         }),
-        Cli::Test { no_run: true, .. } => run("test", &["--no-run".into()], build_tests),
-        Cli::Test {
-            base, selection, ..
-        } => {
-            let args: Vec<String> = std::env::args().skip(2).collect();
-            run("test", &args, |run| {
-                let changes = affected_changes(run, &base)?;
-                test(run, changes.as_ref(), &selection)
-            })
-        }
+        Cli::Test { args } if args == ["--no-run"] => run("test", &args, build_tests),
+        Cli::Test { args } => run("test", &args, |run| test(run, &args)),
         Cli::SchemaHistory { base, staging } => {
             if staging {
                 exit_code(schema_history::check_staging(Path::new(".")))

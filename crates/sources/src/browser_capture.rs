@@ -592,7 +592,6 @@ fn append(out: &mut Output, parsed: Output) {
         sessions,
         messages,
         documents,
-        fragments,
         events,
         links,
         aliases,
@@ -604,7 +603,6 @@ fn append(out: &mut Output, parsed: Output) {
     out.sessions.extend(sessions);
     out.messages.extend(messages);
     out.documents.extend(documents);
-    out.fragments.extend(fragments);
     out.events.extend(events);
     out.links.extend(links);
     out.aliases.extend(aliases);

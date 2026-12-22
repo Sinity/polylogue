@@ -4,11 +4,13 @@ Judgments, comparisons, blind and sampled judging, rankings and agreement, forec
 
 Judgment is optional and never a gate: most agent annotations will never be seen by a person, and nothing waits for one.
 
+A choice of whose judgments count is designed in [unbuilt.md](unbuilt.md#judging).
+
 ## Verdicts on annotations
 
-`judge accept|reject|defer [--reason TEXT]` records a `judgment` on the exact revision selected: `polylogue annotation:01JB7Q2M@2 judge accept`. Any author may judge, and the judgment records its true author. The review queue is the built-in saved query `review` (annotations not by the operator that the counted judges have not judged); `polylogue review pick judge accept` triages several. `judge defer` records a decision to wait. Skipping a row writes nothing.
+`judge accept|reject|defer [--reason TEXT]` records a `judgment` on the exact revision selected: `polylogue annotation:01JB7Q2M@2 judge accept`. Any author may judge, and the judgment records its true author. The review queue is the built-in saved query `review` (annotations not by the operator that the operator has not judged); `polylogue review pick judge accept` triages several. `judge defer` records a decision to wait. Skipping a row writes nothing.
 
-`judged:` reads the operator's judgments and `judged_by:` defaults to them; `judged_by:agent:<…>` and `judged_by:*` widen it. Judging a revision again revises the judge's earlier judgment of it, so which judgment is current follows the revision links, never the writers' clocks; two current operator judgments of one revision that differ (written apart and merged) are a conflict. Operator-authored annotations need none. No score, check result or count of agent judgments accepts anything; there is no promotion.
+`judged:` reads the operator's judgments. Judging a revision again revises the judge's earlier judgment of it, so which judgment is current follows the revision links, never the writers' clocks; two current operator judgments of one revision that differ (written apart and merged) are a conflict. Operator-authored annotations need none. No score, check result or count of agent judgments accepts anything; there is no promotion.
 
 **The one-key loop.** In the picker over annotations (`polylogue review pick`), `Ctrl-a`, `Ctrl-x` and `Ctrl-d` record accept, reject and defer on the highlighted row and move to the next; moving past a row writes nothing. Each key is one `judge` request with the same reply and undo line as the typed verb. The key table is [terminal.md](terminal.md#keys).
 

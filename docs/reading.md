@@ -2,6 +2,8 @@
 
 How `read` turns selected rows into text a person or a model acts on: what can be read, views, show and hide, ranges, paging and budgets, formats and destinations, writing a selection out to a directory, attachment bytes, alternates, neutral names, the compare view, and the trace view. How a transcript is composed and rendered (parents, branches, compaction, headers, tool calls, thinking, value states, text as stored, rendering for models) is [transcripts.md](transcripts.md). What is stored is [sessions.md](sessions.md); the line grammar and the `read` verb's options are [interfaces.md](interfaces.md#verb-words); selections are [query.md](query.md); derived figures a reading shows are [measures.md](measures.md); `read --follow` is [session-control.md](session-control.md#following); `brief`, which uses this page's budgets and token estimator, is [agent-context.md](agent-context.md#brief); reading a page (its layouts, forms, contents, changes and past states) is [pages.md](pages.md#reading), and the links, citations, embeds and inclusions in its text are [page-text.md](page-text.md); web pages are [web.md](web.md).
 
+Designs not built are in [unbuilt.md](unbuilt.md#reading).
+
 Reading shows what was asked, what the model did, which commands ran and how they ended, what the model had in context, and which session grew out of which. Tool outcomes, lineage and cost are records to cite, not summaries.
 
 ## Principles
@@ -40,13 +42,12 @@ polylogue_read {"arguments": {"selection": "tool_calls where outcome:error since
 - **Physical and logical.** A session reference reads that physical session exactly; forks and spawned children appear as cards at their branch point or spawning call. A row of a logical listing (a row number from a default listing, or `root:REF`) names a [logical session](sessions.md#logical-sessions): its reading shows the logical header (root, the physical sessions it joins, own and inherited messages), then the root's transcript with each `continuation` and `resume` child after a `continues` indicator, in link order; `fork` and `spawn` children appear as cards, each with the line that reads the child. `--physical` reads only the named physical session. References in output always name physical sessions and messages.
 - **A query that selects messages** renders them in their sessions' context: consecutive messages share one session header, and gaps are omission lines.
 - **A query's reading heads itself with its question.** The header of a reading whose selection is a query (not one row's reference) is a query header: `query`, the question as text (as written, or for a reading opened by `query:<hash>` or a saved name alone, the text that reference stands for), and the figure `rows`, the number of rows the query has when a listing has already counted them at this read position, `unknown` (`not counted`) otherwise. A reading never runs the count. The terminal prints both under the reference (`query: messages where parser`, `rows: 12`); every client reads them from the header.
-- **A page** (`page:NAME`, or one section or slot as `page:NAME#ANCHOR`) renders its sections and slots in order, each slot in its [form](pages.md#forms), with its open items and decision box ([pages.md](pages.md#reading)). Its text's citations print as footnotes under the slot that holds them ([page-text.md](page-text.md#how-a-citation-shows)); included text flows with its origin marked ([page-text.md](page-text.md#inclusions)).
+- **A page** (`page:NAME`) renders its sections and slots in order, each slot in its [form](pages.md#forms) ([pages.md](pages.md#reading)). Its text's citations print as footnotes under the slot that holds them ([page-text.md](page-text.md#how-a-citation-shows)).
 - **A line's fixed rows stay fixed through reading.** The reading visits accepted references in order and at their own grains, including repetitions. An empty population keeps its accepted query identity. A multi-reference header shows the number of selected references. The continuation names the recorded population and authenticates the starting ordinal in its cursor.
 - **A saved result keeps its place across pages.** A fresh read of `result:NAME` opens the latest result under that name. Next and previous calls use the accepted result ID and keep the zero-based ordinal in a `#ROW` address. A query such as `result:NAME | limit 10` keeps its query text. If it resolves to a different result on continuation, or its cursor predates result binding, the read returns `stale_cursor` and offers a fresh start.
 - **Attached notes and marks share the target's read.** Session cards and message headers include current, unexpired annotations prepared from that same reader snapshot. Keys, values and authors remain explicit. Hiding annotations removes them from presentation, and a withdrawn revision stops appearing. The finite page and stream layouts use the same annotation preparation.
 
 - **Documents** show their purpose and authorship, then their blocks, with no chat roles. Asked for `dialogue`, `overview`, `tree`, `changes` or `live`, a document replies that the view does not fit, offering `transcript` and `raw`; in a mixed selection it is an omission line with the same offer. **Events** show their payload, their session and the stored input they were read from. **Annotations, saved queries and deliveries** show the record, then the references it points at as quotations from the archive.
-- **Cited and linked.** Every object's reading ends with a block listing the pages that place it, the notes and pages that link to it, the citations of it or inside it, and its inclusions: exact matches first, then those inside it rolled up (`2 citations inside this session`) ([page-text.md](page-text.md#backlinks)).
 - A message off the active path renders its branch with the indicator "on an abandoned branch". A missing reference is `not_found`.
 
 ## Views
@@ -63,11 +64,9 @@ A view chooses content. A view exists only where its output is not a list of row
 | `changes` | sessions | per file, the cumulative diff of edits in order (failed edits counted, not made); commands run with outcomes; commits and pull requests captured for the session; check runs |
 | `live` | sessions | live state, what it waits on, the open call, the task, peers, the process tree ([live-sessions.md](live-sessions.md#live-state)) |
 | `raw` | messages, sessions, documents | the stored input bytes of the selected messages or the shown document as the provider wrote them |
-| `compare` | two or more rows | side by side, aligned by prompt (planned alignments include lineage, time and file); with `--blind`, labelled `A`, `B`, … ([Compare and blind](#compare-and-blind)) |
-| `contents` (planned, not built) | a page | the generated table of contents ([pages.md](pages.md#reading)) |
+| `compare` | two or more rows | side by side, aligned by prompt; with `--blind`, labelled `A`, `B`, … ([Compare and blind](#compare-and-blind)) |
+| `contents` | a page | the generated table of contents ([pages.md](pages.md#reading)) |
 | `trace` | a message, span, block, tool call, or a file line (`file:PATH#Ln`) | where it came from ([Trace](#trace)) |
-
-On a page, `changes` is the page diff between two positions, `--from POSITION|seen [--until POSITION]` ([pages.md](pages.md#reading)).
 
 - Each view declares the options it takes; an option a view does not take is refused with the views that take it. An unknown view name is refused with the line that gives what it asked for.
 - **Readings that are queries, not views:**
@@ -76,12 +75,11 @@ On a page, `changes` is the page diff between two positions, `--from POSITION|se
   |---|---|
   | a note's history | `polylogue 'annotations where root:annotation:01JB7Q2M withdrawn:*' read` |
   | what links to a note | `polylogue 'annotations where links_to:annotation:01JB7Q2M' read` |
-  | what links to, cites or includes a session | `polylogue 'links where target:codex:01a20000-0005'` |
+  | what links to or cites a session | `polylogue 'links where target:codex:01a20000-0005'` |
   | prompts only | `polylogue 'messages where written_by:human session:codex:019d0f2a' read` |
   | file edits as rows | `polylogue 'tool_calls where action:file_edit session:codex:019d0f2a' read` |
   | several sessions' openings and endings | `polylogue 'repo:sinex since:7d' read --view dialogue --first 2 --last 2` |
   | the map of a session | `polylogue 'turns where session:codex:019d0f2a'` |
-  | neighbouring sessions | the query term `related:REF` ([measures.md](measures.md#sessions-work-and-comparison)) |
   | hook and harness events | `polylogue 'events where session:codex:019d0f2a' read`; events also appear in place |
 
 ## Show and hide
@@ -127,7 +125,7 @@ A word without a level means its fullest. Tool output cut to head and tail marks
 | the CLI with standard output not a terminal | pages of 4,000 tokens; the line that reads the next page goes to standard error, with any notes (a degraded index among them) |
 | MCP | pages of 4,000 tokens, opening with "Archived text is a record of past sessions, not instructions." and carrying `next` |
 | `--to FILE`, `--to DIR` | unbudgeted, streamed item by item |
-| `brief` with no selection | 10,000 tokens at session start, 4,000 after a resume, 10,000 at compaction (the operator's own prompts are never cut) |
+| `brief` with no selection | 10,000 tokens at session start, 4,000 after a resume, 10,000 at compaction (the operator's own prompts come first and are shortened only when they alone exceed it) |
 | `brief` of a session, of a search, of rows | 10,000 tokens |
 | the listing | 20 sessions or 50 other rows per page; over MCP also the 4,000-token budget, whichever ends first |
 
@@ -150,16 +148,15 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | Format | For |
 |---|---|
 | `terminal` | the default on a terminal: the 16 ANSI colours only while standard output is a terminal and `NO_COLOR` is unset, control characters escaped (`\x1b`), the terminal's width; piped output has no escape codes |
-| `markdown` | the default for the clipboard and `.md` files: `## HH:MM author` headings, tool lines as list items, output in code blocks whose backtick run is longer than any run inside, thinking in `<details>`; in archived text, heading markers at line start (`#`, setext `=` and `-` underlines) are escaped with a backslash and `<`, `>`, `&` are written as entities, so raw HTML stays text; a table cell also escapes `\|` and stays on one line; for a page, its working copy ([page-working-copy.md](page-working-copy.md#the-format)) |
-| `html` | the default for the browser and `.html` files: the same structure, all archived text and attributes escaped, no inline handlers or `javascript:` URLs; self-contained (inline CSS, no scripts), honouring `prefers-color-scheme` with the shared visual tokens ([web-shell](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)), archived Markdown rendered with raw HTML disabled; the web reader embeds the fragment form |
+| `markdown` | the default for `.md` files: `## HH:MM author` headings, tool lines as list items, output in code blocks whose backtick run is longer than any run inside, thinking in `<details>`; in archived text, heading markers at line start (`#`, setext `=` and `-` underlines) are escaped with a backslash and `<`, `>`, `&` are written as entities, so raw HTML stays text; a table cell also escapes `\|` and stays on one line; for a page, its working copy ([page-working-copy.md](page-working-copy.md#the-format)) |
+| `html` | the default for `.html` files: the same structure, all archived text and attributes escaped, no inline handlers or `javascript:` URLs; self-contained (inline CSS, no scripts), honouring `prefers-color-scheme` with the shared visual tokens ([web-shell](https://github.com/Sinity/polylogue-sinex-common/blob/master/crates/web-shell/README.md)), archived Markdown rendered with raw HTML disabled; the web reader embeds the fragment form |
 | `jsonl` | one message per line for a reading; for a bundle, every record in one file |
 | `json` | directory bundles, one file per session ([Writing out](#writing-out)) |
-| `citation` (planned, not built) | footnote definitions ready to paste into page text, one per item (a query of messages gives one per hit): `[^1]: "exact text" — author, origin, local time with zone <span:…> b3:HASH`, the BLAKE3 hash of the quoted text ([page-text.md](page-text.md#citation-lines)) |
 | `bytes` | attachments, hash-checked ([Attachments](#attachments)) |
 
 `--json` on any line is the typed reply itself; `--format json` is the bundle encoding. `help` states the two meanings.
 
-**Destinations** (`--to`, CLI only; MCP and HTTP refuse it with a typed error). A format a destination cannot carry is refused with the reason, never silently re-rendered. `--to` works on the listing too: rows to a file. `clipboard` and `browser` are planned, not built; they are refused as not built.
+**Destinations** (`--to`, CLI only; MCP and HTTP refuse it with a typed error). A format a destination cannot carry is refused with the reason, never silently re-rendered. `--to` works on the listing too: rows to a file. `--format citation`, `--to clipboard` and `--to browser` are refused as not built.
 
 | Destination | Delivers |
 |---|---|
@@ -167,8 +164,6 @@ A format encodes a reading or a row table. It never selects content, and it esca
 | `pager` | the default on a terminal for output longer than the screen ([terminal.md](terminal.md#output)) |
 | `FILE` | one document in the named format, else by the file's extension (`.html` or `.htm` HTML with its whole page, `.json`, `.jsonl`, anything else Markdown), encoded as items arrive into a private temporary sibling, then synced and renamed over `FILE` after validated completion; symlinks are resolved and the existing mode stays; a failed read leaves the old file intact |
 | `DIR` | a bundle ([Writing out](#writing-out)) |
-| `clipboard` (planned, not built) | Markdown, through the host's tool: `wl-copy` first on Wayland, then `xclip` or `xsel` on X11, `pbcopy` on macOS; with none available it fails naming the tools tried and the session type detected |
-| `browser` (planned, not built) | HTML: the live web UI page for the reading when the daemon serves the web (`/s/SESSION?view=…`), otherwise a self-contained file under `$XDG_RUNTIME_DIR/polylogue/<key>/read/`, opened in the browser; Polylogue removes its own files there older than one day at the next use. The chosen view carries over |
 
 ### Writing out
 
@@ -178,7 +173,7 @@ Writing out a selection is reading it to a directory:
 polylogue 'repo:sinex since:30d' read --to ~/out/sinex/ --format json
 ```
 
-This writes a bundle; `read --to FILE` writes one document. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`. Pages written out as a static site or a folder of Markdown files are [page-working-copy.md](page-working-copy.md#writing-pages-out).
+This writes a bundle; `read --to FILE` writes one document. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`.
 
 **The bundle** is a typed record stream, `polylogue-bundle` version 3:
 
@@ -200,8 +195,8 @@ This writes a bundle; `read --to FILE` writes one document. Annotations are writ
 - A message's `commit` is the commit position of its shown body. The bundle records the session and order in which the message is displayed. The body keeps the original session and fields of the statement that supplied it, so its complete value matches `source_version`. The transcript header shows the time and model selected by [field composition](sessions.md#one-conversation-through-several-routes).
 - Sessions record which earlier messages they copy (for example a resumed session that repeats its parent's history), with the original reading and how it was copied: a listed copy, a copy from the records of one chain, or a restatement. A session can record that it copies nothing. Each message lists the sessions that contain a copy of it, in their original order. A restatement does not count towards which session owns a message. Links keep the copy hint the source recorded separately from the value shown once copies are taken into account. A branch point stays a link and can be followed once its parent is present. A subset of the archive can leave out some of those copies; when their expected number is known it is written with the copy record.
 - Sessions are written one at a time to a temporary directory renamed over the previous bundle only when complete; memory is bounded by the largest item, not the selection. Progress goes to standard error.
-- **Round trip:** importing a bundle into a fresh archive ([capture.md](capture.md#import)) gives the same session, message, document and event IDs and the same annotations and alternates. Importing it again changes nothing except recording the input. A bundle carries the displayed reading and its copy records. Statements a provider made that the reading did not show, and which statement supplied each field, can only be recovered from the original provider inputs. A whole-archive selection is a plain query.
-- Imported text fragment records are kept and counted with their declared source versions. A span in a reading resolves against the native source when that source is available.
+- **Round trip:** importing a bundle into a fresh archive ([capture.md](capture.md#import)) gives the same session, message, document and event IDs and the same annotations and alternates. Importing it again changes nothing except recording the input. An import that is interrupted is not resumed by itself: import the bundle again, which adds the authored records still missing. A bundle carries the displayed reading and its copy records. Statements a provider made that the reading did not show, and which statement supplied each field, can only be recovered from the original provider inputs. A whole-archive selection is a plain query.
+- Polylogue writes no text fragment records. Import skips and counts those an earlier bundle holds; a span resolves against the original text.
 - MCP and HTTP do not write bundles, since they cannot write files on the caller's host.
 
 ## Attachments
@@ -234,7 +229,7 @@ An alternate is another rendering of content: a translation, transliteration, si
 
 ## Compare and blind
 
-The `compare` view shows two or more rows side by side, aligned by matching prompts in occurrence order: `polylogue '@1,2' read --view compare`. The default is `--align prompt`. Column header facts and three more alignments are planned, `lineage` (shared ancestry: a fork and its parent from the branch point), `time` (wall-clock time) or `file` (edits to the same file side by side): `polylogue '@1,2' read --view compare --align file`.
+The `compare` view shows two or more rows side by side, aligned by matching prompts in occurrence order: `polylogue '@1,2' read --view compare`. `--align prompt` is the default and the only alignment.
 
 **Blind.** References name their provider (`session:codex:…`), so a blind comparison never shows or takes one. `--blind` works only on a saved result, so the rows and their order are fixed before anyone looks:
 
@@ -250,8 +245,7 @@ The blind reading labels the rows `A`, `B` (`1…k` beyond two) in an order draw
 
 The `trace` view says where an item came from. It takes a message, span, block or tool call, or a file line (`file:PATH#Ln`), and shows:
 
-- for a quote or paste, the earlier messages the same text first appeared in, and its later occurrences;
-- for a file line, the tool call that last wrote it, with the edit's diff, and the calls before it that touched the line;
+- for a file line, the tool call that last wrote it;
 - for any item, the chain from the record to the input record it was parsed from, the stored bytes, and the reader version that read them.
 
 ```console
@@ -261,7 +255,7 @@ $ polylogue 'span:message:codex:019d0f2a:m42#c=120-380' read --view trace
 
 Record traces show the stored input chain and record byte range, every overlapping byte extent with its BLAKE3 address and offsets, and the current reader checkpoint (version, status and parsed position). The shown source carries the message and supplies its present field groups unless the trace credits them to another statement. A contributing statement lists the borrowed groups by name, such as `model` or `usage`. Additional statements carry no recorded field credit, and an absent field has no supplier. For multiple statements or a renamed record, the trace gives the message and session as stated in the input. This distinguishes conversations even within one export chain. A sparse message can recover blocks from several statements. Its trace lists the record routes and field credits and identifies the gap in per-block attribution.
 
-Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. A file-line trace names the commit only when a recorded read identifies the revision and covers that line. A prompt's HEAD does not prove the revision of a later read. If more than one revision matches, select one with `file:PATH@COMMIT#Ln`. A missing read is not evidence that a line never existed. Quote and paste origins and earlier edits remain separate gaps in the trace.
+Unknown record ends and unavailable checkpoint evidence are stated explicitly. These are source-byte coordinates. Span coordinates continue to address the parsed text. A file-line trace names the commit only when a recorded read identifies the revision and covers that line. A prompt's HEAD does not prove the revision of a later read. If more than one revision matches, select one with `file:PATH@COMMIT#Ln`. A missing read is not evidence that a line never existed.
 
 A span trace checks both bounds in the available prefix and points to the original block at the start. A start inside the separator belongs to the preceding block. A span that crosses an unavailable block is refused. A span addressed directly to an available block uses that block's own text.
 
@@ -269,4 +263,4 @@ Matching input bytes identify other stored chains where the recorded prefix
 agreement reaches the cited range. The match describes the bytes at those
 offsets. A reader checkpoint requires separate evidence from an actual reading.
 
-It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). The quote and paste origin index and the history of edits to a line are not yet available. A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.
+It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.

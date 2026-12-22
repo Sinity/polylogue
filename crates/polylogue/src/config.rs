@@ -55,53 +55,55 @@ impl std::fmt::Debug for EnvSnapshot {
             .finish()
     }
 }
+/// Every variable the program reads, besides the providers' own roots. A
+/// name asked for and not listed here would always read as unset.
+const NAMES: &[&str] = &[
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+    #[cfg(target_os = "macos")]
+    "TMPDIR",
+    "POLYLOGUE_LISTEN",
+    "POLYLOGUE_MCP_SOCKET",
+    "POLYLOGUE_MCP_COMMAND",
+    "POLYLOGUE_MCP_HANDOFF",
+    "POLYLOGUE_MCP_RELAUNCHED",
+    "PATH",
+    "POLYLOGUE_AUTH_TOKEN_FILE",
+    "POLYLOGUE_TLS_CERT",
+    "POLYLOGUE_TLS_KEY",
+    "PAGER",
+    "VISUAL",
+    "EDITOR",
+    "ZDOTDIR",
+    "NO_COLOR",
+    "TERM",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_USEC",
+    "WATCHDOG_PID",
+    "COMPLETE",
+    "_CLAP_COMPLETE_INDEX",
+    "_POLYLOGUE_COMPLETE_PREFIX",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_PID",
+    "CLAUDECODE",
+    "CODEX_THREAD_ID",
+    "CODEX_TOOL_CALL_ID",
+    "HERMES_SESSION_ID",
+    "GEMINI_CLI",
+    "HERMES_HOME",
+    "KITTY_PID",
+    "KITTY_WINDOW_ID",
+    "POLYLOGUE_HOOK_CONTEXT",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "VOYAGE_API_KEY",
+];
 impl EnvSnapshot {
     pub fn capture() -> Self {
-        let mut names: BTreeSet<&str> = [
-            "HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_RUNTIME_DIR",
-            #[cfg(target_os = "macos")]
-            "TMPDIR",
-            "POLYLOGUE_LISTEN",
-            "POLYLOGUE_MCP_SOCKET",
-            "POLYLOGUE_MCP_COMMAND",
-            "POLYLOGUE_MCP_HANDOFF",
-            "POLYLOGUE_MCP_RELAUNCHED",
-            "PATH",
-            "POLYLOGUE_AUTH_TOKEN_FILE",
-            "POLYLOGUE_TLS_CERT",
-            "POLYLOGUE_TLS_KEY",
-            "PAGER",
-            "VISUAL",
-            "EDITOR",
-            "ZDOTDIR",
-            "NO_COLOR",
-            "TERM",
-            "NOTIFY_SOCKET",
-            "WATCHDOG_USEC",
-            "WATCHDOG_PID",
-            "COMPLETE",
-            "_CLAP_COMPLETE_INDEX",
-            "_POLYLOGUE_COMPLETE_PREFIX",
-            "CLAUDE_CODE_SESSION_ID",
-            "CLAUDE_PID",
-            "CLAUDECODE",
-            "CODEX_THREAD_ID",
-            "CODEX_TOOL_CALL_ID",
-            "HERMES_SESSION_ID",
-            "GEMINI_CLI",
-            "HERMES_HOME",
-            "KITTY_PID",
-            "KITTY_WINDOW_ID",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "VOYAGE_API_KEY",
-        ]
-        .into_iter()
-        .collect();
+        let mut names: BTreeSet<&str> = NAMES.iter().copied().collect();
         names.extend(
             polylogue_sources::origin::variable_roots()
                 .into_iter()
@@ -119,6 +121,13 @@ impl EnvSnapshot {
         }
     }
     pub fn get_os(&self, key: &str) -> Option<&OsStr> {
+        debug_assert!(
+            NAMES.contains(&key)
+                || polylogue_sources::origin::variable_roots()
+                    .iter()
+                    .any(|(variable, _)| *variable == key),
+            "{key} is read but never captured"
+        );
         self.values.get(key).map(OsString::as_os_str)
     }
     pub fn text(&self, key: &str) -> Result<Option<&str>, Error> {

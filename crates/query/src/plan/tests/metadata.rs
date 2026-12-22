@@ -9,12 +9,8 @@ fn saved_outputs_ignore_parser_atoms() {
             origins,
             ..Bindings::default()
         };
-        let definition = prepare(
-            "sessions where exists tool_calls(outcome:error)",
-            &bindings,
-            |_| Ok(()),
-        )
-        .unwrap();
+        let definition =
+            prepare("sessions where exists tool_calls(outcome:error)", &bindings).unwrap();
         bindings
             .add_saved(
                 "qualified",
@@ -26,7 +22,6 @@ fn saved_outputs_ignore_parser_atoms() {
         let plan = prepare(
             "query:qualified | matches | sort by step.outcome",
             &bindings,
-            |_| Ok(()),
         )
         .unwrap();
         let object = plan.query_object().unwrap();
@@ -100,7 +95,7 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
         ("nested", "query:forward(id=$id)"),
         ("by-outcome", "tool_calls where outcome:$outcome"),
     ] {
-        let plan = prepare(text, &bindings, |_| Ok(())).unwrap();
+        let plan = prepare(text, &bindings).unwrap();
         bindings
             .add_saved(
                 name,
@@ -111,13 +106,13 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
             .unwrap();
     }
     let id = "7f3a2c10-0003-4000-8000-000000000003";
-    let direct = prepare(id, &bindings, |_| Ok(())).unwrap();
+    let direct = prepare(id, &bindings).unwrap();
     for name in ["pick", "forward", "nested"] {
         for text in [
             format!("query:{name}(id={id})"),
             format!("query:{name}(id=\"{id}\")"),
         ] {
-            let saved = prepare(&text, &bindings, |_| Ok(())).unwrap();
+            let saved = prepare(&text, &bindings).unwrap();
             assert_eq!(
                 identity::normal_form(saved.expanded_query().query(), saved.catalog()).unwrap(),
                 identity::normal_form(direct.expanded_query().query(), direct.catalog()).unwrap(),
@@ -166,7 +161,6 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
     let failure = prepare(
         "query:by-outcome(outcome=\"error OR outcome:ok\")",
         &bindings,
-        |_| Ok(()),
     )
     .unwrap_err();
     assert_eq!(failure.kind(), polylogue_model::Code::BadValue);
@@ -178,9 +172,7 @@ fn metadata_preparation_uses_shared_binding_before_value_and_reference_formattin
     // The fast path inspects the whole tree, including nested compiled bodies.
     let nested = prepare(
         "sessions | fields id | union (sessions where exists tool_calls() | matches | fields parent as id)",
-        &bindings,
-        |_| Ok(()),
-    )
+        &bindings)
     .unwrap();
     assert!(nested.bound_query().typing().queries.len() > 1);
     nested.query_object().unwrap();

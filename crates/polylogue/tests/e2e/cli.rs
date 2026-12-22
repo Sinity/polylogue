@@ -993,9 +993,6 @@ mod assistant;
 mod attachments;
 mod import_outcomes;
 
-#[cfg(target_os = "linux")]
-mod read_bench;
-
 mod python;
 
 mod query_surfaces;

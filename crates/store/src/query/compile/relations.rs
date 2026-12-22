@@ -1726,7 +1726,8 @@ impl Compiler<'_> {
             input = name;
         }
         let mut compiler = self.operand();
-        compiler.explain = self.explain && matched;
+        compiler.counts = self.counts && matched;
+        compiler.explains = self.explains && matched;
         compiler.similar_text = self.similar_text.clone();
         let selection = selection.as_ref().map_err(Clone::clone)?;
         let mut result = compiler.unit_relation(
@@ -1962,7 +1963,8 @@ impl Compiler<'_> {
         };
         let related = related.as_ref().map_err(Clone::clone)?;
         let mut compiler = self.operand();
-        compiler.explain = self.explain;
+        compiler.counts = self.counts;
+        compiler.explains = self.explains;
         compiler.similar_text = self.similar_text.clone();
         *relation = compiler.lower_relation(
             related,

@@ -236,6 +236,39 @@ impl Reader<'_> {
         })
     }
 
+    /// The attachment projection of an imported input in every import that
+    /// received it: pending while one of them is not in the index yet or a
+    /// role it gives the input is unread, else the first role's failure.
+    pub fn imported_input_assets(&self, input: &str) -> Result<ImportAssetState> {
+        let indexed = crate::to_i64(
+            self.projected_archive_position()?.inputs,
+            "inputs commit exceeds SQLite's integer range",
+        )?;
+        let conn = self.conn()?;
+        let waits: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM inputs.observation
+                    WHERE input = ?1 AND commit_number > ?2)
+                 OR EXISTS(SELECT 1 FROM import_member m
+                    WHERE m.input = ?1 AND m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
+                      AND NOT EXISTS(SELECT 1 FROM import_asset_sidecar s
+                        WHERE s.input = m.input AND s.revision = m.revision
+                          AND s.sidecar = m.sidecar AND s.version = ?3))",
+            )?
+            .query_row(params![input, indexed, RULES], |row| row.get(0))?;
+        if waits {
+            return Ok(ImportAssetState::Pending);
+        }
+        let failed: Option<String> = conn
+            .prepare_cached(
+                "SELECT error FROM import_asset_sidecar
+                 WHERE input = ?1 AND error IS NOT NULL ORDER BY revision, sidecar LIMIT 1",
+            )?
+            .query_row([input], |row| row.get(0))
+            .optional()?;
+        Ok(failed.map_or(ImportAssetState::Ready, ImportAssetState::Failed))
+    }
+
     /// Attachment presentation depends on every receiving namespace of the
     /// session's inputs (those whose parses state it, as its summary reads
     /// them), including newly ambiguous membership. It is read from those

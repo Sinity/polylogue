@@ -303,7 +303,7 @@ impl Reader<'_> {
                 .address(reference, &options.clock)
                 .map(ReadInput::Address);
         }
-        let plan = polylogue_query::plan::prepare_parsed(text, syntax, &bindings, |_| Ok(()))?;
+        let plan = polylogue_query::plan::prepare_parsed(text, syntax, &bindings)?;
         self.prepare_plan_selection(plan, options)
             .map(|query| ReadInput::Query(Box::new(query)))
     }
@@ -1002,12 +1002,62 @@ impl Reader<'_> {
         self.lower_bound_plan(plan, None, options)
     }
 
+    /// The counts that explain the answer `plan` gives under `options`, or
+    /// `None` when the read deadline passed first: the answer stands without
+    /// them.
+    pub fn explanations(
+        &self,
+        plan: &Plan,
+        options: &Options,
+    ) -> Result<Option<crate::query::Explanations>, StoreError> {
+        let compiled = self.with_saved_results(plan, options).and_then(|options| {
+            Ok(crate::query::compile::explanations(
+                plan,
+                None,
+                &options,
+                crate::query::compile::Methods::Read(self),
+            )?)
+        });
+        // A condition that reads the archive reports its own error for a read
+        // the deadline stopped.
+        self.by_deadline(compiled.map_err(|error| self.check().err().unwrap_or(error)))
+    }
+
+    /// What was read, or `None` when the read deadline stopped it. A
+    /// cancelled read is still an error.
+    pub(crate) fn by_deadline<T>(
+        &self,
+        read: Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        match read {
+            Ok(value) => Ok(Some(value)),
+            Err(StoreError::ReadDeadlineExceeded) => {
+                self.scope_token().check()?;
+                if let Some(limit) = self.limit() {
+                    limit.cancellation.check()?;
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn lower_bound_plan(
         &self,
         plan: &Plan,
         bound: Option<&polylogue_query::bound::QueryBinding>,
         options: &Options,
     ) -> Result<Program, StoreError> {
+        let options = self.with_saved_results(plan, options)?;
+        Ok(crate::query::compile::lower_with_methods(
+            plan,
+            bound,
+            &options,
+            crate::query::compile::Methods::Read(self),
+        )?)
+    }
+
+    fn with_saved_results(&self, plan: &Plan, options: &Options) -> Result<Options, StoreError> {
         let conn = self.conn()?;
         let mut options = options.clone();
         options.saved_results = saved_results_named(
@@ -1015,12 +1065,7 @@ impl Reader<'_> {
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(crate::query::compile::lower_with_methods(
-            plan,
-            bound,
-            &options,
-            crate::query::compile::Methods::Read(self),
-        )?)
+        Ok(options)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id

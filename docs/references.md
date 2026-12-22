@@ -2,6 +2,8 @@
 
 A reference names one thing in the archive, or one thing outside it, in a form every surface accepts: the CLI, MCP, HTTP, hooks, markup in transcripts, the web reader and the import of user state. One grammar and one parser serve all of them. A reference is one form of a line's selection ([query.md](query.md#selections)); how references appear inside query text is [query.md](query.md#references-inside-queries); row numbers (`@3`, `@3.2`, `@2-5`, `@1,4`, `@all`) are the command line's own and are [terminal.md](terminal.md#row-numbers). The command line resolves `@N.M` to the `span:` of hit M of row N as printed, so a search hit can be placed or cited exactly.
 
+Designs not built are in [unbuilt.md](unbuilt.md#references).
+
 ## Forms
 
 | Form | Names |
@@ -24,8 +26,7 @@ A reference names one thing in the archive, or one thing outside it, in a form e
 | `result:<id>`, `result:<id>#<row>`, `result:<id>.matches` | a saved result, one of its rows in stored order (counted from zero), or its match rows |
 | `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
-| `page:<name>`, `page:<root>[@<rev>]`, `page:<name>@builtin` | a page by name (resolved to its root), by root, one revision of its page record, or the built-in page of that name ([pages.md](pages.md#the-model)); `page:template/<name>` is a template. A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
-| `page:<name>#<anchor>` | a section or slot of a page. The anchor is a heading's slug (`page:flaky-ci#open-questions`) or a slot's short ID (`page:flaky-ci#7q2m`). It is stored as `page:<root>#<slot root>` when written and printed with the heading's current slug, so renaming the page or the heading breaks no reference |
+| `page:<name>`, `page:<root>[@<rev>]` | a page by name (resolved to its root), by root, or one revision of its page record ([pages.md](pages.md#the-model)). A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
 | `@<alias>` | the session a member alias resolves to when the line runs ([pages.md](pages.md#members)); `@` and a name starting with a letter, `all` excepted |
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
 | `file:<path>@<commit>` | a file at a commit, read through git |
@@ -77,7 +78,7 @@ Sinex local forms (`ev:`, `record:`, `key:`, `at:`, `window:`) are refused in Po
 
 Surfaces also accept shorter forms that resolve to one of the above before anything is stored or sent: the reserved words below, a bare native ID or a unique prefix of at least eight hexadecimal characters and dashes, and a pasted provider URL. Replies print the shortest unique prefix on a terminal and over MCP, and full references in `--json` and bundles; writes always store full references. The daemon computes a session's short reference once for every client: its origin and the shortest start of its native ID that no other session's ID starts with, never fewer than eight characters of it (the whole ID when it is shorter), so `claude-code:7f3a2c10-0002` where two sessions share `7f3a2c10-000`. A listing carries each row's as `short_references`, in row order beside `references` (a row that is not a session has its full reference there), and a session reading's header carries it as the figure `short_reference`. Typed back as a selection it names the session again; when a later session makes it ambiguous, the refusal lists the candidates. The daemon resolves a short session reference when it reads a line's selection or its references, so `codex:019d0f2a` names the same session on the command line, over MCP and in a web route: a reference whose ID no stored session has is the one session whose ID starts with it, several such sessions are refused as `ambiguous` with up to five of them as candidates, and none leaves the reference as written.
 
-Where text cites, a source may be given as a container and a quotation instead of a span (`[^1]: "returns the same day" <codex:01a20000-0005>`); the write finds the quotation and stores the exact span ([page-text.md](page-text.md#cite-by-quote)).
+Where text cites, a source may be given as a message and a quotation instead of a span (`[^1]: "returns the same day" <message:01JB7Q2M>`); the write finds the quotation and stores the exact span ([page-text.md](page-text.md#cite-by-quote)).
 
 The shared language's `answer:<id>` form is refused with `did you mean: polylogue run:<id> read`; typed `annotation:<id>` and `alternate:<id>` spellings are refused with the corresponding `annotation:<id>` and `alternate:<id>` lines. The correction keeps an exact revision, part and span when present. Row numbers that reach the daemon are refused with "row numbers are resolved by the command line".
 
@@ -97,7 +98,7 @@ For a local socket caller, `here` includes a shell's logical checkout path when 
 
 ## Text coordinates
 
-Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instructions` for rubrics and roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the current pairing to the original block in the message that holds the recorded result. Imported fragment records retain the source versions declared with their bytes.
+Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instructions` for rubrics and roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the current pairing to the original block in the message that holds the recorded result.
 
 ## Rules
 

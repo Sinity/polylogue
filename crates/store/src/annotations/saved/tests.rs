@@ -229,17 +229,14 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
     let fixture = crate::fixture::writer::WriterArchive::new();
     let conn = crate::authored_records::test_db::writer(&fixture.archive.paths);
     let first_plan =
-        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
-            Ok(())
-        })
-        .unwrap();
+        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default()).unwrap();
     let first_object = first_plan.query_object().unwrap();
     crate::query_objects::apply_object(&conn, &first_object, 1).unwrap();
     let mut bindings = polylogue_query::Bindings::default();
     bindings
         .add_saved("focus", &first_plan, "first", "family")
         .unwrap();
-    let dependent = polylogue_query::plan::prepare("query:focus | count", &bindings, |_| Ok(()))
+    let dependent = polylogue_query::plan::prepare("query:focus | count", &bindings)
         .unwrap()
         .query_object()
         .unwrap();

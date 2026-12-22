@@ -19,7 +19,7 @@ pub fn shipped_bindings(origins: &[String]) -> Result<Arc<Definitions>, StoreErr
     };
     let mut definitions = Definitions::new();
     for shipped in polylogue_model::saved_queries::SHIPPED_QUERIES {
-        let plan = polylogue_query::plan::prepare(shipped.text, &bindings, |_| Ok(()))?;
+        let plan = polylogue_query::plan::prepare(shipped.text, &bindings)?;
         let object = plan.query_object()?;
         let nodes = polylogue_query::plan::saved_query_bindings(&object)?;
         definitions.insert(shipped.name.into(), nodes[&object.id.to_string()].clone());

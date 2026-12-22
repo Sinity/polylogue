@@ -524,7 +524,6 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
     match issue {
         BundleError::BlockSelectionConflict | BundleError::SourceVersionMismatch => Code::Conflict,
         BundleError::Annotation(_)
-        | BundleError::TextFragment(_)
         | BundleError::WrongFormat(_)
         | BundleError::UnsupportedVersion { .. }
         | BundleError::InvalidFixedSelection

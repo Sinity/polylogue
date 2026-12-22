@@ -16,7 +16,7 @@ For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use 
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 
-Use `-p` and `--exclude` with package names or quoted globs. This package selection intersects the packages selected by `--changed` (against `origin/master`) or `--base REF`. Both compare against the merge base and include local changes. An affected run reports the source commit and tree, resolved base commit, merge base, and effective Nextest arguments. The package scope and affected test filter come from the same selection. Results from a dirty checkout are provisional. Use `-E` to choose tests within those packages. Without package or base filters, every package is selected. The resource limits `--build-jobs` and `--test-threads` can precede or follow the package and target selection. For example, `cargo xtask test --build-jobs 2 --test-threads 2 -p polylogue-store --lib` builds just the store unit tests and their dependencies. Put xtask options before test-name filters and other nextest arguments. Use `--partition hash:K/N` to run one shard, and `--junit PATH` for results even when tests fail. Empty shards pass. `cargo xtask scenarios` selects the real-daemon integration target. See [Testing](testing.md) for fixtures and test design.
+The arguments are those of `cargo nextest run`: `-p` takes a package name or a quoted glob, `--exclude` goes with `--workspace`, `-E` chooses tests within the packages, and without a package every one is selected. `--changed` (against `origin/master`) or `--base REF` keeps the tests that the changes since the merge base, including local ones, can affect. `--build-jobs` and `--test-threads` limit resources. `--partition hash:K/N` runs one shard, and an empty shard passes. `cargo xtask scenarios` selects the real-daemon integration target. See [Testing](testing.md) for fixtures and test design.
 
 Run `cargo fmt --all` and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames.
 
@@ -151,7 +151,7 @@ cargo xtask bench pair --before base="$old" --after change="$new" --out "$pairs"
 cargo xtask bench compare "$pairs/pair-ID/base" "$pairs/pair-ID/change"
 ```
 
-Run benchmarks through the host's `measure` operation, which serializes measurements and gives them lower CPU priority, and coordinate measurements that share a disk. `bench tails` and `bench reads` keep their reports and lock under `--root DIR`, by default `POLYLOGUE_BENCH_HOME` or the `polylogue-bench` directory under XDG data. Read the reports `bench reads` records with `cargo xtask bench runs` and `cargo xtask bench show`.
+Run benchmarks through the host's `measure` operation, which serializes measurements and gives them lower CPU priority, and coordinate measurements that share a disk.
 
 ### Profiling
 

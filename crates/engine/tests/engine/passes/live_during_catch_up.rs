@@ -46,8 +46,10 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
     let (tx, rx) = crossbeam_channel::unbounded();
     let status = Arc::new(SharedLoopStatus::default());
     fault::clear();
-    // Catch-up is held at its tenth parse while the watched file changes.
+    // Catch-up is held at its tenth parse while the watched file changes,
+    // and again before it has read half of the older inputs.
     fault::arm("parse", "", Action::Hold, 10, 1);
+    fault::arm("parse", "", Action::Hold, OLD as u32 / 2 - 20, 1);
     fault::arm("watch.event", "live.jsonl", Action::Record, 0, 1);
     let looping = {
         let status = Arc::clone(&status);
@@ -69,10 +71,14 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
     // next page boundary sees it however the host schedules the watcher's
     // thread; releasing earlier let catch-up run ahead of the notification.
     fault::wait_recorded("watch.event");
-    fault::release();
+    fault::release_held();
     let old = |w: &ClaudeHome| {
         w.count("SELECT count(*) AS n FROM session WHERE id LIKE 'claude-code:old%'")
     };
+    assert!(
+        fault::wait_held_within(std::time::Duration::from_secs(60)),
+        "catch-up never reached its second hold"
+    );
     let live = SessionId::parse("claude-code:live").unwrap();
     wait_until("the live change", || {
         match w
@@ -91,6 +97,7 @@ fn a_live_change_is_readable_before_catch_up_reads_the_older_inputs() {
         read_by_then < OLD / 2,
         "catch-up read {read_by_then} of {OLD} older inputs before the live change"
     );
+    fault::release();
     wait_until("every older input", || old(&w) == OLD);
     fault::clear();
     stop.cancel();

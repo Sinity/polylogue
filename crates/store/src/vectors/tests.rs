@@ -1068,23 +1068,6 @@ fn the_writer_raises_a_key_revision_once_per_changed_row() {
     assert_eq!(v.revision(key).unwrap(), 2);
     v.fail(key, &[3], "too long", &clock).unwrap();
     assert_eq!(v.revision(key).unwrap(), 3);
-    // A newer purchase at a stored address replaces it in place: one row.
-    let bytes: Vec<u8> = unit(&[0.0, 1.0])
-        .iter()
-        .flat_map(|f| f.to_le_bytes())
-        .collect();
-    let restored = v
-        .restore(&[StoredVector {
-            text_hash: vec![1],
-            model: key.into(),
-            chunk: 0,
-            dims: 2,
-            vector: bytes,
-            embedded_at: 10,
-        }])
-        .unwrap();
-    assert_eq!(restored, [VectorRestoreOutcome::Stored]);
-    assert_eq!(v.revision(key).unwrap(), 4);
     assert_eq!(v.revision(other).unwrap(), 0);
 }
 

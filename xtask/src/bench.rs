@@ -12,8 +12,9 @@
 //! (`results.rs`), `pair` runs a workload alternately for two builds, and
 //! `compare` reports the median per-pair ratio of every figure with an
 //! interval. `profile` runs a workload under a profiler and, under perf,
-//! folds its stacks by kind of thread (`profile.rs`). `tails` and
-//! `reads` time interactive reads of finished archives.
+//! folds its stacks by kind of thread (`profile.rs`). `readers` compares and
+//! times command-line reads of finished archives, and `reads` times them
+//! through every client.
 mod appends;
 mod archive_sample;
 mod cold;
@@ -27,11 +28,7 @@ mod results;
 mod sample;
 mod start;
 mod synth;
-mod tails;
-mod workload;
 
-use devkit::bench;
-use devkit::history::Store;
 use polylogue_testkit::daemon;
 use serde_json::{Value, json};
 use std::{
@@ -41,22 +38,6 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-
-/// Root for the read benchmarks' reports and lock.
-fn bench_root(explicit: Option<PathBuf>) -> PathBuf {
-    explicit
-        .or_else(|| env::var_os("POLYLOGUE_BENCH_HOME").map(PathBuf::from))
-        .unwrap_or_else(|| {
-            env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home().join(".local/share"))
-                .join("polylogue-bench")
-        })
-}
-
-fn home() -> PathBuf {
-    env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
-}
 
 pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
@@ -184,10 +165,6 @@ pub enum ProfileTool {
 
 #[derive(Debug, clap::Args)]
 pub struct Bench {
-    /// Root for the read benchmarks' reports and lock. Defaults to
-    /// POLYLOGUE_BENCH_HOME, then XDG_DATA_HOME/polylogue-bench.
-    #[arg(long, global = true)]
-    root: Option<PathBuf>,
     #[command(subcommand)]
     command: BenchCommand,
 }
@@ -295,14 +272,14 @@ pub enum BenchCommand {
         #[command(subcommand)]
         workload: Workload,
     },
-    /// What readers get from two builds over the same inputs, and what it
-    /// costs them: every reader surface of each build's own archive
-    /// compared, and each call timed cold and warm against its latency
-    /// class, with the SQLite steps the daemon spent on it.
+    /// What readers get from a build's archive and what it costs them: each
+    /// call timed cold and warm against its latency class, with the SQLite
+    /// steps the daemon spent on it. Given two builds over the same inputs,
+    /// also every reader surface of their archives compared.
     Readers {
         /// A build and the archive it converged from the sample, as
-        /// `LABEL=BINARY=ARCHIVE`: first the build compared against, then
-        /// the build compared.
+        /// `LABEL=BINARY=ARCHIVE`: one, or first the build compared against,
+        /// then the build compared.
         #[arg(long = "side", value_parser = readers::side)]
         sides: Vec<readers::Side>,
         /// Where the archive copies, daemon logs and the report go; on the
@@ -325,44 +302,25 @@ pub enum BenchCommand {
         #[arg(long = "message", value_name = "ID")]
         messages: Vec<String>,
     },
-    /// Cold and warm times of the last pages of an archive's largest
-    /// sessions and of any named ones, through the daemon and CLI.
-    Tails {
-        /// An archive directory, for example one kept by `bench cold
-        /// --keep-archive`.
-        #[arg(long)]
-        archive: PathBuf,
-        /// Largest sessions by message count to read.
-        #[arg(long, default_value_t = 5)]
-        largest: usize,
-        /// A session to read besides the largest.
-        #[arg(long)]
-        session: Vec<String>,
-        /// The `polylogue` executable.
-        #[arg(long)]
-        binary: PathBuf,
-    },
-    /// Cold and warm client reads through the daemon on synthetic or kept real inputs.
+    /// Cold and warm reads of two builds through the command line, MCP and
+    /// a browser, over the archives a private manifest names.
     Reads {
-        /// Warm repetitions after each operation's first request.
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
-        repetitions: Option<u32>,
-        /// Traverse every page rather than bounded first/middle/tail windows.
-        #[arg(long, conflicts_with = "manifest")]
-        full_walk: bool,
-        /// Private manifest with sealed archives and expected content.
-        #[arg(long, requires_all = ["builds", "browser"])]
-        manifest: Option<PathBuf>,
-        /// Installed base and candidate executable (LABEL=PATH), in run order.
-        #[arg(long = "build", requires = "manifest")]
+        /// The offline archives, with what each scenario must answer.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The base and the changed executable (LABEL=PATH), in run order.
+        #[arg(long = "build", required = true)]
         builds: Vec<String>,
         /// Chrome or Chromium executable for the web client.
-        #[arg(long, requires = "manifest")]
-        browser: Option<PathBuf>,
+        #[arg(long)]
+        browser: PathBuf,
+        /// Directory for each build's results file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Warm repetitions after each operation's first request.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
+        repetitions: u32,
     },
-    /// Recorded read-benchmark results (devkit's shared commands).
-    #[command(flatten)]
-    Shared(devkit::cli::Bench),
 }
 
 fn print(value: &Value) {
@@ -460,13 +418,6 @@ fn pair(
 }
 
 pub fn execute(options: Bench) -> ExitCode {
-    let root = match std::path::absolute(bench_root(options.root)) {
-        Ok(root) => root,
-        Err(error) => {
-            eprintln!("bench root: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
     let result = match options.command {
         BenchCommand::Inventory {
             root,
@@ -564,31 +515,13 @@ pub fn execute(options: Bench) -> ExitCode {
             every_session,
             &messages,
         ),
-        BenchCommand::Tails {
-            archive,
-            largest,
-            session,
-            binary,
-        } => tails::run(&root, &archive, largest, &session, binary),
         BenchCommand::Reads {
-            repetitions,
-            full_walk,
             manifest,
             builds,
             browser,
-        } => {
-            if let (Some(manifest), Some(browser)) = (manifest, browser) {
-                return workload::execute(
-                    &root,
-                    &manifest,
-                    &builds,
-                    &browser,
-                    repetitions.unwrap_or(20),
-                );
-            }
-            return reads::execute(&root, repetitions.unwrap_or(3), full_walk);
-        }
-        BenchCommand::Shared(b) => return devkit::cli::bench("polylogue", b),
+            out,
+            repetitions,
+        } => reads::run(&manifest, &builds, &browser, &out, repetitions),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -597,22 +530,6 @@ pub fn execute(options: Bench) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// The benchmark root's lock, held for a whole command: read benchmarks
-/// that share a root exclude one another.
-fn lock(root: &Path) -> Result<fs::File, String> {
-    fs::create_dir_all(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let path = root.join("bench.lock");
-    let file = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(file)
-}
-
-/// The checkout the read benchmarks are recorded against.
-fn checkout() -> Result<PathBuf, String> {
-    env::current_dir().map_err(|e| format!("the current directory: {e}"))
 }
 
 #[cfg(test)]
