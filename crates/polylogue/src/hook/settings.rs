@@ -357,7 +357,7 @@ impl crate::installation::Content for Settings<'_> {
             .chain(events.filter_map(|event| event.since.map(HarnessVersion::parse)))
             .any(|version| {
                 let version = || version.clone();
-                Self {
+                Settings {
                     harness: self.harness,
                     hooks: self.hooks.is_some().then_some(&version),
                     server: self.server.clone(),

@@ -2507,7 +2507,10 @@ fn unavailable_selected_message_is_identified_as_missing() {
 
 #[test]
 fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
-    use polylogue_model::{annotation::NewAnnotation, user::UserWrite};
+    use polylogue_model::{
+        annotation::{AnnotationKind, NewAnnotation},
+        user::UserWrite,
+    };
     let mut f = WriterArchive::new();
     for (name, path, body) in [
         ("original", "/work/original", "count mismatch"),

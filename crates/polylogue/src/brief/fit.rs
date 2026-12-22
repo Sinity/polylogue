@@ -34,7 +34,8 @@ pub(super) trait Entry {
     fn form(&mut self, level: usize) -> Result<Option<Shown>, StoreError>;
 }
 
-type Read<'a> = Box<dyn FnOnce() -> Result<Item<'a>, StoreError> + 'a>;
+/// Reads an entry in full; what it gives reads nothing further.
+type Read<'a> = Box<dyn FnOnce() -> Result<Item<'static>, StoreError> + 'a>;
 
 /// An entry of one plain line, with the facts and quoted passages under it.
 /// The line and the facts are never cut.
@@ -78,7 +79,10 @@ impl<'a> Item<'a> {
         self
     }
 
-    pub fn reading(mut self, read: impl FnOnce() -> Result<Item<'a>, StoreError> + 'a) -> Self {
+    pub fn reading(
+        mut self,
+        read: impl FnOnce() -> Result<Item<'static>, StoreError> + 'a,
+    ) -> Self {
         self.read = Some(Box::new(read));
         self
     }

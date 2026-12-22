@@ -678,8 +678,8 @@ pub fn declared_probe(harness: &Harness, hosted: bool) -> Probe {
     Probe {
         harness: harness.name.to_owned(),
         hosted,
-        hooks: !harness.mail_events.is_empty(),
-        permission_hook: harness.permission_hook.is_some(),
+        hooks: harness.hook_events.iter().any(HookEvent::takes_mail),
+        permission_hook: harness.permission_hook().is_some(),
         headless_resume: harness.headless_resume.is_some(),
         subagent: false,
         settled: true,
