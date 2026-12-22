@@ -1,5 +1,5 @@
-//! Shell completion and picker registration, installed through the file owner.
-use crate::installation::File;
+//! Shell completion and picker registration, as an install target.
+use crate::installation::{Block, Part, Request, Whole};
 use std::io;
 
 pub(super) fn install(
@@ -34,128 +34,50 @@ pub(super) fn install(
             .join(format!("{program}.fish")),
         _ => unreachable!("only shell targets reach shell installation"),
     };
-    // A preview is the script the package installs; with `--json`, the
-    // script and where it would go.
-    if arguments.dry_run && !arguments.remove {
-        if json {
-            return writeln!(
-                output,
-                "{}",
-                serde_json::json!({"dry_run": true, "files": [path], "content": script})
-            );
-        }
-        return output.write_all(script.as_bytes());
-    }
-    let read = |path: &std::path::Path| {
-        File::read(path).map_err(|error| io::Error::new(error.kind(), format!("{error}; print the managed script with `polylogue install {shell} --dry-run --program {program}`")))
-    };
-    let completion = read(&path)?;
-    let startup_path = match shell {
-        "zsh" => Some(client.zsh_directory.join(".zshrc")),
-        "fish" => Some(
+    let startup = match shell {
+        "zsh" => Some((
+            client.zsh_directory.join(".zshrc"),
+            polylogue_render::shell_quote(&path.to_string_lossy()).to_string(),
+        )),
+        "fish" => Some((
             paths
                 .config
                 .join("fish/conf.d")
                 .join(format!("{program}-polylogue.fish")),
-        ),
+            fish_quote(&path.to_string_lossy()),
+        )),
         _ => None,
     };
-    let startup_file = startup_path.as_ref().map(|path| read(path)).transpose()?;
-    let marker = format!("# Polylogue {program}");
-    let source = match shell {
-        "zsh" => format!(
-            "source {}",
-            polylogue_render::shell_quote(&path.to_string_lossy())
-        ),
-        "fish" => format!("source {}", fish_quote(&path.to_string_lossy())),
-        _ => String::new(),
+    let mut parts = vec![Part {
+        path,
+        role: "completion script",
+        content: Box::new(Whole {
+            bytes: script.clone().into_bytes(),
+            ours: Box::new(move |current| current == script.as_bytes()),
+        }),
+    }];
+    if let Some((path, source)) = startup {
+        let open = format!("# Polylogue {program}");
+        let close = format!("{open} end");
+        parts.push(Part {
+            path,
+            role: "startup lines",
+            content: Box::new(Block {
+                text: format!("{open}\nsource {source}\n{close}\n"),
+                open,
+                close,
+                what: "shell startup",
+            }),
+        });
+    }
+    let request = Request {
+        remove: arguments.remove,
+        dry_run: arguments.dry_run,
+        json,
+        parts_alone: true,
+        preview: format!("polylogue install {shell} --dry-run --program {program}"),
     };
-    // Validate every file before changing either of them.
-    let startup_bytes = startup_file
-        .as_ref()
-        .map(|file| {
-            let close = format!("{marker} end");
-            crate::installation::edit_marked_block(
-                file.current().unwrap_or_default(),
-                &marker,
-                &close,
-                &format!("{marker}\n{source}\n{close}\n"),
-                arguments.remove,
-                "shell startup",
-            )
-        })
-        .transpose()?;
-    if arguments.remove
-        && completion.current().is_some()
-        && completion.current() != Some(script.as_bytes())
-        && completion.backup().is_some()
-        && completion.current() != completion.backup()
-    {
-        return Err(io::Error::other(format!(
-            "{} changed after installation; its original bytes remain in {}",
-            path.display(),
-            crate::installation::backup_path(&path).display()
-        )));
-    }
-    let mut files = vec![path.clone()];
-    files.extend(startup_path.iter().cloned());
-    if !arguments.dry_run {
-        for path in &files {
-            eprintln!(
-                "{} {}",
-                if arguments.remove {
-                    "uninstalling"
-                } else {
-                    "installing"
-                },
-                path.display()
-            );
-        }
-        if arguments.remove {
-            if completion.current() == Some(script.as_bytes()) || completion.backup().is_some() {
-                completion.restore()?;
-            }
-        } else {
-            completion.write(script.as_bytes())?;
-        }
-        if let Some((file, bytes)) = startup_file.as_ref().zip(startup_bytes.as_ref()) {
-            if arguments.remove
-                && (file.current().is_none()
-                    || file.backup().is_some_and(|original| {
-                        bytes.as_slice() == original
-                            // Install added a newline after a last line that lacked one.
-                            || (!original.ends_with(b"\n")
-                                && bytes.strip_suffix(b"\n") == Some(original))
-                    })
-                    || (bytes.is_empty() && file.backup().is_none()))
-            {
-                file.restore()?;
-            } else if file.current() != Some(bytes.as_slice()) {
-                file.write(bytes)?;
-            }
-        }
-    }
-    if json {
-        writeln!(
-            output,
-            "{}",
-            serde_json::json!({"removed":arguments.remove,"dry_run":arguments.dry_run,"files":files})
-        )?;
-    } else {
-        for path in files {
-            writeln!(
-                output,
-                "{} {}",
-                match (arguments.remove, arguments.dry_run) {
-                    (true, true) => "would uninstall",
-                    (true, false) => "uninstalled",
-                    (false, _) => "installed",
-                },
-                path.display()
-            )?;
-        }
-    }
-    Ok(())
+    crate::installation::run(&parts, &request, output).map(|_| ())
 }
 
 pub(super) fn picker_script(shell: &str, program: &str) -> String {

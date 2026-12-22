@@ -12,6 +12,32 @@ pub(super) fn merge_hooks(
     serde_json::from_str(&text).map_err(std::io::Error::other)
 }
 
+/// Installs or removes the hooks in one settings file.
+pub(super) fn install(
+    path: &Path,
+    harness: Harness,
+    version: impl Fn() -> Option<HarnessVersion>,
+    install: bool,
+) -> std::io::Result<()> {
+    let part = crate::installation::Part {
+        path: path.to_owned(),
+        role: "hooks",
+        content: Box::new(Settings {
+            harness,
+            hooks: Some(&version),
+            server: None,
+        }),
+    };
+    let request = crate::installation::Request {
+        remove: !install,
+        dry_run: false,
+        json: false,
+        parts_alone: false,
+        preview: String::new(),
+    };
+    crate::installation::run(&[part], &request, &mut std::io::sink()).map(|_| ())
+}
+
 pub(super) fn startup() -> Startup {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(PathBuf::from("/synthetic/home")),

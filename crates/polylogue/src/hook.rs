@@ -1359,8 +1359,7 @@ use event_session::EventUse;
 pub(crate) mod handed_over;
 mod settings;
 pub use settings::{
-    HarnessVersion, hermes_config, hermes_config_path, install, installed, mcp, probe_version,
-    removed, settings_path,
+    HarnessVersion, Settings, hermes_config, hermes_config_path, probe_version, settings_path,
 };
 
 #[cfg(test)]
