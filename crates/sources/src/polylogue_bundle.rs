@@ -24,27 +24,11 @@ pub fn visit(
     reader: &mut dyn std::io::BufRead,
     mut accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
-    let (first, prefix) = crate::export::peek_first_byte(reader)?;
-    let input = std::io::Read::chain(std::io::Cursor::new(prefix), reader);
-    let mut one = |range, raw: &serde_json::value::RawValue| {
+    crate::export::scan_array_or_values(reader, |range, raw| {
         let record: Record = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
         record.validate().map_err(|error| error.to_string())?;
         accept(range, record, raw.get().as_bytes())
-    };
-    if first == Some(b'[') {
-        return crate::export::scan(input, one);
-    }
-    let mut stream = serde_json::Deserializer::from_reader(input)
-        .into_iter::<Box<serde_json::value::RawValue>>();
-    let mut stats = ScanStats::default();
-    while let Some(raw) = stream.next() {
-        let raw = raw.map_err(ScanError::Malformed)?;
-        let end = stream.byte_offset() as u64;
-        one(end - raw.get().len() as u64..end, &raw).map_err(ScanError::Callback)?;
-        stats.elements += 1;
-        stats.peak_element_bytes = stats.peak_element_bytes.max(raw.get().len());
-    }
-    Ok(stats)
+    })
 }
 
 /// Recognize the manifest envelope before decoding its versioned body.
