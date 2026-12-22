@@ -239,6 +239,11 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     }
     let report = writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
+    if private {
+        assert_eq!(record().messages, before.messages, "a batch composed");
+        writer.index_filled();
+        assert!(writer.flush_rows().unwrap().errors.is_empty());
+    }
     let after = record();
     let batches = after.batches - before.batches;
     let composed = after.composed_messages - before.composed_messages;
@@ -255,7 +260,12 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     // Each message is decided once per commit that changes it: with
     // separate keys once in all, with one shared key at most once per
     // batch. The work never grows with the number of earlier statements.
-    let decisions = if shared { batches } else { inputs };
+    // An index nobody reads decides each once, at the end of its fill.
+    let decisions = match (private, shared) {
+        (_, false) => inputs,
+        (true, true) => 1,
+        (false, true) => batches,
+    };
     assert!(batches >= 1 && batches <= inputs);
     assert!(
         evaluated <= WIDTH * decisions,
@@ -269,7 +279,9 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     if !distinct {
         assert_eq!(decoded, 0);
     }
-    assert!((1..=32 * 1024 * 1024).contains(&after.message_reads.peak_prepared_charge));
+    if !private {
+        assert!((1..=32 * 1024 * 1024).contains(&after.message_reads.peak_prepared_charge));
+    }
     let pool = writer.read_pool(1, 8 << 20).unwrap();
     let reader = pool.reader().unwrap();
     let conn = reader.conn().unwrap();
