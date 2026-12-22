@@ -8,6 +8,7 @@ use crate::encoding::ParseLayout;
 use polylogue_model::IdKind;
 use polylogue_model::bundle::BlockUnion;
 use polylogue_model::read::{MessagePlace, measured_message_entries};
+use rusqlite::types::{ToSql, ToSqlOutput};
 use std::borrow::Cow;
 use std::rc::Rc;
 
@@ -515,50 +516,140 @@ impl ParseFacts {
     }
 }
 
-const UPSERT: &str =
-    "INSERT INTO message_parse(pk,input_pk,chain,message_id,session_id,source_start,
-             source_length,position,record_position,order_time,at,route,finish_state,id_kind,hash,
-             response_key,content_name,content_group,content_start,content_length,text_keys,
-             block_shape,blocks_hash)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)
-         ON CONFLICT(pk) DO UPDATE SET
-             session_id=excluded.session_id,source_start=excluded.source_start,
-             source_length=excluded.source_length,position=excluded.position,
-             record_position=excluded.record_position,order_time=excluded.order_time,
-             at=excluded.at,route=excluded.route,finish_state=excluded.finish_state,
-             id_kind=excluded.id_kind,hash=excluded.hash,response_key=excluded.response_key,
-             content_name=excluded.content_name,content_group=excluded.content_group,
-             content_start=excluded.content_start,content_length=excluded.content_length,
-             text_keys=excluded.text_keys,block_shape=excluded.block_shape,
-             blocks_hash=excluded.blocks_hash";
+/// What [`MessageStatement::stated`] gives.
+const STATED: [&str; 20] = [
+    "session_id",
+    "source_start",
+    "source_length",
+    "position",
+    "record_position",
+    "order_time",
+    "at",
+    "route",
+    "finish_state",
+    "id_kind",
+    "hash",
+    "response_key",
+    "content_name",
+    "content_group",
+    "content_start",
+    "content_length",
+    "text_keys",
+    "block_shape",
+    "blocks_hash",
+    "message_id",
+];
 
-fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -> Result<()> {
-    let layout = existing.layout.value()?;
-    tx.prepare_cached(UPSERT)?.execute(params![
-        old,
-        existing.input_pk,
-        existing.chain,
-        existing.id,
-        existing.session,
-        existing.start,
-        existing.length,
-        existing.position,
-        existing.record_position,
-        existing.order_time,
-        existing.at,
-        existing.route.as_str(),
-        existing.completion.as_str(),
-        existing.id_kind.as_str(),
-        existing.hash,
-        existing.response_key,
-        existing.content_name,
-        existing.stored.group,
-        existing.stored.start,
-        existing.stored.length,
-        existing.text_keys,
-        layout,
-        existing.blocks_hash,
-    ])?;
+impl MessageStatement {
+    /// The columns a restatement writes again, then its ID.
+    fn stated(&self) -> Result<[ToSqlOutput<'_>; STATED.len()]> {
+        Ok([
+            self.session.to_sql()?,
+            self.start.to_sql()?,
+            self.length.to_sql()?,
+            self.position.to_sql()?,
+            self.record_position.to_sql()?,
+            self.order_time.to_sql()?,
+            self.at.to_sql()?,
+            ToSqlOutput::from(self.route.as_str()),
+            ToSqlOutput::from(self.completion.as_str()),
+            ToSqlOutput::from(self.id_kind.as_str()),
+            self.hash.to_sql()?,
+            self.response_key.to_sql()?,
+            self.content_name.to_sql()?,
+            self.stored.group.to_sql()?,
+            self.stored.start.to_sql()?,
+            self.stored.length.to_sql()?,
+            self.text_keys.to_sql()?,
+            ToSqlOutput::Owned(self.layout.value()?),
+            self.blocks_hash.to_sql()?,
+            self.id.to_sql()?,
+        ])
+    }
+
+    /// Writes what the chain now states over its statement `pk`.
+    fn restate(&self, tx: &Connection, pk: i64) -> Result<()> {
+        static UPDATE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "UPDATE message_parse SET {}=? WHERE pk=?",
+                STATED[..STATED.len() - 1].join("=?,")
+            )
+        });
+        let stated = self.stated()?;
+        tx.prepare_cached(&UPDATE)?
+            .execute(rusqlite::params_from_iter(
+                stated[..STATED.len() - 1]
+                    .iter()
+                    .chain(std::iter::once(&ToSqlOutput::from(pk))),
+            ))?;
+        Ok(())
+    }
+}
+
+/// A statement its chain makes for the first time, with the measured
+/// blocks composition can use.
+struct FirstStatement<'a> {
+    statement: MessageStatement,
+    prepared: Option<(&'a PreparedMessage, &'a MeasuredBlocks, Vec<Option<i64>>)>,
+}
+
+/// Writes them together and hands them to `touched`. One insert gives its
+/// rows consecutive keys: nothing else writes the table meanwhile, and none
+/// of these rows conflicts.
+fn store_first(
+    tx: &Connection,
+    source: (i64, i64),
+    firsts: Vec<FirstStatement<'_>>,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    static INSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "INSERT INTO message_parse({},input_pk,chain)",
+            STATED.join(",")
+        )
+    });
+    let replaced = touched.replaced.contains_key(&source);
+    let mut pks = Vec::with_capacity(firsts.len());
+    for chunk in firsts.chunks(parses::ROWS_PER_INSERT) {
+        let rows = chunk
+            .iter()
+            .map(|first| {
+                let mut row = Vec::with_capacity(STATED.len() + 2);
+                row.extend(first.statement.stated()?);
+                row.extend([ToSqlOutput::from(source.0), ToSqlOutput::from(source.1)]);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        parses::insert_rows(tx, &INSERT, STATED.len() + 2, &rows)?;
+        let after_last = tx.last_insert_rowid() + 1;
+        pks.extend(after_last - chunk.len() as i64..after_last);
+    }
+    for (pk, first) in pks.into_iter().zip(firsts) {
+        let FirstStatement {
+            statement,
+            prepared,
+        } = first;
+        if statement.layout.is_complete() && !replaced {
+            // It may state what the shown statement states
+            // ([`CompositionWork::screen_message_additions`]).
+            touched.sessions.insert(statement.session.clone());
+            if !statement.id_kind.is_native() {
+                touched.named_sessions.insert(statement.session.clone());
+            }
+            touched
+                .message_additions
+                .entry(statement.id.clone())
+                .or_default()
+                .push((pk, (statement.stored.group, statement.stored.start)));
+        } else {
+            touch(&statement, touched);
+        }
+        if let Some((packed, measured, text_ids)) = prepared {
+            touched
+                .prepared
+                .admit(statement, packed, measured, text_ids);
+        }
+    }
     Ok(())
 }
 
@@ -1344,6 +1435,7 @@ pub(in crate::writer) fn write(
             .filter(|e| matches!(e.body, Body::Prepared | Body::Shared(_)))
             .map(|e| e.index),
     )?;
+    let mut firsts = Vec::new();
     for edit in edits {
         let Edit {
             index: i,
@@ -1514,47 +1606,31 @@ pub(in crate::writer) fn write(
             }
             dirty_order(&existing, touched);
         }
-        if let Some(old) = own {
-            if old.stored.group != existing.stored.group {
-                touched.released_groups.insert(old.stored.group);
-            }
-            if old.text_keys != existing.text_keys {
-                parses::release_text_keys(touched, &old.text_keys)?;
-            }
-            touch(old, touched);
-            touch_member(tx, old, touched)?;
+        let measured = row.projection.as_ref().zip(resolved);
+        let Some(old) = own else {
+            firsts.push(FirstStatement {
+                statement: existing,
+                prepared: measured.map(|(measured, text_ids)| (prepared, &**measured, text_ids)),
+            });
+            continue;
+        };
+        if old.stored.group != existing.stored.group {
+            touched.released_groups.insert(old.stored.group);
         }
-        store_claim(tx, &existing, own.map(|old| old.pk))?;
-        if own.is_none()
-            && existing.layout.is_complete()
-            && !touched
-                .replaced
-                .contains_key(&(existing.input_pk, existing.chain))
-        {
-            // A first statement of the ID by this chain: it may state what
-            // the shown statement states ([`CompositionWork::screen_message_additions`]).
-            touched.sessions.insert(existing.session.clone());
-            if !existing.id_kind.is_native() {
-                touched.named_sessions.insert(existing.session.clone());
-            }
-            touched
-                .message_additions
-                .entry(existing.id.clone())
-                .or_default()
-                .push((
-                    tx.last_insert_rowid(),
-                    (existing.stored.group, existing.stored.start),
-                ));
-        } else {
-            touch(&existing, touched);
+        if old.text_keys != existing.text_keys {
+            parses::release_text_keys(touched, &old.text_keys)?;
         }
-        if let (Some(measured), Some(text_ids)) = (&row.projection, resolved) {
+        touch(old, touched);
+        touch_member(tx, old, touched)?;
+        existing.restate(tx, old.pk)?;
+        touch(&existing, touched);
+        if let Some((measured, text_ids)) = measured {
             touched
                 .prepared
                 .admit(existing, prepared, measured, text_ids);
         }
     }
-    Ok(())
+    store_first(tx, (chain.input_pk, chain.chain), firsts, touched)
 }
 
 type Piece = (i64, i64, i64);
