@@ -51,7 +51,6 @@ struct Pinned {
 }
 
 /// What a search finds depends on, besides the entries.
-#[derive(Clone, PartialEq)]
 struct Search {
     expression: Option<String>,
     conditions: Vec<Condition>,
@@ -82,7 +81,9 @@ impl Attached {
 
     fn find(&self, snapshot: &Snapshot, search: Search) -> Result<Arc<Vec<Match>>> {
         if let Some((last, found)) = &self.0.1.locked().last
-            && *last == search
+            && last.expression == search.expression
+            && last.conditions == search.conditions
+            && (last.ranked || !search.ranked)
         {
             return Ok(Arc::clone(found));
         }
