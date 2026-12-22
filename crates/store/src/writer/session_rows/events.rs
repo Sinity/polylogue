@@ -4,6 +4,8 @@
 use super::*;
 use crate::content::ContentPiece;
 use crate::row_keys::Keyed;
+use rusqlite::params_from_iter;
+use rusqlite::types::ToSqlOutput;
 
 /// Number of displayed event IDs to choose statements for together.
 static EVENTS_PER_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1024);
@@ -228,12 +230,52 @@ fn each(
     Ok(())
 }
 
+const COLUMNS: usize = 19;
+
+/// The names of the columns [`EventStatement::values`] gives.
+const INSERT: &str = "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,
+     source_start,source_length,after_message_id,kind,at,hash,imported_sources,content_group,
+     content_start,content_length,data_length,at_until,at_precision)";
+
+impl EventStatement {
+    fn values(&self) -> [ToSqlOutput<'_>; COLUMNS] {
+        fn text(value: &str) -> ToSqlOutput<'_> {
+            ToSqlOutput::from(value)
+        }
+        fn some_text(value: Option<&String>) -> ToSqlOutput<'_> {
+            value.map_or(ToSqlOutput::Owned(Value::Null), |value| text(value))
+        }
+        fn integer(value: impl Into<Value>) -> ToSqlOutput<'static> {
+            ToSqlOutput::Owned(value.into())
+        }
+        [
+            integer(self.input_pk),
+            integer(self.chain),
+            text(&self.id),
+            some_text(self.session.as_ref()),
+            text(self.route.as_str()),
+            integer(self.position),
+            integer(self.start),
+            integer(self.length),
+            some_text(self.after.as_ref()),
+            text(&self.kind),
+            integer(self.time.at),
+            ToSqlOutput::from(self.hash.as_slice()),
+            text(&self.imported),
+            integer(self.piece.group),
+            integer(self.piece.start),
+            integer(self.piece.length),
+            integer(self.piece.data_length),
+            integer(self.time.until),
+            some_text(self.time.precision.as_ref()),
+        ]
+    }
+}
+
+/// Writes a statement its chain may have made before.
 fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
-    Ok(tx.prepare_cached(
-        "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,
-             source_length,after_message_id,kind,at,hash,imported_sources,
-             content_group,content_start,content_length,data_length,at_until,at_precision)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+    let sql = format!(
+        "{INSERT} VALUES ({})
          ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
              position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
              after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,
@@ -242,28 +284,49 @@ fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
              content_group=excluded.content_group,content_start=excluded.content_start,
              content_length=excluded.content_length,data_length=excluded.data_length
          RETURNING pk",
-    )?
-    .query_row(params![
-        statement.input_pk,
-        statement.chain,
-        statement.id,
-        statement.session,
-        statement.route.as_str(),
-        statement.position,
-        statement.start,
-        statement.length,
-        statement.after,
-        statement.kind,
-        statement.time.at,
-        statement.hash,
-        statement.imported,
-        statement.piece.group,
-        statement.piece.start,
-        statement.piece.length,
-        statement.piece.data_length,
-        statement.time.until,
-        statement.time.precision,
-    ], |row| row.get(0))?)
+        vec!["?"; COLUMNS].join(",")
+    );
+    Ok(tx
+        .prepare_cached(&sql)?
+        .query_row(params_from_iter(statement.values()), |row| row.get(0))?)
+}
+
+/// Writes statements their chain makes for the first time, and hands them to
+/// `touched`. One insert gives its rows consecutive keys: nothing else
+/// writes the table meanwhile, and none of these rows conflicts.
+fn store_first(
+    tx: &Connection,
+    statements: &mut Vec<EventStatement>,
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    for chunk in statements.chunks(parses::ROWS_PER_INSERT) {
+        let rows: Vec<_> = chunk.iter().map(EventStatement::values).collect();
+        parses::insert_rows(tx, INSERT, COLUMNS, &rows)?;
+        let after_last = tx.last_insert_rowid() + 1;
+        for (pk, statement) in (after_last - chunk.len() as i64..after_last).zip(chunk) {
+            touch_first(statement, pk, touched);
+        }
+    }
+    statements.clear();
+    Ok(())
+}
+
+/// A first statement of the ID by this chain: selection weighs it against
+/// the statement shown ([`CompositionWork::screen_event_additions`]).
+fn touch_first(statement: &EventStatement, pk: i64, touched: &mut ChangedNames) {
+    touched.sessions.extend(statement.session.iter().cloned());
+    touched
+        .event_additions
+        .entry(statement.id.clone())
+        .or_default()
+        .push(pk);
+    if statement.session.is_some() {
+        touched
+            .event_rows
+            .entry(statement.session.clone())
+            .or_default()
+            .push(pk);
+    }
 }
 
 struct ShownEvent {
@@ -639,6 +702,7 @@ pub(in crate::writer) fn write(
     )?;
     let mut reader = crate::content::Reader::with_group_cache();
     let mut decoded = None;
+    let mut firsts = Vec::new();
     for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
         let replaces = touched
@@ -728,27 +792,25 @@ pub(in crate::writer) fn write(
             selected = old.selected;
             shown_as = old.shown_as;
         }
+        let first = !replaces && !restated;
+        if first && !repeated.contains(id.as_str()) {
+            firsts.push(statement);
+            continue;
+        }
         let pk = store(tx, &statement)?;
-        if selected.is_none() && shown_as.is_none() && !replaces && !restated {
-            // A first statement of the ID by this chain: selection weighs it
-            // against the statement shown ([`CompositionWork::screen_event_additions`]).
-            touched.sessions.extend(statement.session.iter().cloned());
-            touched
-                .event_additions
-                .entry(statement.id.clone())
-                .or_default()
-                .push(pk);
+        if first {
+            touch_first(&statement, pk, touched);
         } else {
             touch(&statement, shown_as.as_deref(), touched);
-        }
-        if shown_as.is_some() {
-            touched.event_rows.entry(None).or_default().push(pk);
-        } else if statement.session.is_some() {
-            touched
-                .event_rows
-                .entry(statement.session.clone())
-                .or_default()
-                .push(pk);
+            if shown_as.is_some() {
+                touched.event_rows.entry(None).or_default().push(pk);
+            } else if statement.session.is_some() {
+                touched
+                    .event_rows
+                    .entry(statement.session.clone())
+                    .or_default()
+                    .push(pk);
+            }
         }
         if repeated.contains(id.as_str()) {
             stored.insert(
@@ -763,7 +825,7 @@ pub(in crate::writer) fn write(
             );
         }
     }
-    Ok(())
+    store_first(tx, &mut firsts, touched)
 }
 
 /// Withdraws only the missing source. The existing projection can be
