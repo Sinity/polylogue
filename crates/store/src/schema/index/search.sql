@@ -17,7 +17,8 @@ CREATE TABLE output_pending (
 -- again from the rows as they then are (search/prose/queue.rs).
 CREATE TABLE prose_pending (
   owner             INTEGER PRIMARY KEY,     -- block.pk * 2, or document.pk * 2 + 1
-  change            INTEGER NOT NULL         -- how often it was queued; a settle names the one it answers
+  change            INTEGER NOT NULL,        -- how often it was queued; a settle names the one it answers
+  replaced          INTEGER NOT NULL CHECK (replaced IN (0, 1)) -- its text changed too, not only its facts
 ) STRICT;
 
 -- Substring search on tool call commands and paths (content from tool_call).
@@ -77,37 +78,37 @@ END;
 -- message a search filters and orders by.
 CREATE TRIGGER prose_block_added AFTER INSERT ON block
 WHEN NEW.kind IN ('text', 'thinking') AND NEW.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change) VALUES (NEW.pk * 2, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
 END;
 CREATE TRIGGER prose_block_removed AFTER DELETE ON block
 WHEN OLD.kind IN ('text', 'thinking') AND OLD.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change) VALUES (OLD.pk * 2, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (OLD.pk * 2, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
 END;
 CREATE TRIGGER prose_message_changed
 AFTER UPDATE OF session_pk, at, at_until, on_active_path, duplicate_of, written_by, prompt_kind ON message
 WHEN OLD.session_pk IS NOT NEW.session_pk OR OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until
   OR OLD.on_active_path IS NOT NEW.on_active_path OR OLD.duplicate_of IS NOT NEW.duplicate_of
   OR OLD.written_by IS NOT NEW.written_by OR OLD.prompt_kind IS NOT NEW.prompt_kind BEGIN
-  INSERT INTO prose_pending(owner, change)
-    SELECT pk * 2, 1 FROM block
+  INSERT INTO prose_pending(owner, change, replaced)
+    SELECT pk * 2, 1, 0 FROM block
     WHERE message_pk = NEW.pk AND kind IN ('text', 'thinking') AND text_id IS NOT NULL
     ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER prose_document_block_added AFTER INSERT ON document_block
 WHEN NEW.kind = 'text' AND NEW.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change) VALUES (NEW.document_pk * 2 + 1, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.document_pk * 2 + 1, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
 END;
 CREATE TRIGGER prose_document_block_removed AFTER DELETE ON document_block
 WHEN OLD.kind = 'text' AND OLD.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change) VALUES (OLD.document_pk * 2 + 1, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (OLD.document_pk * 2 + 1, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
 END;
 CREATE TRIGGER prose_document_changed AFTER UPDATE OF at, at_until ON document
 WHEN OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until BEGIN
-  INSERT INTO prose_pending(owner, change) VALUES (NEW.pk * 2 + 1, 1)
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2 + 1, 1, 0)
     ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER tool_call_trigram_added AFTER INSERT ON tool_call BEGIN

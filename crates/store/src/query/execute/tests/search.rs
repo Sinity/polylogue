@@ -323,6 +323,17 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let program = crate::query::compile(r#"messages where "needle" role:user"#, &options).unwrap();
     assert_eq!(ids(&pages(&reader, &program)), ["test:strong", "test:weak"]);
     assert_eq!(reader.query_count(&program).unwrap(), Some((2, 0)));
+    // The word alone: its hits could be counted without reading a message.
+    let program = crate::query::compile(r#"messages where "needle""#, &options).unwrap();
+    let shown = ids(&pages(&reader, &program));
+    assert!(
+        !shown.iter().any(|id| *id == "test:hidden-hit"),
+        "{shown:?}"
+    );
+    assert_eq!(
+        reader.query_count(&program).unwrap(),
+        Some((shown.len() as u64, 0))
+    );
 }
 
 pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {

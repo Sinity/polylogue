@@ -131,6 +131,8 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
         [],
     )?;
     for name in PROSE_TRIGGERS {
+        // A build that made the search group anew during the fill has them.
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS main.{name}"))?;
         tx.execute_batch(declaration("TRIGGER", name, "\nEND;"))?;
     }
     crate::search::prose::queue::refill(tx)?;

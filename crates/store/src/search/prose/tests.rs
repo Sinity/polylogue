@@ -500,4 +500,27 @@ fn a_hit_whose_block_is_gone_is_left_out_before_its_entry_is() {
     assert_eq!(crate::text_rows::index_pending(&index).unwrap(), 2);
     assert_eq!(hits(&index), 1);
     assert_eq!(found(&index, "\"walrus\"", "").len(), 1);
+    // A new block can get the number of a removed one, in the same message:
+    // the old entry says nothing of its text.
+    index
+        .execute_batch(
+            "CREATE TEMP TABLE was AS SELECT * FROM block;
+             DELETE FROM block;
+             UPDATE temp.was SET kind = 'thinking';",
+        )
+        .unwrap();
+    let columns: String = index
+        .query_row(
+            "SELECT group_concat(name) FROM pragma_table_info('block')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    index
+        .execute_batch(&format!(
+            "INSERT INTO main.block({columns}) SELECT {columns} FROM temp.was"
+        ))
+        .unwrap();
+    assert_eq!(found(&index, "\"walrus\"", "").len(), 1);
+    assert_eq!(hits(&index), 0);
 }

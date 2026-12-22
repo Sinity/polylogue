@@ -545,6 +545,9 @@ impl Worker {
             "finish"
         };
         crate::fault::check("search.read_queue", kind)?;
+        if after == FIRST_SEARCH_KEY {
+            self.settle_unfinished()?;
+        }
         let written = match self.part {
             Part::Output(number) => self.output_batch(number, after, through, kind),
             Part::Prose => {
@@ -561,15 +564,39 @@ impl Worker {
         let Some((last, written)) = written else {
             return Ok(None);
         };
+        self.settle(written)?;
+        // A later commit that overtook this read leaves its queue row for
+        // ordinary catch-up. It cannot keep the older request here.
+        Ok(Some(last))
+    }
+
+    /// Asks the writer to settle the queue rows `written` answers.
+    fn settle(&mut self, written: crate::text_rows::WrittenEntries) -> Result<()> {
         if !written.is_empty() {
             let (reply, answer) = sync_channel(1);
             self.queue
                 .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
             self.settling.push_back(answer);
         }
-        // A later commit that overtook this read leaves its queue row for
-        // ordinary catch-up. It cannot keep the older request here.
-        Ok(Some(last))
+        Ok(())
+    }
+
+    /// Commits and settles what a walk that stopped early wrote, before
+    /// another starts from the first row. Read again, a row would have two
+    /// settles, and the second could answer a change queued after the first.
+    fn settle_unfinished(&mut self) -> Result<()> {
+        let Some((_, Target::Prose(writer, written))) = self.opened.as_mut() else {
+            return Ok(());
+        };
+        if written.rows.is_empty() {
+            return Ok(());
+        }
+        let paths = Some(self.queue.location.paths());
+        let rows = crate::search::prose::queue::commit(writer, written, paths)
+            // The writer that failed takes no more.
+            .inspect_err(|_| self.opened = None)?;
+        self.settle(crate::text_rows::WrittenEntries::Prose(rows))?;
+        self.settled()
     }
 
     fn output_batch(

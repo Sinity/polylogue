@@ -117,8 +117,9 @@ const PROSE_RANK: &str = "prose_hit.rank";
 /// conditions on `prose_hit`; `limit` keeps the best that many, ties by
 /// block.
 ///
-/// An entry whose owner waits in the queue counts only while the rows still
-/// say what it says, so a hit never names a row that is gone.
+/// An entry whose owner waits in the queue counts only while its text is the
+/// one it was written from and the rows still say what it says, so a hit
+/// never names a row that is gone or a text it no longer has.
 pub(crate) fn prose_hits(
     kind: prose::Kind,
     expression: &str,
@@ -139,9 +140,11 @@ pub(crate) fn prose_hits(
         }
         _ => format!(
             "(prose_hit.block*2 NOT IN (SELECT owner FROM main.prose_pending) \
-             OR EXISTS(SELECT 1 FROM block pb JOIN message pm ON pm.pk=pb.message_pk \
-               WHERE pb.pk=prose_hit.block AND pm.pk=prose_hit.message \
+             OR EXISTS(SELECT 1 FROM main.prose_pending q JOIN block pb ON pb.pk=prose_hit.block \
+               JOIN message pm ON pm.pk=pb.message_pk \
+               WHERE q.owner=prose_hit.block*2 AND NOT q.replaced AND pm.pk=prose_hit.message \
                AND pm.session_pk=prose_hit.session AND pm.at IS prose_hit.at \
+               AND pm.at_until IS prose_hit.at_until \
                AND ({})=prose_hit.own AND {}=prose_hit.eligible))",
             crate::session_sql::own_messages("pm", None),
             prose::queue::eligible("pm")

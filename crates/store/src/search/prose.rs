@@ -417,6 +417,7 @@ impl Prose {
 
 /// The one writer of an index.
 pub(crate) struct Writer {
+    prose: Arc<Prose>,
     writer: IndexWriter,
     fields: Fields,
     commit: Commit,
@@ -441,6 +442,7 @@ impl Writer {
         let fields = Fields::of(&prose.index.schema())?;
         let commit = commit_of(&prose.index)?;
         Ok(Self {
+            prose,
             writer,
             fields,
             commit,
@@ -483,6 +485,11 @@ impl Writer {
             .transpose()?;
         prepared.commit().map_err(failed)?;
         drop(publication);
+        // The commit renamed its metadata file into place. Queue rows leave
+        // the index once this returns, so the rename must be on disk.
+        if let Some(directory) = &self.prose.directory {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
         self.commit = commit;
         Ok(())
     }

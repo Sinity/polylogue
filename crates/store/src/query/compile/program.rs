@@ -447,7 +447,7 @@ impl<'a> Compiler<'a> {
                 counted_by_hits: match &parts.ranking {
                     Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
                         "SELECT count(DISTINCT message), 0 FROM ({})",
-                        text.leg.hits("", false, None)
+                        text.leg.hits(&text.leg.shown, false, None)
                     )),
                     _ => None,
                 },

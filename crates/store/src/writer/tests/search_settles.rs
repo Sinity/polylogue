@@ -94,17 +94,7 @@ impl Settles {
                 .unwrap();
         }
 
-        let (sender, requests) = sync_channel(64);
-        let queue = Arc::new(WriterQueue {
-            summary_workers: Mutex::default(),
-            bulk: Mutex::new(Some(sender)),
-            wake: Arc::new(Mutex::new(None)),
-            location: w.archive.clone(),
-            files: Weak::new(),
-            commits: Arc::default(),
-            published: Arc::default(),
-            dispatch: Default::default(),
-        });
+        let (queue, requests) = stand_in_queue(&w);
         let mut worker = Worker::new(
             Part::Output(file),
             index_db,
@@ -242,6 +232,81 @@ impl Settles {
             .swap_remove(self.file);
         has_entry(&path, text)
     }
+}
+
+/// The queue of a writer that is not there, and what is sent to it.
+fn stand_in_queue(w: &TestArchive) -> (Arc<WriterQueue>, Receiver<IndexWriterMessage>) {
+    let (sender, requests) = sync_channel(64);
+    let queue = Arc::new(WriterQueue {
+        summary_workers: Mutex::default(),
+        bulk: Mutex::new(Some(sender)),
+        wake: Arc::new(Mutex::new(None)),
+        location: w.archive.clone(),
+        files: Weak::new(),
+        commits: Arc::default(),
+        published: Arc::default(),
+        dispatch: Default::default(),
+    });
+    (queue, requests)
+}
+
+/// A wait that arrives while a long walk has entries uncommitted starts from
+/// the first row. Each queue row still has one settle: a second could answer
+/// a change queued after the first.
+#[test]
+fn a_search_wait_during_a_long_prose_walk_settles_each_row_once() {
+    let mut w = test_archive();
+    fault::clear();
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
+    for n in 0..3 {
+        let name = format!("text-{n}");
+        let message = text_message(&name, &name, Role::User, &format!("walrus {n}"), None);
+        w.store_reading(
+            batch(&name, Route::Capture, 0, vec![row(0, message)], &[&name]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+    }
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    w.writer.stop();
+    fault::clear();
+    let index_db = w.archive.index_db().canonicalize().unwrap();
+    let index = rusqlite::Connection::open(&index_db).unwrap();
+    index.busy_timeout(Duration::from_secs(30)).unwrap();
+    let waiting = |index: &rusqlite::Connection| -> i64 {
+        index
+            .query_row("SELECT count(*) FROM prose_pending", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(waiting(&index), 3);
+    let (queue, requests) = stand_in_queue(&w);
+    let mut worker = Worker::new(Part::Prose, index_db, queue, w.archive.stop().child(), 4, 1);
+    let answering = std::thread::spawn(move || {
+        let mut settled = Vec::new();
+        for request in requests {
+            if let IndexWriterMessage::SearchSettle(entries, _) = &request
+                && let crate::text_rows::WrittenEntries::Prose(rows) = entries.as_ref()
+            {
+                settled.extend(rows.iter().map(|(key, _)| *key));
+            }
+            answer(&index, request);
+        }
+        (settled, waiting(&index))
+    });
+    // The first batch holds one row and commits nothing.
+    let mut after = None;
+    assert!(worker.step(Vec::new(), &mut after));
+    let (reply, waited_on) = sync_channel(1);
+    let waits = SearchWait::for_threads(vec![i64::MAX - 1], reply, None).collect();
+    worker.step(waits, &mut after);
+    waited_on.recv().unwrap().unwrap();
+    drop(worker);
+    let (mut settled, left) = answering.join().unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(settled.len(), 3);
+    settled.sort_unstable();
+    settled.dedup();
+    assert_eq!(settled.len(), 3);
 }
 
 fn has_entry(file: &std::path::Path, text: i64) -> bool {

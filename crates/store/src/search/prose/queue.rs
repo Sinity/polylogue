@@ -230,13 +230,14 @@ pub(crate) fn settle(tx: &Connection, rows: &[(Key, i64)]) -> Result<u64> {
     Ok(settled)
 }
 
-/// Queues every block and document that has prose; returns how many.
+/// Queues every block and document that has prose, for an index that holds
+/// no entry of an earlier text; returns how many.
 pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     let queued = conn.execute(
-        "INSERT INTO prose_pending(owner, change)
-         SELECT pk * 2, 1 FROM block WHERE kind IN ('text', 'thinking') AND text_id IS NOT NULL
+        "INSERT INTO prose_pending(owner, change, replaced)
+         SELECT pk * 2, 1, 0 FROM block WHERE kind IN ('text', 'thinking') AND text_id IS NOT NULL
          UNION ALL
-         SELECT DISTINCT document_pk * 2 + 1, 1 FROM document_block
+         SELECT DISTINCT document_pk * 2 + 1, 1, 0 FROM document_block
          WHERE kind = 'text' AND text_id IS NOT NULL
          ON CONFLICT (owner) DO UPDATE SET change = change + 1",
         [],

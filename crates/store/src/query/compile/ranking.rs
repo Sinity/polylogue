@@ -138,6 +138,9 @@ pub(crate) struct FullTextPart {
     /// for tool output.
     pub prose: Option<(crate::search::prose::Kind, String)>,
     pub ctes: std::ops::Range<usize>,
+    /// The condition that a prose hit's session is shown by default, for a
+    /// statement that reads the hits and no row of theirs.
+    pub shown: String,
     /// The same membership relation without scores or chosen sources.
     pub matching: Vec<String>,
     /// The hit CTEs reading the scope's candidate blocks, when the scope

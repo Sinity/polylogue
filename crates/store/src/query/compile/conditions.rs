@@ -450,6 +450,7 @@ impl<'a> Compiler<'a> {
             prose: units::Hits::prose(index, scope.unit)
                 .map(|(kind, conditions)| (kind, conditions.to_owned())),
             ctes: start..start,
+            shown: String::new(),
             matching: vec![],
             scoped: scoped_ctes,
         };

@@ -141,20 +141,17 @@ impl Compiler<'_> {
             leg.name,
             leg.hits("", true, None)
         );
+        // Few sessions are hidden, and finding which reads them all: only a
+        // count, which may read the hits alone, asks it of them.
+        if !visible.is_empty() {
+            leg.shown = format!(" AND {}", in_sessions(&visible));
+        }
         if let Some(hits) = leg.matching.first().cloned() {
             debug_assert!(hits.starts_with(&leg.name));
-            // Few sessions are hidden, and finding which reads them all: only
-            // the membership, which a count may read alone, asks it of the
-            // hits.
-            let visible = if visible.is_empty() {
-                String::new()
-            } else {
-                format!(" AND {}", in_sessions(&visible))
-            };
             leg.matching[0] = format!(
                 "{} AS MATERIALIZED ({})",
                 leg.name,
-                leg.hits(&visible, false, None)
+                leg.hits(&leg.shown, false, None)
             );
         }
         Ok(covered)
