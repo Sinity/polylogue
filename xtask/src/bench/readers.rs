@@ -1,8 +1,8 @@
-//! What readers get from two builds over the same inputs, and what it
-//! costs them. Each side is a `polylogue` executable and the archive it
-//! converged from one sample (`bench cold --keep-archive`). The two archives
-//! may be laid out differently; what is compared is what the command line
-//! answers: status counts, session listings with their summary columns,
+//! What readers get from a finished archive, and what it costs them. A side
+//! is a `polylogue` executable and the archive it converged from a sample
+//! (`bench cold --keep-archive`); each side's figures are one results file.
+//! Two sides over the same inputs are also compared. Their archives may be
+//! laid out differently; what is compared is what the command line answers: status counts, session listings with their summary columns,
 //! sessions read in full page by page, the stable SQL views, queries and
 //! measurements, and searches with their snippets.
 //!
@@ -13,6 +13,7 @@
 //! (`POLYLOGUE_LOG_PERFORMANCE=1`). The budget of each call's latency class
 //! (docs/operations.md, latency classes) is printed beside the times.
 
+use super::results::{Figures, Results};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -313,17 +314,22 @@ fn first_difference(a: &Value, b: &Value, path: &str) -> Option<String> {
 struct Probe {
     name: String,
     class: &'static str,
-    /// The command line of each side: the same, except where it carries a
+    /// The command line for every side, or one for each where it carries a
     /// cursor, which only the side that issued it can read.
-    args: [Vec<String>; 2],
+    args: Vec<Vec<String>>,
+}
+
+impl Probe {
+    fn args(&self, side: usize) -> &[String] {
+        self.args.get(side).unwrap_or(&self.args[0])
+    }
 }
 
 fn same(name: &str, class: &'static str, args: &[&str]) -> Probe {
-    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     Probe {
         name: name.to_owned(),
         class,
-        args: [args.clone(), args],
+        args: vec![args.iter().map(|arg| (*arg).to_owned()).collect()],
     }
 }
 
@@ -596,8 +602,8 @@ fn walk(served: &Served, reference: &str, view: Option<&str>) -> Result<Walk, St
     }
 }
 
-fn page_probe(name: String, session: &str, cursors: [&Option<String>; 2]) -> Probe {
-    let args = cursors.map(|cursor| {
+fn page_probe(name: String, session: &str, cursors: &[&Option<String>]) -> Probe {
+    let page = |cursor: &&Option<String>| {
         let mut args = vec![
             format!("session:{session}"),
             "read".to_owned(),
@@ -608,11 +614,11 @@ fn page_probe(name: String, session: &str, cursors: [&Option<String>; 2]) -> Pro
             args.extend(["--cursor".to_owned(), cursor.clone()]);
         }
         args
-    });
+    };
     Probe {
         name,
         class: "read",
-        args,
+        args: cursors.iter().map(page).collect(),
     }
 }
 
@@ -629,21 +635,24 @@ pub(super) fn run(
     every_session: bool,
     messages: &[String],
 ) -> Result<(), String> {
-    let [a, b] = sides else {
-        return Err(
-            "give --side twice: the build compared against, then the build compared".into(),
-        );
+    let comparing = match sides {
+        [_] => false,
+        [_, _] => true,
+        _ => return Err("give --side once, or twice to compare two builds".into()),
     };
+    if !comparing && (every_session || !messages.is_empty()) {
+        return Err("--every-session and --message compare two sides".into());
+    }
     fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let out = std::path::absolute(out).map_err(|e| e.to_string())?;
-    let mut served = [
-        Served::prepare(a, &out, index_root)?,
-        Served::prepare(b, &out, index_root)?,
-    ];
+    let mut served = sides
+        .iter()
+        .map(|side| Served::prepare(side, &out, index_root))
+        .collect::<Result<Vec<_>, _>>()?;
     for side in &mut served {
         side.start()?;
     }
-    let labels = [a.label.as_str(), b.label.as_str()];
+    let labels: Vec<&str> = sides.iter().map(|side| side.label.as_str()).collect();
     let mut differences: Vec<Value> = Vec::new();
     let mut compared = 0_u64;
     let mut differs = |what: String, difference: Option<String>| {
@@ -695,45 +704,46 @@ pub(super) fn run(
     let mut probes = fixed_probes();
     for session in &chosen {
         let reference = format!("session:{session}");
-        let walks = [
-            walk(&served[0], &reference, None)?,
-            walk(&served[1], &reference, None)?,
-        ];
-        differs(
-            format!("{session} read in full"),
-            (walks[0].pages != walks[1].pages).then(|| {
-                format!(
-                    "{} pages and {} lines against {} and {}; first differing page {}",
-                    walks[0].pages.len(),
-                    walks[0].lines,
-                    walks[1].pages.len(),
-                    walks[1].lines,
-                    walks[0]
-                        .pages
-                        .iter()
-                        .zip(&walks[1].pages)
-                        .position(|(x, y)| x != y)
-                        .map_or("none in common".to_owned(), |n| n.to_string())
-                )
-            }),
-        );
+        let walks = served
+            .iter()
+            .map(|side| walk(side, &reference, None))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let [left, right] = &walks[..] {
+            differs(
+                format!("{session} read in full"),
+                (left.pages != right.pages).then(|| {
+                    format!(
+                        "{} pages and {} lines against {} and {}; first differing page {}",
+                        left.pages.len(),
+                        left.lines,
+                        right.pages.len(),
+                        right.lines,
+                        left.pages
+                            .iter()
+                            .zip(&right.pages)
+                            .position(|(x, y)| x != y)
+                            .map_or("none in common".to_owned(), |n| n.to_string())
+                    )
+                }),
+            );
+        }
         let lines = walks[0].lines;
-        let at = |n: usize| [&walks[0].cursors[n], &walks[1].cursors[n]];
-        let pages = walks[0].pages.len().min(walks[1].pages.len());
+        let at = |n: usize| -> Vec<_> { walks.iter().map(|walk| &walk.cursors[n]).collect() };
+        let pages = walks.iter().map(|walk| walk.pages.len()).min().unwrap_or(1);
         probes.push(page_probe(
             format!("first page of a session of {lines} lines"),
             session,
-            at(0),
+            &at(0),
         ));
         probes.push(page_probe(
             format!("a page from the middle of a session of {lines} lines"),
             session,
-            at(pages / 2),
+            &at(pages / 2),
         ));
         probes.push(page_probe(
             format!("a page near the end of a session of {lines} lines"),
             session,
-            at(pages - 1),
+            &at(pages - 1),
         ));
     }
     for id in messages {
@@ -768,55 +778,60 @@ pub(super) fn run(
     } else {
         chosen.clone()
     };
-    let (sessions_rows, difference) =
-        compare_sql_rows("SELECT * FROM v1_sessions ORDER BY id", read, |rows| {
-            if every_session {
-                every.extend(
-                    rows.iter()
-                        .filter_map(|row| row["id"].as_str().map(str::to_owned)),
-                );
+    let mut stable_view_rows = BTreeMap::new();
+    if comparing {
+        let (sessions_rows, difference) =
+            compare_sql_rows("SELECT * FROM v1_sessions ORDER BY id", read, |rows| {
+                if every_session {
+                    every.extend(
+                        rows.iter()
+                            .filter_map(|row| row["id"].as_str().map(str::to_owned)),
+                    );
+                }
+            })?;
+        differs("v1_sessions".into(), difference);
+        let (links_rows, difference) = compare_sql_rows(
+            "SELECT * FROM v1_links ORDER BY parent, child, kind, reason",
+            read,
+            |_| {},
+        )?;
+        differs("v1_links".into(), difference);
+        stable_view_rows = BTreeMap::from([
+            ("v1_sessions", sessions_rows),
+            ("v1_links", links_rows),
+            ("v1_messages", [0; 2]),
+            ("v1_tool_calls", [0; 2]),
+        ]);
+        for session in &every {
+            let quoted = session.replace('\'', "''");
+            for (view, order) in [
+                ("v1_messages", "id"),
+                (
+                    "v1_tool_calls",
+                    "call_id, at, tool, action, command, path, outcome, exit_code",
+                ),
+            ] {
+                let statement =
+                    format!("SELECT * FROM {view} WHERE session = '{quoted}' ORDER BY {order}");
+                let (rows, difference) = compare_sql_rows(&statement, read, |_| {})?;
+                let total = stable_view_rows.get_mut(view).expect("a compared view");
+                total[0] += rows[0];
+                total[1] += rows[1];
+                differs(format!("{view} of {session}"), difference);
             }
-        })?;
-    differs("v1_sessions".into(), difference);
-    let (links_rows, difference) = compare_sql_rows(
-        "SELECT * FROM v1_links ORDER BY parent, child, kind, reason",
-        read,
-        |_| {},
-    )?;
-    differs("v1_links".into(), difference);
-    let mut stable_view_rows = BTreeMap::from([
-        ("v1_sessions", sessions_rows),
-        ("v1_links", links_rows),
-        ("v1_messages", [0; 2]),
-        ("v1_tool_calls", [0; 2]),
-    ]);
-    for session in &every {
-        let quoted = session.replace('\'', "''");
-        for (view, order) in [
-            ("v1_messages", "id"),
-            (
-                "v1_tool_calls",
-                "call_id, at, tool, action, command, path, outcome, exit_code",
-            ),
-        ] {
-            let statement =
-                format!("SELECT * FROM {view} WHERE session = '{quoted}' ORDER BY {order}");
-            let (rows, difference) = compare_sql_rows(&statement, read, |_| {})?;
-            let total = stable_view_rows.get_mut(view).expect("a compared view");
-            total[0] += rows[0];
-            total[1] += rows[1];
-            differs(format!("{view} of {session}"), difference);
         }
     }
 
     // Every call: its content compared, then timed cold and warm.
     let mut timings = Vec::new();
+    let mut figures = vec![Figures::default(); sides.len()];
     for probe in &probes {
         let mut cold = Vec::new();
         let mut warm = Vec::new();
         let mut contents = Vec::new();
         let mut failures = Vec::new();
-        for ((side, args), label) in served.iter_mut().zip(&probe.args).zip(labels) {
+        for (n, side) in served.iter_mut().enumerate() {
+            let (args, label) = (probe.args(n), labels[n]);
             side.restart_cold()?;
             let first = side.call(args);
             let mut later = Vec::new();
@@ -841,7 +856,9 @@ pub(super) fn run(
             ));
         }
         let difference = if failures.is_empty() {
-            first_difference(&contents[0], &contents[1], "")
+            contents
+                .get(1)
+                .and_then(|other| first_difference(&contents[0], other, ""))
         } else {
             Some(failures.join("; "))
         };
@@ -852,80 +869,74 @@ pub(super) fn run(
             "class": probe.class,
             "budget_ms": budget(probe.class),
             "equal": equal,
-            "sides": labels.iter().enumerate().map(|(n, label)| json!({
-                "side": label,
-                "cold_ms": cold[n].0, "cold_sqlite_steps": cold[n].1,
-                "warm_ms": warm[n].0, "warm_sqlite_steps": warm[n].1,
-            })).collect::<Vec<_>>(),
         }));
+        for (n, figures) in figures.iter_mut().enumerate() {
+            for (when, (ms, steps)) in [("cold", cold[n]), ("warm", warm[n])] {
+                figures.time(format!("{}.{when}_ms", probe.name), Some(ms));
+                figures.work(
+                    format!("{}.{when}_sqlite_steps", probe.name),
+                    Some(steps as f64),
+                );
+            }
+        }
     }
     for side in &mut served {
         side.stop()?;
     }
 
     println!(
-        "{:<58} {:>9} | {:>24} | {:>24} | same",
-        "call (cold / warm ms; warm SQLite steps)", "budget", labels[0], labels[1]
+        "call (cold / warm ms; warm SQLite steps): {}",
+        labels.join(" | ")
     );
     for timing in &timings {
-        let side = |n: usize| {
-            let side = &timing["sides"][n];
-            format!(
-                "{:>7.1} /{:>7.1};{:>8}",
-                side["cold_ms"].as_f64().unwrap_or(0.0),
-                side["warm_ms"].as_f64().unwrap_or(0.0),
-                side["warm_sqlite_steps"].as_u64().unwrap_or(0)
-            )
-        };
-        println!(
-            "{:<58} {:>9} | {} | {} | {}",
-            timing["call"]
-                .as_str()
-                .unwrap_or_default()
-                .chars()
-                .take(58)
-                .collect::<String>(),
-            timing["budget_ms"]
-                .as_f64()
-                .map_or("-".to_owned(), |ms| format!("{ms:.0} ms")),
-            side(0),
-            side(1),
-            if timing["equal"] == true { "yes" } else { "NO" }
-        );
+        let name = timing["call"].as_str().unwrap_or_default();
+        let budget = timing["budget_ms"]
+            .as_f64()
+            .map_or("-".to_owned(), |ms| format!("{ms:.0} ms"));
+        print!("{:<58.58} {budget:>9}", name);
+        for figures in &figures {
+            let figure = |what: &str| figures.get(&format!("{name}.{what}")).unwrap_or(0.0);
+            print!(
+                " | {:>7.1} /{:>7.1};{:>8}",
+                figure("cold_ms"),
+                figure("warm_ms"),
+                figure("warm_sqlite_steps")
+            );
+        }
+        println!("{}", if timing["equal"] == true { "" } else { " | NO" });
     }
     let different = differences.len();
-    let rows_compared = [0, 1].map(|side| {
-        stable_view_rows["v1_messages"][side] + stable_view_rows["v1_tool_calls"][side]
-    });
-    println!(
-        "{compared} comparisons, {different} different; {} sessions' rows in the stable views ({} and {} rows)",
-        every.len(),
-        rows_compared[0],
-        rows_compared[1]
-    );
-    let report = json!({
-        "schema": "polylogue-bench-readers/1",
-        "sides": sides.iter().map(|side| json!({
-            "label": side.label, "binary": side.binary, "archive": side.archive,
-        })).collect::<Vec<_>>(),
-        "sessions_read_whole": chosen,
-        "messages_read_with_trace": messages,
-        "stable_view_rows": stable_view_rows,
-        "comparisons": compared,
-        "differences": differences,
-        "calls": timings,
-    });
-    let path = out.join("readers.json");
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
-    println!("report: {}", path.display());
-    if different == 0 {
-        Ok(())
-    } else {
-        Err(format!("{different} reader answers differ"))
+    if comparing {
+        println!(
+            "{compared} comparisons, {different} different; {} sessions' rows in the stable views",
+            every.len()
+        );
+    }
+    let run = run_id("readers");
+    for (side, figures) in sides.iter().zip(figures) {
+        let results = Results {
+            workload: "readers",
+            run: run.clone(),
+            binary: results::binary(&side.binary, true)?,
+            sample: json!({"sessions_read_whole": chosen, "messages_read_with_trace": messages}),
+            conditions: json!({"index_root": index_root}),
+            outcome: "completed".into(),
+            quiet: None,
+            figures,
+            detail: json!({
+                "archive": side.archive,
+                "calls": timings,
+                "comparisons": compared,
+                "differences": differences,
+                "stable_view_rows": stable_view_rows,
+            }),
+        };
+        println!("{}", results.write(&out.join(&side.label))?.display());
+    }
+    match different {
+        0 => Ok(()),
+        _ if comparing => Err(format!("{different} reader answers differ")),
+        _ => Err(format!("{different} calls failed")),
     }
 }
 
