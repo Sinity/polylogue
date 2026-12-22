@@ -261,6 +261,12 @@ pub const HARNESSES: &[Harness] = &[
             ("StopFailure", "2.1.316"),
             ("SubagentStart", "2.1.316"),
             ("Elicitation", "2.1.316"),
+            // Not WorktreeCreate: a hook on it replaces Claude Code's own
+            // worktree creation. FileChanged needs the files to watch.
+            ("ElicitationResult", "2.1.355"),
+            ("PostCompact", "2.1.355"),
+            ("CwdChanged", "2.1.355"),
+            ("Setup", "2.1.355"),
         ],
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: Some("PermissionRequest"),
