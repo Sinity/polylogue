@@ -822,5 +822,12 @@ fn library_files_are_read_without_a_conversation() {
             3,
             "{round}"
         );
+        // The file with a reader is read; the two members, one input as
+        // they hold the same bytes, are kept as they are.
+        let files = reader.file_counts(&crate::parser_contracts()).unwrap();
+        let total = |state| files.total(state);
+        use polylogue_store::read::FileState;
+        assert_eq!(total(FileState::Side), 1, "{round}");
+        assert_eq!(total(FileState::NoReader), 0, "{round}");
     }
 }

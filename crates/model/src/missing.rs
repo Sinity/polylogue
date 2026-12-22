@@ -212,10 +212,11 @@ impl Missing {
 }
 
 /// Whether an origin read as stored bytes only holds the side files of a
-/// tool (tool outputs, file history, todos, ...) rather than sessions of a
-/// tool with no reader yet (`pi`, `llm`).
+/// tool (tool outputs, file history, todos, ...) or the files an export
+/// carries beside its conversations, rather than sessions of a tool with no
+/// reader yet (`pi`, `llm`).
 pub fn is_side_file_origin(origin: &str) -> bool {
-    matches!(origin, "tool-context" | "tool-database")
+    matches!(origin, "tool-context" | "tool-database" | "export-file")
 }
 
 /// Whether a reply with these items is degraded: some item is not a note.
