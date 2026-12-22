@@ -1248,7 +1248,7 @@ impl WriterThread {
         preparation: Option<&crate::user_writes::PreparationContext>,
         step: Option<&polylogue_model::authored::LineStep>,
     ) -> WriteOutcome {
-        use crate::authored_records::lines::{self, Step};
+        use crate::authored_records::lines;
         let location = self.shared.location.clone();
         crate::fault::check("write.user", &request.id)?;
         scoped::require_current(&location, scope)?;
@@ -1261,12 +1261,10 @@ impl WriterThread {
             {
                 return Err(StoreError::Conflict(request.id.clone()));
             }
-            match lines::step(&self.conn, step, &request.machine, &request.authorship)? {
-                Step::Bound(receipt) => {
-                    return crate::user_state::committed(&self.conn, &receipt);
-                }
-                Step::Historical(_) => return Err(StoreError::Conflict(request.id.clone())),
-                Step::Missing => {}
+            if let Some(receipt) =
+                lines::step(&self.conn, step, &request.machine, &request.authorship)?
+            {
+                return crate::user_state::committed(&self.conn, &receipt);
             }
         }
         let UserRequest {

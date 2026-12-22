@@ -835,10 +835,7 @@ fn recorded_history_only_invalidates_counts_that_read_it() {
     assert!(count("sessions", &opts, 1));
     assert!(count("queries", &opts, 0));
 
-    let object =
-        polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default(), |_| {
-            Ok(())
-        })
+    let object = polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default())
         .unwrap()
         .query_object()
         .unwrap();

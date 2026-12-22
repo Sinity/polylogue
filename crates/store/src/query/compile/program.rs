@@ -69,7 +69,7 @@ impl<'a> Compiler<'a> {
             with => with,
         };
         let mut relation = self.selection_rows(selection, &mut parts, &ctes, count_relation)?;
-        if self.explain {
+        if self.explains {
             self.why = self.explanations(&parts);
         }
         if !selection.attach.is_empty() {
@@ -184,7 +184,7 @@ impl<'a> Compiler<'a> {
             where_sql.push(self.lower(filter, &scope, cx)?);
         }
         self.snippet_terms.extend(selection.search.terms.clone());
-        if self.explain {
+        if self.explains {
             for clause in &selection.clauses {
                 let saved_ctes = std::mem::take(&mut self.ctes);
                 let result = self.lower(&clause.filter, &scope, cx.inner());
@@ -527,7 +527,7 @@ impl<'a> Compiler<'a> {
         // `similar:` orders and never filters: the count reads the selected
         // rows without their similarity, and the rows without a vector by
         // whether any of their texts has one, so it scores nothing.
-        let count = (keyed || self.explain).then(|| match ranking.and_then(Ranking::has_vector) {
+        let count = (keyed || self.counts).then(|| match ranking.and_then(Ranking::has_vector) {
             Some(has_vector) if count_relation.is_some() => format!(
                 "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {count_from} WHERE {count_where}"
             ),

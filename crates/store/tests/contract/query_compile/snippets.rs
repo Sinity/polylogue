@@ -135,7 +135,6 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
         "hydration SQL must not materialize search CTEs: {}",
         keyed.hydration.as_deref().unwrap()
     );
-    assert_eq!(program.why.len(), 1);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let rows = reader.query_rows(&program).unwrap();
@@ -143,9 +142,12 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     assert_eq!(rows[0]["id"], "claude-code:snippets");
     assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     // Empty-result explanation query for the clause remains executable.
-    let empty = compile("alpha nonexistentwordxyz", &opts(&[])).unwrap();
-    let params = polylogue_store::selection::values(&empty.params);
-    let report = polylogue_store::query::execute::why(&reader, &empty, &params).unwrap();
+    let options = opts(&[]);
+    let plan = reader
+        .prepare_query_plan("alpha nonexistentwordxyz", &options)
+        .unwrap();
+    let empty = reader.explanations(&plan, &options).unwrap().unwrap();
+    let report = polylogue_store::query::execute::why(&reader, &empty).unwrap();
     let alpha = report.iter().find(|e| e.clause == "alpha").unwrap();
     let missing = report
         .iter()
@@ -161,7 +163,7 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     );
     let stopped = limit.scope(|| pool.reader()).unwrap();
     limit.stop_by(std::time::Instant::now());
-    let report = polylogue_store::query::execute::why(&stopped, &empty, &params).unwrap();
+    let report = polylogue_store::query::execute::why(&stopped, &empty).unwrap();
     assert!(
         report
             .iter()
@@ -203,4 +205,29 @@ fn session_since_uses_last_active_index_with_period_bound() {
     let later = compile("since:1970-01-01T00:00:10Z", &opts(&[])).unwrap();
     let rows = reader.query_rows(&later).unwrap();
     assert!(rows.is_empty());
+}
+
+/// An answer already read stands when the deadline passes before the counts
+/// that explain it are prepared.
+#[test]
+fn explanations_the_deadline_stops_are_absent() {
+    let fixture = WriterArchive::new();
+    let options = opts(&[]);
+    let pool = fixture.reads().unwrap();
+    let limit = polylogue_store::read::limit::ReadLimit::new(
+        std::time::Duration::from_secs(60),
+        Default::default(),
+    );
+    limit.scope(|| {
+        let reader = pool.reader().unwrap();
+        let plan = reader
+            .prepare_query_plan(
+                "annotations where kind:method applies:repo:synthetic",
+                &options,
+            )
+            .unwrap();
+        assert!(reader.explanations(&plan, &options).unwrap().is_some());
+        limit.stop_by(std::time::Instant::now());
+        assert!(reader.explanations(&plan, &options).unwrap().is_none());
+    });
 }

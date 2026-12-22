@@ -30,10 +30,11 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a message holds, as one source states it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 enum Body {
     /// One text block; the number picks the text.
     Text(u8),
+    #[default]
     Nothing,
     /// A tool call named after its message.
     Call,
@@ -45,7 +46,7 @@ enum Body {
 }
 
 /// One message as one source states it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Turn {
     name: String,
     /// Named by its content: a later rewrite of its file that no longer
@@ -74,7 +75,7 @@ struct Turn {
 /// One event: the message it follows, whether it has a record range of its
 /// own, its time, and which of a few kinds it is. An event about its input
 /// names no session and has its record's range.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct StatedEvent {
     after: Option<String>,
     /// The message it follows is named in the other session.
@@ -87,7 +88,7 @@ struct StatedEvent {
     of_input: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Header {
     subagent: bool,
     title: Option<u8>,
@@ -97,7 +98,7 @@ struct Header {
     in_directory: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Doc {
     id: u8,
     text: u8,
@@ -131,7 +132,7 @@ struct Part {
 }
 
 /// The outcome of the call a message of this name makes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct Outcome {
     name: String,
     native_call: bool,
@@ -161,6 +162,20 @@ struct Input {
     /// The parse that stands at the end fails at the chain's start: the
     /// one that replaces the others, or the only one.
     fails: bool,
+}
+
+fn chain(name: &'static str, route: Route, session: &'static str, parts: Vec<Part>) -> Input {
+    Input {
+        name,
+        route,
+        session,
+        repeats: false,
+        parts,
+        older: None,
+        reparsed: false,
+        delivered: false,
+        fails: false,
+    }
 }
 
 /// A file saved several times: its distinct contents, and which of them
@@ -1968,61 +1983,26 @@ mod saved_cases {
     fn a_call_then_a_part_holding_only_a_header() {
         same_rows_in_any_order((
             World {
-                inputs: vec![Input {
-                    name: "a",
-                    route: Route::Live,
-                    session: "s",
-                    repeats: false,
-                    parts: vec![
+                inputs: vec![chain(
+                    "a",
+                    Route::Live,
+                    "s",
+                    vec![
                         Part {
                             turns: vec![Turn {
                                 name: "t3".into(),
-                                content_named: false,
-                                at: None,
                                 body: Body::Call,
-                                stop: false,
-                                model: None,
-                                output_tokens: None,
-                                parent: None,
-                                call_elsewhere: false,
-                                native_call: false,
-                                order: 0,
-                                id_elsewhere: false,
+                                ..Default::default()
                             }],
-                            header: None,
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         },
                         Part {
-                            turns: vec![],
-                            header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
-                            }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            header: Some(Header::default()),
+                            ..Default::default()
                         },
                     ],
-                    older: None,
-                    reparsed: false,
-                    delivered: false,
-                    fails: false,
-                }],
-                rewritten: None,
+                )],
+                ..Default::default()
             },
             vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             vec![false, false, false, false, false, false, false, false],
@@ -2038,105 +2018,47 @@ mod saved_cases {
         same_rows_in_any_order((
             World {
                 inputs: vec![
-                    Input {
-                        name: "b2",
-                        route: Route::Capture,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![Part {
+                    chain(
+                        "b2",
+                        Route::Capture,
+                        "s",
+                        vec![Part {
                             turns: vec![Turn {
                                 name: "t2".into(),
-                                content_named: false,
-                                at: None,
                                 body: Body::Text(0),
-                                stop: false,
-                                model: None,
-                                output_tokens: None,
-                                parent: None,
-                                call_elsewhere: false,
-                                native_call: false,
-                                order: 0,
-                                id_elsewhere: false,
+                                ..Default::default()
                             }],
-                            header: None,
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
-                    Input {
-                        name: "x",
-                        route: Route::Export,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![Part {
+                    ),
+                    chain(
+                        "x",
+                        Route::Export,
+                        "s",
+                        vec![Part {
                             turns: vec![Turn {
                                 name: "t2".into(),
-                                content_named: false,
-                                at: None,
                                 body: Body::Text(0),
-                                stop: false,
-                                model: None,
-                                output_tokens: None,
                                 parent: Some(true),
-                                call_elsewhere: false,
-                                native_call: false,
-                                order: 0,
-                                id_elsewhere: false,
+                                ..Default::default()
                             }],
-                            header: None,
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
-                    Input {
-                        name: "o",
-                        route: Route::Live,
-                        session: "o",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![],
+                    ),
+                    chain(
+                        "o",
+                        Route::Live,
+                        "o",
+                        vec![Part {
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
                                 records_copy: true,
-                                in_directory: false,
+                                ..Default::default()
                             }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
+                    ),
                 ],
-                rewritten: None,
+                ..Default::default()
             },
             vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             vec![false, false, false, false, false, false, false, false],
@@ -2153,244 +2075,158 @@ mod saved_cases {
             World {
                 inputs: vec![
                     Input {
-                        name: "b3",
-                        route: Route::Capture,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![Turn {
-                                name: "t2".into(),
-                                content_named: false,
-                                at: None,
-                                body: Body::Call,
-                                stop: true,
-                                model: None,
-                                output_tokens: Some(2),
-                                parent: Some(false),
-                                call_elsewhere: false,
-                                id_elsewhere: false,
-                                native_call: false,
-                                order: 2,
-                            }],
-                            header: None,
-                            events: vec![StatedEvent {
-                                after: Some("t0".into()),
-                                after_elsewhere: false,
-                                ranged: true,
-                                at: None,
-                                kind: 0,
-                                of_input: false,
-                            }],
-                            documents: vec![Doc {
-                                id: 0,
-                                text: 0,
-                                time: None,
-                            }],
-                            link: Some((LinkKind::Continuation, false)),
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: Some(1),
-                        }],
-                        older: None,
                         reparsed: true,
-                        delivered: false,
-                        fails: false,
+                        ..chain(
+                            "b3",
+                            Route::Capture,
+                            "s",
+                            vec![Part {
+                                turns: vec![Turn {
+                                    name: "t2".into(),
+                                    body: Body::Call,
+                                    stop: true,
+                                    output_tokens: Some(2),
+                                    parent: Some(false),
+                                    order: 2,
+                                    ..Default::default()
+                                }],
+                                events: vec![StatedEvent {
+                                    after: Some("t0".into()),
+                                    ranged: true,
+                                    ..Default::default()
+                                }],
+                                documents: vec![Doc::default()],
+                                link: Some((LinkKind::Continuation, false)),
+                                repository: Some(1),
+                                ..Default::default()
+                            }],
+                        )
                     },
                     Input {
-                        name: "x",
-                        route: Route::Export,
-                        session: "c",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![Turn {
-                                name: "t1".into(),
-                                content_named: false,
-                                at: Some(1000),
-                                body: Body::Text(0),
-                                stop: true,
-                                model: Some(0),
-                                output_tokens: Some(1),
-                                parent: Some(false),
-                                call_elsewhere: false,
-                                id_elsewhere: true,
-                                native_call: false,
-                                order: 4,
-                            }],
-                            header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
-                            }),
-                            events: vec![],
-                            documents: vec![Doc {
-                                id: 0,
-                                text: 0,
-                                time: Some(2000),
-                            }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
-                        }],
                         older: Some(vec![Part {
                             turns: vec![
                                 Turn {
                                     name: "t0".into(),
-                                    content_named: false,
                                     at: Some(1000),
                                     body: Body::Text(0),
                                     stop: true,
                                     model: Some(1),
-                                    output_tokens: None,
-                                    parent: None,
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
                                     native_call: true,
                                     order: 2,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t1".into(),
-                                    content_named: false,
-                                    at: None,
                                     body: Body::Text(0),
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(true),
-                                    call_elsewhere: false,
                                     id_elsewhere: true,
-                                    native_call: false,
-                                    order: 0,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t3".into(),
-                                    content_named: false,
                                     at: Some(2000),
                                     body: Body::Result,
                                     stop: true,
-                                    model: None,
-                                    output_tokens: None,
-                                    parent: None,
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 7,
+                                    ..Default::default()
                                 },
                             ],
                             header: Some(Header {
                                 subagent: true,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
+                                ..Default::default()
                             }),
                             events: vec![
                                 StatedEvent {
                                     after: Some("t3".into()),
-                                    after_elsewhere: false,
                                     ranged: true,
                                     at: Some(2500),
-                                    kind: 0,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                                 StatedEvent {
                                     after: Some("stated-by-nothing".into()),
-                                    after_elsewhere: false,
                                     ranged: true,
                                     at: Some(2500),
-                                    kind: 0,
                                     of_input: true,
+                                    ..Default::default()
                                 },
                             ],
                             documents: vec![Doc {
                                 id: 1,
                                 text: 1,
-                                time: None,
+                                ..Default::default()
                             }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }]),
-                        reparsed: false,
                         delivered: true,
-                        fails: false,
+                        ..chain(
+                            "x",
+                            Route::Export,
+                            "c",
+                            vec![Part {
+                                turns: vec![Turn {
+                                    name: "t1".into(),
+                                    at: Some(1000),
+                                    body: Body::Text(0),
+                                    stop: true,
+                                    model: Some(0),
+                                    output_tokens: Some(1),
+                                    parent: Some(false),
+                                    id_elsewhere: true,
+                                    order: 4,
+                                    ..Default::default()
+                                }],
+                                header: Some(Header::default()),
+                                documents: vec![Doc {
+                                    time: Some(2000),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                        )
                     },
                 ],
                 rewritten: Some(Rewritten {
                     session: "s",
                     contents: vec![
                         Part {
-                            turns: vec![],
-                            header: None,
                             events: vec![
                                 StatedEvent {
                                     after: Some("t1".into()),
-                                    after_elsewhere: false,
-                                    ranged: false,
                                     at: Some(1500),
-                                    kind: 0,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                                 StatedEvent {
                                     after: Some("t1".into()),
                                     after_elsewhere: true,
-                                    ranged: false,
-                                    at: None,
-                                    kind: 0,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                             ],
-                            documents: vec![],
-                            link: None,
                             ordered: true,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         },
                         Part {
                             turns: vec![
                                 Turn {
                                     name: "user-00-0".into(),
                                     content_named: true,
-                                    at: None,
                                     body: Body::Result,
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(true),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 7,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t0".into(),
-                                    content_named: false,
                                     at: Some(3000),
                                     body: Body::Text(0),
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(true),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 2,
+                                    ..Default::default()
                                 },
                             ],
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
                                 records_copy: true,
                                 in_directory: true,
+                                ..Default::default()
                             }),
                             events: vec![
                                 StatedEvent {
@@ -2399,66 +2235,45 @@ mod saved_cases {
                                     ranged: true,
                                     at: Some(1500),
                                     kind: 1,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                                 StatedEvent {
                                     after: Some("t0".into()),
-                                    after_elsewhere: false,
-                                    ranged: false,
-                                    at: None,
                                     kind: 1,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                             ],
                             documents: vec![Doc {
                                 id: 1,
                                 text: 1,
-                                time: None,
+                                ..Default::default()
                             }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         },
                         Part {
-                            turns: vec![],
                             header: Some(Header {
                                 subagent: true,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
+                                ..Default::default()
                             }),
                             events: vec![
                                 StatedEvent {
                                     after: Some("t1".into()),
-                                    after_elsewhere: false,
-                                    ranged: false,
                                     at: Some(1500),
                                     kind: 2,
                                     of_input: true,
+                                    ..Default::default()
                                 },
                                 StatedEvent {
                                     after: Some("user-00-0".into()),
-                                    after_elsewhere: false,
                                     ranged: true,
                                     at: Some(2500),
-                                    kind: 0,
-                                    of_input: false,
+                                    ..Default::default()
                                 },
                             ],
-                            documents: vec![Doc {
-                                id: 0,
-                                text: 0,
-                                time: None,
-                            }],
+                            documents: vec![Doc::default()],
                             link: Some((LinkKind::Continuation, false)),
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
                             repository: Some(0),
+                            ..Default::default()
                         },
                     ],
                     revisions: vec![0, 1, 0, 1],
@@ -2483,111 +2298,69 @@ mod saved_cases {
             World {
                 inputs: vec![
                     Input {
-                        name: "a",
-                        route: Route::Live,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![],
-                            header: None,
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
-                        }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
                         fails: true,
+                        ..chain("a", Route::Live, "s", vec![Part::default()])
                     },
-                    Input {
-                        name: "b",
-                        route: Route::Capture,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![
+                    chain(
+                        "b",
+                        Route::Capture,
+                        "s",
+                        vec![
                             Part {
                                 turns: vec![
                                     Turn {
                                         name: "t1".into(),
-                                        content_named: false,
-                                        at: None,
                                         body: Body::Text(1),
                                         stop: true,
-                                        model: None,
-                                        output_tokens: None,
                                         parent: Some(false),
-                                        call_elsewhere: false,
-                                        id_elsewhere: false,
-                                        native_call: false,
                                         order: 6,
+                                        ..Default::default()
                                     },
                                     Turn {
                                         name: "t2".into(),
-                                        content_named: false,
-                                        at: None,
                                         body: Body::Call,
-                                        stop: false,
-                                        model: None,
-                                        output_tokens: None,
                                         parent: Some(false),
-                                        call_elsewhere: false,
-                                        id_elsewhere: false,
-                                        native_call: false,
                                         order: 6,
+                                        ..Default::default()
                                     },
                                     Turn {
                                         name: "t3".into(),
-                                        content_named: false,
-                                        at: None,
                                         body: Body::Text(0),
                                         stop: true,
-                                        model: None,
                                         output_tokens: Some(1),
                                         parent: Some(true),
                                         call_elsewhere: true,
                                         id_elsewhere: true,
-                                        native_call: false,
                                         order: 5,
+                                        ..Default::default()
                                     },
                                 ],
                                 header: Some(Header {
                                     subagent: true,
-                                    title: None,
-                                    records_copy: false,
                                     in_directory: true,
+                                    ..Default::default()
                                 }),
                                 events: vec![
                                     StatedEvent {
                                         after: Some("t3".into()),
-                                        after_elsewhere: false,
-                                        ranged: false,
-                                        at: None,
                                         kind: 2,
-                                        of_input: false,
+                                        ..Default::default()
                                     },
                                     StatedEvent {
                                         after: Some("t3".into()),
-                                        after_elsewhere: false,
                                         ranged: true,
                                         at: Some(2500),
                                         kind: 1,
                                         of_input: true,
+                                        ..Default::default()
                                     },
                                 ],
-                                documents: vec![],
-                                link: None,
-                                ordered: false,
                                 outcomes: vec![
                                     Outcome {
                                         name: "t3".into(),
-                                        native_call: false,
                                         failed: true,
                                         result_at: Some(3500),
+                                        ..Default::default()
                                     },
                                     Outcome {
                                         name: "t1".into(),
@@ -2596,228 +2369,138 @@ mod saved_cases {
                                         result_at: Some(2500),
                                     },
                                 ],
-                                other_session: None,
-                                filler: 0,
-                                repository: None,
+                                ..Default::default()
                             },
                             Part {
                                 turns: vec![
                                     Turn {
                                         name: "t0".into(),
-                                        content_named: false,
                                         at: Some(3000),
                                         body: Body::Text(1),
                                         stop: true,
-                                        model: None,
-                                        output_tokens: None,
-                                        parent: None,
                                         call_elsewhere: true,
-                                        id_elsewhere: false,
-                                        native_call: false,
                                         order: 5,
+                                        ..Default::default()
                                     },
                                     Turn {
                                         name: "t3".into(),
-                                        content_named: false,
-                                        at: None,
                                         body: Body::Text(1),
                                         stop: true,
-                                        model: None,
-                                        output_tokens: None,
                                         parent: Some(true),
-                                        call_elsewhere: false,
-                                        id_elsewhere: false,
-                                        native_call: false,
                                         order: 1,
+                                        ..Default::default()
                                     },
                                 ],
                                 header: Some(Header {
-                                    subagent: false,
                                     title: Some(0),
-                                    records_copy: false,
-                                    in_directory: false,
+                                    ..Default::default()
                                 }),
                                 events: vec![
                                     StatedEvent {
                                         after: Some("t3".into()),
                                         after_elsewhere: true,
                                         ranged: true,
-                                        at: None,
                                         kind: 2,
                                         of_input: true,
+                                        ..Default::default()
                                     },
                                     StatedEvent {
                                         after: Some("stated-by-nothing".into()),
                                         after_elsewhere: true,
-                                        ranged: false,
                                         at: Some(2500),
                                         kind: 2,
                                         of_input: true,
+                                        ..Default::default()
                                     },
                                 ],
                                 documents: vec![Doc {
                                     id: 1,
                                     text: 1,
-                                    time: None,
+                                    ..Default::default()
                                 }],
-                                link: None,
-                                ordered: false,
-                                outcomes: vec![],
-                                other_session: None,
-                                filler: 0,
                                 repository: Some(0),
+                                ..Default::default()
                             },
                         ],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
-                    Input {
-                        name: "b3",
-                        route: Route::Capture,
-                        session: "c",
-                        repeats: false,
-                        parts: vec![Part {
+                    ),
+                    chain(
+                        "b3",
+                        Route::Capture,
+                        "c",
+                        vec![Part {
                             turns: vec![
                                 Turn {
                                     name: "t0".into(),
-                                    content_named: false,
                                     at: Some(3000),
-                                    body: Body::Nothing,
                                     stop: true,
                                     model: Some(0),
-                                    output_tokens: None,
                                     parent: Some(true),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
-                                    order: 0,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t1".into(),
-                                    content_named: false,
-                                    at: None,
                                     body: Body::Call,
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(false),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 6,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t2".into(),
-                                    content_named: false,
                                     at: Some(3000),
                                     body: Body::Text(0),
-                                    stop: false,
                                     model: Some(0),
-                                    output_tokens: None,
                                     parent: Some(false),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 3,
+                                    ..Default::default()
                                 },
                             ],
-                            header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
-                            }),
-                            events: vec![],
+                            header: Some(Header::default()),
                             documents: vec![Doc {
-                                id: 0,
-                                text: 0,
                                 time: Some(2000),
+                                ..Default::default()
                             }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
                             repository: Some(1),
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
+                    ),
                     Input {
-                        name: "x",
-                        route: Route::Export,
-                        session: "c",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![Turn {
-                                name: "t2".into(),
-                                content_named: false,
-                                at: None,
-                                body: Body::Nothing,
-                                stop: false,
-                                model: None,
-                                output_tokens: None,
-                                parent: Some(false),
-                                call_elsewhere: false,
-                                id_elsewhere: false,
-                                native_call: false,
-                                order: 4,
-                            }],
-                            header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
-                                in_directory: true,
-                            }),
-                            events: vec![],
-                            documents: vec![Doc {
-                                id: 0,
-                                text: 0,
-                                time: Some(1000),
-                            }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: Some(0),
-                        }],
-                        older: None,
-                        reparsed: false,
                         delivered: true,
-                        fails: false,
+                        ..chain(
+                            "x",
+                            Route::Export,
+                            "c",
+                            vec![Part {
+                                turns: vec![Turn {
+                                    name: "t2".into(),
+                                    parent: Some(false),
+                                    order: 4,
+                                    ..Default::default()
+                                }],
+                                header: Some(Header {
+                                    in_directory: true,
+                                    ..Default::default()
+                                }),
+                                documents: vec![Doc {
+                                    time: Some(1000),
+                                    ..Default::default()
+                                }],
+                                repository: Some(0),
+                                ..Default::default()
+                            }],
+                        )
                     },
-                    Input {
-                        name: "o",
-                        route: Route::Live,
-                        session: "o",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![],
+                    chain(
+                        "o",
+                        Route::Live,
+                        "o",
+                        vec![Part {
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
                                 records_copy: true,
-                                in_directory: false,
+                                ..Default::default()
                             }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
+                    ),
                 ],
                 rewritten: Some(Rewritten {
                     session: "s",
@@ -2825,143 +2508,93 @@ mod saved_cases {
                         Part {
                             turns: vec![Turn {
                                 name: "t0".into(),
-                                content_named: false,
                                 at: Some(3000),
                                 body: Body::Text(0),
-                                stop: false,
-                                model: None,
-                                output_tokens: None,
                                 parent: Some(false),
-                                call_elsewhere: false,
-                                id_elsewhere: false,
-                                native_call: false,
                                 order: 1,
+                                ..Default::default()
                             }],
                             header: Some(Header {
-                                subagent: false,
                                 title: Some(1),
-                                records_copy: false,
                                 in_directory: true,
+                                ..Default::default()
                             }),
                             events: vec![StatedEvent {
                                 after: Some("user-01-0".into()),
-                                after_elsewhere: false,
-                                ranged: false,
                                 at: Some(1500),
                                 kind: 2,
-                                of_input: false,
+                                ..Default::default()
                             }],
-                            documents: vec![Doc {
-                                id: 0,
-                                text: 0,
-                                time: None,
-                            }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            documents: vec![Doc::default()],
+                            ..Default::default()
                         },
                         Part {
                             turns: vec![
                                 Turn {
                                     name: "user-01-0".into(),
                                     content_named: true,
-                                    at: None,
-                                    body: Body::Nothing,
                                     stop: true,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(false),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 6,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t0".into(),
-                                    content_named: false,
                                     at: Some(3000),
                                     body: Body::Text(0),
-                                    stop: false,
-                                    model: None,
                                     output_tokens: Some(2),
                                     parent: Some(false),
-                                    call_elsewhere: false,
                                     id_elsewhere: true,
                                     native_call: true,
                                     order: 1,
+                                    ..Default::default()
                                 },
                             ],
-                            header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
-                                in_directory: false,
-                            }),
+                            header: Some(Header::default()),
                             events: vec![StatedEvent {
                                 after: Some("stated-by-nothing".into()),
                                 after_elsewhere: true,
                                 ranged: true,
-                                at: None,
-                                kind: 0,
-                                of_input: false,
+                                ..Default::default()
                             }],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
                             outcomes: vec![
                                 Outcome {
                                     name: "t1".into(),
-                                    native_call: false,
                                     failed: true,
                                     result_at: Some(2500),
+                                    ..Default::default()
                                 },
                                 Outcome {
                                     name: "t0".into(),
-                                    native_call: false,
                                     failed: true,
                                     result_at: Some(2500),
+                                    ..Default::default()
                                 },
                             ],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         },
                         Part {
                             turns: vec![Turn {
                                 name: "user-01-0".into(),
                                 content_named: true,
-                                at: None,
                                 body: Body::Text(0),
                                 stop: true,
                                 model: Some(0),
                                 output_tokens: Some(2),
                                 parent: Some(false),
                                 call_elsewhere: true,
-                                id_elsewhere: false,
-                                native_call: false,
                                 order: 1,
+                                ..Default::default()
                             }],
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
-                                records_copy: false,
                                 in_directory: true,
+                                ..Default::default()
                             }),
-                            events: vec![],
                             documents: vec![Doc {
                                 id: 1,
-                                text: 0,
-                                time: None,
+                                ..Default::default()
                             }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         },
                     ],
                     revisions: vec![0, 1],
@@ -2985,255 +2618,159 @@ mod saved_cases {
         same_rows_in_any_order((
             World {
                 inputs: vec![
-                    Input {
-                        name: "a",
-                        route: Route::Live,
-                        session: "s",
-                        repeats: false,
-                        parts: vec![
+                    chain(
+                        "a",
+                        Route::Live,
+                        "s",
+                        vec![
                             Part {
                                 turns: vec![Turn {
                                     name: "t0".into(),
-                                    content_named: false,
-                                    at: None,
                                     body: Body::Text(0),
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
-                                    parent: None,
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
-                                    order: 0,
+                                    ..Default::default()
                                 }],
-                                header: None,
-                                events: vec![],
-                                documents: vec![],
-                                link: None,
-                                ordered: false,
-                                outcomes: vec![],
-                                other_session: None,
-                                filler: 0,
-                                repository: None,
+                                ..Default::default()
                             },
                             Part {
-                                turns: vec![],
                                 header: Some(Header {
-                                    subagent: false,
-                                    title: None,
                                     records_copy: true,
-                                    in_directory: false,
+                                    ..Default::default()
                                 }),
-                                events: vec![],
-                                documents: vec![],
-                                link: None,
-                                ordered: false,
-                                outcomes: vec![],
-                                other_session: None,
-                                filler: 0,
-                                repository: None,
+                                ..Default::default()
                             },
                         ],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
+                    ),
                     Input {
-                        name: "b",
-                        route: Route::Capture,
-                        session: "c",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![
-                                Turn {
-                                    name: "t0".into(),
-                                    content_named: false,
-                                    at: Some(1000),
-                                    body: Body::Text(1),
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: Some(2),
-                                    parent: Some(true),
-                                    call_elsewhere: true,
-                                    id_elsewhere: false,
-                                    native_call: false,
-                                    order: 4,
-                                },
-                                Turn {
-                                    name: "t1".into(),
-                                    content_named: false,
-                                    at: Some(2000),
-                                    body: Body::Call,
-                                    stop: true,
-                                    model: None,
-                                    output_tokens: Some(2),
-                                    parent: Some(false),
-                                    call_elsewhere: true,
-                                    id_elsewhere: false,
-                                    native_call: false,
-                                    order: 7,
-                                },
-                                Turn {
-                                    name: "t2".into(),
-                                    content_named: false,
-                                    at: Some(1000),
-                                    body: Body::Text(0),
-                                    stop: true,
-                                    model: None,
-                                    output_tokens: None,
-                                    parent: Some(false),
-                                    call_elsewhere: true,
-                                    id_elsewhere: false,
-                                    native_call: true,
-                                    order: 3,
-                                },
-                            ],
-                            header: Some(Header {
-                                subagent: true,
-                                title: None,
-                                records_copy: false,
-                                in_directory: true,
-                            }),
-                            events: vec![StatedEvent {
-                                after: Some("t0".into()),
-                                after_elsewhere: true,
-                                ranged: true,
-                                at: Some(2500),
-                                kind: 2,
-                                of_input: false,
-                            }],
-                            documents: vec![Doc {
-                                id: 1,
-                                text: 1,
-                                time: Some(1000),
-                            }],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
-                        }],
                         older: Some(vec![Part {
                             turns: vec![
                                 Turn {
                                     name: "t1".into(),
-                                    content_named: false,
-                                    at: None,
                                     body: Body::Blocks(vec![1]),
-                                    stop: false,
-                                    model: None,
-                                    output_tokens: None,
                                     parent: Some(true),
                                     call_elsewhere: true,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 1,
+                                    ..Default::default()
                                 },
                                 Turn {
                                     name: "t3".into(),
-                                    content_named: false,
                                     at: Some(3000),
                                     body: Body::Text(0),
                                     stop: true,
-                                    model: None,
                                     output_tokens: Some(1),
                                     parent: Some(true),
-                                    call_elsewhere: false,
-                                    id_elsewhere: false,
-                                    native_call: false,
                                     order: 4,
+                                    ..Default::default()
                                 },
                             ],
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
                                 records_copy: true,
-                                in_directory: false,
+                                ..Default::default()
                             }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }]),
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
+                        ..chain(
+                            "b",
+                            Route::Capture,
+                            "c",
+                            vec![Part {
+                                turns: vec![
+                                    Turn {
+                                        name: "t0".into(),
+                                        at: Some(1000),
+                                        body: Body::Text(1),
+                                        output_tokens: Some(2),
+                                        parent: Some(true),
+                                        call_elsewhere: true,
+                                        order: 4,
+                                        ..Default::default()
+                                    },
+                                    Turn {
+                                        name: "t1".into(),
+                                        at: Some(2000),
+                                        body: Body::Call,
+                                        stop: true,
+                                        output_tokens: Some(2),
+                                        parent: Some(false),
+                                        call_elsewhere: true,
+                                        order: 7,
+                                        ..Default::default()
+                                    },
+                                    Turn {
+                                        name: "t2".into(),
+                                        at: Some(1000),
+                                        body: Body::Text(0),
+                                        stop: true,
+                                        parent: Some(false),
+                                        call_elsewhere: true,
+                                        native_call: true,
+                                        order: 3,
+                                        ..Default::default()
+                                    },
+                                ],
+                                header: Some(Header {
+                                    subagent: true,
+                                    in_directory: true,
+                                    ..Default::default()
+                                }),
+                                events: vec![StatedEvent {
+                                    after: Some("t0".into()),
+                                    after_elsewhere: true,
+                                    ranged: true,
+                                    at: Some(2500),
+                                    kind: 2,
+                                    ..Default::default()
+                                }],
+                                documents: vec![Doc {
+                                    id: 1,
+                                    text: 1,
+                                    time: Some(1000),
+                                }],
+                                ..Default::default()
+                            }],
+                        )
                     },
                     Input {
-                        name: "x",
-                        route: Route::Export,
-                        session: "c",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![Turn {
-                                name: "t2".into(),
-                                content_named: false,
-                                at: Some(3000),
-                                body: Body::Text(0),
-                                stop: true,
-                                model: Some(0),
-                                output_tokens: None,
-                                parent: Some(true),
-                                call_elsewhere: false,
-                                id_elsewhere: true,
-                                native_call: false,
-                                order: 0,
-                            }],
-                            header: Some(Header {
-                                subagent: true,
-                                title: Some(0),
-                                records_copy: true,
-                                in_directory: true,
-                            }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
-                        }],
-                        older: None,
                         reparsed: true,
                         delivered: true,
-                        fails: false,
+                        ..chain(
+                            "x",
+                            Route::Export,
+                            "c",
+                            vec![Part {
+                                turns: vec![Turn {
+                                    name: "t2".into(),
+                                    at: Some(3000),
+                                    body: Body::Text(0),
+                                    stop: true,
+                                    model: Some(0),
+                                    parent: Some(true),
+                                    id_elsewhere: true,
+                                    ..Default::default()
+                                }],
+                                header: Some(Header {
+                                    subagent: true,
+                                    title: Some(0),
+                                    records_copy: true,
+                                    in_directory: true,
+                                }),
+                                ..Default::default()
+                            }],
+                        )
                     },
-                    Input {
-                        name: "o",
-                        route: Route::Live,
-                        session: "o",
-                        repeats: false,
-                        parts: vec![Part {
-                            turns: vec![],
+                    chain(
+                        "o",
+                        Route::Live,
+                        "o",
+                        vec![Part {
                             header: Some(Header {
-                                subagent: false,
-                                title: None,
                                 records_copy: true,
-                                in_directory: false,
+                                ..Default::default()
                             }),
-                            events: vec![],
-                            documents: vec![],
-                            link: None,
-                            ordered: false,
-                            outcomes: vec![],
-                            other_session: None,
-                            filler: 0,
-                            repository: None,
+                            ..Default::default()
                         }],
-                        older: None,
-                        reparsed: false,
-                        delivered: false,
-                        fails: false,
-                    },
+                    ),
                 ],
-                rewritten: None,
+                ..Default::default()
             },
             vec![
                 2488183091, 3548353285, 3358318094, 159977615, 482422093, 4249056697, 1118188243,

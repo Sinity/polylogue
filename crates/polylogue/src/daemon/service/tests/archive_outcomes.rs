@@ -197,6 +197,49 @@ fn import_status_requires_the_serving_daemons_current_parser() {
     fault::clear();
 }
 
+/// An import whose asset names are still unread is not readable, in the
+/// import's reply and in a later question alike; both say so when it is.
+#[test]
+fn import_status_waits_for_assets_as_the_import_reply_does() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let scratch = tempfile::tempdir().unwrap();
+    let directory = scratch.path().join("export");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("file-Native.dat"), b"native bytes").unwrap();
+    let names = br#"{"file-Native.dat":"named.png"}"#;
+    std::fs::write(directory.join("conversation_asset_file_names.json"), names).unwrap();
+    std::fs::write(directory.join("conversations.json"), "[]").unwrap();
+    fault::arm("assets.install", "", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let limit = polylogue_store::read::limit::ReadLimit::new(
+        std::time::Duration::from_secs(2),
+        Default::default(),
+    );
+    let receipt = Call::new("import", json!({"paths":[directory]}))
+        .within(&limit)
+        .answer(&d.daemon);
+    let receipt = receipt.value().cloned().expect("a receipt");
+    let pending = receipt["readable"].to_string();
+    assert!(
+        pending.contains("conversation_asset_file_names.json"),
+        "{receipt}"
+    );
+    let input = polylogue_model::BlobHash::of(names).to_string();
+    let read = || {
+        let answer = Call::new("dev import-status", json!({"inputs":[&input]})).answer(&d.daemon);
+        test_answers::ok(answer)["inputs"][0]["stored"].clone()
+    };
+    let held = read();
+    assert_eq!(held["readable"], false, "{held}");
+    assert_eq!(held["assets"], "pending");
+    drop(release);
+    d.wait_for(|status| status["caught_up"] == true);
+    let ready = read();
+    assert_eq!(ready["readable"], true, "{ready}");
+    assert!(ready.get("assets").is_none());
+    fault::clear();
+}
+
 #[test]
 fn a_waiting_listing_keeps_its_deadline_while_the_index_catches_up() {
     use polylogue_store::read::limit::ReadLimit;

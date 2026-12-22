@@ -123,17 +123,9 @@ impl<'a> Compiler<'a> {
         span: Span,
         cx: LoweringContext<'_>,
     ) -> Result<String, QueryError> {
-        // The filter and its `--why` clause hold the same query: it is
-        // lowered once, over the parameters it was given then, and its
-        // statement serves both.
-        let key = std::ptr::from_ref(query);
-        if !self.lowered_queries.contains_key(&key) {
-            let relation = self.other_query(query, span.start, cx.similar)?;
-            self.lowered_queries.insert(key, relation);
-        }
+        let program = self.other_query(query, span.start, cx.similar)?;
         let (expr, kind) = self.expr(field, scope, span.start)?;
         scalar(kind, field, span.start)?;
-        let program = &self.lowered_queries[&key];
         let grouped = &program.columns[0];
         if grouped.kind != kind {
             return Err(QueryError::Invalid {
@@ -275,7 +267,7 @@ impl<'a> Compiler<'a> {
         // similarity matching rows never participate in duplicate elimination.
         let membership =
             format!("SELECT k._pk,{near} AS _near FROM (SELECT DISTINCT _pk FROM ({keys})) k");
-        let count = self.explain.then(|| {
+        let count = self.counts.then(|| {
             format!(
                 "SELECT count(*),{} FROM ({membership})",
                 if relation.counts_near {

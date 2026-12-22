@@ -158,7 +158,6 @@ impl ParsePart {
                 "decoded bytes must be stored before their chain parse",
             ));
         }
-        crate::writer::fragment::validate(&output)?;
         for row in &output.messages {
             if row
                 .attributes

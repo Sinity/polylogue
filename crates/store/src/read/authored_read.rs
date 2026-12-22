@@ -104,18 +104,29 @@ impl Target {
             },
         }
     }
-    fn candidate_key(&self) -> (&'static str, &str, String) {
-        match self {
-            Self::Annotation { id, root, .. } => ("annotation", id, root.clone()),
-            Self::Result { id, .. } => ("result", id, String::new()),
-            Self::Delivery { id, .. } => ("delivery", id, String::new()),
-            Self::Alternate { id, part: None, .. } => ("alternate", id, String::new()),
-            Self::Alternate {
-                id,
-                part: Some(part),
-                ..
-            } => ("alternate_part", id, part.to_string()),
-        }
+    /// The requests that can have written the record: those of its commit,
+    /// since a request and its records are written together. An annotation
+    /// first imported on its own is at an earlier commit than its request,
+    /// which its ID names.
+    fn candidates(&self, conn: &Connection) -> Result<Vec<String>> {
+        let (table, id) = match self {
+            Self::Annotation { id, .. } => ("annotation", id),
+            Self::Result { id, .. } => ("saved_result", id),
+            Self::Delivery { id, .. } => ("delivery", id),
+            Self::Alternate { id, .. } => ("alternate", id),
+        };
+        // One request's annotations are `REQUEST`, or `REQUEST.N` for several.
+        let named = id
+            .rsplit_once('.')
+            .map_or(id.as_str(), |(request, _)| request);
+        conn.values(
+            &format!(
+                "SELECT id FROM authored.request
+                 WHERE commit_number=(SELECT commit_number FROM authored.{table} WHERE id=?1)
+                 UNION SELECT id FROM authored.request WHERE id IN (?1,?2)"
+            ),
+            [id.as_str(), named],
+        )
     }
 }
 
@@ -149,10 +160,7 @@ impl Reader<'_> {
         };
         let conn = self.conn()?;
         let mut found = None;
-        prepare_membership(conn, &mut || self.check())?;
-        let (kind, id, member) = target.candidate_key();
-        let requests: Vec<String> = conn.values("SELECT request FROM temp.authored_effect_request WHERE kind=?1 AND id=?2 AND member=?3 ORDER BY request", rusqlite::params![kind, id, member])?;
-        for id in requests {
+        for id in target.candidates(conn)? {
             self.check()?;
             let Some(request) = self.user_request(&id)? else {
                 continue;
@@ -302,60 +310,4 @@ impl Reader<'_> {
             }
         }))
     }
-}
-
-/// This index belongs to the Reader transaction and disappears on checkout
-/// rollback. Membership comes only from kept immutable effects; counters
-/// identify their local commit and cannot establish a family association.
-fn prepare_membership(conn: &Connection, check: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-    if conn.is_autocommit() {
-        return Err(StoreError::internal(
-            "authored membership requires a pinned Reader",
-        ));
-    }
-    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS authored_effect_request(kind TEXT NOT NULL,id TEXT NOT NULL,member TEXT NOT NULL,request TEXT NOT NULL,PRIMARY KEY(kind,id,member,request)) STRICT, WITHOUT ROWID;
-        CREATE TEMP TABLE IF NOT EXISTS authored_membership_ready(singleton INTEGER PRIMARY KEY CHECK(singleton=1)) STRICT;")?;
-    if conn
-        .prepare_cached("SELECT 1 FROM temp.authored_membership_ready")?
-        .exists([])?
-    {
-        return check();
-    }
-    conn.execute("DELETE FROM temp.authored_effect_request", [])?;
-    let mut insert=conn.prepare_cached("INSERT OR IGNORE INTO temp.authored_effect_request(kind,id,member,request) VALUES(?1,?2,?3,?4)")?;
-    crate::authored_records::visit(conn, &mut |prepared| {
-        index_effect(&mut insert, &prepared.request.id, &prepared.effect, check)
-    })?;
-    check()?;
-    conn.execute("INSERT INTO temp.authored_membership_ready VALUES(1)", [])?;
-    Ok(())
-}
-
-fn index_effect(
-    insert: &mut rusqlite::Statement<'_>,
-    request: &str,
-    effect: &polylogue_model::authored::AuthoredEffect,
-    check: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    let mut add = |kind: &str, id: &str, member: &str| -> Result<()> {
-        check()?;
-        insert.execute(rusqlite::params![kind, id, member, request])?;
-        Ok(())
-    };
-    for fact in &effect.annotations {
-        add("annotation", &fact.id, &fact.root)?;
-    }
-    for result in &effect.saved_rows {
-        add("result", &result.id, "")?;
-    }
-    for delivery in &effect.deliveries {
-        add("delivery", &delivery.delivery.id, "")?;
-    }
-    for alternate in &effect.alternates.alternates {
-        add("alternate", &alternate.id, "")?;
-    }
-    for part in &effect.alternates.alternate_parts {
-        add("alternate_part", &part.alternate, &part.n.to_string())?;
-    }
-    Ok(())
 }

@@ -35,7 +35,7 @@ fn filter(text: &str) -> Result<Filter, QueryError> {
         origins: origins(),
         ..Bindings::default()
     };
-    let plan = prepare(text, &bindings, |_| Ok(()))?;
+    let plan = prepare(text, &bindings)?;
     Ok(plan
         .bound(&crate::Options::fixture(clock(), origins()))?
         .selection

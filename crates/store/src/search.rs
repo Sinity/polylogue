@@ -151,7 +151,7 @@ pub(crate) fn ranked_texts(
     let arms = (0..files::FILES)
         .map(|n| {
             let file = files::schema(n);
-            let rank = format!("pl_bm25(f.{table},(SELECT s FROM search_stats))");
+            let rank = format!("{RANK}(f.{table},(SELECT s FROM search_stats))", RANK = rank::NAME);
             match texts {
                 Some(texts) => format!(
                     "SELECT t.text_id,{rank} AS rank FROM {texts} t \

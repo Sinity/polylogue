@@ -9,11 +9,12 @@ prerequisite for current capabilities (`docs/primary-mode.md`).
 ## Design and ownership
 
 Read [architecture](docs/architecture.md) and the area page indexed by
-[docs/README.md](docs/README.md) when relevant. These describe intended
-behavior; CLI help, MCP schemas and module documentation describe the
-current build. Beads holds selected work, unresolved choices and evidence.
-Change the owning design page when the behavior changes. Do not treat
-every unimplemented design as a prerequisite or every discovery as a task.
+[docs/README.md](docs/README.md) when relevant. The pages describe what is
+built, as CLI help, MCP schemas and module documentation do;
+[docs/unbuilt.md](docs/unbuilt.md) holds designs that are not built. Beads
+holds selected work, unresolved choices and evidence. Change the owning page
+when the behavior changes, and move a design there when it is built. Do not
+treat every unbuilt design as a prerequisite or every discovery as a task.
 
 - Preserve original input bytes, revision identity, authored state and paid
   outputs. The index is derived from the archive and must be independent of
@@ -77,13 +78,10 @@ Measure performance on comparable inputs, cache state and resource limits;
 use paired benchmarks when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
-Before releasing any schema or index upgrade, measure the upgrade on a copy of a representative real
-archive. When it makes a large part of an
-installed index (or archive) be computed again, also time the actual upgrade
-from the previous release and a fresh index build, check the results and the common reads, and compare with
-the [documented targets](docs/architecture.md#targets). Keep the release
-held while it misses them. See
-[release measurement](docs/testing.md#convergence-release-acceptance).
+Before releasing any schema or index upgrade, measure it on a copy of a
+representative real archive as
+[release measurement](docs/testing.md#convergence-release-acceptance) says,
+and hold the release while it misses the targets.
 
 ## Development and delivery
 
@@ -93,19 +91,17 @@ through the relevant clients and retire disposable run data.
 
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
-Master requires `local-check` on the exact pull request head: the host's
-signed merge check of a clean committed snapshot (lint, build and the tests
-the change can affect; a test that also fails at the merge base does not
-block). The queue checks the combined tree the same way. Passing every test
-is not a merge prerequisite: full suites, fuzzing and properties run on
-master several times a day, and their failures become Beads issues fixed
-forward. After a failure rerun only what failed. Run the queue only through
-the declared `land_queue` operation.
+Master requires `local-check` on the exact pull request head, and passing
+every test is not a merge prerequisite; [Landing](docs/development.md#landing)
+says what is checked, when, and what to do after a failure. Run the queue only
+through the declared `land_queue` operation.
 Leave unfinished work as a draft PR, which the queue skips. Keep hooks and
 protection; fix a broken default branch. One PR can deliver many related
 changes. Its description gives the outcome, why, verification and material
 limits. An index that has caught up locally does not mean the provider's
 history is complete.
+
+Whoever lands a change closes the beads it finishes, naming the commit, even when another owner holds the claim. What remains, including a measurement that waits for a release, moves to the bead that will do it. Acceptance states behaviour, not test names, and does not wait for another bead's release.
 
 ## Privacy, shared crates and cloud
 

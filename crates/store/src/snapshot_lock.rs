@@ -126,7 +126,7 @@ pub(crate) fn commit_checked(
     drop(lock);
     committed?;
     let log = log_of(&schema.path(paths));
-    if let Err(error) = sync_log(&log) {
+    if let Err(error) = sync_archive_log(&log) {
         let failure = crate::storage_failure::StorageFailure::record_sync_failure(log, &error);
         panic!("{failure}");
     }
@@ -145,7 +145,7 @@ pub(crate) fn sync_at_start(paths: &HomePaths, schema: ArchiveSchema) -> Result<
     let database = schema.path(paths);
     let log = log_of(&database);
     let (path, synced) = if log.exists() {
-        let synced = sync_log(&log);
+        let synced = sync_archive_log(&log);
         (log, synced)
     } else {
         let synced = File::open(&database)
@@ -159,8 +159,32 @@ pub(crate) fn sync_at_start(paths: &HomePaths, schema: ArchiveSchema) -> Result<
     })
 }
 
-fn sync_log(log: &Path) -> Result<()> {
+/// Syncs the log of the full-text file `database` before the index forgets
+/// which entries it was to hold. The file commits without syncing, and the
+/// index's own log may reach the disk first: a power cut would then lose
+/// entries nothing asks for again. A failed sync stops writing as one of an
+/// archive file does, because rewriting the entries would append them after
+/// frames that may never have been written, and a later sync could succeed
+/// without them.
+pub(crate) fn sync_full_text(database: &Path) -> Result<()> {
+    if let Some(failure) = crate::storage_failure::recorded() {
+        return Err(StoreError::StorageFailed(failure));
+    }
+    let log = log_of(database);
+    let synced = crate::fault::check("search.sync", "").and_then(|()| sync_log(&log));
+    synced.map_err(|error| {
+        StoreError::StorageFailed(crate::storage_failure::StorageFailure::record_sync_failure(
+            log, &error,
+        ))
+    })
+}
+
+fn sync_archive_log(log: &Path) -> Result<()> {
     crate::fault::check("write.archive_sync", "")?;
+    sync_log(log)
+}
+
+fn sync_log(log: &Path) -> Result<()> {
     File::open(log)?.sync_data()?;
     Ok(())
 }

@@ -227,18 +227,22 @@ impl Settles {
             .unwrap()
             .unwrap()
             .swap_remove(self.file);
-        rusqlite::Connection::open(path)
-            .unwrap()
-            .query_row(
-                &format!(
-                    "SELECT EXISTS(SELECT 1 FROM {}_docsize WHERE id = ?1)",
-                    crate::search::table_of_role(PROSE)
-                ),
-                [text],
-                |row| row.get(0),
-            )
-            .unwrap()
+        has_entry(&path, text)
     }
+}
+
+fn has_entry(file: &std::path::Path, text: i64) -> bool {
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {}_docsize WHERE id = ?1)",
+                crate::search::table_of_role(PROSE)
+            ),
+            [text],
+            |row| row.get(0),
+        )
+        .unwrap()
 }
 
 /// Moves the document blocks naming `text` back from (`member`) or into a
@@ -312,6 +316,58 @@ fn a_search_wait_waits_for_the_settles_in_flight_before_its_walk() {
     for &text in &s.texts {
         assert!(s.entry(text) && !s.pending(text), "text {text}");
     }
+}
+
+/// A power cut keeps only what was synced of the full-text file's log, while
+/// the index's own log may have reached the disk in full. Every text is
+/// then either in its file or still queued.
+#[test]
+fn a_power_cut_after_a_settle_leaves_each_text_written_or_queued() {
+    let mut s = Settles::start(1);
+    let text = s.texts[0];
+    fault::arm("search.sync", "", Action::Record, 0, u32::MAX);
+    s.step(Vec::new());
+    assert!(matches!(s.next(), Event::Done(_)));
+    s.take_sent();
+    assert_eq!(s.unanswered.len(), 1);
+    let synced = !fault::recorded("search.sync").is_empty();
+    let path = crate::search::files::paths(&s.index)
+        .unwrap()
+        .unwrap()
+        .swap_remove(s.file);
+    let after_cut = tempfile::tempdir().unwrap();
+    let kept = after_cut.path().join("search.db");
+    std::fs::copy(&path, &kept).unwrap();
+    if synced {
+        let log = |path: &std::path::Path| format!("{}-wal", path.display());
+        std::fs::copy(log(&path), log(&kept)).unwrap();
+    }
+    s.answer_all();
+    s.finish();
+    assert!(
+        has_entry(&kept, text) || s.pending(text),
+        "a text lost from its file must still be queued"
+    );
+}
+
+/// The entries are not settled when their log could not be synced, nor by a
+/// later turn whose sync would succeed.
+#[test]
+fn a_failed_sync_of_a_full_text_log_leaves_its_entries_queued() {
+    let mut s = Settles::start(1);
+    fault::arm("search.sync", "", Action::Fail, 0, 1);
+    s.step(Vec::new());
+    assert!(matches!(s.next(), Event::Done(_)));
+    s.take_sent();
+    assert!(s.unanswered.is_empty());
+    assert!(crate::storage_failure::recorded().is_some());
+    s.step(Vec::new());
+    assert!(matches!(s.next(), Event::Done(_)));
+    s.take_sent();
+    assert!(s.unanswered.is_empty());
+    assert!(s.pending(s.texts[0]));
+    s.answer_all();
+    s.finish();
 }
 
 /// A walk that fails waits for the settles it sent before it starts again

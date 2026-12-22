@@ -6,7 +6,8 @@ two modes it runs in, how data flows from a file on disk to a reply, where it
 is stored, what a stop can leave behind, what the path from stored bytes to
 index rows guarantees, and how configuration and time reach the code. Each
 area's behaviour is on its own page (see the [index](README.md)); the crates
-and how to build them are in [`AGENTS.md`](../AGENTS.md).
+are in [`AGENTS.md`](../AGENTS.md) and how to build them is in
+[development.md](development.md).
 
 ## Purpose and users
 

@@ -79,7 +79,7 @@ impl Verb for ImportLines {
             })
             .into());
         }
-        let mut done = write_once(call, |_, _| {
+        let mut done = write_once(call, |_| {
             Ok(UserWrite::Assert {
                 annotations: annotations.clone(),
             })

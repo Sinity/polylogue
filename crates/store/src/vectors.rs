@@ -788,94 +788,49 @@ impl Vectors {
             .collect())
     }
 
+    /// Stores a vector bought for another archive exactly as it was: the same
+    /// text hash, key, chunk, values and purchase time. A vector stored at
+    /// that address stays, and different values for it are refused.
     pub fn import_vector(&mut self, record: &VectorRecord) -> Result<VectorRestoreOutcome> {
-        let mut outcomes = self.restore_purchases(std::slice::from_ref(&record.purchase), false)?;
-        outcomes
-            .pop()
-            .ok_or_else(|| StoreError::internal("missing vector import outcome"))
-    }
-
-    /// Stores vectors bought for another archive exactly as they were: the
-    /// same text hash, key, chunk, values and known purchase time. At one
-    /// address the newest known purchase wins, including a newer time for
-    /// identical values. Older imports leave that newest value in
-    /// place. Conflicting dimensions are refused; equal-time conflicting
-    /// values cannot be ordered and are also refused.
-    /// Original source stores keep the earlier paid values.
-    pub fn restore(&mut self, vectors: &[StoredVector]) -> Result<Vec<VectorRestoreOutcome>> {
-        self.restore_purchases(vectors, true)
-    }
-
-    fn restore_purchases(
-        &mut self,
-        vectors: &[StoredVector],
-        replace_older: bool,
-    ) -> Result<Vec<VectorRestoreOutcome>> {
+        let v = &record.purchase;
+        if v.dims.checked_mul(4).filter(|_| v.dims > 0) != i64::try_from(v.vector.len()).ok() {
+            return Ok(VectorRestoreOutcome::Refused(format!(
+                "it holds {} bytes, not {} four-byte values",
+                v.vector.len(),
+                v.dims
+            )));
+        }
         self.write(|tx| {
-            let mut out = Vec::with_capacity(vectors.len());
-            // Rows written under each key, for its revision.
-            let mut changed: HashMap<&str, i64> = HashMap::new();
-            {
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
-                     VALUES (?1, ?2, ?3, ?7, ?4, ?5, ?6)",
-                )?;
-                let mut update = tx
-                    .prepare_cached("UPDATE vectors.vector SET vector=?2,embedded_at=?3 WHERE id=?1")?;
-                for v in vectors {
-                    if v.dims.checked_mul(4).filter(|_| v.dims > 0)
-                        != i64::try_from(v.vector.len()).ok()
-                    {
-                        out.push(VectorRestoreOutcome::Refused(format!(
-                            "it holds {} bytes, not {} four-byte values",
-                            v.vector.len(),
-                            v.dims
-                        )));
-                        continue;
-                    }
-                    let known = tx.maybe(
-                        &PurchasedVector::AT_ADDRESS,
-                        params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
+            let known = tx.maybe(
+                &PurchasedVector::AT_ADDRESS,
+                params![v.text_hash, v.model, v.chunk, CHUNK_CHARS as i64],
+            )?;
+            Ok(match known {
+                Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
+                    "this address has another vector dimension under the same embedding key".into(),
+                ),
+                Some(row) if row.vector != v.vector => VectorRestoreOutcome::Refused(
+                    "this address holds different vector values".into(),
+                ),
+                Some(_) => VectorRestoreOutcome::Present,
+                None => {
+                    tx.execute(
+                        "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            v.text_hash,
+                            v.model,
+                            v.chunk,
+                            CHUNK_CHARS as i64,
+                            v.dims,
+                            v.vector,
+                            v.embedded_at
+                        ],
                     )?;
-                    out.push(match known {
-                        Some(row) if row.dims != v.dims => VectorRestoreOutcome::Refused(
-                            "this address has another vector dimension under the same embedding key".into(),
-                        ),
-                        Some(row) if !replace_older && row.vector != v.vector => VectorRestoreOutcome::Refused("this address holds different vector values".into()),
-                        Some(_) if !replace_older => VectorRestoreOutcome::Present,
-                        Some(row) if row.embedded_at > v.embedded_at => VectorRestoreOutcome::Present,
-                        Some(row) if row.embedded_at == v.embedded_at => {
-                            if row.vector == v.vector {
-                                VectorRestoreOutcome::Present
-                            } else {
-                                VectorRestoreOutcome::Refused("this address holds different vector values with the same purchase time".into())
-                            }
-                        }
-                        Some(row) => {
-                            update.execute(params![row.id,v.vector,v.embedded_at])?;
-                            *changed.entry(v.model.as_str()).or_default() += 1;
-                            VectorRestoreOutcome::Stored
-                        },
-                        None => {
-                            insert.execute(params![
-                                v.text_hash,
-                                v.model,
-                                v.chunk,
-                                v.dims,
-                                v.vector,
-                                v.embedded_at,
-                                CHUNK_CHARS as i64
-                            ])?;
-                            *changed.entry(v.model.as_str()).or_default() += 1;
-                            VectorRestoreOutcome::Stored
-                        }
-                    });
+                    raise_revision(tx, &v.model, 1)?;
+                    VectorRestoreOutcome::Stored
                 }
-            }
-            for (key, rows) in &changed {
-                raise_revision(tx, key, *rows)?;
-            }
-            Ok(out)
+            })
         })
     }
 
@@ -954,8 +909,8 @@ impl Vectors {
     /// revision once per row it changes ([`raise_revision`]). When the
     /// revision moved by exactly the number of appended rows, the earlier
     /// records are shared; a snapshot older than `base` sees its first
-    /// records. Any other change, including replacement or paid-time
-    /// update, reads the snapshot whole instead of keeping stale values.
+    /// records. Any other change (a refused text, or `vectors.db` put back
+    /// from a copy) reads the snapshot whole.
     pub fn bring(&self, base: &LoadedVectors) -> Result<LoadedVectors> {
         let _read = self.read_transaction()?;
         let space = Space {

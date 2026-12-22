@@ -40,6 +40,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "search.before_pin",
     "search.before_queue",
     "search.read_queue",
+    "search.sync",
     "search.waiting_for_snapshot",
     "search.wait_settle",
     "segment.after_append",
@@ -166,18 +167,22 @@ mod armed {
     struct FaultHold {
         held: bool,
         released: bool,
+        /// How often the threads held so far were let go.
+        passed: u32,
     }
     static HOLD: Mutex<FaultHold> = Mutex::new(FaultHold {
         held: false,
         released: false,
+        passed: 0,
     });
     static HOLD_CHANGED: Condvar = Condvar::new();
 
     pub(super) fn hold() {
         let mut state = HOLD.locked();
         state.held = true;
+        let passed = state.passed;
         HOLD_CHANGED.notify_all();
-        while !state.released {
+        while !state.released && state.passed == passed {
             state = polylogue_model::unpoisoned(HOLD_CHANGED.wait(state));
         }
     }
@@ -227,6 +232,15 @@ mod armed {
         HOLD_CHANGED.notify_all();
     }
 
+    /// Lets the thread held now continue; the next one to reach an armed
+    /// [`Action::Hold`] stops again.
+    pub fn release_held() {
+        let mut state = HOLD.locked();
+        state.held = false;
+        state.passed += 1;
+        HOLD_CHANGED.notify_all();
+    }
+
     pub fn take(point: &str, subject: &str) -> Option<Action> {
         let mut points = POINTS.locked();
         let i = points
@@ -244,7 +258,8 @@ mod armed {
 
 #[cfg(any(test, feature = "faults"))]
 pub use armed::{
-    ReleaseOnDrop, arm, clear, held, recorded, release, wait_held, wait_held_within, wait_recorded,
+    ReleaseOnDrop, arm, clear, held, recorded, release, release_held, wait_held, wait_held_within,
+    wait_recorded,
 };
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the

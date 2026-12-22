@@ -1,7 +1,5 @@
 use super::*;
-use polylogue_model::{
-    BlobHash, CopyMode, CopyRun, Message, Reference, SpanUnit, bundle::*, injection::*,
-};
+use polylogue_model::{CopyMode, CopyRun, Message, bundle::*, injection::*};
 use serde_json::json;
 
 fn message_record(id: &str, order: u64) -> MessageRecord {
@@ -38,49 +36,6 @@ fn message_record(id: &str, order: u64) -> MessageRecord {
     }
 }
 
-fn fragment_record() -> TextFragmentRecord {
-    let container = Reference::parse("message:codex:source").unwrap();
-    let fragment = TextFragment {
-        container: container.clone(),
-        source_version: TextSourceVersion::ContentHash {
-            record: container.clone(),
-            hash: BlobHash::of(b"complete source value"),
-        },
-        coverage: TextFragmentRange {
-            start: 5,
-            end: 8,
-            total_bytes: Some(20),
-        },
-        text: "λZ".into(),
-        text_hash: BlobHash::of("λZ".as_bytes()),
-        provenance: TextFragmentSource {
-            spans: vec![TextSpanOrigin {
-                reference: Reference::Span {
-                    container: Box::new(container),
-                    unit: SpanUnit::Bytes,
-                    start: 5,
-                    end: 8,
-                },
-                start: 5,
-                end: 8,
-            }],
-            sources: vec![StatedSource {
-                input: "other-input".into(),
-                source: "codex".into(),
-                source_chain: 7,
-                source_start: Some(10),
-                source_end: Some(40),
-            }],
-            imports: vec![],
-        },
-    };
-    TextFragmentRecord {
-        reference: fragment.reference().to_string(),
-        commit: 999,
-        fragment,
-    }
-}
-
 #[test]
 fn bundle_import_keeps_stated_hook_fields_declared() {
     let mut records = [message_record("first", 21), message_record("second", 22)];
@@ -112,28 +67,6 @@ fn bundle_import_keeps_stated_hook_fields_declared() {
         assert_eq!(*declared, record.injections[0].clone().into_declared());
         assert!(declared.observed.is_none());
     }
-}
-
-#[test]
-fn imported_text_fragment_keeps_stated_sources() {
-    let record = fragment_record();
-    record.validate().unwrap();
-    let bytes = serde_json::to_vec(&Record::TextFragment(Box::new(record.clone()))).unwrap();
-    let range = 23..23 + bytes.len() as u64;
-    let step = crate::export::parse_item(
-        &mut Bundle,
-        &bytes,
-        range.clone(),
-        &mut crate::export::MemoryState::default(),
-    )
-    .unwrap();
-    let [row] = &step.output.fragments[..] else {
-        panic!("one fragment")
-    };
-    assert_eq!((row.offset, row.end), (range.start, range.end));
-    assert_eq!(row.record, record);
-    assert!(step.output.messages.is_empty());
-    assert!(step.output.documents.is_empty());
 }
 
 #[test]
@@ -280,7 +213,14 @@ fn a_message_record_states_its_time_as_the_newest_time() {
     for (record, expected) in [
         (untimed, None),
         (Record::Message(Box::new(record)), Some(1_754_337_660_000)),
-        (Record::TextFragment(Box::new(fragment_record())), None),
+        (
+            Record::TextFragment(Box::new(TextFragmentRecord {
+                reference: "span:message:codex:source#b=5-8".into(),
+                commit: 999,
+                fragment: json!({}),
+            })),
+            None,
+        ),
     ] {
         let bytes = serde_json::to_vec(&record).unwrap();
         let mut sink = crate::export::fixture::Counter::default();

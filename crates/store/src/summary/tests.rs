@@ -887,7 +887,6 @@ fn user_write_served_between_derive_commits() {
     let object = polylogue_query::plan::prepare(
         "sessions where title:between",
         &polylogue_query::Bindings::default(),
-        |_| Ok(()),
     )
     .unwrap()
     .query_object()
