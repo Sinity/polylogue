@@ -952,21 +952,6 @@ impl Engine {
             originals: self.writer.archive().clone(),
         }
     }
-
-    /// Hands captures a test compared itself to the workers and waits for
-    /// them and for the parses they lead to.
-    #[cfg(test)]
-    pub(crate) fn execute_captures(
-        &mut self,
-        files: Vec<file_capture::FileCapture>,
-        report: &mut Report,
-    ) -> Result<(), EngineError> {
-        for file in files {
-            self.capture.queue_file(file);
-        }
-        self.drive(report, None, Self::quiet)?;
-        self.flush(report)
-    }
 }
 
 #[cfg(test)]

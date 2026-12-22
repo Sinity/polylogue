@@ -13,7 +13,7 @@
 
 use crate::collect::{self, FoundFile};
 use crate::databases::Databases;
-use crate::file_capture::{CapturedFile, FileCapture, Framing};
+use crate::file_capture::{CapturedFile, FileCapture, FileWork, Framing, Named};
 use crate::parse::input_key;
 use crate::pool::{Kind, Pool, Rank, Task};
 use crate::retry::Retries;
@@ -36,10 +36,6 @@ pub(crate) const WALK_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Found files are compared with the archive in slices of about this long,
 /// so the loop answers between them.
 const COMPARE_FOR: Duration = Duration::from_millis(50);
-/// A stored prefix longer than this is compared with its file by a worker,
-/// so the capture loop goes on with other files meanwhile; a shorter one is
-/// compared in the loop's own slice.
-pub(crate) const LOOP_COMPARE_BYTES: u64 = 4 << 20;
 
 /// The archive's last facts about one watched location.
 pub(crate) struct Location {
@@ -72,252 +68,46 @@ impl Location {
     }
 }
 
-/// A capture compared and waiting for a worker.
-enum Queued {
-    File(Box<FileCapture>),
-    Rollout(Box<compressed::RolloutCapture>),
-    /// A whole stored prefix to compare with its file before what changed
-    /// is known ([`Comparison`]).
-    Compare(Box<Comparison>),
-}
-
-impl Queued {
-    fn input(&self) -> &str {
-        match self {
-            Self::File(file) => &file.input.id,
-            Self::Rollout(rollout) => &rollout.input,
-            Self::Compare(comparison) => &comparison.input,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        match self {
-            Self::File(file) => &file.path,
-            Self::Rollout(rollout) => &rollout.path,
-            Self::Compare(comparison) => &comparison.path,
-        }
-    }
-
-    fn key(&self) -> CaptureKey {
-        CaptureKey {
-            input: self.input().to_owned(),
-            rollout_path: match self {
-                Self::File(_) | Self::Compare(_) => None,
-                Self::Rollout(rollout) => Some(rollout.path.clone()),
-            },
-        }
-    }
-
-    /// How the capture shares the workers.
-    fn kind(&self) -> Kind {
-        match self {
-            Self::File(file) if !file.holds_worker() => Kind::Other,
-            Self::File(_) | Self::Rollout(_) | Self::Compare(_) => Kind::Long,
-        }
-    }
-
-    fn task(self, rank: Rank, captured: crossbeam_channel::Sender<Captured>) -> Task {
-        let doing = |what, path: &Path| (what, path.display().to_string());
-        let kind = self.kind();
-        let cut = {
-            let (captured, input, path) = (
-                captured.clone(),
-                self.input().to_owned(),
-                self.path().to_path_buf(),
-            );
-            move |panic: Option<String>| {
-                // Only the capture loop consumes cuts. Its shutdown ends the task.
-                captured.send(Captured::Cut { input, path, panic }).ok();
-            }
-        };
-        match self {
-            Self::File(file) => Task {
-                kind,
-                rank,
-                long: file.one_long_part(),
-                keeps: false,
-                doing: doing("storing a source file", &file.path),
-                work: Box::new(crate::file_capture::FileWork::giving(
-                    *file,
-                    move |stored| {
-                        // A stopped loop reads stored files from the archive on its next walk.
-                        captured.send(Captured::File(Box::new(stored))).ok();
-                    },
-                )),
-                lost: Box::new(move |panic| cut(Some(panic))),
-            },
-            Self::Rollout(rollout) => Task {
-                kind,
-                rank,
-                long: true,
-                keeps: false,
-                doing: doing("storing a captured rollout", &rollout.path),
-                work: Box::new(RolloutWork {
-                    queued: Instant::now(),
-                    rollout: Some(rollout),
-                    stored: None,
-                    captured,
-                    cut: Some(Box::new(cut.clone())),
-                }),
-                lost: Box::new(move |panic| cut(Some(panic))),
-            },
-            Self::Compare(comparison) => Task {
-                kind,
-                rank,
-                long: true,
-                keeps: false,
-                doing: doing("comparing a source prefix", &comparison.path),
-                work: Box::new(CompareWork {
-                    comparison: Some(comparison),
-                    compared: None,
-                    captured,
-                    cut: Some(Box::new(cut.clone())),
-                }),
-                lost: Box::new(move |panic| cut(Some(panic))),
-            },
-        }
+/// A capture as the pool's work.
+fn task(file: FileCapture, rank: Rank, captured: crossbeam_channel::Sender<Captured>) -> Task {
+    let (input, path) = (file.input.id.clone(), file.path.clone());
+    let told = captured.clone();
+    Task {
+        kind: kind(&file),
+        rank,
+        long: file.one_long_part(),
+        keeps: false,
+        doing: ("storing a source file", path.display().to_string()),
+        work: Box::new(FileWork::giving(file, move |stored| {
+            // A stopped loop reads stored files from the archive on its next walk.
+            captured.send(Captured::File(Box::new(stored))).ok();
+        })),
+        lost: Box::new(move |panic| {
+            // Only the capture loop consumes cuts. Its shutdown ends the task.
+            told.send(Captured::Lost { input, path, panic }).ok();
+        }),
     }
 }
 
-/// A changed file's comparison with the archive, made up to the point
-/// where the file's bytes are compared with its whole stored prefix:
-/// what that comparison then decides ([`Capture::compared`]).
-pub(crate) struct Comparison {
-    path: PathBuf,
-    input: String,
-    now: FileFacts,
-    change: Change,
-    grown: bool,
-    latest: Option<polylogue_store::read::ArchivedChain>,
-    progress: Option<polylogue_store::read::ArchivedChain>,
-    expected_head: Option<polylogue_store::read::RevisionPoint>,
-    observation: Observation,
-    context: crate::source_read::SourceReadContext,
-    /// The stored bytes of an owned spool's tail, compared at their place.
-    tail: Option<Vec<u8>>,
-    /// The whole stored prefix, compared byte for byte with the file.
-    prefix: Option<polylogue_store::blobs::StoredChain>,
-    blobs: Arc<polylogue_store::blobs::Blobs>,
-    staging: PathBuf,
-    /// The capture it decides commits at once.
-    at_once: bool,
-}
-
-impl Comparison {
-    /// Whether its prefix is long enough to be compared by a worker.
-    fn long(&self) -> bool {
-        self.tail.is_none()
-            && self
-                .prefix
-                .as_ref()
-                .is_some_and(|prefix| prefix.length > LOOP_COMPARE_BYTES)
-    }
-
-    /// Whether the file still holds the stored bytes, and the frozen view
-    /// of the file compared when it grew meanwhile.
-    fn run(
-        &mut self,
-        times: &mut crate::CaptureTimes,
-    ) -> std::io::Result<(bool, Option<read::FrozenFile>)> {
-        match (
-            self.progress.as_ref(),
-            self.tail.as_ref(),
-            self.prefix.take(),
-        ) {
-            (Some(progress), Some(tail), _) => read::stored_tail_intact(
-                &self.path,
-                self.now,
-                progress.stored,
-                tail,
-                &self.staging,
-                times,
-            ),
-            (_, _, Some(prefix)) => read::stored_prefix_intact(
-                &self.path,
-                self.now,
-                prefix,
-                &self.blobs,
-                &self.staging,
-                times,
-            ),
-            _ => Ok((false, None)),
-        }
+/// How a capture shares the workers.
+fn kind(file: &FileCapture) -> Kind {
+    if file.holds_worker() {
+        Kind::Long
+    } else {
+        Kind::Other
     }
 }
 
-/// What a comparison decided: how much of it the archive holds, and what
-/// [`Comparison::run`] found.
-pub(crate) enum Plan {
-    Decided(Option<FileCapture>),
-    Compare(Comparison),
-}
-
-/// A long comparison as the pool's work: one part.
-struct CompareWork {
-    comparison: Option<Box<Comparison>>,
-    compared: Option<Compared>,
-    captured: crossbeam_channel::Sender<Captured>,
-    cut: Option<Box<dyn FnOnce(Option<String>) + Send>>,
-}
-
-/// A comparison a worker ran.
-struct Compared {
-    comparison: Box<Comparison>,
-    outcome: std::io::Result<(bool, Option<read::FrozenFile>)>,
-    times: crate::CaptureTimes,
-}
-
-impl crate::pool::Work<crate::pool::Context> for CompareWork {
-    fn bytes(&self) -> u64 {
-        0
-    }
-
-    fn part(&mut self, _: &crate::pool::Context, _: &crate::pool::Hand<'_>) -> bool {
-        if let Some(mut comparison) = self.comparison.take() {
-            let mut times = crate::CaptureTimes::default();
-            let outcome = comparison.run(&mut times);
-            self.compared = Some(Compared {
-                comparison,
-                outcome,
-                times,
-            });
-        }
-        false
-    }
-
-    fn end(mut self: Box<Self>, cut: Option<crate::pool::Cut>) -> crate::pool::Reply {
-        let captured = self.captured.clone();
-        match self.compared.take() {
-            Some(compared) => Box::new(move || {
-                // An abandoned comparison is repeated on the next walk.
-                captured.send(Captured::Compared(Box::new(compared))).ok();
-            }),
-            None => {
-                let tell = self.cut.take();
-                let panic = match cut {
-                    Some(crate::pool::Cut::Panicked(panic)) => Some(panic),
-                    _ => None,
-                };
-                Box::new(move || {
-                    if let Some(tell) = tell {
-                        tell(panic);
-                    }
-                })
-            }
-        }
-    }
-}
-
-/// Rollouts can share an input across physical copies. Each copy has its
-/// own bytes and observation, even when its decoded records agree.
+/// Files at several places can share an input. Each has its own bytes and
+/// observation, even when what is read of them agrees.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CaptureKey {
     input: String,
-    rollout_path: Option<PathBuf>,
+    path: PathBuf,
 }
 
 struct Waiting {
-    capture: Queued,
+    capture: FileCapture,
     recheck: bool,
 }
 
@@ -331,7 +121,7 @@ struct WaitingCaptures {
 }
 
 impl WaitingCaptures {
-    fn push(&mut self, key: CaptureKey, capture: Queued, ahead: bool) -> bool {
+    fn push(&mut self, key: CaptureKey, capture: FileCapture, ahead: bool) -> bool {
         use std::collections::hash_map::Entry;
         match self.by_key.entry(key) {
             Entry::Occupied(mut waiting) => {
@@ -358,57 +148,6 @@ impl WaitingCaptures {
 pub(crate) struct RunningCapture {
     path: PathBuf,
     recheck: bool,
-}
-
-/// A rollout's capture as the pool's work: one part, which cannot be
-/// interrupted.
-struct RolloutWork {
-    queued: Instant,
-    rollout: Option<Box<compressed::RolloutCapture>>,
-    stored: Option<Box<compressed::CapturedRollout>>,
-    captured: crossbeam_channel::Sender<Captured>,
-    /// Tells capture that the rollout was not stored: a stop came first,
-    /// or storing it panicked, with the message.
-    cut: Option<Box<dyn FnOnce(Option<String>) + Send>>,
-}
-
-impl crate::pool::Work<crate::pool::Context> for RolloutWork {
-    fn bytes(&self) -> u64 {
-        0
-    }
-
-    fn part(&mut self, context: &crate::pool::Context, _: &crate::pool::Hand<'_>) -> bool {
-        if let Some(rollout) = self.rollout.take() {
-            let waited = self.queued.elapsed().as_secs_f64();
-            let mut stored = rollout.run(context);
-            stored.times.worker_queue_seconds = waited;
-            self.stored = Some(Box::new(stored));
-        }
-        false
-    }
-
-    fn end(mut self: Box<Self>, cut: Option<crate::pool::Cut>) -> crate::pool::Reply {
-        let captured = self.captured.clone();
-        match self.stored.take() {
-            Some(mut stored) => Box::new(move || {
-                stored.answered();
-                // The archive owns the committed rollout even if the loop has exited.
-                captured.send(Captured::Rollout(stored)).ok();
-            }),
-            None => {
-                let tell = self.cut.take();
-                let panic = match cut {
-                    Some(crate::pool::Cut::Panicked(panic)) => Some(panic),
-                    _ => None,
-                };
-                Box::new(move || {
-                    if let Some(tell) = tell {
-                        tell(panic);
-                    }
-                })
-            }
-        }
-    }
 }
 
 /// What a failure of capture is about.
@@ -453,14 +192,12 @@ impl From<PathBuf> for About {
 /// What a worker's capture did.
 enum Captured {
     File(Box<CapturedFile>),
-    Compared(Box<Compared>),
-    Rollout(Box<compressed::CapturedRollout>),
-    /// The capture of `input` at `path` ended without storing: a stop
-    /// came first, or it panicked, with the message.
-    Cut {
+    /// The capture of `input` at `path` ended without saying what it did:
+    /// ending it panicked, with the message.
+    Lost {
         input: String,
         path: PathBuf,
-        panic: Option<String>,
+        panic: String,
     },
 }
 
@@ -723,17 +460,13 @@ impl Capture {
         while let Ok(captured) = self.captured.1.try_recv() {
             match captured {
                 Captured::File(file) => self.stored_file(*file, report),
-                Captured::Rollout(rollout) => self.stored_rollout(*rollout, report),
-                Captured::Compared(compared) => self.take_comparison(*compared, report),
-                Captured::Cut { input, path, panic } => {
+                Captured::Lost { input, path, panic } => {
                     self.ended(&input);
-                    if let Some(panic) = panic {
-                        let failure = Failure::bug(
-                            path.display(),
-                            format!("storing the file panicked: {panic}"),
-                        );
-                        self.failed(path, failure, report);
-                    }
+                    let failure = Failure::bug(
+                        path.display(),
+                        format!("storing the file panicked: {panic}"),
+                    );
+                    self.failed(path, failure, report);
                 }
             }
         }
@@ -1084,28 +817,31 @@ impl Capture {
         Ok(())
     }
 
-    fn queue(&mut self, capture: Queued, ahead: bool, report: &mut Report) {
-        let key = capture.key();
+    fn queue(&mut self, capture: FileCapture, ahead: bool, report: &mut Report) {
+        let key = CaptureKey {
+            input: capture.input.id.clone(),
+            path: capture.path.clone(),
+        };
         if let Some(running) = self.in_flight.get_mut(&key.input)
-            && key
-                .rollout_path
-                .as_ref()
-                .is_none_or(|path| *path == running.path)
+            && key.path == running.path
         {
+            // What the archive holds of it is about to change: it is looked
+            // at again once its capture has ended.
             running.recheck = true;
         } else if self.waiting.push(key, capture, ahead) {
             report.inputs_changed += 1;
         }
     }
 
-    fn compare_file(
+    /// The capture a found file needs: none when its facts are those the
+    /// archive has it stored with.
+    pub(crate) fn compare_file(
         &mut self,
         file: &FoundFile,
         now: FileFacts,
         at_once: bool,
         report: &mut Report,
-    ) -> Result<Option<Queued>, EngineError> {
-        let failing = file.path.as_path();
+    ) -> Result<Option<FileCapture>, EngineError> {
         if file.path.is_symlink() {
             let Some(target) = collect::instruction_target(&self.config, &file.path)? else {
                 return Ok(None);
@@ -1158,22 +894,52 @@ impl Capture {
                 Location::new(self.location_id(&file.path), file.origin),
             );
         }
-        if compressed::is_rollout(file) {
-            return Ok(match self.rollout_step(file, now) {
-                Ok(compressed::RolloutStep::Unchanged) => {
-                    self.works(failing);
-                    None
+        let provider = compressed::provider_id(file);
+        if let Some(id) = provider {
+            // Whether the file at the place is still the input it was is
+            // for the file to say.
+            if let Some(known) = self.locations.get(&file.path) {
+                if known.unread == Some(now) {
+                    return Ok(None);
                 }
-                Ok(compressed::RolloutStep::Capture(capture)) => Some(Queued::Rollout(capture)),
+                if known.facts == Some(now) {
+                    self.works(file.path.as_path());
+                    return Ok(None);
+                }
+            }
+            let compressed = compressed::is_compressed(file);
+            let recorded = read::Source::open(&file.path, now, compressed, None)
+                .and_then(|source| (id.read)(&mut source.stream()?));
+            let input = match recorded.map_err(EngineError::from) {
+                Ok(recorded) => compressed::rollout_input(
+                    recorded,
+                    &self.config.machine,
+                    &file.path,
+                    compressed,
+                ),
+                Err(error) if error.source_changed() => {
+                    self.look_again(file.path.clone());
+                    return Ok(None);
+                }
                 Err(error) => {
-                    self.failed(
-                        failing,
-                        Failure::new(file.path.display(), &error).doing("capture"),
-                        report,
-                    );
-                    None
+                    let failure = Failure::new(file.path.display(), &error).doing("capture");
+                    self.failed(file.path.as_path(), failure, report);
+                    return Ok(None);
                 }
-            });
+            };
+            // One whose first record is incomplete is looked at again when
+            // it grows.
+            let Some(input) = input else {
+                self.works(file.path.as_path());
+                return Ok(None);
+            };
+            return Ok(Some(self.capture_of(
+                file,
+                now,
+                at_once,
+                input,
+                Named::Provider(id),
+            )));
         }
         if !self.locations.contains_key(&file.path) {
             if !collect::recognize(file) {
@@ -1184,115 +950,98 @@ impl Capture {
                 .insert(file.path.clone(), Location::new(id, file.origin));
         }
         let known = &self.locations[&file.path];
-        if let Some(running) = self.in_flight.get_mut(&known.input_id) {
-            // What the archive holds of it is about to change: it is
-            // compared with that once its capture has ended.
-            running.recheck = true;
-            return Ok(None);
-        }
-        // Bytes the archive holds are catch-up's to parse.
+        // Bytes the archive holds are catch-up's to parse. An earlier
+        // capture can have stored only part of the file.
         if known.facts == Some(now) && known.stored >= now.size {
-            self.works(failing);
+            self.works(file.path.as_path());
             return Ok(None);
         }
-        let mut times = crate::CaptureTimes::default();
-        let compared = match self.plan_comparison(&file.path, now, &mut times) {
-            Ok(Plan::Compare(mut comparison)) if comparison.long() => {
-                comparison.at_once = at_once;
-                return Ok(Some(Queued::Compare(Box::new(comparison))));
-            }
-            Ok(Plan::Compare(mut comparison)) => comparison
-                .run(&mut times)
-                .map_err(EngineError::from)
-                .and_then(|outcome| self.compared(comparison, outcome)),
-            Ok(Plan::Decided(capture)) => Ok(capture),
-            Err(error) => Err(error),
-        };
-        report.bytes_read += times.prefix_bytes;
-        report.file_capture.add(times);
-        self.settle(&file.path, at_once, compared, report)
-    }
-
-    /// What a comparison decided for the file at `path`: the capture to
-    /// queue, or the file's failure.
-    fn settle(
-        &mut self,
-        path: &Path,
-        at_once: bool,
-        compared: Result<Option<FileCapture>, EngineError>,
-        report: &mut Report,
-    ) -> Result<Option<Queued>, EngineError> {
-        match compared {
-            Ok(Some(mut capture)) => {
-                capture.at_once |= at_once;
-                Ok(Some(Queued::File(Box::new(capture))))
-            }
-            Ok(None) => {
-                if self
-                    .locations
-                    .get(path)
-                    .is_some_and(|known| known.unread.is_none())
-                {
-                    self.works(path);
-                }
-                Ok(None)
-            }
-            Err(error) if error.source_changed() => {
-                self.look_again(path.to_path_buf());
-                Ok(None)
-            }
-            // A file that cannot be read while it is compared (gone, or
-            // replaced meanwhile) is that file's failure; a store failure
-            // is the loop's.
-            Err(error @ EngineError::Io(_)) => {
-                self.failed(
-                    path,
-                    Failure::new(path.display(), &error).doing("compare"),
-                    report,
-                );
-                Ok(None)
-            }
-            Err(error) => Err(error),
+        if known.unread == Some(now) {
+            return Ok(None);
         }
+        let grown = match known.facts {
+            Some(last) => {
+                (last.device, last.inode) == (now.device, now.inode)
+                    && (last.size < now.size || last == now)
+            }
+            None => false,
+        };
+        if !grown && !self.in_flight.contains_key(&known.input_id) {
+            // The same file seen at another spelling of its path.
+            let context = self.source_read_context(&file.path, known.origin.name);
+            let alias = self.reads.reader()?.unchanged_watched_alias(
+                &known.input_id,
+                &context.source,
+                now,
+            )?;
+            if let Some(point) = alias
+                && self.location_id(&file.path) == known.input_id
+            {
+                let known = self
+                    .locations
+                    .get_mut(&file.path)
+                    .expect("a tracked location");
+                known.stored = point.length;
+                known.chain = Some(point.chain);
+                let change = Change::Observed {
+                    revision: point.number,
+                    chain: point.chain,
+                };
+                self.observe(&file.path, now, change, point.length)?;
+                self.works(file.path.as_path());
+                return Ok(None);
+            }
+        }
+        let known = &self.locations[&file.path];
+        let origin = known.origin;
+        let named = Named::Location {
+            seen: known.facts.is_some(),
+            tail: grown
+                && origin.owned_append_only
+                && file.path.starts_with(self.config.spool_dir(origin.name)),
+            document: origin.native_document(&file.path).is_some(),
+        };
+        let input = known.input_id.clone();
+        Ok(Some(self.capture_of(file, now, at_once, input, named)))
     }
 
-    /// A worker compared a long prefix: what it decides is queued as any
-    /// comparison's is.
-    fn take_comparison(&mut self, compared: Compared, report: &mut Report) {
-        let Compared {
-            comparison,
-            outcome,
-            times,
-        } = compared;
-        let (path, input, at_once) = (
-            comparison.path.clone(),
-            comparison.input.clone(),
-            comparison.at_once,
-        );
-        self.ended(&input);
-        report.bytes_read += times.prefix_bytes;
-        report.file_capture.add(times);
-        let decided = if self.locations.contains_key(&path) {
-            outcome
-                .map_err(EngineError::from)
-                .and_then(|outcome| self.compared(*comparison, outcome))
-        } else {
-            Ok(None)
+    fn capture_of(
+        &self,
+        file: &FoundFile,
+        now: FileFacts,
+        at_once: bool,
+        input: String,
+        named: Named,
+    ) -> FileCapture {
+        // A stored location keeps the origin its input was stored under.
+        let origin = match (named, self.locations.get(&file.path)) {
+            (Named::Location { .. }, Some(known)) => known.origin,
+            _ => compressed::read_as(file.origin),
         };
-        match self.settle(&path, at_once, decided, report) {
-            Ok(Some(capture)) => self.queue(capture, true, report),
-            Ok(None) => {}
-            Err(error) => {
-                // A store failure: the archive's facts are read again and
-                // the file is compared afresh.
-                self.failed(
-                    path.as_path(),
-                    Failure::new(path.display(), &error).doing("compare"),
-                    report,
-                );
-                self.reload();
-                self.look_again(path);
-            }
+        FileCapture {
+            path: file.path.clone(),
+            input: input_key(input, origin, false),
+            origin,
+            named,
+            compressed: compressed::is_compressed(file),
+            facts: now,
+            at_once,
+            observation: self.config.observation(&file.path, Some(now)),
+            held: self
+                .locations
+                .get(&file.path)
+                .map_or(0, |known| known.stored),
+            chunk: self.config.chunk,
+            framing: match named {
+                Named::Provider(_) => Framing::Stream,
+                Named::Location { .. } => Framing::of(origin, &file.path),
+            },
+            context: self.source_read_context(&file.path, origin.name),
+            references: crate::local_files::ReferenceCapture::of(
+                origin,
+                &self.config,
+                &self.references,
+            ),
         }
     }
 
@@ -1305,38 +1054,6 @@ impl Capture {
         paths.insert(path);
     }
 
-    /// The chain a file holds fewer bytes of, each equal to the stored byte
-    /// at its place: its input's current chain when it is longer than the
-    /// file and begins with the file's bytes (an empty file included).
-    fn shorter_prefix(
-        &mut self,
-        path: &Path,
-        now: FileFacts,
-        times: &mut crate::CaptureTimes,
-    ) -> Result<Option<i64>, EngineError> {
-        let known = &self.locations[path];
-        let reader = self.reads.reader()?;
-        let Some(progress) = reader.latest_stored_chain(&known.input_id)? else {
-            return Ok(None);
-        };
-        if progress.stored <= now.size || progress.stored < known.stored {
-            return Ok(None);
-        }
-        // A store failure is not evidence the prefix changed; capturing a
-        // whole new chain on it would duplicate the stored bytes.
-        let prefix = reader.stored_chain(&known.input_id, progress.chain, now.size)?;
-        drop(reader);
-        let (intact, _) = read::stored_prefix_intact(
-            path,
-            now,
-            prefix,
-            &self.blobs,
-            &self.archive.staging_dir(),
-            times,
-        )?;
-        Ok(intact.then_some(progress.chain))
-    }
-
     /// Records the path and facts of a file found holding bytes the archive
     /// already has: a stored revision, or a prefix of its chain.
     fn observe(
@@ -1345,7 +1062,7 @@ impl Capture {
         now: FileFacts,
         change: Change,
         length: u64,
-    ) -> Result<Option<FileCapture>, EngineError> {
+    ) -> Result<(), EngineError> {
         let known = &self.locations[path];
         let mut batch = batch(
             input_key(known.input_id.clone(), known.origin, false),
@@ -1358,7 +1075,7 @@ impl Capture {
         known.facts = Some(now);
         known.unread = None;
         self.refresh_instruction_aliases(path, now);
-        Ok(None)
+        Ok(())
     }
 
     fn refresh_instruction_aliases(&mut self, path: &Path, facts: FileFacts) {
@@ -1385,242 +1102,6 @@ impl Capture {
         );
     }
 
-    /// Compares an observed file with the archive's last revision of its
-    /// input: the capture that commits the difference, or `None` when an
-    /// observation alone records it.
-    #[cfg(test)]
-    pub(crate) fn compare_with_archive(
-        &mut self,
-        path: &Path,
-        now: FileFacts,
-        times: &mut crate::CaptureTimes,
-    ) -> Result<Option<FileCapture>, EngineError> {
-        match self.plan_comparison(path, now, times)? {
-            Plan::Decided(capture) => Ok(capture),
-            Plan::Compare(mut comparison) => {
-                let outcome = comparison.run(times)?;
-                self.compared(comparison, outcome)
-            }
-        }
-    }
-
-    /// Compares an observed file with the archive up to the comparison of
-    /// its bytes with the stored prefix, which [`Comparison::run`] makes.
-    fn plan_comparison(
-        &mut self,
-        path: &Path,
-        now: FileFacts,
-        times: &mut crate::CaptureTimes,
-    ) -> Result<Plan, EngineError> {
-        let decided = |capture: Option<FileCapture>| Plan::Decided(capture);
-        let known = self.locations.get_mut(path).expect("a tracked location");
-        if known.unread == Some(now) {
-            return Ok(decided(None));
-        }
-        let mut change = polylogue_store::blobs::classify(known.facts, Some(now));
-        if change == Change::Unchanged && known.stored < now.size {
-            // An earlier capture stored only part of the file.
-            change = Change::Appended { from: known.stored };
-        }
-        if matches!(change, Change::Unchanged | Change::Disappeared) {
-            if change == Change::Unchanged {
-                known.facts = Some(now);
-            }
-            return Ok(decided(None));
-        }
-        let origin = known.origin;
-        let context = self.source_read_context(path, origin.name);
-        let unchanged = matches!(change, Change::First | Change::Rewritten);
-        let alias = if unchanged
-            && matches!(
-                origin.input_identity,
-                polylogue_sources::InputIdentity::Location
-            ) {
-            let known = &self.locations[path];
-            self.reads
-                .reader()?
-                .unchanged_watched_alias(&known.input_id, &context.source, now)?
-        } else {
-            None
-        };
-        if let Some(point) = alias
-            && self.location_id(path) == self.locations[path].input_id
-        {
-            let known = self.locations.get_mut(path).expect("a tracked location");
-            known.stored = point.length;
-            known.chain = Some(point.chain);
-            return self
-                .observe(
-                    path,
-                    now,
-                    Change::Observed {
-                        revision: point.number,
-                        chain: point.chain,
-                    },
-                    point.length,
-                )
-                .map(decided);
-        }
-        let observation = self.config.observation(path, Some(now));
-        let grown = matches!(change, Change::Appended { .. });
-        // Growth that still ends before the stored head (a truncated file
-        // written again) can hold only bytes the archive has.
-        if (unchanged || grown)
-            && origin.native_document(path).is_none()
-            && let Some(chain) = self.shorter_prefix(path, now, times)?
-        {
-            return self
-                .observe(path, now, Change::Shorter { chain }, now.size)
-                .map(decided);
-        }
-        let owned_append = grown
-            && origin.owned_append_only
-            && path.starts_with(self.config.spool_dir(origin.name));
-        let known = self.locations.get_mut(path).expect("a tracked location");
-        let reader = self.reads.reader()?;
-        let latest = reader.latest_stored_chain(&known.input_id)?;
-        let expected_head = latest.map(|head| polylogue_store::read::RevisionPoint {
-            number: head.revision,
-            chain: head.chain,
-            length: head.stored,
-        });
-        let progress = latest.filter(|progress| {
-            // A chain behind this copy's length cannot prove the bytes
-            // the capture would reuse.
-            progress.stored > 0 && progress.stored <= now.size && progress.stored >= known.stored
-        });
-        let owned_tail = if owned_append {
-            progress.as_ref().and_then(|progress| {
-                let tail = progress.stored.min(read::OWNED_APPEND_TAIL_BYTES);
-                reader
-                    .stored_range(
-                        &known.input_id,
-                        progress.chain,
-                        progress.stored - tail,
-                        progress.stored,
-                        &self.blobs,
-                    )
-                    .ok()
-            })
-        } else {
-            None
-        };
-        let prefix = if owned_tail.is_none() {
-            progress.as_ref().and_then(|progress| {
-                reader
-                    .stored_chain(&known.input_id, progress.chain, progress.stored)
-                    .ok()
-            })
-        } else {
-            None
-        };
-        drop(reader);
-        Ok(Plan::Compare(Comparison {
-            path: path.to_path_buf(),
-            input: known.input_id.clone(),
-            now,
-            change,
-            grown,
-            latest,
-            progress,
-            expected_head,
-            observation,
-            context,
-            tail: owned_tail,
-            prefix,
-            blobs: Arc::clone(&self.blobs),
-            staging: self.archive.staging_dir(),
-            at_once: false,
-        }))
-    }
-
-    /// What a comparison of the file with its stored prefix decides: an
-    /// observation alone, or the capture that commits the difference.
-    fn compared(
-        &mut self,
-        comparison: Comparison,
-        (matches, frozen): (bool, Option<read::FrozenFile>),
-    ) -> Result<Option<FileCapture>, EngineError> {
-        let Comparison {
-            path,
-            now,
-            mut change,
-            grown,
-            latest,
-            progress,
-            expected_head,
-            observation,
-            context,
-            ..
-        } = comparison;
-        let path = path.as_path();
-        let known = self.locations.get_mut(path).expect("a tracked location");
-        if let Some(progress) = progress
-            && matches
-        {
-            known.stored = progress.stored;
-            known.chain = Some(progress.chain);
-            if progress.stored == now.size {
-                return self.observe(
-                    path,
-                    now,
-                    Change::Observed {
-                        revision: progress.revision,
-                        chain: progress.chain,
-                    },
-                    progress.stored,
-                );
-            }
-            change = Change::Appended {
-                from: progress.stored,
-            };
-        } else if grown {
-            // An empty chain has no prefix to compare; its first bytes
-            // extend it as long as the empty chain is already recorded.
-            change = if known.stored == 0
-                && latest.is_some_and(|head| head.stored == 0 && Some(head.chain) == known.chain)
-            {
-                Change::Appended { from: 0 }
-            } else {
-                Change::Rewritten
-            };
-        }
-        // A prefix extension is a new version of a whole document. Extending
-        // the old chain would replace the bytes behind its document ID.
-        if matches!(change, Change::Appended { .. }) && known.origin.native_document(path).is_some()
-        {
-            change = Change::Rewritten;
-        }
-        // A file that grew is being written now: its capture commits at
-        // once.
-        let (stored, at_once, chain) = match &change {
-            Change::First | Change::Rewritten => (0, false, None),
-            Change::Appended { .. } => (known.stored, true, known.chain),
-            _ => unreachable!("a file with new bytes is first, rewritten or appended"),
-        };
-        Ok(Some(FileCapture {
-            path: path.to_path_buf(),
-            input: input_key(known.input_id.clone(), known.origin, false),
-            change,
-            observation,
-            facts: now,
-            stored,
-            chain,
-            expected_head,
-            at_once,
-            chunk: self.config.chunk,
-            frozen,
-            framing: Framing::of(known.origin, path),
-            context,
-            references: crate::local_files::ReferenceCapture::of(
-                known.origin,
-                &self.config,
-                &self.references,
-            ),
-            collected: Default::default(),
-        }))
-    }
-
     /// Hands queued captures to the pool, one per input, while a worker
     /// will reach them soon: those of changed files with the rank that
     /// goes before everything, those of files never read in the order
@@ -1629,14 +1110,14 @@ impl Capture {
         let captured = self.captured.0.clone();
         self.dispatch_with(
             |kind, rank| pool.has_room(kind, rank),
-            |capture, rank| pool.submit(capture.task(rank, captured.clone())),
+            |capture, rank| pool.submit(task(capture, rank, captured.clone())),
         )
     }
 
     fn dispatch_with(
         &mut self,
         mut has_room: impl FnMut(Kind, Rank) -> Result<bool, EngineError>,
-        mut submit: impl FnMut(Queued, Rank),
+        mut submit: impl FnMut(FileCapture, Rank),
     ) -> Result<(), EngineError> {
         for changed in [true, false] {
             let queue = if changed {
@@ -1656,7 +1137,7 @@ impl Capture {
                 } else {
                     Rank::New(self.dispatched)
                 };
-                if !has_room(self.waiting.by_key[&queue[at]].capture.kind(), rank)? {
+                if !has_room(kind(&self.waiting.by_key[&queue[at]].capture), rank)? {
                     break;
                 }
                 let key = queue.remove(at).expect("a queued capture");
@@ -1665,7 +1146,7 @@ impl Capture {
                 self.in_flight.insert(
                     key.input,
                     RunningCapture {
-                        path: capture.path().to_path_buf(),
+                        path: capture.path.clone(),
                         recheck,
                     },
                 );
@@ -1688,80 +1169,83 @@ impl Capture {
         }
     }
 
-    /// Queues a capture a test compared itself.
-    #[cfg(test)]
-    pub(crate) fn queue_file(&mut self, file: FileCapture) {
-        self.queue(Queued::File(Box::new(file)), false, &mut Report::default());
-    }
-
-    /// A file's capture ended: the location takes what the writer
-    /// committed.
-    fn stored_file(&mut self, captured: CapturedFile, report: &mut Report) {
+    /// A file's capture ended: the location takes what the archive now
+    /// holds of its input.
+    pub(crate) fn stored_file(&mut self, captured: CapturedFile, report: &mut Report) {
         let CapturedFile {
-            file: work,
+            file,
             read,
             stored,
             times,
+            reached,
             result,
             ..
         } = captured;
-        self.ended(&work.input.id);
-        report.bytes_read += read + times.prefix_bytes + work.collected.read;
-        report.bytes_stored += stored + work.collected.stored;
+        self.ended(&file.input.id);
+        report.bytes_read += read + times.prefix_bytes;
+        report.bytes_stored += stored;
         report.file_capture.add(times);
-        let failing = work.path.clone();
-        let known = self
-            .locations
-            .get_mut(&work.path)
-            .expect("a captured file is tracked");
-        if let Some(chain) = work.chain {
-            known.stored = work.stored;
-            known.chain = Some(chain);
+        // A file named by its provider's ID is known at its place once the
+        // archive holds it there.
+        if result.is_ok()
+            && matches!(file.named, Named::Provider(_))
+            && self
+                .locations
+                .get(&file.path)
+                .is_none_or(|known| known.input_id != file.input.id)
+        {
+            let location = Location::new(file.input.id.clone(), file.origin);
+            self.locations.insert(file.path.clone(), location);
         }
-        match result {
+        let mut known = self
+            .locations
+            .get_mut(&file.path)
+            .filter(|known| known.input_id == file.input.id);
+        if let (Some(known), Some(reached)) = (&mut known, reached) {
+            known.stored = reached.length;
+            known.chain = Some(reached.chain);
+        }
+        let error = match result {
             Ok(()) => {
-                known.unread = None;
-                known.facts = Some(work.facts);
-                self.refresh_instruction_aliases(&work.path, work.facts);
-                self.works(&failing);
+                if let Some(known) = known {
+                    known.unread = None;
+                    known.facts = Some(file.facts);
+                }
+                self.refresh_instruction_aliases(&file.path, file.facts);
+                self.works(file.path);
+                return;
             }
             Err(error) if matches!(error, EngineError::Stopped) || error.source_changed() => {
-                self.look_again(work.path);
+                return self.look_again(file.path);
             }
-            Err(error) => {
-                let failure = Failure::new(work.path.display(), &error).doing("capture");
-                report.errors.push(failure.clone());
-                let denied = matches!(&error, EngineError::Io(io)
-                    if io.kind() == std::io::ErrorKind::PermissionDenied);
-                let defect = matches!(
-                    &error,
-                    EngineError::Store(polylogue_store::StoreError::Internal(_))
-                );
-                if matches!(error, EngineError::Store(_)) && !defect {
-                    // The archive's refusal can pass with the source
-                    // unchanged. A defect (the capture panicked) does not:
-                    // it is recorded below and waits for the file to
-                    // change.
-                    self.look_again(work.path.clone());
-                    self.retries.failed(failing.into(), failure, None);
-                } else if matches!(error, EngineError::Io(_)) && !denied {
-                    // A read that failed for a cause that may pass (too
-                    // many open files, a full disk, a mount that answers
-                    // again) is tried again after a while, the file
-                    // unchanged or not.
-                    self.retries.failed(
-                        failing.into(),
-                        failure,
-                        Some(Instant::now() + crate::retry::RETRY_AFTER),
-                    );
-                } else {
-                    // A file that may not be read waits for the file to
-                    // change.
-                    known.unread = Some(work.facts);
-                    self.retries.failed(failing.into(), failure, None);
-                }
+            Err(error) => error,
+        };
+        let failure = Failure::new(file.path.display(), &error).doing("capture");
+        report.errors.push(failure.clone());
+        // Whether another attempt at the unchanged file can succeed.
+        let passing = match &error {
+            // Damage to stored bytes, and a defect (the capture panicked),
+            // stay as they are.
+            EngineError::Store(error) => !matches!(
+                polylogue_model::HasCause::cause(error),
+                polylogue_model::Cause::Bug | polylogue_model::Cause::StoredData
+            ),
+            EngineError::Io(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
+            _ => false,
+        };
+        let mut after = None;
+        if !passing {
+            // It waits for the file to change.
+            if let Some(known) = known {
+                known.unread = Some(file.facts);
             }
+        } else if matches!(error, EngineError::Store(_)) {
+            self.look_again(file.path.clone());
+        } else {
+            // Too many open files, a full disk, a mount that answers again.
+            after = Some(Instant::now() + crate::retry::RETRY_AFTER);
         }
+        self.retries.failed(file.path.into(), failure, after);
     }
 }
 
