@@ -2957,3 +2957,34 @@ fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
     assert_eq!(names[0], names[1], "the name does not depend on arrival");
     assert!(names[0].as_str().unwrap().starts_with("claude-code:b~"));
 }
+
+/// Two captures state the same message, each with a generated title of the
+/// session. The later statement joins the shown message without changing
+/// its row; the title still counts its input's times.
+#[test]
+fn a_repeat_of_the_shown_message_counts_for_the_sessions_title() {
+    for titles in [[0, 1], [1, 0]] {
+        let stated = |title| Part {
+            turns: vec![Turn {
+                stop: true,
+                ..turn("t0", Some(1000), Body::Call)
+            }],
+            header: header().map(|header| Header {
+                title: Some(title),
+                ..header
+            }),
+            ..Part::default()
+        };
+        let part = |input| Op::Part { input, part: 0 };
+        assert_orders_agree(
+            &World {
+                inputs: vec![
+                    input("b", Route::Capture, vec![stated(titles[0])]),
+                    input("b3", Route::Capture, vec![stated(titles[1])]),
+                ],
+                rewritten: None,
+            },
+            &[vec![part(0), part(1)], vec![part(1), part(0)]],
+        );
+    }
+}

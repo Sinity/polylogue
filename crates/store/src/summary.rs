@@ -20,7 +20,7 @@ use std::sync::Arc;
 mod active_path;
 pub(crate) mod ask;
 pub(crate) mod counts;
-mod duplicates;
+pub(crate) mod duplicates;
 mod lineage;
 pub(crate) mod lines;
 pub(crate) mod links;

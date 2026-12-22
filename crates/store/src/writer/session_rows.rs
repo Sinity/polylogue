@@ -267,9 +267,24 @@ struct ParseFacts {
     export_observed: HashMap<(i64, i64), Option<i64>>,
     kinds: HashMap<(i64, i64), HashMap<String, Option<SessionKind>>>,
     chatgpt_starts: HashMap<(i64, i64, String), Option<Timestamp>>,
+    captures: HashMap<i64, bool>,
 }
 
 impl ParseFacts {
+    /// Whether an input is a browser capture, whose repeats of other
+    /// sources' turns are marked (`summary::duplicates`).
+    fn is_capture(&mut self, tx: &Connection, input: i64) -> Result<bool> {
+        if let Some(&capture) = self.captures.get(&input) {
+            return Ok(capture);
+        }
+        let origin: String = tx
+            .prepare_cached("SELECT origin FROM input_key WHERE pk=?1")?
+            .query_row([input], |row| row.get(0))?;
+        let capture = origin == crate::summary::duplicates::CAPTURE;
+        self.captures.insert(input, capture);
+        Ok(capture)
+    }
+
     fn recency(&mut self, tx: &Connection, input: i64, chain: i64) -> Result<i64> {
         if let Some(&rank) = self.recency.get(&(input, chain)) {
             return Ok(rank);
@@ -362,6 +377,8 @@ struct CompositionWork<'a, 'c> {
     /// statement shown and the newcomers: their selection is decided among
     /// these alone ([`Self::screen_event_additions`]).
     event_additions: BTreeMap<String, (i64, Vec<events::Candidate>)>,
+    /// Rows of the event page being composed, not yet written.
+    new_events: Vec<[Value; 10]>,
     /// The chains of each input, for [`Self::screen_event_additions`].
     input_chains: HashMap<i64, Vec<i64>>,
     /// Texts a cleared block named; those nothing names any more leave.
@@ -479,6 +496,7 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             calls: BTreeSet::new(),
             events: BTreeSet::new(),
             event_additions: BTreeMap::new(),
+            new_events: Vec::new(),
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),

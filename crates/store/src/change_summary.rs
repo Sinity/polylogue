@@ -97,10 +97,22 @@ struct ChangedMessages {
     /// Row keys a change reached besides the changed rows' own: (session,
     /// row key).
     reached: Vec<(i64, Key)>,
+    /// The first message of each session that another input came to state
+    /// without changing what is shown.
+    repeated: BTreeMap<i64, Key>,
     /// Events inserted with their place known: (session, row key, whether
     /// the event marks the active path).
     inserted_events: Vec<(i64, Key, bool)>,
     linked_sessions_changed: bool,
+}
+
+impl ChangedMessages {
+    fn repeat(&mut self, session: i64, key: Key) {
+        let first = self.repeated.entry(session).or_insert_with(|| key.clone());
+        if key < *first {
+            *first = key;
+        }
+    }
 }
 
 impl ChangeSummary {
@@ -125,6 +137,9 @@ impl ChangeSummary {
         into.newly_stated.extend(unit.newly_stated);
         into.inserted.extend(unit.inserted);
         into.reached.extend(unit.reached);
+        for (session, key) in unit.repeated {
+            into.repeat(session, key);
+        }
         into.inserted_events.extend(unit.inserted_events);
         into.linked_sessions_changed |= unit.linked_sessions_changed;
     }
@@ -164,6 +179,13 @@ impl ChangeSummary {
         }
     }
 
+    /// Records that another input states the message shown at `key` of
+    /// `session` as it is shown. Its row and lines stay as they are; the
+    /// session's folds read which inputs state each message.
+    pub(crate) fn repeated_message(&self, session: i64, key: Key) {
+        self.changed.borrow_mut().repeat(session, key);
+    }
+
     /// Records a message new in this transaction.
     pub(crate) fn new_message(&self, pk: i64) {
         self.changed.borrow_mut().messages.entry(pk).or_insert(None);
@@ -197,7 +219,7 @@ impl ChangeSummary {
 
     /// A chosen statement can change in place. Its projection is recorded
     /// before that write, including in any earlier unit of this transaction.
-    pub(crate) fn event_touched(&self, pk: i64) -> bool {
+    fn event_touched(&self, pk: i64) -> bool {
         self.changed.borrow().events.contains_key(&pk)
     }
 
@@ -327,7 +349,12 @@ impl ChangeSummary {
                 *held = key;
             }
         };
-        for &session in changed.sessions.iter().chain(&changed.whole) {
+        for &session in changed
+            .sessions
+            .iter()
+            .chain(&changed.whole)
+            .chain(changed.repeated.keys())
+        {
             lower(session, Key::past_every_row());
         }
         for &session in &changed.newly_stated {
@@ -461,6 +488,10 @@ impl ChangeSummary {
                 &left.remove(&session).unwrap_or_default(),
                 &mut changed.projected,
             )?;
+            let from = match changed.repeated.remove(&session) {
+                Some(repeated) => from.min(repeated),
+                None => from,
+            };
             crate::summary::mark(conn, session, &from, self.observed_at.get())?;
         }
         Ok(())

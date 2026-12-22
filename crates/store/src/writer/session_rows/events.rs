@@ -20,6 +20,25 @@ pub(super) fn page_size() -> usize {
         .max(1)
 }
 
+/// An event's time as its row's columns hold it (`TimeColumns`).
+#[derive(Clone, Default, PartialEq)]
+struct Time {
+    at: Option<i64>,
+    until: Option<i64>,
+    precision: Option<String>,
+}
+
+impl Time {
+    /// From the three columns starting at `column`.
+    fn of(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            at: row.get(column)?,
+            until: row.get(column + 1)?,
+            precision: row.get(column + 2)?,
+        })
+    }
+}
+
 /// One chain's statement under its original event ID.
 struct EventStatement {
     input_pk: i64,
@@ -36,7 +55,7 @@ struct EventStatement {
     start: Option<i64>,
     length: Option<i64>,
     kind: String,
-    at: Option<i64>,
+    time: Time,
     hash: Vec<u8>,
     imported: String,
     /// Its fields, then its data.
@@ -54,7 +73,7 @@ impl EventStatement {
             self.start,
             self.length,
             &self.kind,
-            self.at,
+            &self.time,
             &self.hash,
             &self.imported,
             self.piece,
@@ -66,7 +85,7 @@ impl EventStatement {
             other.start,
             other.length,
             &other.kind,
-            other.at,
+            &other.time,
             &other.hash,
             &other.imported,
             other.piece,
@@ -84,9 +103,9 @@ struct StoredEvent {
 }
 
 const STATEMENT: &str = "SELECT p.pk,p.input_pk,i.id,p.chain,p.event_id,p.session_id,
-    p.after_message_id,p.route,p.position,p.source_start,p.source_length,p.kind,p.at,
+    p.after_message_id,p.route,p.position,p.source_start,p.source_length,p.kind,
     p.hash,p.imported_sources,p.content_group,p.content_start,p.content_length,p.data_length,
-    e.pk,p.shown_as,i.origin
+    e.pk,p.shown_as,i.origin,p.at,p.at_until,p.at_precision
  FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
  LEFT JOIN event e ON e.statement_pk=p.pk";
 
@@ -114,8 +133,8 @@ const PROJECTIONS: &str = "SELECT pk,id,statement_pk,session_pk,position,
 // Neither provenance JSON nor the source format participates in selection.
 pub(super) const CANDIDATES_BY_PK: &str =
     "SELECT p.pk,p.event_id,p.input_pk,p.chain,i.id,p.route,p.hash,
-    p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.at,
-    p.content_group,p.content_start,p.content_length,p.data_length,p.shown_as
+    p.session_id,p.after_message_id,p.position,p.source_start,p.kind,p.shown_as,
+    p.at,p.at_until,p.at_precision
     FROM event_parse p JOIN input_key i ON i.pk=p.input_pk
     WHERE p.pk IN (SELECT value FROM json_each(?1))";
 
@@ -196,14 +215,14 @@ fn each(
                 start: r.get(9)?,
                 length: r.get(10)?,
                 kind: r.get(11)?,
-                at: r.get(12)?,
-                hash: r.get(13)?,
-                imported: r.get(14)?,
-                piece: ContentPiece::of(r, 15)?,
+                hash: r.get(12)?,
+                imported: r.get(13)?,
+                piece: ContentPiece::of(r, 14)?,
+                time: Time::of(r, 21)?,
             },
-            selected: r.get(19)?,
-            shown_as: r.get(20)?,
-            format: r.get(21)?,
+            selected: r.get(18)?,
+            shown_as: r.get(19)?,
+            format: r.get(20)?,
         })?;
     }
     Ok(())
@@ -213,11 +232,12 @@ fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
     Ok(tx.prepare_cached(
         "INSERT INTO event_parse(input_pk,chain,event_id,session_id,route,position,source_start,
              source_length,after_message_id,kind,at,hash,imported_sources,
-             content_group,content_start,content_length,data_length)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+             content_group,content_start,content_length,data_length,at_until,at_precision)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
          ON CONFLICT(input_pk,chain,event_id) DO UPDATE SET session_id=excluded.session_id,route=excluded.route,
              position=excluded.position,source_start=excluded.source_start,source_length=excluded.source_length,
-             after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,hash=excluded.hash,
+             after_message_id=excluded.after_message_id,kind=excluded.kind,at=excluded.at,
+             at_until=excluded.at_until,at_precision=excluded.at_precision,hash=excluded.hash,
              imported_sources=excluded.imported_sources,
              content_group=excluded.content_group,content_start=excluded.content_start,
              content_length=excluded.content_length,data_length=excluded.data_length
@@ -234,13 +254,15 @@ fn store(tx: &Connection, statement: &EventStatement) -> Result<i64> {
         statement.length,
         statement.after,
         statement.kind,
-        statement.at,
+        statement.time.at,
         statement.hash,
         statement.imported,
         statement.piece.group,
         statement.piece.start,
         statement.piece.length,
         statement.piece.data_length,
+        statement.time.until,
+        statement.time.precision,
     ], |row| row.get(0))?)
 }
 
@@ -249,9 +271,7 @@ struct ShownEvent {
     statement_pk: i64,
     place: Placement,
     kind: String,
-    at: Option<i64>,
-    until: Option<i64>,
-    precision: Option<String>,
+    time: Time,
 }
 
 /// A statement and the coordinates needed to project it if it is chosen.
@@ -269,8 +289,7 @@ pub(super) struct Candidate {
     position: i64,
     start: Option<i64>,
     pub(super) kind: String,
-    at: Option<i64>,
-    pub(super) piece: ContentPiece,
+    time: Time,
 }
 
 /// A candidate from a row of [`CANDIDATES_BY_PK`].
@@ -288,8 +307,7 @@ pub(super) fn candidate(r: &rusqlite::Row<'_>) -> Result<Candidate> {
         position: r.get(9)?,
         start: r.get(10)?,
         kind: r.get(11)?,
-        at: r.get(12)?,
-        piece: ContentPiece::of(r, 13)?,
+        time: Time::of(r, 13)?,
     })
 }
 
@@ -310,7 +328,24 @@ struct Placement {
     order: Option<Vec<u8>>,
 }
 
+fn insert_events(tx: &Connection, rows: &[[Value; 10]]) -> Result<()> {
+    parses::insert_rows(
+        tx,
+        "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,at_until,
+             at_precision,session_order,statement_pk)",
+        10,
+        rows,
+    )
+}
+
 impl CompositionWork<'_, '_> {
+    /// Writes the page's new events together: nothing composed in a page
+    /// reads another of its events.
+    fn insert_new_events(&mut self) -> Result<()> {
+        let rows = std::mem::take(&mut self.new_events);
+        insert_events(self.tx(), &rows)
+    }
+
     fn event_placement(&mut self, statement: &Candidate) -> Result<Placement> {
         let tx = self.tx();
         let shown = self.shown_placement(statement, |after| {
@@ -356,7 +391,7 @@ impl CompositionWork<'_, '_> {
             (_, None) => None,
         };
         let (after_position, after_order) = match &after {
-            Some(after) if statement.position < 0 || statement.at.is_none() => message(after)?,
+            Some(after) if statement.position < 0 || statement.time.at.is_none() => message(after)?,
             _ => (None, None),
         };
         let position = if statement.position >= 0 {
@@ -365,7 +400,7 @@ impl CompositionWork<'_, '_> {
             after_position.unwrap_or(0)
         };
         // An untimed event follows the order time of the message it follows.
-        let order_time = statement.at.or_else(|| {
+        let order_time = statement.time.at.or_else(|| {
             after_order
                 .as_deref()
                 .and_then(crate::encoding::order_time_of)
@@ -397,63 +432,64 @@ impl CompositionWork<'_, '_> {
         row: Option<&ShownEvent>,
         id: &str,
         statement: &Candidate,
-        time: (Option<i64>, Option<i64>, Option<&str>),
     ) -> Result<()> {
         let placed = self.event_placement(statement)?;
         if row.is_some_and(|row| {
             row.statement_pk == statement.pk
                 && row.place == placed
                 && row.kind == statement.kind
-                && (row.at, row.until, row.precision.as_deref()) == time
+                && row.time == statement.time
         }) {
             return Ok(());
         }
-        let pk = row.map(|row| row.pk);
-        let key: &dyn rusqlite::ToSql = match &pk {
-            Some(pk) => pk,
-            None => &id,
-        };
-        let values = params![
-            key,
-            placed.session_pk,
-            placed.position,
-            placed.after,
-            statement.kind,
-            time.0,
-            time.1,
-            time.2,
-            placed.order,
-            statement.pk,
-        ];
-        match pk {
-            Some(pk) => {
-                self.context.changes.event(self.tx(), pk)?;
-                self.tx()
-                    .prepare_cached(
-                        "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,
-                             at=?6,at_until=?7,at_precision=?8,session_order=?9,statement_pk=?10
-                         WHERE pk=?1",
-                    )?
-                    .execute(values)?;
-            }
-            None => {
-                self.tx()
-                    .prepare_cached(
-                        "INSERT INTO event(id,session_pk,position,after_message_id,kind,at,at_until,
-                             at_precision,session_order,statement_pk)
-                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-                    )?
-                    .execute(values)?;
-                match (placed.session_pk, &placed.order) {
-                    (Some(session), Some(order)) => self.context.changes.inserted_event(
+        let time = &statement.time;
+        if let Some(row) = row {
+            self.context.changes.event(self.tx(), row.pk)?;
+            self.tx()
+                .prepare_cached(
+                    "UPDATE event SET session_pk=?2,position=?3,after_message_id=?4,kind=?5,
+                         at=?6,at_until=?7,at_precision=?8,session_order=?9,statement_pk=?10
+                     WHERE pk=?1",
+                )?
+                .execute(params![
+                    row.pk,
+                    placed.session_pk,
+                    placed.position,
+                    placed.after,
+                    statement.kind,
+                    time.at,
+                    time.until,
+                    time.precision,
+                    placed.order,
+                    statement.pk,
+                ])?;
+        } else {
+            let values: [Value; 10] = [
+                id.to_owned().into(),
+                placed.session_pk.into(),
+                placed.position.into(),
+                placed.after.into(),
+                statement.kind.clone().into(),
+                time.at.into(),
+                time.until.into(),
+                time.precision.clone().into(),
+                placed.order.clone().into(),
+                statement.pk.into(),
+            ];
+            match (placed.session_pk, &placed.order) {
+                (Some(session), Some(order)) => {
+                    self.context.changes.inserted_event(
                         session,
                         crate::summary::Key::event(order, id),
                         crate::summary::is_path_marker(&statement.kind),
-                    ),
-                    _ => self
-                        .context
+                    );
+                    self.new_events.push(values);
+                }
+                _ => {
+                    insert_events(self.tx(), &[values])?;
+                    self.context
                         .changes
-                        .new_event(self.tx().last_insert_rowid()),
+                        .new_event(self.tx().last_insert_rowid());
                 }
             }
         }
@@ -527,7 +563,11 @@ fn event_statement(
         start: Some(range.0 as i64),
         length: Some(range.1 as i64 - range.0 as i64),
         kind: event.kind.clone(),
-        at: event.at.map(Timestamp::unix_ms),
+        time: Time {
+            at: event.time.at,
+            until: event.time.until,
+            precision: event.time.precision_name().map(str::to_owned),
+        },
         hash: prepared.hash.to_vec(),
         imported: serde_json::to_string(&sources)?,
         piece,
@@ -929,7 +969,7 @@ impl CompositionWork<'_, '_> {
         let mut query = tx.prepare_cached(CANDIDATES_BY_PK)?;
         let mut rows = query.query([serde_json::to_string(&pks)?])?;
         while let Some(r) = rows.next()? {
-            if r.get::<_, Option<String>>(17)?.is_some() {
+            if r.get::<_, Option<String>>(12)?.is_some() {
                 return Ok(None);
             }
             candidates.push(candidate(r)?);
@@ -1026,9 +1066,7 @@ impl CompositionWork<'_, '_> {
                             order: row.get(6)?,
                         },
                         kind: row.get(7)?,
-                        at: row.get(8)?,
-                        until: row.get(9)?,
-                        precision: row.get(10)?,
+                        time: Time::of(row, 8)?,
                     },
                 ))
             })?
@@ -1048,7 +1086,7 @@ impl CompositionWork<'_, '_> {
         let mut rows = query.query([serde_json::to_string(&shown)?])?;
         while let Some(r) = rows.next()? {
             let id: String = r.get(1)?;
-            let alias: Option<String> = r.get(17)?;
+            let alias: Option<String> = r.get(12)?;
             let votes = candidates
                 .get_mut(alias.as_deref().unwrap_or(&id))
                 .expect("destination in page");
@@ -1062,7 +1100,7 @@ impl CompositionWork<'_, '_> {
                 self.remove_event(row.pk)?;
             }
         }
-        Ok(())
+        self.insert_new_events()
     }
 
     /// Select from the newest chain stating this event for each input.
@@ -1074,17 +1112,7 @@ impl CompositionWork<'_, '_> {
         row: Option<&ShownEvent>,
     ) -> Result<()> {
         let selected = self.select_event(candidates)?;
-        let time = match row {
-            _ if selected.at.is_none() => (None, None, None),
-            Some(row)
-                if row.statement_pk == selected.pk
-                    && !self.context.changes.event_touched(row.pk) =>
-            {
-                (row.at, row.until, row.precision.clone())
-            }
-            _ => self.event_time(&selected)?,
-        };
-        self.show_event(row, id, &selected, (time.0, time.1, time.2.as_deref()))
+        self.show_event(row, id, &selected)
     }
 
     /// The statement shown of an event's statements: from the newest chain
@@ -1107,23 +1135,6 @@ impl CompositionWork<'_, '_> {
             })
             .expect("at least one retained statement");
         Ok(candidates.swap_remove(selected))
-    }
-
-    /// The time columns of a selected statement's event.
-    pub(super) fn event_time(
-        &mut self,
-        selected: &Candidate,
-    ) -> Result<(Option<i64>, Option<i64>, Option<String>)> {
-        if selected.at.is_none() {
-            return Ok((None, None, None));
-        }
-        let event: Event = self.reader.json(self.tx(), selected.piece.body())?;
-        let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
-        Ok((
-            time.at,
-            time.until,
-            time.precision_name().map(str::to_owned),
-        ))
     }
 }
 

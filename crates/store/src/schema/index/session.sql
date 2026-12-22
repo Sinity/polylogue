@@ -385,6 +385,8 @@ CREATE TABLE event_parse (
   after_message_id  TEXT,
   kind              TEXT NOT NULL,
   at                INTEGER,
+  at_until          INTEGER,
+  at_precision      TEXT,
   hash              BLOB NOT NULL,
   imported_sources  TEXT NOT NULL CHECK (json_valid(imported_sources)),
   content_group     INTEGER NOT NULL REFERENCES content_group(id),

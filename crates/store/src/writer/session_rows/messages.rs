@@ -171,7 +171,8 @@ static BY_PK: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("{STATEMENTS} WHERE p.pk=?1"));
 /// The shown row of a message ID, and the inputs of the statements other
 /// than the selected one that supply its field groups.
-const SHOWN_ROW: &str = "SELECT pk,copy_of,statement_pk,session_order FROM message WHERE id=?1";
+const SHOWN_ROW: &str =
+    "SELECT pk,copy_of,statement_pk,session_order,session_pk FROM message WHERE id=?1";
 const COPIED: &str = "SELECT 1 FROM message INDEXED BY message_copy WHERE copy_of=?1 LIMIT 1";
 /// Whether a statement of the ID holds a sparse view, which composition
 /// checks against every other statement.
@@ -1953,10 +1954,11 @@ impl<'c> CompositionWork<'_, 'c> {
             }
             let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
             match self.joins_shown(&id, &pks)? {
-                Some(message_pk) => {
+                Some((message_pk, session_pk, key)) => {
                     for pk in pks {
                         set_membership(self.context.tx, pk, Some(message_pk))?;
                     }
+                    self.context.changes.repeated_message(session_pk, key);
                 }
                 None => {
                     let change = touched.messages.entry(id).or_default();
@@ -1969,13 +1971,18 @@ impl<'c> CompositionWork<'_, 'c> {
         Ok(())
     }
 
-    /// The shown message the statements `pks` of `id` join, if they change nothing.
-    fn joins_shown(&mut self, id: &str, pks: &[i64]) -> Result<Option<i64>> {
+    /// The shown message the statements `pks` of `id` join, if they change
+    /// no row: its key, its session's and its place there.
+    fn joins_shown(
+        &mut self,
+        id: &str,
+        pks: &[i64],
+    ) -> Result<Option<(i64, i64, crate::summary::Key)>> {
         let tx = self.context.tx;
-        let Some((message_pk, copy_of, shown, order)) = tx
+        let Some((message_pk, copy_of, shown, order, session_pk)) = tx
             .prepare_cached(SHOWN_ROW)?
             .query_row([id], |row| {
-                <(i64, Option<String>, Option<i64>, Vec<u8>)>::try_from(row)
+                <(i64, Option<String>, Option<i64>, Vec<u8>, i64)>::try_from(row)
             })
             .optional()?
         else {
@@ -2004,6 +2011,7 @@ impl<'c> CompositionWork<'_, 'c> {
             .collect::<rusqlite::Result<_>>()?;
         let main_kind = self.facts.kind(tx, &main)?;
         let main_observed = self.facts.export_activity_at(tx, &main)?;
+        let main_capture = self.facts.is_capture(tx, main.input_pk)?;
         let mut inputs = BTreeSet::from([main.input_pk]);
         for &pk in pks {
             let Some(added) = statements(tx, &BY_PK, [pk])?.pop() else {
@@ -2026,7 +2034,9 @@ impl<'c> CompositionWork<'_, 'c> {
             // A content-named statement a newer complete chain of its input
             // no longer holds is retracted: it belongs to no row, which
             // full selection decides.
+            // Marks of repeated messages tell a capture's parses from others.
             if !same
+                || self.facts.is_capture(tx, added.input_pk)? != main_capture
                 || self.facts.kind(tx, &added)? != main_kind
                 || self.facts.export_activity_at(tx, &added)? != main_observed
                 || (added.content_named()
@@ -2046,7 +2056,8 @@ impl<'c> CompositionWork<'_, 'c> {
                 }
             }
         }
-        Ok(Some(message_pk))
+        let key = crate::summary::Key::message(&order, id);
+        Ok(Some((message_pk, session_pk, key)))
     }
 
     pub(super) fn compose_message(
