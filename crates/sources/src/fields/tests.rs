@@ -1,6 +1,27 @@
 use super::*;
 use crate::fields::ExpectedType as T;
 use serde_json::json;
+use std::collections::BTreeMap;
+
+struct Observed {
+    unused: Vec<String>,
+    shapes: BTreeMap<String, polylogue_model::WireShape>,
+}
+
+/// One record's unused leaves and the shapes it held, by path.
+fn inspect(value: &Json, fields: &Fields) -> Observed {
+    let mut places = Places::default();
+    let mut unused = Vec::new();
+    places.walk(value, fields, 0, |path| unused.push(path.to_owned()));
+    unused.sort();
+    Observed {
+        unused,
+        shapes: places
+            .shapes()
+            .map(|(_, shape)| (shape.path.clone(), shape))
+            .collect(),
+    }
+}
 
 #[test]
 fn unused_leaf_counted_below_declared_containers_and_unknown_arrays() {

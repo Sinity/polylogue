@@ -241,10 +241,6 @@ fn gemini_cli_files_have_their_kind() {
             "session file",
         ),
         ("/home/op/.gemini/tmp/ab/chats/sub/c.json", "session file"),
-        (
-            "/home/op/.gemini/tmp/ab/tool-outputs/session-1/out.txt",
-            "tool output",
-        ),
         ("/home/op/.gemini/tmp/ab/logs.json", "prompt history"),
         ("/home/op/.gemini/history/ab/notes.txt", "file history"),
         ("/home/op/.gemini/history/ab/.git/HEAD", "file history"),
@@ -253,6 +249,27 @@ fn gemini_cli_files_have_their_kind() {
             row("tool-context", path),
             unlinked("gemini-cli", kind),
             "{path}"
+        );
+    }
+}
+
+#[test]
+fn gemini_and_grok_outputs_name_their_session() {
+    for (path, tool, session) in [
+        (
+            "/home/op/.gemini/tmp/ab/tool-outputs/session-1/out.txt",
+            "gemini-cli",
+            "gemini-cli:1",
+        ),
+        (
+            "/home/op/.grok/sessions/%2Fhome%2Fop%2Fw/1/terminal/call_1.log",
+            "grok-cli",
+            "grok-cli:1",
+        ),
+    ] {
+        assert_eq!(
+            row("tool-context", path),
+            linked(tool, "tool output", session)
         );
     }
 }

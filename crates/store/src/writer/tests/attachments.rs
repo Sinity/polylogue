@@ -42,6 +42,7 @@ fn absent_and_present_blobs_keep_other_prepared_values() {
                 ..Attachment::default()
             },
         ],
+        output_file: None,
     });
     message.blocks.push(Block::Other {
         type_name: "detail".into(),

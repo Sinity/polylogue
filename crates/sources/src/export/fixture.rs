@@ -83,41 +83,9 @@ pub(crate) fn parse_input(
                 .map_err(|error| error.problem().to_owned())?;
         }
         counts.merge(&step.counts);
-        append_output(&mut output, step.output);
+        output.append(step.output);
     }
     Ok(ParseStep::whole(output, counts, bytes.len() as u64))
-}
-
-// Exhaustive destructuring keeps new Output fields visible at this aggregation
-// boundary.
-fn append_output(output: &mut polylogue_sources::Output, next: polylogue_sources::Output) {
-    let polylogue_sources::Output {
-        mut sessions,
-        mut messages,
-        mut documents,
-        mut events,
-        mut links,
-        mut aliases,
-        mut copies,
-        mut background,
-        mut blobs,
-        mut repo_lookups,
-    } = next;
-    macro_rules! append {
-        ($($field:ident),*) => { $(output.$field.append(&mut $field);)* };
-    }
-    append!(
-        sessions,
-        messages,
-        documents,
-        events,
-        links,
-        aliases,
-        copies,
-        background,
-        blobs,
-        repo_lookups
-    );
 }
 
 type Row = (std::ops::Range<u64>, Vec<u8>, Vec<u8>);

@@ -111,10 +111,13 @@ pub(super) fn reference(
         }
         ReadTarget::Document(id) => {
             let at = single(ReadRecordKind::Document)?;
-            let document = reader
+            let mut document = reader
                 .document(id)
                 .map_err(Error::from)?
                 .ok_or_else(|| Error::not_found(format!("no document {id}")))?;
+            reader
+                .find_document_files(&mut document)
+                .map_err(Error::from)?;
             let reference = format!("document:{id}");
             let commit =
                 required_commit(reader.document_commit(id).map_err(Error::from)?, &reference)?;

@@ -27,6 +27,7 @@ fn block_kind_names_are_the_serde_tags() {
             output: None,
             data: None,
             attachments: vec![],
+            output_file: None,
         },
         Block::Image(Default::default()),
         Block::File(Default::default()),

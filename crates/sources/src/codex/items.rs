@@ -181,6 +181,71 @@ pub(crate) fn call_input(item: &Json) -> Json {
         .unwrap_or(Json::Null)
 }
 
+/// The heading block of a message between agents or threads.
+pub(crate) fn between_agents(author: Option<&Json>, recipient: Option<&Json>) -> Block {
+    Block::Other {
+        type_name: "agent_message".into(),
+        data: serde_json::json!({"author": author, "recipient": recipient}),
+    }
+}
+
+/// A message another thread sent with `send_message_to_thread`, as the
+/// receiving thread records it: an output without a call, whose text names
+/// the sending thread.
+pub(crate) struct Delegation<'a> {
+    pub from: &'a str,
+    pub text: &'a str,
+}
+
+impl<'a> Delegation<'a> {
+    pub fn of(item: &'a Json) -> Option<Self> {
+        if item.str("name") != Some("send_message_to_thread") || item.text("call_id").is_some() {
+            return None;
+        }
+        let body = item
+            .str("output")?
+            .trim()
+            .strip_prefix("<codex_delegation>")?
+            .strip_suffix("</codex_delegation>")?;
+        let (from, rest) = body
+            .trim()
+            .strip_prefix("<source_thread_id>")?
+            .split_once("</source_thread_id>")?;
+        let text = rest
+            .trim()
+            .strip_prefix("<input>")?
+            .strip_suffix("</input>")?;
+        Some(Self {
+            from: from.trim(),
+            text,
+        })
+    }
+}
+
+/// Whether the harness encrypted this argument: a Fernet token, whose
+/// version byte and the high bytes of its time give the fixed start.
+fn is_encrypted(text: &str) -> bool {
+    text.len() >= 100
+        && text.starts_with("gAAAA")
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+}
+
+/// The input of a call that messages another agent, whose text the harness
+/// encrypts before it writes the rollout. The input says so in the text's
+/// place; the ciphertext stays in the record.
+pub(crate) fn without_ciphertext(tool: &str, mut input: Json) -> Json {
+    if matches!(
+        tool.rsplit('.').next(),
+        Some("spawn_agent" | "send_message" | "followup_task")
+    ) && input.str("message").is_some_and(is_encrypted)
+    {
+        input["message"] = serde_json::json!({"encrypted": true});
+    }
+    input
+}
+
 /// The built-in patch tool, by either spelling of its name.
 fn is_patch_tool(tool: &str) -> bool {
     matches!(tool, "apply_patch" | "functions.apply_patch")
@@ -669,6 +734,7 @@ fn result_block(
             .or_else(|| item.get("error"))
             .cloned(),
         attachments,
+        output_file: None,
     }
 }
 

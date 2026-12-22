@@ -187,6 +187,7 @@ pub fn call(
             output: Some(output.into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         }],
     );
     vec![c, r]
@@ -215,6 +216,7 @@ pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block 
         output: Some(output.into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     }
 }
 

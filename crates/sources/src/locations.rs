@@ -4,11 +4,26 @@ use crate::Root;
 use polylogue_model::SessionId;
 use std::path::{Component, Path, PathBuf};
 
+/// SQLite's own files beside a database, in any tool's directories.
+const DATABASE_SIDECARS: &[(&str, &str)] = &[
+    ("**/*-wal", "database sidecar"),
+    ("**/*-shm", "database sidecar"),
+    ("**/*-journal", "database sidecar"),
+];
+
+impl Tool {
+    /// The patterns of files left alone, each with why.
+    pub fn ignores(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        DATABASE_SIDECARS.iter().chain(self.ignored)
+    }
+}
+
 pub struct Tool {
     pub name: &'static str,
     pub root: Root,
     pub locations: &'static [Location],
-    pub ignored: &'static [(&'static str, &'static str)],
+    /// Read with [`Tool::ignores`], which adds the files any tool has.
+    ignored: &'static [(&'static str, &'static str)],
     /// A directory of the home whose subdirectories are each a full home of
     /// the tool (Hermes profiles).
     pub profiles: Option<&'static str>,
@@ -130,6 +145,9 @@ pub struct Location {
 pub enum SessionIn {
     /// The directory at this position (counted from 0).
     Directory(usize),
+    /// The directory at this position, after the prefix the tool writes
+    /// before the ID (`session-<id>`).
+    PrefixedDirectory(usize, &'static str),
     /// The file name up to its first `.`, when the file is at this position.
     FileStem(usize),
 }
@@ -170,6 +188,9 @@ impl Location {
         let (origin, at) = self.session?;
         let native = match at {
             SessionIn::Directory(n) if n + 1 < relative.len() => relative[n],
+            SessionIn::PrefixedDirectory(n, prefix) if n + 1 < relative.len() => {
+                relative[n].strip_prefix(prefix)?
+            }
             SessionIn::FileStem(n) if n + 1 == relative.len() => {
                 relative[n].split('.').next().unwrap_or_default()
             }
@@ -307,7 +328,7 @@ static DECLARED: std::sync::LazyLock<Declared> = std::sync::LazyLock::new(|| {
         tool.locations
             .iter()
             .map(|location| location.pattern)
-            .chain(tool.ignored.iter().map(|(pattern, _)| *pattern))
+            .chain(tool.ignores().map(|(pattern, _)| *pattern))
     });
     let mut index = std::collections::HashMap::new();
     let mut set = globset::GlobSetBuilder::new();
@@ -400,9 +421,6 @@ pub const HERMES_ROOT: Root = Root {
 
 /// Both Antigravity homes hold the same kinds of program and account files.
 const ANTIGRAVITY_IGNORED: &[(&str, &str)] = &[
-    ("**/*-wal", "database sidecar"),
-    ("**/*-shm", "database sidecar"),
-    ("**/*-journal", "database sidecar"),
     ("oauth_token", "secret or account state"),
     ("bin/**", "program files"),
     ("builtin/**", "program files"),
@@ -525,9 +543,6 @@ pub static TOOLS: &[Tool] = &[
             at("mcp-logs/**", SideKind::McpLog),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             (".credentials.json", "secret or account state"),
             (".claude.json", "secret or account state"),
             ("mcp-needs-auth-cache.json", "secret or account state"),
@@ -566,9 +581,6 @@ pub static TOOLS: &[Tool] = &[
             at("ambient-suggestions/**", SideKind::Suggestion),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("auth.json", "secret or account state"),
             ("logs_*.sqlite*", "diagnostic log"),
             ("log/**", "diagnostic log"),
@@ -608,7 +620,10 @@ pub static TOOLS: &[Tool] = &[
             at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
             at("tmp/*/chats/*/*.json", SideKind::SessionFile),
             at("tmp/*/chats/*/*.jsonl", SideKind::SessionFile),
-            at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput),
+            Location {
+                session: Some(("gemini-cli", SessionIn::PrefixedDirectory(3, "session-"))),
+                ..at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput)
+            },
             at("tmp/*/logs.json", SideKind::PromptHistory),
             at("history/**", SideKind::FileHistory),
             at("history/*/.git/refs/**", SideKind::FileHistory),
@@ -617,9 +632,6 @@ pub static TOOLS: &[Tool] = &[
             at("history/*/.git/packed-refs", SideKind::FileHistory),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("oauth_creds.json", "secret or account state"),
             ("google_accounts.json", "secret or account state"),
             ("settings.json", "configuration"),
@@ -704,9 +716,6 @@ pub static TOOLS: &[Tool] = &[
             at("config.yaml", SideKind::Settings),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             (".env", "secret or account state"),
             ("auth*", "secret or account state"),
             ("hermes-agent/**", "program files"),
@@ -730,15 +739,14 @@ pub static TOOLS: &[Tool] = &[
         },
         locations: &[
             at("sessions/*/prompt_history.jsonl", SideKind::PromptHistory),
+            at("sessions/*/*/terminal/*.log", SideKind::ToolOutput)
+                .session_directory("grok-cli", 2),
             at("sessions/*/*/**", SideKind::SessionFile).session_directory("grok-cli", 2),
             at("memory-v2/**", SideKind::Memory),
             at("memtrace/**", SideKind::Memory),
             at("worktrees.db", SideKind::Database),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("auth*", "secret or account state"),
             ("bin/**", "program files"),
             ("plugins/**", "program files"),
@@ -760,7 +768,7 @@ pub static TOOLS: &[Tool] = &[
             default: ".config/io.datasette.llm",
         },
         locations: &[],
-        ignored: &[("logs.db-*", "database sidecar")],
+        ignored: &[],
     },
     // The capture files are the `direct-llm-api` origin's location; this
     // entry holds the capture writer's own files.

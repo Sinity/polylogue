@@ -1,0 +1,66 @@
+{
+  "sessions": [
+    {
+      "id": "codex:019a0000-0000-7000-8000-000000000001",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "codex:fc_1",
+          "role": "assistant",
+          "at": "2026-03-01T10:00:02Z",
+          "parent": null,
+          "text": "",
+          "calls": [
+            {
+              "name": "collaboration.send_message",
+              "result": {
+                "outcome": "ok",
+                "text": "delivered"
+              }
+            }
+          ]
+        },
+        {
+          "id": "codex:o_fc_1",
+          "role": "user",
+          "at": "2026-03-01T10:00:03Z",
+          "parent": null,
+          "text": ""
+        },
+        {
+          "id": "codex:fc_2",
+          "role": "assistant",
+          "at": "2026-03-01T10:00:04Z",
+          "parent": null,
+          "text": "",
+          "calls": [
+            {
+              "name": "codex_tui.send_message_to_thread",
+              "result": {
+                "outcome": "ok",
+                "text": "sent"
+              }
+            }
+          ]
+        },
+        {
+          "id": "codex:o_fc_2",
+          "role": "user",
+          "at": "2026-03-01T10:00:05Z",
+          "parent": null,
+          "text": ""
+        }
+      ]
+    }
+  ],
+  "counts": {
+    "records": 5,
+    "used": {
+      "response_item/function_call": 2,
+      "response_item/function_call_output": 2,
+      "session_meta": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

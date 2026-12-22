@@ -305,11 +305,12 @@ pub fn construct(field: &Field) -> Option<polylogue_model::derived::Construct> {
     }
     if polylogue_model::derived::COUNT_FIELDS
         .iter()
-        .any(|(name, _)| *name == field.name)
+        .any(|(name, _)| *name == field.name && *name != "human_prompts")
     {
         return Some(derived::SESSION_COUNTS);
     }
     match field.name {
+        "human_prompts" => Some(derived::PROMPT_COUNT),
         "root" | "depth" => Some(derived::SESSION_LINEAGE),
         "wall_span" | "clustered_time" | "tool_time" | "tool_time_union" | "tool_untimed"
         | "ends_with" | "last_stop_reason" | "time_source" => Some(derived::SESSION_SPAN),

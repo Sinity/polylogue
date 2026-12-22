@@ -165,7 +165,7 @@ The context view reconstructs what the model had at the selected message from th
 - Default in the terminal: one dim line `thinking (N words)`, `thinking summary (N words)` when only a summary of the reasoning was kept, `thinking (encrypted)` or `thinking (redacted)`. Runs of empty thinking blocks compact to `thinking absent · N blocks`. The web reader shows the first sentence ([web.md](web.md)).
 - `--show thinking:full` shows the text (in `<details>` in Markdown and HTML). When the provider withheld the reasoning and kept only its summary, the summary is shown under `thinking summary (N words)`.
 - `dialogue` leaves thinking out.
-- A message between agents whose body the harness encrypted (Codex since July 2026) shows `… 1 message body: encrypted by the harness` where the body would be; the ciphertext stays in the stored record.
+- A message between agents whose body the harness encrypted (Codex since July 2026) shows `… 1 message body: encrypted by the harness` where the body would be; the ciphertext stays in the stored record and takes no part of a token budget. The call that sent it shows `{"encrypted": true}` in the text's place.
 
 ## Attachments
 

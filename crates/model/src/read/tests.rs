@@ -360,6 +360,7 @@ fn layout_keeps_slots_and_ambiguous_same_hash_sources() {
             output: Some("result".into()),
             data: None,
             attachments: vec![attachment("result:first"), attachment("result:second")],
+            output_file: None,
         },
         Block::Text {
             text: "kept".into(),
@@ -586,6 +587,7 @@ fn injected_and_summary_messages_are_harness_and_tool_only_rows_are_tools() {
         output: Some("result".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     }];
     assert_eq!(crate::WrittenBy::of(&tool), crate::WrittenBy::Tool);
     tool.blocks.push(Block::Text {

@@ -259,6 +259,7 @@ impl Parser for Transcript {
                         output: value.str("content").map(str::to_owned),
                         data: None,
                         attachments: Vec::new(),
+                        output_file: None,
                     }],
                 )
             }

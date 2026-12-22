@@ -1,0 +1,44 @@
+{
+  "sessions": [
+    {
+      "id": "codex:019a0000-0000-7000-8000-0000000000bb",
+      "kind": "main",
+      "messages": [
+        {
+          "id": "codex:amsg_1",
+          "role": "user",
+          "at": "2026-03-01T10:00:02Z",
+          "parent": null,
+          "text": "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n",
+          "encrypted": 1
+        },
+        {
+          "id": "codex:fco_1",
+          "role": "user",
+          "at": "2026-03-01T10:00:03Z",
+          "parent": null,
+          "text": "Check the harvest figures."
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "kind": "reference",
+      "parent": "codex:019a0000-0000-7000-8000-000000000001",
+      "child": "codex:019a0000-0000-7000-8000-0000000000bb",
+      "reason": "send"
+    }
+  ],
+  "counts": {
+    "records": 4,
+    "used": {
+      "event_msg/item_completed": 1,
+      "response_item/agent_message": 1,
+      "response_item/function_call_output": 1,
+      "session_meta": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

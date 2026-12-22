@@ -403,7 +403,7 @@ impl<'c> Sources<'c> {
             return ignored(".git/**", "git metadata");
         }
         if let Some((pattern, reason)) =
-            tool.and_then(|tool| tool.ignored.iter().find(|(p, _)| below_root.path(p)))
+            tool.and_then(|tool| tool.ignores().find(|(p, _)| below_root.path(p)))
         {
             return ignored(pattern, reason);
         }

@@ -20,7 +20,7 @@
     "772aeaf490963ed1d9ba12440682a9730f823105dc2a36129b8433e3fe71cd64"
   ],
   "browser-capture": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=8,chatgpt=9,claude-ai=6,codex-cloud=1,gemini-app=3,grok=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,browser-capture=8,chatgpt=10,claude-ai=6,codex-cloud=1,gemini-app=3,grok=3,inline-bytes=1",
     "640c717e5682a19dacfeeff7aef9495d0e77e44ecfa9ec8bef936a23c0c45d75"
   ],
   "browser-file": [
@@ -28,7 +28,7 @@
     "e47b000227884399248c1094d9f467bbd83c0d3c0d47cd7ba555901613892dce"
   ],
   "chatgpt": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=9,chatgpt-export=2",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,chatgpt=10,chatgpt-export=2",
     "cd03019473582b9530ab5731bbbfb35a35ef9db9387bd250e33bf59c332720f5"
   ],
   "chatgpt-space": [
@@ -40,15 +40,15 @@
     "2294c8f11615f6ba4b9ccc1f06b2d3af992d61b2e483b89186f6c342d56294c6"
   ],
   "claude-code": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=6,inline-bytes=1",
-    "01bc3fc7d265c715fcdaf9102f8596a3e7ecfb732587e215212ba0aa2760e686"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=7,inline-bytes=1",
+    "1dc8d975787abc2b04ccdfc7dde93dcc4bcb881ef63238b379d74e5ff28c17a2"
   ],
   "claude-code-history": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=6,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=7,claude-code-side-files=3,inline-bytes=1",
     "92acebf5b2e325829b05a23fbae4b3dcbfdb4f354196541a71ca2f8c418e12f2"
   ],
   "claude-code-side": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,native-documents=1,claude-code=6,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,native-documents=1,claude-code=7,claude-code-side-files=3,inline-bytes=1",
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
@@ -56,8 +56,8 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-rollout=4,hook-spool=2,inline-bytes=1",
-    "c755bbd827b9a7f01e3808842b875f7edac1411c62248af8b04cb7d5a8fc2dec"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex=9,codex-rollout=5,hook-spool=2,inline-bytes=1",
+    "f58251e8f659ef6c3225815e719d6afe4d8167f44aa81a021baffdfa3f60c627"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,codex-cloud=1",
@@ -68,7 +68,7 @@
     "f7879bf6f2e48ed924871fa9c4a9412243f407c5766300450dfdf0b516c010a9"
   ],
   "direct-llm-api": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=6,inline-bytes=1,openai-chat=3",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=7,inline-bytes=1,openai-chat=3",
     "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
   ],
   "gemini-app": [
@@ -76,15 +76,15 @@
     "97b60bc1b86d341a821a4131b4c7704655ccc404e465cbca4ffd9d4b150c68bb"
   ],
   "gemini-cli": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=4",
-    "76a94ef6f23d015d8610c65383f273be5eac30b716ffc0dadacfc681bb8db7b5"
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-cli=5",
+    "4bff25eaa84e1903577348f9697713836c40503ac7b6fbd3fd410fb862a9cf6c"
   ],
   "grok": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok=3",
     "9ba0a160492e0e98758a0fe848bce9558c789798c2e4adb1a4f2edc85b75c764"
   ],
   "grok-cli": [
-    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok-cli=1",
+    "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,grok-cli=2",
     "3ce041d6cd908e0218919f480574b878589344270fab2f4ce36d6ed419278b0f"
   ],
   "hermes": [

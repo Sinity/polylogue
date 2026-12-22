@@ -85,6 +85,7 @@ pub(super) fn blocks(step: &Json) -> (Vec<Block>, Vec<&'static str>) {
                     output,
                     data: (!data.is_empty()).then_some(Json::Object(data)),
                     attachments,
+                    output_file: None,
                 });
             }
         } else {

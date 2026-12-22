@@ -203,6 +203,10 @@ impl MeasuredBlocks {
                         _ => 0,
                     }
             }
+            Block::Encrypted { ciphertext } => {
+                *ciphertext = String::new();
+                0
+            }
             Block::Other { type_name, data } => {
                 *data = Json::Null;
                 type_name.capacity()
@@ -439,7 +443,7 @@ pub(super) fn block_facts(block: &Block) -> BlockFacts {
         Block::ToolResult { call_id, .. } => ("tool_result", call_id.as_deref(), None),
         Block::Image(a) => ("image", None, Some(a)),
         Block::File(a) => ("file", None, Some(a)),
-        Block::Other { .. } => ("other", None, None),
+        Block::Encrypted { .. } | Block::Other { .. } => ("other", None, None),
     };
     let text = |value: Option<&str>| value.map_or(Value::Null, |v| Value::Text(v.to_owned()));
     BlockFacts {
@@ -459,7 +463,7 @@ pub(super) fn block_facts(block: &Block) -> BlockFacts {
             attachment.map_or(Value::Null, |a| Value::Text(name(&a.direction))),
             Value::Integer(i64::from(matches!(
                 block,
-                Block::Thinking { redacted: true, .. }
+                Block::Thinking { redacted: true, .. } | Block::Encrypted { .. }
             ))),
             match block {
                 Block::Other { type_name, .. } => Value::Text(type_name.clone()),

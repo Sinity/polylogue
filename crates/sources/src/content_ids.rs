@@ -69,25 +69,37 @@ pub fn named(
 }
 
 /// [`named`] for a message's blocks. Normalized indexing text repeats the
-/// original tool arguments and does not change message identity.
+/// original tool arguments and an output's file is named in its text, so
+/// neither changes message identity.
 pub(crate) fn named_blocks(
     session: &SessionId,
     role: Role,
     blocks: &mut [polylogue_model::Block],
     position: u64,
 ) -> Option<MessageId> {
+    use polylogue_model::Block;
     let mut written = Vec::new();
+    let mut files = Vec::new();
     for (index, block) in blocks.iter_mut().enumerate() {
-        if let polylogue_model::Block::ToolCall { written_text, .. } = block
-            && let Some(text) = written_text.take()
-        {
-            written.push((index, text));
+        match block {
+            Block::ToolCall { written_text, .. } => {
+                written.extend(written_text.take().map(|text| (index, text)));
+            }
+            Block::ToolResult { output_file, .. } => {
+                files.extend(output_file.take().map(|file| (index, file)));
+            }
+            _ => {}
         }
     }
     let id = named(session, role, &blocks, position);
     for (index, text) in written {
-        if let polylogue_model::Block::ToolCall { written_text, .. } = &mut blocks[index] {
+        if let Block::ToolCall { written_text, .. } = &mut blocks[index] {
             *written_text = Some(text);
+        }
+    }
+    for (index, file) in files {
+        if let Block::ToolResult { output_file, .. } = &mut blocks[index] {
+            *output_file = Some(file);
         }
     }
     id

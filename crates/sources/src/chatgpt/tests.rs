@@ -1062,3 +1062,138 @@ fn a_tool_results_transcripts_and_unfamiliar_parts_are_kept() {
         Some(&json!("future_part"))
     );
 }
+
+#[test]
+fn a_screen_result_shows_its_page_and_screenshot() {
+    let mut call = msg("call", "assistant", 1.0, text(&[""]));
+    call["recipient"] = json!("browser.open");
+    let screen = msg(
+        "screen",
+        "tool",
+        2.0,
+        json!({"content_type": "computer_output", "computer_id": "0",
+               "screenshot": {"content_type": "image_asset_pointer",
+                              "asset_pointer": "sediment://file_shot", "size_bytes": 9},
+               "state": {"type": "browser_state", "title": "Docs", "url": "https://docs.example"}}),
+    );
+    let step = export(&[conv(
+        "c1",
+        "n2",
+        vec![node("n1", None, call), node("n2", Some("n1"), screen)],
+    )]);
+    let [
+        Block::ToolResult {
+            call_id,
+            output,
+            attachments,
+            ..
+        },
+    ] = result_blocks(&step)[..]
+    else {
+        panic!("one result");
+    };
+    // The call has no arguments and is still the one its result answers.
+    assert_eq!(call_id.as_deref(), Some("call"));
+    assert_eq!(output.as_deref(), Some("Docs\nhttps://docs.example"));
+    assert_eq!(attachments[0].source_id.as_deref(), Some("file_shot"));
+}
+
+#[test]
+fn what_an_image_was_made_from_and_the_models_context_are_kept() {
+    let made = json!({"gen_id": "g1", "prompt": "a red kite"});
+    let image = json!({"content_type": "multimodal_text", "parts": [
+        {"content_type": "image_asset_pointer", "asset_pointer": "sediment://file_kite",
+         "metadata": {"dalle": made, "generation": null, "sanitized": false}}]});
+    let context = json!({"content_type": "model_editable_context",
+                         "model_set_context": "Prefers metric units.", "repository": null});
+    let step = export(&[conv(
+        "c1",
+        "n2",
+        vec![
+            node("n1", None, msg("ctx", "system", 1.0, context)),
+            node(
+                "n2",
+                Some("n1"),
+                msg("img", "assistant", 2.0, image.clone()),
+            ),
+        ],
+    )]);
+    let blocks = |at: usize| step.output.messages[at].message.blocks.as_slice();
+    assert!(matches!(blocks(0), [Block::Text { text }] if text == "Prefers metric units."));
+    let [Block::Image(_), Block::Other { type_name, data }] = blocks(1) else {
+        panic!("an image and how it was made: {:?}", blocks(1));
+    };
+    assert_eq!(type_name, "image_generation");
+    assert_eq!(*data, json!([{"source_id": "file_kite", "dalle": made}]));
+    let step = export(&[conv(
+        "c2",
+        "n1",
+        vec![node("n1", None, msg("r", "tool", 1.0, image))],
+    )]);
+    let [
+        Block::ToolResult {
+            data: Some(data), ..
+        },
+    ] = result_blocks(&step)[..]
+    else {
+        panic!("a result with data");
+    };
+    assert_eq!(data["image_generation"][0]["dalle"], made);
+}
+
+/// A widget is read with whatever its reference supplies, unknown kinds
+/// too, and has a place only where the text agrees.
+#[test]
+fn an_embedded_widget_is_placed_only_where_the_text_matches() {
+    let widget = |name: &str, data: Json, matched: &str, start: u64, end: u64| {
+        json!({"type": "client_defined_widget", "name": name, "data": data, "alt": null,
+               "matched_text": matched, "start_idx": start, "end_idx": end})
+    };
+    let mut answer = msg("a", "assistant", 1.0, text(&["Zażółć: [chart] end"]));
+    answer["metadata"] = json!({"content_references": [
+        widget("chart", json!({"labels": ["a"], "values": [1]}), "[chart]", 8, 15),
+        widget("diagram", json!("graph TD; a-->b"), "[diagram]", 8, 15),
+        widget("writing", json!("Dear all"), "", 0, 0),
+        widget("app", json!("<script>run()</script>"), "[app]", 90, 95),
+        widget("novel", json!({"x": 1}), "[chart]", 9, 16),
+        {"type": "client_defined_widget", "prefix": "genui"},
+    ]});
+    let step = export(&[conv("c1", "n1", vec![node("n1", None, answer)])]);
+    let widgets: Vec<_> = step.output.messages[0]
+        .message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Other { type_name, data } if type_name == "widget" => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widgets.len(), 6);
+    assert_eq!(widgets[0]["characters"], json!([8, 15]));
+    assert_eq!(widgets[0]["data"]["values"], json!([1]));
+    assert_eq!(widgets[3]["data"], "<script>run()</script>");
+    assert!(
+        widgets[1..]
+            .iter()
+            .all(|widget| widget.get("characters").is_none())
+    );
+    assert_eq!(*widgets[5], json!({"prefix": "genui"}));
+}
+
+#[test]
+fn a_cited_conversation_is_a_link_from_the_message_citing_it() {
+    let mut answer = msg("a", "assistant", 1.0, text(&["See the earlier chat."]));
+    answer["metadata"] = json!({"content_references": [
+        {"type": "webpage", "url": "https://chatgpt.com/g/g-p-1/c/c0?x=1", "title": "Earlier",
+         "snippet": "what we chose"},
+        {"type": "grouped_webpages", "items": [
+            {"url": "https://chatgpt.com/c/c0"}, {"url": "https://example.com/c/c9"}]},
+    ]});
+    let step = export(&[conv("c1", "n1", vec![node("n1", None, answer)])]);
+    let [link] = step.output.links.as_slice() else {
+        panic!("one link: {:?}", step.output.links);
+    };
+    assert_eq!(link.parent.to_string(), "chatgpt:c1");
+    assert_eq!(link.child.to_string(), "chatgpt:c0");
+    assert_eq!(link.reason, Some(polylogue_model::ReferenceReason::Mention));
+}

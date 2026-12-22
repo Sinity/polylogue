@@ -1329,17 +1329,88 @@ fn peer_delivery_preserves_model_authorship_and_opaque_source_content() {
         Some("A delivery with a readable note.")
     );
     assert!(
-        matches!(&message.blocks[2], Block::Other { type_name, .. } if type_name == "encrypted_agent_message")
+        matches!(&message.blocks[2], Block::Encrypted { ciphertext } if ciphertext == "opaque-fixture")
     );
     assert_eq!(message.blocks[2].text(), None);
     let field = &step.output.messages[0].attributes.stored_fields[0];
     assert_eq!(
         (field.block, field.field.as_str()),
-        (Some(2), "/data/ciphertext")
+        (Some(2), "/ciphertext")
     );
     let raw: Json =
         serde_json::from_slice(&bytes[field.start as usize..field.end as usize]).unwrap();
     assert_eq!(raw.pointer(&field.pointer), Some(&json!("opaque-fixture")));
+}
+
+/// The harness encrypts what one agent sends another before it writes the
+/// call; the input says so and keeps everything else.
+#[test]
+fn an_encrypted_argument_is_said_to_be_encrypted() {
+    let ciphertext = format!("gAAAAABp{}", "Ab_-".repeat(30));
+    let input = |tool: &str, message: &str| {
+        items::without_ciphertext(tool, json!({"target": "/root/w", "message": message}))
+    };
+    assert_eq!(
+        input("collaboration.send_message", &ciphertext),
+        json!({"target": "/root/w", "message": {"encrypted": true}})
+    );
+    for (tool, message) in [
+        ("collaboration.send_message", "gAAAA is how a token starts"),
+        ("exec_command", ciphertext.as_str()),
+    ] {
+        assert_eq!(input(tool, message)["message"], message);
+    }
+}
+
+/// A message from another thread names it and links to it; an ordinary
+/// result that only quotes the envelope stays a result.
+#[test]
+fn a_message_from_another_thread_is_linked_to_its_sender() {
+    let envelope = format!(
+        "<codex_delegation>\n  <source_thread_id>{PARENT}</source_thread_id>\n  <input>count <b>two</b> crates</input>\n</codex_delegation>"
+    );
+    let output = |call: Option<&str>| {
+        let mut item = json!({"type": "function_call_output", "id": "out_1",
+            "name": "send_message_to_thread", "namespace": "codex_tui", "output": envelope});
+        if let Some(call) = call {
+            item["call_id"] = json!(call);
+        }
+        let bytes = jsonl(&[meta(json!({})), env(2, "response_item", item)]);
+        run(&rollout(), &mut ParserState::default(), &bytes, 0)
+            .unwrap()
+            .output
+    };
+    let received = output(None);
+    let message = &received.messages[0].message;
+    assert_eq!(
+        polylogue_model::WrittenBy::of(message),
+        polylogue_model::WrittenBy::Model
+    );
+    assert_eq!(
+        message.blocks,
+        [
+            items::between_agents(
+                Some(&json!(format!("codex:{PARENT}"))),
+                Some(&json!(format!("codex:{THREAD}"))),
+            ),
+            Block::Text {
+                text: "count <b>two</b> crates".into()
+            },
+        ]
+    );
+    let [link] = received.links.as_slice() else {
+        panic!("{:?}", received.links)
+    };
+    assert_eq!(
+        (link.kind, link.reason, link.parent.native().as_str()),
+        (LinkKind::Reference, Some(ReferenceReason::Send), PARENT)
+    );
+    let quoted = output(Some("call_1"));
+    assert!(quoted.links.is_empty());
+    assert!(matches!(
+        quoted.messages[0].message.blocks[0],
+        Block::ToolResult { .. }
+    ));
 }
 
 /// A finished subagent leaves the carried state: after any number of

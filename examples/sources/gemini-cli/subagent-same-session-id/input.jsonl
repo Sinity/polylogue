@@ -1,0 +1,3 @@
+{"sessionId":"s1","projectHash":"p1","startTime":"2026-08-01T10:00:00.000Z","lastUpdated":"2026-08-01T10:00:00.000Z","kind":"subagent"}
+{"id":"sub-1","timestamp":"2026-08-01T10:00:01.000Z","type":"user","content":[{"text":"Count the crates."}]}
+{"id":"sub-2","timestamp":"2026-08-01T10:00:02.000Z","type":"gemini","content":"Twelve crates.","model":"gemini-example"}

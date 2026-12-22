@@ -38,6 +38,7 @@ pub(super) fn structured_message(reverse: bool) -> Message {
             output: Some("Synthetic output".into()),
             data: Some(data.clone()),
             attachments: vec![],
+            output_file: None,
         },
         Block::Other {
             type_name: "synthetic".into(),

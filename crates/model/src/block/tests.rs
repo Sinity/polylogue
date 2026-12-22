@@ -11,6 +11,7 @@ fn blocks_serialize_with_a_type_tag() {
         output: Some("boom".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let v = serde_json::to_value(&b).unwrap();
     assert_eq!(v["type"], "tool_result");
@@ -119,6 +120,7 @@ fn attachments_keep_direct_and_tool_result_source_order() {
         output: None,
         data: None,
         attachments: vec![first.clone(), second.clone()],
+        output_file: None,
     };
     assert_eq!(result.attachments(), &[first, second]);
     let without_attachments = [
@@ -199,6 +201,7 @@ fn every_block_kind_reports_its_attachments() {
                     output: None,
                     data: None,
                     attachments: vec![attachment.clone(), attachment.clone()],
+                    output_file: None,
                 },
                 2,
             ),

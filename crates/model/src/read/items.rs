@@ -565,12 +565,23 @@ pub struct CallItem {
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_excerpt: Option<OutputExcerpt>,
+    /// The file beside the session the output is read from, when the
+    /// transcript holds only a part of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<OutputFileRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_source: Option<Source>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child: Option<Box<DelegationCard>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<EditView>,
+}
+/// The stored file a call's whole output was read from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutputFileRead {
+    pub name: String,
+    pub size: u64,
 }
 /// Explicitly omitted middle of a tool result. Original bytes remain in the
 /// canonical record; `open` reads that exact source block.

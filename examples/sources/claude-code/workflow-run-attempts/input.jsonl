@@ -1,0 +1,4 @@
+{"type":"launched"}
+{"type":"started","agentId":"w1","key":"v2:a","label":"count crates"}
+{"type":"started","agentId":"w2","key":"v2:a","label":"count crates"}
+{"type":"result","agentId":"w2","key":"v2:a","result":{"crates":12}}

@@ -177,7 +177,7 @@ static OUTPUT: Fields = Fields::new(
         ("call_id", Read(T::String)),
         ("output", Kept("complete structured output in tool result")),
         ("tools", Kept("tool search output in structured result")),
-        ("name", Excluded("repeats the call's tool name")),
+        ("name", Read(T::String)),
         ("namespace", Excluded("repeats the call's namespace")),
         (
             "execution",
@@ -303,6 +303,18 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
             Kept("complete structured recovered tool result"),
         ),
         ("item.error", Kept("complete recovered tool error")),
+        (
+            "item.output",
+            Excluded("repeats the response item's output"),
+        ),
+        (
+            "item.name",
+            Excluded("repeats the response item's tool name"),
+        ),
+        (
+            "item.namespace",
+            Excluded("repeats the response item's namespace"),
+        ),
         ("item.query", Read(T::String)),
         ("item.action", Kept("complete recovered web input")),
     ],
@@ -322,6 +334,7 @@ pub(crate) static ITEM_COMPLETED: Fields = Fields::new(
             "WebSearch",
             "ImageView",
             "SubAgentActivity",
+            "FunctionCallOutput",
         ],
     }],
 );

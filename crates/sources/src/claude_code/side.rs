@@ -243,9 +243,7 @@ impl DocumentParser for SideFile {
                 let reference = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
                 let call = (reference.starts_with("toolu_") || reference.starts_with("call_"))
                     .then_some(reference);
-                let data = serde_json::json!({
-                    "file": name, "ref": reference, "call_id": call, "size": len,
-                });
+                let data = crate::tool_output::facts(name, call, len);
                 (
                     "tool_output_file",
                     file_event(session, "tool_output_file", data, len, sink.out),

@@ -2,10 +2,11 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
-use crate::fields::{Accounting, Fields, inspect_into};
+use crate::fields::{Fields, Places};
 use polylogue_model::{CountMismatch, Json, RecordCounts, RecordOutcome};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 /// A parse step's record counts. Parsers supply record outcomes and field
 /// declarations; only the framework can finish and expose the counts.
@@ -17,7 +18,16 @@ pub struct Records {
     line_count_supplied: bool,
     field_checks: u64,
     wire_origin: Option<&'static str>,
-    observations: BTreeMap<Scope, Accounting>,
+    observations: BTreeMap<Scope, Observed>,
+}
+
+/// What the records of one scope held. Records of one public kind can be
+/// read by several declarations; each accounts by its own.
+#[derive(Default, Clone)]
+struct Observed {
+    /// In the order first used, each named by where its rules are.
+    declarations: Vec<(usize, Places)>,
+    unknown_tables: u64,
 }
 
 /// The public part of a wire key common to all paths of a record.
@@ -92,18 +102,23 @@ impl Records {
             },
             table: table.map(str::to_owned),
         };
-        let accounting = self.observations.entry(scope).or_default();
-        inspect_into(value, declared, accounting);
-        for path in accounting.unused.drain(..) {
-            self.counts.unread(kind, &path);
-        }
-        if unknown {
-            accounting
-                .shapes
-                .get_mut("")
-                .expect("root shape")
-                .unknown_table_count += 1;
-        }
+        let observed = self.observations.entry(scope).or_default();
+        observed.unknown_tables += u64::from(unknown);
+        let rules = std::ptr::from_ref(declared).addr();
+        let at = observed
+            .declarations
+            .iter()
+            .position(|(known, _)| *known == rules)
+            .unwrap_or_else(|| {
+                observed.declarations.push((rules, Places::default()));
+                observed.declarations.len() - 1
+            });
+        let counts = &mut self.counts;
+        observed.declarations[at]
+            .1
+            .walk(value, declared, self.field_checks, |path| {
+                counts.unread(kind, path)
+            });
     }
 
     /// Source database table names are schema identifiers. Row scalar bodies
@@ -215,8 +230,17 @@ impl Records {
 
     pub(crate) fn finish(mut self) -> Result<RecordCounts, CountMismatch> {
         self.counts.check()?;
-        for (Scope { kind, table }, accounting) in self.observations {
-            for (path, mut shape) in accounting.shapes {
+        for (Scope { kind, table }, observed) in self.observations {
+            let mut shapes: Vec<_> = observed
+                .declarations
+                .iter()
+                .flat_map(|(_, places)| places.shapes())
+                .collect();
+            // Where two declarations say something of one path, the one
+            // that met it first is kept.
+            shapes.sort_by_key(|(met, _)| *met);
+            for (_, mut shape) in shapes {
+                let path = &shape.path;
                 let key = match &table {
                     Some(table) => serde_json::to_string(&(&kind, table, path)),
                     None => serde_json::to_string(&(&kind, path)),
@@ -224,7 +248,15 @@ impl Records {
                 .expect("string tuple");
                 shape.record_kind = kind.to_string();
                 shape.table.clone_from(&table);
-                self.counts.wire_shapes.insert(key, shape);
+                match self.counts.wire_shapes.entry(key) {
+                    Entry::Occupied(mut known) => known.get_mut().merge(&shape),
+                    Entry::Vacant(new) => {
+                        if shape.path.is_empty() {
+                            shape.unknown_table_count = observed.unknown_tables;
+                        }
+                        new.insert(shape);
+                    }
+                }
             }
         }
         Ok(self.counts)

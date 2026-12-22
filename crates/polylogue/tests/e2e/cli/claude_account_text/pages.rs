@@ -25,6 +25,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
             output: Some("-----BEGIN PRIVATE KEY-----\n".into()),
             data: None,
             attachments: Vec::new(),
+            output_file: None,
         },
         Block::Text {
             text: "synthetic-secret-tail\n-----END PRIVATE KEY-----\nVisible λ🙂 tail".into(),

@@ -1111,6 +1111,7 @@ fn with_call() -> Vec<Message> {
         output: Some("done".into()),
         data: None,
         attachments: Vec::new(),
+        output_file: None,
     }];
     vec![said("a", "first", 1_000), call, result]
 }

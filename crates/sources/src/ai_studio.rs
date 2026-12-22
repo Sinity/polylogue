@@ -664,6 +664,7 @@ impl AiStudio {
                     output: result.text("output").map(str::to_owned),
                     data: Some(result.clone()),
                     attachments: Vec::new(),
+                    output_file: None,
                 });
             }
             if let Some(inline) = item.get("inlineData") {
@@ -829,15 +830,7 @@ fn inline_attachment(
 /// Inline bytes in a part (`inlineData`): an image when the type says so,
 /// else a file.
 fn inline_block(inline: &Json, role: Role, sink: &mut Sink<'_>) -> Block {
-    let a = inline_attachment(inline, direction(role), sink);
-    if a.media_type
-        .as_deref()
-        .is_some_and(|m| m.starts_with("image/"))
-    {
-        Block::Image(a)
-    } else {
-        Block::File(a)
-    }
+    inline_attachment(inline, direction(role), sink).into_block()
 }
 
 fn drive_asset_id(doc: &Json) -> Option<&str> {

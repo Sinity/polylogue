@@ -1,5 +1,7 @@
-//! Markdown the harness keeps outside a conversation. A rewrite is a
-//! different citable document even if the file keeps the same path.
+//! Text a tool keeps outside a conversation: instructions, memories, plans,
+//! workflow scripts and the files an agent wrote for its conversation. A
+//! rewrite is a different citable document even if the file keeps the same
+//! path: both name the input, and the chain that holds each.
 use super::*;
 use crate::locations::{SideFile, SideKind};
 use crate::parse::{DocumentParser, Parse};
@@ -10,6 +12,8 @@ pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("nati
 
 pub struct NativeDocument {
     tool: &'static str,
+    /// The session the document's path names.
+    session: Option<polylogue_model::SessionId>,
     purpose: DocumentPurpose,
     title: String,
     directory: Option<std::path::PathBuf>,
@@ -17,19 +21,27 @@ pub struct NativeDocument {
 
 impl NativeDocument {
     pub fn at(path: &Path, file: SideFile) -> Option<Self> {
+        let named = |extension: &str| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+        };
         let purpose = match file.kind {
             SideKind::Instructions => DocumentPurpose::Instruction,
-            SideKind::Memory
-                if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md")) =>
+            SideKind::Memory if named("md") => DocumentPurpose::Memory,
+            SideKind::AgentArtifact
+            | SideKind::Plan
+            | SideKind::HistorySummary
+            | SideKind::Knowledge
+                if named("md") =>
             {
-                DocumentPurpose::Memory
+                DocumentPurpose::Context
             }
+            SideKind::WorkflowScript if named("js") => DocumentPurpose::Context,
             _ => return None,
         };
         Some(Self {
             tool: file.tool,
+            session: file.session,
             purpose,
             title: path.file_name()?.to_str()?.into(),
             directory: path.parent().map(Path::to_path_buf),
@@ -62,6 +74,9 @@ impl DocumentParser for NativeParser {
                     Document::new(DocumentId::new(origin, native), self.file.purpose);
                 document.title = Some(self.file.title.clone());
                 document.metadata = serde_json::json!({"input":self.input,"chain":self.chain,"tool":self.file.tool,"directory":self.file.directory.as_deref().and_then(Path::to_str)});
+                if let Some(session) = &self.file.session {
+                    document.metadata["session"] = session.to_string().into();
+                }
                 document.blocks.push(Block::Text {
                     text: text.to_owned(),
                 });

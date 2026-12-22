@@ -20,6 +20,7 @@ fn messages(duration: u64) -> (Message, Message) {
         output: Some("synthetic output".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     }];
     (call, result)
 }

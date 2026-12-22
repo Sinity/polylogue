@@ -194,6 +194,7 @@ impl History {
                     output: Some(text),
                     data: None,
                     attachments: Vec::new(),
+                    output_file: None,
                 }],
             ),
             role => (

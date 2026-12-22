@@ -53,6 +53,7 @@ fn result(id: &str, lines: usize) -> Block {
         ),
         data: None,
         attachments: vec![],
+        output_file: None,
     }
 }
 
@@ -432,6 +433,7 @@ fn a_shown_tool_result_costs_its_head_and_tail_lines() {
         output: Some(output),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let entry = entry_of_one_block(Role::Assistant, None, block);
     assert_eq!((entry.tokens_full, entry.output_lines), (80, 40));

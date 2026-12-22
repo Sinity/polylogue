@@ -417,6 +417,7 @@ fn tool_result(wire: &Json, out: &mut Output) -> Block {
             Some(serde_json::json!({"details": details, "other_content": other}))
         },
         attachments,
+        output_file: None,
     }
 }
 
