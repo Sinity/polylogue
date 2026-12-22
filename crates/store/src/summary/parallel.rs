@@ -7,7 +7,7 @@ use crate::writer::SummaryJob;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct FoldWorkers {
@@ -47,12 +47,25 @@ impl Drop for Running {
 impl FoldWorkers {
     fn lend(&self, fold: &Fold, states: Option<Arc<Mutex<ordered::EndStates>>>) -> Option<Running> {
         let (done, result) = channel();
+        let work = fold.clone();
+        let job = self.job(done, move |read| work.run(read, states.as_deref()));
+        (self.submit)(job).then(|| Running {
+            fold: fold.clone(),
+            result,
+        })
+    }
+
+    /// `work` on a borrowed worker's read connection, its outcome sent to `done`.
+    fn job<T: Send + 'static>(
+        &self,
+        done: Sender<Result<T>>,
+        work: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> SummaryJob {
         let archive = self.archive.clone();
         let path = self.path.clone();
         let stop = self.stop.clone();
         let cache_mib = self.cache_mib;
-        let work = fold.clone();
-        let job = Box::new(move || {
+        Box::new(move || {
             let outcome = crate::writer::records_summary(|| {
                 READ.with(|slot| {
                     let mut slot = slot.borrow_mut();
@@ -65,16 +78,57 @@ impl FoldWorkers {
                     }
                     stop.check()?;
                     let (_, read) = slot.as_ref().expect("opened");
-                    work.run(read, states.as_deref())
+                    work(read)
                 })
             });
             // The coordinator owns publication and may already have abandoned this pass.
             done.send(outcome).ok();
-        });
-        (self.submit)(job).then(|| Running {
-            fold: fold.clone(),
-            result,
         })
+    }
+
+    /// The charge of each of `pending`; one missing here is read when its
+    /// session is admitted.
+    pub(super) fn charge(
+        &self,
+        read: &Connection,
+        pending: &VecDeque<i64>,
+        work_kib: u64,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<HashMap<i64, Option<Prepared>>> {
+        let mut charged = HashMap::new();
+        let mut in_flight = VecDeque::new();
+        for &pk in pending {
+            if stopping() {
+                return Err(StoreError::WriterGone);
+            }
+            if in_flight.len() == self.slots {
+                Self::charged(in_flight.pop_front(), &mut charged)?;
+            }
+            let (done, result) = channel();
+            let job = self.job(done, move |read| Prepared::at(read, pk, work_kib));
+            if (self.submit)(job) {
+                in_flight.push_back((pk, result));
+            } else {
+                charged.insert(pk, Prepared::at(read, pk, work_kib)?);
+            }
+        }
+        while !in_flight.is_empty() {
+            Self::charged(in_flight.pop_front(), &mut charged)?;
+        }
+        Ok(charged)
+    }
+
+    fn charged(
+        read: Option<(i64, Receiver<Result<Option<Prepared>>>)>,
+        charged: &mut HashMap<i64, Option<Prepared>>,
+    ) -> Result<()> {
+        // A pool being replaced drops its queued jobs: admission reads those.
+        if let Some((pk, result)) = read
+            && let Ok(prepared) = result.recv()
+        {
+            charged.insert(pk, prepared?);
+        }
+        Ok(())
     }
 
     pub(super) fn finish(

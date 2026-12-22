@@ -373,6 +373,24 @@ impl WriterArchive {
         archive
     }
 
+    /// An archive whose empty index nobody reads until its fill ends.
+    #[cfg(test)]
+    pub(crate) fn preparing() -> Self {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let root = dir.path().join("archive");
+        let catalog = polylogue_model::Catalog::builtin_shared();
+        let mut w = Self::open(dir, &root, catalog, |archive| archive);
+        w.restart_preparing();
+        w
+    }
+
+    /// Stops the writer and goes on filling an index nobody reads.
+    #[cfg(test)]
+    pub(crate) fn restart_preparing(&mut self) {
+        self.writer.stop();
+        self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
+    }
+
     /// An archive at `root`, for a test that serves it once this value is
     /// dropped (which stops the writer and releases the archive's lock).
     pub fn at(root: &std::path::Path) -> Self {

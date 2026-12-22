@@ -870,9 +870,13 @@ impl Build<'_> {
 /// Stores the world through the writer: `ops` in order with what `around`
 /// puts between them.
 fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
+    stored_in(test_archive(), world, ops, schedule)
+}
+
+fn stored_in(w: TestArchive, world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
     let mut build = Build {
         world,
-        w: test_archive(),
+        w,
         parsed: BTreeMap::new(),
         contents: BTreeMap::new(),
     };
@@ -891,6 +895,7 @@ fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
             }
         }
     }
+    build.w.writer.index_filled();
     super::recompute::settled(&build.w);
     assert_storage(&build.w, &format!("after {ops:?}"));
     build.w
@@ -907,10 +912,16 @@ pub(super) fn differences(first: &TestArchive, second: &TestArchive) -> String {
         .collect()
 }
 
-/// One build of the world's final parses in the inputs' own order.
+/// One build of the world's final parses in the inputs' own order, in an
+/// index nobody reads until it is filled ([`crate::summary::unread_fill`]).
 fn built_once(world: &World) -> TestArchive {
     let settled = world.settled();
-    stored(&settled, &settled.ops(), &Schedule::flushed())
+    stored_in(
+        TestArchive::preparing(),
+        &settled,
+        &settled.ops(),
+        &Schedule::flushed(),
+    )
 }
 
 /// Every one of `orders` gives the rows of one build of the world's final

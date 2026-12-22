@@ -2755,15 +2755,17 @@ impl<'c> CompositionWork<'_, 'c> {
         ] {
             *count = count.filter(|n| i64::try_from(*n).is_ok());
         }
-        self.context.changes.projected_message(
-            id,
-            measured_message_entries(
-                message,
-                &value.selection.block_ordinals,
-                MessagePlace::default(),
-                std::mem::take(&mut value.measured.metrics),
-            ),
-        );
+        if self.context.changes.records_rows() {
+            self.context.changes.projected_message(
+                id,
+                measured_message_entries(
+                    message,
+                    &value.selection.block_ordinals,
+                    MessagePlace::default(),
+                    std::mem::take(&mut value.measured.metrics),
+                ),
+            );
+        }
         let at = message.at.map(Timestamp::unix_ms);
         let parent = message.parent.as_ref().map(ToString::to_string);
         Ok(NewMessage {

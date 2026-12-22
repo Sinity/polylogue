@@ -14,7 +14,7 @@
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod active_path;
@@ -33,6 +33,7 @@ pub(crate) mod session;
 pub(crate) mod span;
 mod title;
 mod tool_calls;
+pub(crate) mod unread_fill;
 pub(crate) mod values;
 
 pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
@@ -386,6 +387,14 @@ pub(crate) fn publish_transcript(
     Ok(from.min(fold_from))
 }
 
+/// Computes the marks a session's transcript and folds read
+/// (`duplicate_of`, `on_active_path`) from its composed rows alone.
+fn publish_marks(tx: &Connection, pk: i64) -> Result<()> {
+    duplicates::apply(tx, &duplicates::compute(tx, pk)?)?;
+    active_path::publish(tx, pk)?;
+    Ok(())
+}
+
 /// Marks every session pending from the start for the convergence tests.
 #[cfg(test)]
 pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
@@ -557,8 +566,10 @@ impl<'a> Pass<'a> {
         };
         between_batches()?;
         while let Some(mut pending) = self.next_page(read, &mut progress)? {
+            let mut charged = self.charge(read, &pending, stopping)?;
             while !pending.is_empty() {
-                let batch = self.commit_batch(read, &mut pending, waiting, stopping)?;
+                let batch =
+                    self.commit_batch(read, &mut pending, &mut charged, waiting, stopping)?;
                 done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
                 between_batches()?;
             }
@@ -678,12 +689,30 @@ impl<'a> Pass<'a> {
         Ok(Some(page.into_iter().map(|(pk, _)| pk).collect()))
     }
 
+    /// Reads the charges of a page's sessions on the lent workers. Those
+    /// reads also bring in the rows the folds read, which after a fill are
+    /// on storage: one session at a time they would take most of the pass.
+    fn charge(
+        &self,
+        read: &Connection,
+        pending: &VecDeque<i64>,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<HashMap<i64, Option<Prepared>>> {
+        match &self.fold_workers {
+            Some(workers) if pending.len() > 1 => {
+                workers.charge(read, pending, self.work_kib, stopping)
+            }
+            _ => Ok(HashMap::new()),
+        }
+    }
+
     /// Reserve each session before either step can materialize its results.
     /// Work over the allowance takes a batch by itself.
     fn commit_batch(
         &self,
         read: &Connection,
         pending: &mut VecDeque<i64>,
+        charged: &mut HashMap<i64, Option<Prepared>>,
         waiting: bool,
         stopping: &dyn Fn() -> bool,
     ) -> Result<Batch> {
@@ -692,16 +721,21 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
-            let snapshot = read.unchecked_transaction()?;
-            let open = crate::timing::OpenRead::begin();
-            let prepared = Prepared::read(&snapshot, pk, self.work_kib)?;
-            drop(snapshot);
-            drop(open);
+            // A charge covers the cut it was read at.
+            let prepared = match charged.remove(&pk) {
+                Some(Some(prepared))
+                    if Token::read(read, pk)?.map(|(token, _)| token) == Some(prepared.token) =>
+                {
+                    Some(prepared)
+                }
+                _ => Prepared::at(read, pk, self.work_kib)?,
+            };
             let Some(prepared) = prepared else {
                 pending.pop_front();
                 continue;
             };
             if batch.kib > 0 && batch.kib + prepared.kib > self.work_kib {
+                charged.insert(pk, Some(prepared));
                 break;
             }
             let claim = if let Some(owners) = &self.owners {
@@ -709,6 +743,7 @@ impl<'a> Pass<'a> {
                     Some(claim) => Some(claim),
                     None if waiting && batch.kib > 0 => break,
                     None if waiting => {
+                        // The owner folds it: its charge is read again.
                         owners.wait(pk);
                         continue;
                     }
@@ -770,6 +805,7 @@ impl<'a> Pass<'a> {
                     output: Output::default(),
                     restart: None,
                     folded: None,
+                    transcript: None,
                 });
                 continue;
             }
@@ -807,6 +843,7 @@ impl<'a> Pass<'a> {
                     output,
                     restart,
                     folded: None,
+                    transcript: None,
                 });
                 None
             } else {
@@ -903,6 +940,12 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn at(read: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
+        let snapshot = read.unchecked_transaction()?;
+        let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
+        Self::read(&snapshot, pk, work_kib)
+    }
+
     fn read(snapshot: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
         let Some((token, _)) = Token::read(snapshot, pk)? else {
             return Ok(None);
@@ -965,6 +1008,7 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
+        let transcript = lines::unpublished(snapshot, pk)?;
         let doing = crate::activity::doing_on("folding session summaries", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
@@ -1006,6 +1050,7 @@ impl Fold {
                     kept: run.kept,
                     end: run.end,
                 }),
+                transcript,
             },
             from_start,
         )))
@@ -1161,6 +1206,9 @@ struct SessionWrite {
     restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
     folded: Option<Folded>,
+    /// The session's whole transcript, when its rows were composed by a
+    /// fill that published none ([`unread_fill`]).
+    transcript: Option<lines::Lines>,
 }
 
 struct Folded {
@@ -1248,6 +1296,9 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         } else {
             None
         };
+        if let Some(transcript) = &session.transcript {
+            lines::apply(tx, session.pk, transcript)?;
+        }
         apply_output(tx, session.pk, &session.output)?;
         if moves_activity {
             let root_after = crate::lineage::stored_root(tx, session.pk)?;

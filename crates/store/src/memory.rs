@@ -42,6 +42,11 @@ pub const PARSE_IN_FLIGHT: u64 = 512 << 20;
 pub const PREPARED_VALUES: usize = 256 << 20;
 /// Summary work in flight, estimated per input row before a fold starts.
 pub const SUMMARY_WORK: u64 = 256 << 20;
+/// What the pass after a fill nobody reads may add to [`SUMMARY_WORK`]: the
+/// page cache the fill's writer gives back at its end. A few sessions of
+/// several hundred thousand rows can hold most of an archive's rows; one
+/// larger than the allowance is folded alone.
+pub const AFTER_FILL_WORK: u64 = INDEX_FILL_CACHE - INDEX_WRITER_CACHE;
 /// The daemon's prepared sessions: the latency of the sessions read next.
 pub const RESIDENT: u64 = 512 << 20;
 

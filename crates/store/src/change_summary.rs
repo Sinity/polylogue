@@ -19,6 +19,9 @@ pub(crate) struct ChangeSummary {
     /// (`catch_up_order.observed_at`): the sessions it marks are summarized
     /// in that order.
     observed_at: std::cell::Cell<Option<i64>>,
+    /// Row by row changes are not recorded: the fill's end marks every
+    /// session ([`crate::summary::unread_fill`]).
+    unread: bool,
 }
 
 /// Inputs to placement and the active path, observed on both sides of a change.
@@ -116,10 +119,19 @@ impl ChangedMessages {
 }
 
 impl ChangeSummary {
+    /// The changes of a transaction of `index`.
+    pub(crate) fn of(index: &Connection) -> Result<Self> {
+        Ok(Self {
+            unread: crate::summary::unread_fill::running(index)?,
+            ..Self::default()
+        })
+    }
+
     /// Keep the first position observed before any successful unit changed
     /// a row. A later unit may already see an intermediate position.
     pub(crate) fn merge(&mut self, unit: Self) {
         self.observed(unit.observed_at.get());
+        self.unread |= unit.unread;
         let into = self.changed.get_mut();
         let unit = unit.changed.into_inner();
         for (pk, before) in unit.messages {
@@ -148,6 +160,9 @@ impl ChangeSummary {
     /// transaction composed without changing its row: its parses may have
     /// changed, which its session's summaries read.
     pub(crate) fn message(&self, conn: &Connection, pk: i64) -> Result<()> {
+        if self.unread {
+            return Ok(());
+        }
         if self.changed.borrow().messages.contains_key(&pk) {
             return Ok(());
         }
@@ -165,6 +180,9 @@ impl ChangeSummary {
     /// Composition binds each destination after resolving aliases and supplying statements.
     /// A later binding replaces the first even if its row number changed.
     pub(crate) fn projected_message(&self, id: &str, entries: Vec<IndexEntry>) {
+        if self.unread {
+            return;
+        }
         self.changed
             .borrow_mut()
             .projected
@@ -183,29 +201,49 @@ impl ChangeSummary {
     /// `session` as it is shown. Its row and lines stay as they are; the
     /// session's folds read which inputs state each message.
     pub(crate) fn repeated_message(&self, session: i64, key: Key) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().repeat(session, key);
     }
 
     /// Records a message new in this transaction.
     pub(crate) fn new_message(&self, pk: i64) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().messages.entry(pk).or_insert(None);
     }
 
     /// Records a message the transaction inserted at `key` of `session`,
     /// for a caller that knows its place: nothing is read back for it.
     pub(crate) fn inserted_message(&self, session: i64, key: Key) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().inserted.push((session, key));
+    }
+
+    /// Whether the rows a change reaches are recorded at all.
+    pub(crate) fn records_rows(&self) -> bool {
+        !self.unread
     }
 
     /// Records that a change reached `key` of `session`: a message there
     /// gained a second reply.
     pub(crate) fn reached(&self, session: i64, key: Key) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().reached.push((session, key));
     }
 
     /// Records an event the transaction inserted at `key` of `session`,
     /// for a caller that knows its place: nothing is read back for it.
     pub(crate) fn inserted_event(&self, session: i64, key: Key, path_marker: bool) {
+        if self.unread {
+            return;
+        }
         self.changed
             .borrow_mut()
             .inserted_events
@@ -214,6 +252,9 @@ impl ChangeSummary {
 
     /// Records an event the transaction inserted.
     pub(crate) fn new_event(&self, pk: i64) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().events.entry(pk).or_insert(None);
     }
 
@@ -225,6 +266,9 @@ impl ChangeSummary {
 
     /// Records an event before its row changes or is deleted.
     pub(crate) fn event(&self, conn: &Connection, pk: i64) -> Result<()> {
+        if self.unread {
+            return Ok(());
+        }
         if self.event_touched(pk) {
             return Ok(());
         }
@@ -269,11 +313,17 @@ impl ChangeSummary {
     /// Records a session composed whole: every summary of it is computed
     /// again from its first row, whatever its rows show of the change.
     pub(crate) fn whole_session(&self, pk: i64) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().whole.insert(pk);
     }
 
     /// Records that the transaction touched a session's rows or parses.
     pub(crate) fn session(&self, pk: i64) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().sessions.insert(pk);
     }
 
@@ -282,6 +332,9 @@ impl ChangeSummary {
     /// of repeated messages, which are made only in a session a capture
     /// states, are computed again.
     pub(crate) fn newly_stated(&self, pk: i64) {
+        if self.unread {
+            return;
+        }
         self.changed.borrow_mut().newly_stated.insert(pk);
     }
 
@@ -308,6 +361,9 @@ impl ChangeSummary {
     /// A result can change the count of a call in a different message: the
     /// messages holding the calls named `id` in `session` are recorded.
     pub(crate) fn call_result(&self, conn: &Connection, session: i64, id: &str) -> Result<()> {
+        if self.unread {
+            return Ok(());
+        }
         let messages = conn
             .prepare_cached(
                 "SELECT b.message_pk FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
@@ -336,6 +392,9 @@ impl ChangeSummary {
                 crate::read::session_counts::LINKS_REVISION,
                 counter.to_string(),
             )?;
+        }
+        if self.unread || crate::summary::unread_fill::running(conn)? {
+            return Ok(());
         }
         let mut reach: BTreeMap<i64, Key> = BTreeMap::new();
         // The rows each session no longer has, whose lines it still holds.

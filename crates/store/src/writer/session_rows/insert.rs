@@ -371,7 +371,7 @@ pub(in crate::writer) fn write_messages(
         // Only an older parent can move the starting point farther back.
         let ids: HashSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
         let mut parents = BTreeMap::<i64, BTreeSet<&str>>::new();
-        for message in messages.iter() {
+        for message in messages.iter().filter(|_| changes.records_rows()) {
             if let Some(parent) = message.parent.as_deref()
                 && !ids.contains(parent)
             {

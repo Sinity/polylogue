@@ -45,6 +45,8 @@ pub(super) enum SummaryWaiter {
     Flush(SyncSender<Result<WriteReport>>, Box<WriteReport>),
     /// A background pass, requested without waiting for its values.
     Nobody,
+    /// The first pass after a fill nobody read ([`crate::summary::unread_fill`]).
+    AfterFill,
     /// A requested session too large for the foreground allowance.
     Requested,
 }
@@ -81,6 +83,7 @@ impl SummaryThread {
         let worker = |cache_mib, work_kib| Worker {
             cache_mib,
             work_kib,
+            after_fill: false,
             owners: Arc::clone(&owners),
             files: Arc::clone(&files),
             queue: Arc::clone(&queue),
@@ -156,7 +159,8 @@ impl SummaryThread {
                 // A caller that abandoned its flush no longer needs the report.
                 reply.send(Ok(*report)).ok();
             }
-            Some(SummaryWaiter::Nobody | SummaryWaiter::Requested) | None => {}
+            Some(SummaryWaiter::Nobody | SummaryWaiter::AfterFill | SummaryWaiter::Requested)
+            | None => {}
         }
     }
 
@@ -187,6 +191,8 @@ impl Drop for SummaryThread {
 struct Worker {
     cache_mib: i64,
     work_kib: u64,
+    /// A fill nobody read has ended and no pass has since.
+    after_fill: bool,
     owners: Arc<SessionOwners>,
     files: Arc<IndexFiles>,
     queue: Arc<WriterQueue>,
@@ -266,6 +272,9 @@ impl Worker {
                 self.answer(large_requests.try_iter().flatten().collect(), None);
                 continue;
             }
+            self.after_fill |= waiting
+                .iter()
+                .any(|w| matches!(w, SummaryWaiter::AfterFill));
             // A caller that waits takes every due session; a pass after a
             // commit leaves sessions whose changes are still settling.
             let every = waiting
@@ -312,7 +321,7 @@ impl Worker {
                         reply.send(Ok(*report)).ok();
                     }
                     SummaryWaiter::Requested => {}
-                    SummaryWaiter::Nobody => {
+                    SummaryWaiter::Nobody | SummaryWaiter::AfterFill => {
                         if let Err(e) = &result {
                             self.unreported
                                 .push(polylogue_model::Failure::new("summary", e));
@@ -408,6 +417,9 @@ impl Worker {
     fn pass(&mut self, every: bool, large_requests: &Receiver<Vec<SummaryRequest>>) -> Result<u64> {
         self.open()?;
         let conn = self.conn.as_ref().expect("opened above");
+        if crate::summary::unread_fill::running(conn)? {
+            return Ok(0); // Its end marks every session and asks again.
+        }
         let workers = self
             .queue
             .summary_workers
@@ -431,7 +443,10 @@ impl Worker {
             self.cache_mib
         };
         conn.pragma_update(None, "cache_size", -(local_cache * 1024))?;
-        let pass = self.new_pass().with_fold_workers(workers);
+        let mut pass = self.new_pass().with_fold_workers(workers);
+        if self.after_fill {
+            pass = pass.with_work_kib(self.work_kib + (crate::memory::AFTER_FILL_WORK >> 10));
+        }
         let result = pass.run(
             conn,
             &mut |write| {
@@ -450,6 +465,7 @@ impl Worker {
                 Ok(())
             },
         );
+        self.after_fill &= result.is_err();
         match result {
             Err(StoreError::Sqlite(error))
                 if self.stopping.is_cancelled()

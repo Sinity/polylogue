@@ -75,7 +75,7 @@ pub(crate) fn state(conn: &Connection, session_pk: i64) -> Result<Option<LineSta
 
 /// What a run computed, for the writer to apply ([`apply`]): the lines
 /// from `from` on, which replace those stored there, and the new state.
-struct Lines {
+pub(super) struct Lines {
     /// The first line replaced; `None` when no line changes.
     from: Option<i64>,
     lines: Vec<Line>,
@@ -120,7 +120,7 @@ struct UpdatedHead {
 }
 
 /// Replace only the changed suffix and publish its counters.
-fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
+pub(super) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
     let mut update_head = tx.prepare_cached(
         "UPDATE transcript_line SET time_bound = ?3, message_pk = ?4, event_pk = ?5
          WHERE session_pk = ?1 AND position = ?2",
@@ -205,6 +205,24 @@ pub(super) fn publish(
         projected,
     )?;
     apply(tx, session_pk, &lines)
+}
+
+/// The whole transcript of a session that has none published. Every
+/// composing transaction publishes one, except in a fill nobody reads
+/// ([`super::unread_fill`]): until that fill ends its marks are not set.
+pub(super) fn unpublished(conn: &Connection, session_pk: i64) -> Result<Option<Lines>> {
+    if state(conn, session_pk)?.is_some() || super::unread_fill::running(conn)? {
+        return Ok(None);
+    }
+    let lines = compute(
+        conn,
+        session_pk,
+        &Key::start(),
+        &Left::default(),
+        None,
+        &mut ProjectedEntries::default(),
+    )?;
+    Ok((lines.state.entries != 0).then_some(lines))
 }
 
 /// Start before the first affected message or event. Without a previous

@@ -559,6 +559,16 @@ rules for what is pending and how sources are read.
   committed more meanwhile, in which case it catches up again first.
   Readers already running finish on their old files, and capture continues
   throughout. Cancelling before the switch abandons the new index.
+- **An index nobody reads yet is filled without what only reads need.**
+  This is an index built beside the serving one, or prepared on a copy of
+  the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
+  Its batches write the parse and session rows, but publish no transcript
+  lines and keep none of the indexes only reads use. The end of the fill
+  builds those indexes and marks every session, and each session's fold
+  then publishes its transcript once. The index records that such a fill is
+  under way, so an interrupted one resumes the same way, and it cannot be
+  selected before the fill has ended. The result equals an index that served
+  throughout. An index that serves while it fills publishes as it goes.
 - **A part parsed from an earlier state changes nothing.** It is refused,
   not reported as a failure, and the chain stays pending.
 - **Failures show only while they last.** A chain whose bytes its parser
@@ -602,6 +612,8 @@ inside one transaction.
   nobody waits for. A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
   reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
+  During a fill nobody reads, batches go on beside the copy, up to a larger
+  log limit, since a long log slows only readers.
 - **The parser for stored bytes** is selected from the archive's format and
   recorded path, never from what a source holds now.
 - **After a crash or a failed commit** the index is at its last committed

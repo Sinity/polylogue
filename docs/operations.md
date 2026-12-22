@@ -197,6 +197,7 @@ Every cache and every kind of work in flight has a fixed size. None depends on h
 | input bytes being parsed and held for the writer | 512 MiB |
 | composed message values a writer batch keeps | 256 MiB |
 | summary work in flight | 256 MiB |
+| what the first summary pass after a [fill nobody reads](architecture.md#one-path) may add to it, from the page cache that fill's writer gives back | 1.5 GiB |
 | prepared sessions ([resident sessions](#the-daemons-cache)) | 512 MiB |
 
 Parse workers are as many as the usable physical cores (within the CPU quota), and no more than the read pool has connections for. More workers share the same bytes in flight rather than add to them, so the worker count is not limited by memory.

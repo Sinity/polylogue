@@ -441,7 +441,16 @@ impl Writer {
     pub fn start(archive: &Archive) -> Result<Self> {
         archive.stop().check()?;
         let files = archive.index_files_at(&archive.index_db())?;
-        Self::start_on(archive, files)
+        Self::start_on(archive, files, false)
+    }
+
+    /// Starts the writers of an archive copy whose index nobody reads
+    /// until it is prepared: an index still empty is filled as one
+    /// ([`crate::summary::unread_fill`]).
+    pub fn start_preparing(archive: &Archive) -> Result<Self> {
+        archive.stop().check()?;
+        let files = archive.index_files_at(&archive.index_db())?;
+        Self::start_on(archive, files, true)
     }
 
     /// Starts the ordinary writers with the catalog still private.
@@ -458,10 +467,10 @@ impl Writer {
                 "the prepared index belongs to another location",
             ));
         }
-        Self::start_on(archive, files)
+        Self::start_on(archive, files, false)
     }
 
-    fn start_on(archive: &Archive, files: Arc<IndexFiles>) -> Result<Self> {
+    fn start_on(archive: &Archive, files: Arc<IndexFiles>, unread: bool) -> Result<Self> {
         let commits = crate::completion::CommitEvents::default();
         let archive_writer =
             crate::archive::writer::ArchiveWriter::start(archive, commits.clone())?;
@@ -471,7 +480,7 @@ impl Writer {
             files,
             archive_writer.commit_reader(),
             commits,
-            false,
+            unread,
         )?;
         let sender = WriterSender {
             index: index.queue.clone(),
@@ -597,60 +606,13 @@ impl Writer {
     }
 }
 
-/// Read-only secondary indexes deferred until a private replacement index
-/// finishes filling. Composition and summary queries still need the
-/// event order and kind indexes during the fill.
-const DEFERRED_ON_REPLACEMENT: &[&str] = &[
-    "message_time",
-    "message_period",
-    "event_time",
-    "event_period",
-];
-
-fn defer_read_indexes(index: &Connection) -> Result<Vec<(String, String)>> {
-    let mut saved = Vec::new();
-    for name in DEFERRED_ON_REPLACEMENT {
-        let sql: Option<String> = index.scalar_optional(
-            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
-            [name],
-        )?;
-        if let Some(sql) = sql {
-            index.execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\""))?;
-            saved.push(((*name).to_owned(), sql));
-        }
-    }
-    Ok(saved)
-}
-
-fn create_deferred_indexes(tx: &Connection, saved: &[(String, String)]) -> Result<()> {
-    if saved.is_empty() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    for (_, sql) in saved {
-        let stmt = if sql.starts_with("CREATE INDEX IF NOT EXISTS ") {
-            sql.clone()
-        } else {
-            sql.replacen("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", 1)
-        };
-        tx.execute_batch(&stmt)?;
-    }
-    crate::log!(
-        info,
-        "writer: built {} deferred secondary indexes in {:.3} s",
-        saved.len(),
-        started.elapsed().as_secs_f64()
-    );
-    Ok(())
-}
-
 impl IndexWriter {
     fn start(
         archive: &Archive,
         files: Arc<IndexFiles>,
         archive_commits: crate::archive::writer::ArchiveCommitReader,
         commits: crate::completion::CommitEvents,
-        is_replacement: bool,
+        unread: bool,
     ) -> Result<Self> {
         let path = &files.path;
         let commits = Arc::new(Mutex::new(commits));
@@ -659,11 +621,12 @@ impl IndexWriter {
             .state
             .memory
             .sampled("index writer page cache", cache);
-        let deferred_indexes = if is_replacement {
-            defer_read_indexes(&index)?
+        if unread {
+            crate::summary::unread_fill::begin(&index)?;
         } else {
-            Vec::new()
-        };
+            crate::summary::unread_fill::build_indexes(&index)?;
+        }
+        let unread_fill = crate::summary::unread_fill::running(&index)?;
         let page_bytes: u64 = index.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         // A changed summary version marks every session before the worker's first pass.
         crate::summary::mark_moved_versions(&mut index, &crate::summary::VERSIONS)?;
@@ -706,16 +669,20 @@ impl IndexWriter {
             batch: None,
             isolated: HashSet::new(),
             lost_batch: None,
-            deferred_indexes,
             cache,
-            first_serving_batch: !is_replacement
+            first_serving_batch: !unread
                 && !index.exists("SELECT EXISTS(SELECT 1 FROM summary_state)", [])?,
             log_copier: log_copy::LogCopier::start(path.clone(), queue.clone())?,
             page_bytes,
             copying: None,
             copied_bytes: 0,
             log_per_row: 0.0,
-            log_limit: archive.index_log_limit(),
+            log_limit: if unread_fill {
+                crate::archive::IndexLogLimit::UNREAD
+            } else {
+                archive.index_log_limit()
+            },
+            unread_fill,
             log_held: None,
             log_hold_spent: false,
             copies_short: None,
@@ -1104,7 +1071,6 @@ struct IndexWriterThread {
     /// inputs.db and authored.db, read only.
     archive_reads: Connection,
     index: Connection,
-    deferred_indexes: Vec<(String, String)>,
     first_serving_batch: bool,
     files: Arc<IndexFiles>,
     report: WriteReport,
@@ -1136,6 +1102,8 @@ struct IndexWriterThread {
     /// When the copy in progress was asked for. Until it ends, work nobody
     /// waits for is held back, so the log is not written while it is copied.
     copying: Option<std::time::Instant>,
+    /// The index is in a fill nobody reads ([`crate::summary::unread_fill`]).
+    unread_fill: bool,
     /// Log size at the last copy, reset when SQLite starts over.
     copied_bytes: u64,
     /// The bytes of log per row the last batch with rows wrote
@@ -1619,6 +1587,15 @@ impl IndexWriterThread {
         }
     }
 
+    /// Whether work nobody waits for waits for the log's copy. In a fill
+    /// nobody reads, batches go on beside the copy while the log is under
+    /// its limit: a longer log slows only readers.
+    fn holds_back(&self) -> bool {
+        self.copying.is_some()
+            && !(self.unread_fill
+                && crate::archive::log_bytes(self.page_bytes) < self.log_limit.bytes)
+    }
+
     /// Has the index log copied into the index once it has grown
     /// ([`log_copy`]).
     fn copy_index_log(&mut self) {
@@ -1673,11 +1650,11 @@ impl IndexWriterThread {
             }
             let first = if let Some(first) = next_in_queue.take() {
                 first
-            } else if self.copying.is_none()
+            } else if !self.holds_back()
                 && let Some(first) = held_back.pop_front()
             {
                 first
-            } else if self.copying.is_some() {
+            } else if self.holds_back() {
                 // Only the copy's end, or work somebody waits for, is acted on.
                 match rx.recv_timeout(BATCH_AGE) {
                     Ok(first) => first,
@@ -1737,7 +1714,7 @@ impl IndexWriterThread {
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
-            let copying = self.copying.is_some();
+            let copying = self.holds_back();
             let search_waited = self.search.has_waits();
             // The rows this turn may take before the open batch's expected
             // log reaches [`BATCH_LOG_BYTES`]; the first group is taken all
@@ -2071,7 +2048,7 @@ impl IndexWriterThread {
             if follow_now {
                 self.follow_and_report();
             }
-            if !replacements.is_empty() && !stopping && self.copying.is_none() {
+            if !replacements.is_empty() && !stopping && !self.holds_back() {
                 let mut rows: usize = replacements.iter().map(|(_, _, _, r, _)| r.weight()).sum();
                 let mut bytes: u64 = replacements.iter().map(|(_, _, length, _, _)| length).sum();
                 let row_limit = if self.log_per_row > 0.0 {
@@ -2200,9 +2177,8 @@ impl IndexWriterThread {
             }
             if std::mem::take(&mut filled) {
                 // The fill's end starts keeping each statement's `apart`,
-                // which the fill left unset, and builds any deferred secondary
-                // indexes in the same transaction.
-                let deferred = std::mem::take(&mut self.deferred_indexes);
+                // which the fill left unset, and does what a fill nobody
+                // reads left to it in the same transaction.
                 let index = &self.index;
                 let steps = crate::write_failure::Steps::new(index, INDEX_WRITER, "index start");
                 let cleared =
@@ -2222,23 +2198,29 @@ impl IndexWriterThread {
                                 started.elapsed().as_secs_f64()
                             );
                         }
-                        steps.step("deferred indexes", create_deferred_indexes(&tx, &deferred))?;
+                        steps.step("unread fill", crate::summary::unread_fill::finish(&tx))?;
                         steps.step("commit", tx.commit())?;
                         Ok(cleared)
                     })();
                 match cleared {
                     Ok(true) => {
+                        let unread = std::mem::take(&mut self.unread_fill);
+                        if unread {
+                            self.log_limit = self.location.index_log_limit();
+                        }
                         self.serve_with_smaller_cache();
                         self.commits
                             .locked()
                             .committed(crate::completion::CommittedParts::CONTENT);
                         // Every session marked during the fill folds once now.
-                        self.summaries
-                            .request(summary_thread::SummaryWaiter::Nobody);
+                        self.summaries.request(if unread {
+                            summary_thread::SummaryWaiter::AfterFill
+                        } else {
+                            summary_thread::SummaryWaiter::Nobody
+                        });
                     }
                     Ok(false) => {}
                     Err(failed) => {
-                        self.deferred_indexes = deferred;
                         self.after_lost_unit("index start", &failed.error, &[]);
                         // The fill's end is tried again when catch-up next
                         // finds nothing pending.
@@ -2586,7 +2568,9 @@ impl IndexWriterThread {
             }
             (
                 Err(e),
-                summary_thread::SummaryWaiter::Nobody | summary_thread::SummaryWaiter::Requested,
+                summary_thread::SummaryWaiter::Nobody
+                | summary_thread::SummaryWaiter::AfterFill
+                | summary_thread::SummaryWaiter::Requested,
             ) => {
                 self.report
                     .errors
@@ -2996,6 +2980,7 @@ impl IndexWriterThread {
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let mut unit = rows::Pending {
+            changes: crate::change_summary::ChangeSummary::of(&tx)?,
             names: parses::ChangedNames {
                 counter,
                 prepared: session_rows::PreparedValues::with_limit(crate::memory::PREPARED_VALUES),

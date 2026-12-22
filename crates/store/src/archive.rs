@@ -664,6 +664,16 @@ pub struct IndexLogLimit {
     pub hold: std::time::Duration,
 }
 
+impl IndexLogLimit {
+    /// For a fill nobody reads: a page several batches write is copied
+    /// once, and batches go on while a copy runs.
+    pub(crate) const UNREAD: Self = Self {
+        copy_after: 512 << 20,
+        bytes: 2 << 30,
+        hold: std::time::Duration::from_secs(60),
+    };
+}
+
 impl Default for IndexLogLimit {
     fn default() -> Self {
         Self {
