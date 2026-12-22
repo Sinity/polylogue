@@ -540,13 +540,15 @@ impl ParseCheckpoint {
         if through == self.through {
             return Ok(());
         }
-        let moved: bool = archive.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2)
+        let moved: bool = archive
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND commit_number>?2)
              OR EXISTS(SELECT 1 FROM inputs.extent WHERE input=?1 AND chain=?3 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.hook_original_admission WHERE input=?1 AND commit_number>?2)
-             OR EXISTS(SELECT 1 FROM inputs.hook_carrier_selection WHERE input=?1 AND commit_number>?2)")?
-            .query_row(params![self.input.id, self.through, self.chain], |row| row.get(0))?;
+             OR EXISTS(SELECT 1 FROM inputs.observation WHERE input=?1 AND commit_number>?2)",
+            )?
+            .query_row(params![self.input.id, self.through, self.chain], |row| {
+                row.get(0)
+            })?;
         if moved {
             return Err(StoreError::SourceChanged(
                 "the input changed after planning its parse",

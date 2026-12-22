@@ -101,7 +101,6 @@ pub(crate) struct EventFacts {
     pub at: Option<Timestamp>,
     pub imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
     pub id: Option<String>,
-    pub record_identity: bool,
 }
 
 impl PreparedRows {
@@ -307,7 +306,6 @@ impl ParsePart {
                     kind: event.kind,
                     at: event.at,
                     id: row.id,
-                    record_identity: row.record_identity,
                     imported: row.imported,
                 },
                 packed,
@@ -393,10 +391,7 @@ impl PreparedPart {
     pub(crate) fn input_events(&self) -> InputEvents {
         let mut found = InputEvents::default();
         for (event, _) in &self.rows.events {
-            if (event.session.is_some() && !event.record_identity)
-                || event.id.is_some()
-                || event.imported.is_some()
-            {
+            if event.session.is_some() || event.id.is_some() || event.imported.is_some() {
                 continue;
             }
             found.any = true;
@@ -414,7 +409,7 @@ impl PreparedPart {
             .events
             .iter()
             .map(|(event, packed)| {
-                let occurrence = if event.session.is_none() || event.record_identity {
+                let occurrence = if event.session.is_none() {
                     let next = occurrences
                         .entry(event.range.unwrap_or_default())
                         .or_default();
@@ -434,14 +429,7 @@ impl PreparedPart {
                 if let Some(identity) = &event.imported {
                     return Ok(identity.id.clone());
                 }
-                super::super::parses::event_id(
-                    input,
-                    chain,
-                    event,
-                    &packed.content_id,
-                    occurrence,
-                    event.record_identity,
-                )
+                super::super::parses::event_id(input, chain, event, &packed.content_id, occurrence)
             })
             .collect()
     }

@@ -38,11 +38,6 @@ use std::thread::JoinHandle;
 pub mod agreement;
 pub(crate) mod captured;
 pub use captured::StoredGroup;
-mod hook_originals;
-pub(crate) use hook_originals::hook_version;
-pub use hook_originals::{
-    HookCarrierSelection, HookCompaction, HookCompactionResult, HookInterpretation, HookOriginal,
-};
 mod dispatch;
 #[cfg(any(test, feature = "fixture"))]
 pub(crate) use dispatch::DispatchPauses;
@@ -111,10 +106,6 @@ impl Position {
 
 /// A restoration the owning writer commits on its own.
 pub enum Group {
-    /// Historical immutable hook inputs, whose whole blobs are already stored.
-    RestoredHookOriginals(Vec<HookOriginal>),
-    /// A complete original population and the exact carrier records it replaces.
-    ReplacedHookCompaction(HookCompaction),
     /// Container entries no stored input carries: refused members and the
     /// directories of a container none of whose members was stored.
     UnstoredMembers(Vec<crate::UnstoredMember>),
@@ -141,7 +132,6 @@ pub struct Committed<T> {
 pub enum Outcome {
     /// Where each captured batch's bytes are, in the order given.
     Stored(Vec<StoredInput>),
-    ReplacedHookCompaction(HookCompactionResult),
     Restored(UserOutcome),
     /// Container entries recorded.
     Recorded,
@@ -550,11 +540,7 @@ impl ArchiveSender {
     pub fn commit(&self, group: Group) -> Result<Committed<Outcome>> {
         let (reply, wait) = sync_channel(1);
         match group {
-            Group::RestoredHookOriginals(_)
-            | Group::ReplacedHookCompaction(_)
-            | Group::UnstoredMembers(_) => {
-                self.send_capture(Capture::Commit(Box::new(group), reply))
-            }
+            Group::UnstoredMembers(_) => self.send_capture(Capture::Commit(Box::new(group), reply)),
             Group::RestoredRequest(_) | Group::RestoredAnnotation { .. } => self
                 .0
                 .authored
@@ -953,19 +939,6 @@ impl WriterThread {
                     outcome: Outcome::Restored(committed.outcome),
                 })
             }
-            Group::RestoredHookOriginals(originals) => {
-                self.restore_hook_originals(originals)
-                    .map(|committed| Committed {
-                        position: committed.position,
-                        outcome: Outcome::Stored(committed.outcome),
-                    })
-            }
-            Group::ReplacedHookCompaction(replacement) => self
-                .replace_hook_compaction(replacement)
-                .map(|committed| Committed {
-                    position: committed.position,
-                    outcome: Outcome::ReplacedHookCompaction(committed.outcome),
-                }),
             Group::UnstoredMembers(members) => {
                 self.record_unstored(members).map(|position| Committed {
                     position,
