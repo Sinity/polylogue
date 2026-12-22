@@ -1,6 +1,6 @@
 //! The brief of a search as text an agent can answer from: which hits come
-//! first, which passage of each is shown, and how the passages are fitted
-//! and rendered. No reads happen here; the caller supplies the messages.
+//! first, which passage of each is shown, and the forms an entry grows
+//! through as the brief is fitted.
 //!
 //! Order: what people submitted comes before what agents wrote about it;
 //! within each, a message holding more of the distinct query words comes
@@ -8,11 +8,10 @@
 //! that repeats an earlier one's matching passage word for word is counted
 //! on the earlier one instead of shown.
 
-use super::{ByteBudget, EntryCounts, MAP_HEADING};
+use super::fit::{self, Shown, datamarked};
 use polylogue_model::Timestamp;
 use polylogue_model::text::{key, tokens};
-use polylogue_model::user::LeftOut;
-use polylogue_store::Passage;
+use polylogue_store::{Neighbour, Passage, Reader, StoreError};
 use std::fmt::Write as _;
 
 /// Bytes of a message's passage in an entry admitted on its short form.
@@ -281,34 +280,6 @@ fn around(text: &str, focus: (usize, usize), limit: usize) -> (usize, usize) {
     cut(text, from, to)
 }
 
-/// Transcript text as data: every line marked, and what would read as a
-/// chat role or a control tag at the start of a line broken up.
-pub(super) fn datamarked(text: &str, indent: &str) -> String {
-    const ROLES: [&str; 5] = ["human", "assistant", "system", "user", "developer"];
-    let mut out = String::new();
-    for line in text.lines() {
-        let line = line.trim_end_matches('\r');
-        let lead = line.trim_start();
-        let role = ROLES.iter().find(|role| {
-            lead.get(..role.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(role))
-                && lead[role.len()..].starts_with(':')
-        });
-        write!(out, "{indent}┃ ").expect("writing to a String");
-        match role {
-            Some(role) => {
-                let at = line.len() - lead.len() + role.len();
-                write!(out, "{}\\{}", &line[..at], &line[at..]).expect("writing to a String");
-            }
-            None => out.push_str(line),
-        }
-        out.push('\n');
-    }
-    out.replace("<|", "<\\|")
-        .replace("<system", "<\\system")
-        .replace("</system", "<\\/system")
-}
-
 fn written_by(passage: &Passage) -> &str {
     match passage.written_by.as_str() {
         "human" => "a person",
@@ -324,15 +295,71 @@ fn time(at: Option<Timestamp>, zone: &jiff::tz::TimeZone) -> String {
         .unwrap_or_else(|| "unknown time".into())
 }
 
-/// How much of an entry is shown.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Shown {
+/// How much of an entry is shown, from its shortest form to its longest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Form {
     Short,
     Passage,
     Neighbours,
     /// For what a person submitted: the longer passage, with neighbours.
     Longer,
     Whole,
+}
+
+/// An entry with what its longer forms need.
+pub(super) struct Hit<'a> {
+    pub entry: Entry,
+    pub reader: &'a Reader<'a>,
+    /// How many distinct words the query has.
+    pub words: usize,
+    pub zone: &'a jiff::tz::TimeZone,
+}
+
+impl fit::Entry for Hit<'_> {
+    /// The turns around the message are read only once the entry grows to
+    /// show them.
+    fn form(&mut self, level: usize) -> Result<Option<Shown>, StoreError> {
+        let Some(form) = [
+            Form::Short,
+            Form::Passage,
+            Form::Neighbours,
+            Form::Longer,
+            Form::Whole,
+        ]
+        .get(level)
+        .copied() else {
+            return Ok(None);
+        };
+        let c = &mut self.entry.candidate;
+        if form == Form::Neighbours {
+            let message = &c.passage.message;
+            if c.before.is_none() {
+                c.before = self
+                    .reader
+                    .neighbouring_passage(message, Neighbour::Before)?;
+            }
+            c.after = self
+                .reader
+                .neighbouring_passage(message, Neighbour::After)?;
+        }
+        let (text, whole) = render(&self.entry, form, self.words, self.zone);
+        let c = &self.entry.candidate;
+        let mut refs = vec![
+            format!("session:{}", c.passage.session),
+            format!("message:{}", c.passage.message),
+        ];
+        if form >= Form::Neighbours {
+            for near in [&c.before, &c.after].into_iter().flatten() {
+                refs.push(format!("message:{}", near.message));
+            }
+        }
+        Ok(Some(Shown {
+            text,
+            refs,
+            // The message may be whole before its neighbours are shown.
+            whole: whole && form >= Form::Neighbours,
+        }))
+    }
 }
 
 fn neighbour(out: &mut String, label: &str, passage: &Passage) {
@@ -352,7 +379,7 @@ fn neighbour(out: &mut String, label: &str, passage: &Passage) {
     out.push_str(&datamarked(&passage.text[from..to], "  "));
 }
 
-fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) -> (String, bool) {
+fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -> (String, bool) {
     let c = &entry.candidate;
     let p = &c.passage;
     let mut out = format!(
@@ -378,8 +405,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         c.found_in.join(", ")
     )
     .expect("writing to a String");
-    if shown != Shown::Short
-        && shown != Shown::Passage
+    if shown >= Form::Neighbours
         && let Some(before) = &c.before
     {
         neighbour(
@@ -402,9 +428,9 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         }
         _ => {
             let limit = match shown {
-                Shown::Short => SHORT_PASSAGE,
-                Shown::Whole => usize::MAX,
-                Shown::Longer if entry.by_a_person() => PERSONS_PASSAGE,
+                Form::Short => SHORT_PASSAGE,
+                Form::Whole => usize::MAX,
+                Form::Longer if entry.by_a_person() => PERSONS_PASSAGE,
                 _ => PASSAGE,
             };
             let (from, to) = around(&p.text, entry.focus, limit);
@@ -423,8 +449,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
             whole
         }
     };
-    if shown != Shown::Short
-        && shown != Shown::Passage
+    if shown >= Form::Neighbours
         && let Some(after) = &c.after
     {
         neighbour(&mut out, "the turn after it", after);
@@ -449,150 +474,7 @@ fn render(entry: &Entry, shown: Shown, words: usize, zone: &jiff::tz::TimeZone) 
         .expect("writing to a String");
     }
     out.push('\n');
-    (polylogue_render::terminal::escape(&out), whole)
-}
-
-/// The fitted text of a recall brief's entries, the references it shows in
-/// order, and what it left out.
-pub(super) struct Fitted {
-    pub text: String,
-    pub refs: Vec<String>,
-    pub left_out: Vec<LeftOut>,
-}
-
-/// Fits `entries`, already in order, with any `notes` between what people
-/// wrote and what agents wrote, into `room` bytes. Entries are admitted on
-/// their short form, in order, into half the room, so a long first message
-/// cannot crowd out the rest; then each grows to its passage, then to its
-/// neighbouring turns, then what people wrote to a longer passage, then
-/// each to its whole text, in order; what that leaves admits further
-/// entries on their short form. The list of what was left out comes last
-/// and is counted in `room`.
-pub(super) fn fit(
-    entries: &[Entry],
-    notes: &str,
-    words: usize,
-    room: usize,
-    budget: u64,
-    pull: &str,
-    zone: &jiff::tz::TimeZone,
-) -> Option<Fitted> {
-    let people = entries.iter().filter(|e| e.by_a_person()).count();
-    let headings = [
-        format!("\nWhat people wrote ({people}):\n\n"),
-        format!(
-            "\nWhat agents and tools wrote about it ({}):\n\n",
-            entries.len() - people
-        ),
-    ];
-    let what = "matching messages";
-    let reserved = MAP_HEADING.len()
-        + EntryCounts::reserve(entries.len())
-            .line(what, pull, "")
-            .len()
-        + headings[0].len()
-        + headings[1].len()
-        + notes.len();
-    let mut available = ByteBudget::new(room, reserved)?;
-    // Half the room admits entries on their short form, in order, so the
-    // list is wide; the other half lets the first of them grow, so the
-    // brief has passages to answer from. What growth leaves admits further
-    // entries.
-    let mut shown: Vec<Option<(Shown, String, bool)>> = vec![None; entries.len()];
-    let admit =
-        |shown: &mut [Option<(Shown, String, bool)>], available: &mut ByteBudget, keep: usize| {
-            for (entry, slot) in entries.iter().zip(shown.iter_mut()) {
-                if slot.is_some() {
-                    continue;
-                }
-                let (text, whole) = render(entry, Shown::Short, words, zone);
-                if !available.replace(0, text.len(), keep) {
-                    break;
-                }
-                *slot = Some((Shown::Short, text, whole));
-            }
-        };
-    let half = available.left / 2;
-    admit(&mut shown, &mut available, half);
-    if shown.iter().all(Option::is_none) {
-        admit(&mut shown, &mut available, 0);
-    }
-    if !entries.is_empty() && shown.iter().all(Option::is_none) {
-        return None;
-    }
-    for level in [
-        Shown::Passage,
-        Shown::Neighbours,
-        Shown::Longer,
-        Shown::Whole,
-    ] {
-        for (entry, slot) in entries.iter().zip(&mut shown) {
-            let Some((at, text, whole)) = slot else {
-                continue;
-            };
-            if level == Shown::Whole
-                && entry.candidate.passage.text.len() > text.len() + available.left
-                && !(entry.holds.is_empty() && entry.candidate.snippet.is_some())
-            {
-                continue;
-            }
-            let (grown, grown_whole) = render(entry, level, words, zone);
-            if available.replace(text.len(), grown.len(), 0) {
-                (*at, *text, *whole) = (level, grown, grown_whole);
-            }
-        }
-    }
-    admit(&mut shown, &mut available, 0);
-    let mut out = String::new();
-    let mut refs = Vec::new();
-    let mut push_ref = |r: String| {
-        if !refs.contains(&r) {
-            refs.push(r);
-        }
-    };
-    let mut counts = EntryCounts::default();
-    let mut section = None;
-    for (entry, slot) in entries.iter().zip(shown) {
-        let Some((level, text, is_whole)) = slot else {
-            counts.omitted += 1;
-            continue;
-        };
-        let of = usize::from(!entry.by_a_person());
-        if section != Some(of) {
-            // Notes stand between what people wrote and the discussion.
-            if of == 1 {
-                out.push_str(notes);
-            }
-            out.push_str(&headings[of]);
-            section = Some(of);
-        }
-        out.push_str(&text);
-        if is_whole {
-            counts.whole += 1;
-        } else {
-            counts.shortened += 1;
-        }
-        let c = &entry.candidate;
-        push_ref(format!("session:{}", c.passage.session));
-        push_ref(format!("message:{}", c.passage.message));
-        if level != Shown::Short && level != Shown::Passage {
-            for near in [&c.before, &c.after].into_iter().flatten() {
-                push_ref(format!("message:{}", near.message));
-            }
-        }
-    }
-    if section != Some(1) {
-        out.push_str(notes);
-    }
-    out.push_str(MAP_HEADING);
-    out.push_str(&counts.line(what, pull, ""));
-    let mut left_out = Vec::new();
-    counts.report(&mut left_out, what, budget, pull);
-    Some(Fitted {
-        text: out,
-        refs,
-        left_out,
-    })
+    (out, whole)
 }
 
 #[cfg(test)]

@@ -160,35 +160,14 @@ fn the_passage_is_cut_around_the_densest_match() {
         &query(&["restic", "backup", "volume"]),
         vec![candidate(passage("long", "model", Some(1), &text))],
     );
-    let fitted = fit(
-        &placed,
-        "",
-        3,
-        4_000,
-        1_000,
-        "polylogue 'restic backup volume' brief --budget none",
-        &jiff::tz::TimeZone::UTC,
-    )
-    .unwrap();
+    let (text, whole) = render(&placed[0], Form::Passage, 3, &jiff::tz::TimeZone::UTC);
     assert!(
-        fitted
-            .text
-            .contains("The restic backup of the volume is nightly."),
-        "{}",
-        fitted.text
+        text.contains("The restic backup of the volume is nightly."),
+        "{text}"
     );
-    assert!(
-        !fitted.text.contains("restic appears once here"),
-        "{}",
-        fitted.text
-    );
-    assert!(
-        fitted.text.contains("  the message, bytes "),
-        "{}",
-        fitted.text
-    );
-    assert!(fitted.text.len() <= 4_000);
-    assert_eq!(fitted.refs, ["session:test:s1", "message:long"]);
+    assert!(!text.contains("restic appears once here"), "{text}");
+    assert!(text.contains("  the message, bytes "), "{text}");
+    assert!(!whole);
 }
 
 /// Archived text is marked line by line, and a line that would read as a

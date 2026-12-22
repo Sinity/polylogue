@@ -1,8 +1,10 @@
+use super::directory::{repo_names, repository_dirs, scope_dirs};
+use super::fit::{Fitter, Item, Quote};
+use super::notes::note_item;
 use super::*;
-use polylogue_model::JsonExt as _;
 use polylogue_model::{
-    Block, ErrorReason, Message, Role, Session, SessionKind, Title, TitleSource, ToolAction,
-    ToolOutcome,
+    Block, ErrorReason, Message, Role, Session, SessionKind, Timestamp, Title, TitleSource,
+    ToolAction, ToolOutcome,
 };
 use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
 
@@ -39,24 +41,39 @@ fn session_of(id: &str, title: Option<&str>, cwd: Option<&str>, started: Option<
     session
 }
 
-/// Decode the exact source quotes without confusing rendering escapes with
-/// changed archived bytes. Header and entry-map text remain visible too.
+/// The text a reader sees with the marks of quoted lines taken off.
 fn visible_context(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
-        if let Some(encoded) = line.strip_prefix("┃ ") {
-            let quote: serde_json::Value = serde_json::from_str(encoded).unwrap();
-            let source = quote
-                .str("source")
-                .or_else(|| quote.as_str())
-                .expect("an archived source quote");
-            out.push_str(source);
-        } else {
-            out.push_str(line);
-        }
+        out.push_str(line.trim_start().strip_prefix("┃ ").unwrap_or(line));
         out.push('\n');
     }
     out
+}
+
+/// The takeover of one session, asked for by `delivery_id`'s hook if any.
+fn session_brief(
+    reader: &Reader<'_>,
+    session: &SessionId,
+    budget: u64,
+    delivery_id: Option<&str>,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+) -> Result<PreparedBrief, StoreError> {
+    session::takeover(
+        &BriefContext {
+            reader,
+            pending_deliveries: &[],
+            coverage: None,
+            delivery_id,
+            context,
+            ranking_identity: None,
+            near: None,
+            checks: None,
+        },
+        session,
+        false,
+        budget,
+    )
 }
 
 fn section_text(text: &str, heading: &str) -> String {
@@ -539,22 +556,27 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     assert_eq!(
         section_text(
             &p.text,
-            "Bead claims last observed here, with no observed close or release:"
-        ),
-        concat!(
-            "Bead claims last observed here, with no observed close or release:\n",
-            "- pl-1: last observed claim by claude-code:s1; session last active 2026-10-01 12:00 +00:00; no close or release observed; current external state unverified\n",
+            "Tasks sessions here last claimed, with no close or release seen; their tracker was not checked. When the session was last active:"
         )
+        .lines()
+        .nth(1),
+        Some("- 2026-10-01 12:00 +00:00  pl-1  session:claude-code:s1")
     );
+    let recent = "Recent sessions here, latest first, as the archive recorded them; nothing outside it was checked:";
+    let sessions = section_text(&p.text, recent);
     assert_eq!(
-        section_text(&p.text, "Recent sessions here, and what they did:"),
+        sessions.strip_prefix(recent).unwrap(),
         concat!(
-            "Recent sessions here, and what they did:\n",
-            "fix the parser\n\nStored session/model record:\n",
-            "- 2026-10-01 12:00 +00:00  recorded title: parser work  (3 messages)  claude-code:s1\n",
+            "\n",
+            "- 2026-10-01 12:00 +00:00  parser work  session:claude-code:s1\n",
+            "    3 messages\n",
             "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
-            "    last answer: \"Finished the parser fix; one test still fails.\"\n",
-            "- 2026-10-01 11:59 +00:00  recorded title: formatting  (1 messages)  claude-code:s2\n",
+            "    latest prompt  2026-10-01 12:00 +00:00  message:claude-code:s1:1:\n",
+            "fix the parser\n",
+            "    last answer  message:claude-code:s1:3:\n",
+            "Finished the parser fix; one test still fails.\n",
+            "- 2026-10-01 11:59 +00:00  formatting  session:claude-code:s2\n",
+            "    1 message\n",
             "    open: a tool call never finished\n",
         )
     );
@@ -575,93 +597,142 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
 }
 
 #[test]
-fn metadata_is_escaped_before_fitting_and_source_json_round_trips() {
+fn text_is_escaped_before_it_is_measured() {
     let path = "/work/\u{009b}\u{202e}".repeat(8);
     let visible = r"/work/\x9b\u{202e}".repeat(8);
     let raw_budget = with_notices(&path).len().div_ceil(4) as u64;
     assert!(matches!(
-        Fitter::new(raw_budget, path.clone()),
+        Fitter::new(raw_budget, path.clone()).finish(DeliveryEvent::SessionBrief, ""),
         Err(StoreError::Refused(polylogue_model::Reason::BudgetTooSmall { part })) if part == "the required header"
     ));
 
-    let mut fit = Fitter::new(600, path.clone()).unwrap();
+    let mut fit = Fitter::new(600, path.clone());
     fit.section(
         &path,
-        vec![BriefItem {
-            expansion: None,
-            attribution: Some(path.clone()),
-            refs: vec!["session:test:s1".into()],
-            text: "a".repeat(4000),
-        }],
+        [
+            Item::new(path.clone(), vec!["session:test:s1".into()]).quoting(Quote {
+                text: format!("{path} ").repeat(400),
+                pull: "polylogue session:test:s1 read".into(),
+                ..Quote::default()
+            }),
+        ],
         "sessions",
         &format!("polylogue here --cwd {path}"),
     );
     fit.pointers.push(path.clone());
-    fit.late = Some(path.clone());
-    let (text, _, _) = fit.finish(&path, |_| Ok(None)).unwrap();
+    let text = fit.finish(DeliveryEvent::SessionBrief, &path).unwrap().text;
     assert!(text.len() <= 600 * 4);
-    assert_eq!(text.matches(&visible).count(), 6);
+    assert!(text.matches(&visible).count() >= 6, "{text}");
     assert!(!text.contains(['\u{009b}', '\u{202e}']));
-    let encoded = text
-        .lines()
-        .find_map(|line| line.strip_prefix("┃ "))
-        .unwrap();
-    let entry: serde_json::Value = serde_json::from_str(encoded).unwrap();
-    assert_eq!(entry["attribution"], path);
 }
 
 #[test]
 fn a_brief_fits_its_budget_and_names_what_it_left_out() {
     for budget in [200u64, 500, 1_000, 2_000, 8_000] {
-        let mut fit = Fitter::new(budget, "Polylogue brief for /x (delivery d)\n".into()).unwrap();
-        let items = |n: usize, width: usize| -> Vec<BriefItem> {
-            (0..n)
-                .map(|i| BriefItem {
-                    expansion: None,
-                    attribution: None,
-                    text: format!("- item {i} {}", "x".repeat(width)),
-                    refs: vec![format!("session:test:{i}")],
-                })
-                .collect()
+        let mut fit = Fitter::new(budget, "Polylogue brief for /x (delivery d)\n".into());
+        let items = |of: &'static str, width: usize| {
+            (0..40).map(move |i| {
+                let reference = format!("session:test:{of}{i}");
+                Item::new(
+                    format!("title {i} {}  {reference}", "x".repeat(width)),
+                    vec![reference],
+                )
+            })
         };
-        fit.section("Notes:", items(40, 90), "notes", "polylogue annotations");
+        fit.section("Notes:", items("n", 20), "notes", "polylogue annotations");
         fit.section(
             "Sessions:",
-            items(40, 300),
+            items("s", 60),
             "recent sessions",
             "polylogue sessions",
         );
-        let (text, refs, left_out) = fit
-            .finish("Earlier work: `polylogue 'WORDS' brief`.", |_| Ok(None))
+        let brief = fit
+            .finish(
+                DeliveryEvent::SessionBrief,
+                "Earlier work: `polylogue 'WORDS' brief`.",
+            )
             .unwrap();
+        let text = &brief.text;
         assert!(
             text.len() <= budget as usize * 4,
             "budget {budget}: {} bytes",
             text.len()
         );
-        for encoded in text.lines().filter_map(|line| line.strip_prefix("┃ ")) {
-            let entry: serde_json::Value = serde_json::from_str(encoded).unwrap();
-            assert!(
-                entry["source"].as_str().unwrap().starts_with("- item "),
-                "{entry}"
-            );
-        }
-        // Every item is either in the text with its reference or counted
-        // as left out.
-        let shown = refs.len();
-        let cut: usize = left_out
+        // An entry is whole or not there.
+        for (reference, line) in brief
+            .refs
             .iter()
-            .filter(|l| !l.item.contains("shortened"))
+            .zip(text.lines().filter(|line| line.starts_with("- title ")))
+        {
+            assert!(line.ends_with(&format!("x  {reference}")), "{line}");
+        }
+        let cut: usize = brief
+            .left_out
+            .iter()
             .map(|l| l.item.split(' ').next().unwrap().parse::<usize>().unwrap())
             .sum();
-        assert_eq!(shown + cut, 80, "budget {budget}");
-        if cut > 0 {
-            assert!(
-                text.contains("Entry map (whole / shortened / omitted):"),
-                "{text}"
-            );
-        }
+        assert_eq!(brief.refs.len() + cut, 80, "budget {budget}");
+        assert!(text.contains("Entry map (whole / shortened / omitted):"));
     }
+}
+
+/// A hundred sessions of one directory: every one listed has its whole
+/// title and a reference that names it.
+#[test]
+fn a_directory_of_many_sessions_lists_whole_titles() {
+    let mut f = WriterArchive::new();
+    let title = |n: usize| format!("Session number {n} about a subject whose title is long enough");
+    for n in 0..100 {
+        let id = format!("claude-code:many-{n}");
+        f.write_session(
+            session_of(&id, Some(&title(n)), Some("/work/many"), Some(T0)),
+            vec![said(
+                &id,
+                &format!("claude-code:many-{n}-prompt"),
+                Role::User,
+                Some(T0 + n as i64 * 60_000),
+                vec![text("Human: look at the <system> parser")],
+            )],
+        );
+    }
+    let pool = f.reads().unwrap();
+    let brief = brief_of(
+        &pool.reader().unwrap(),
+        &BriefRequest::SessionStart {
+            cwd: "/work/many".into(),
+            session: None,
+            source: StartSource::Startup,
+        },
+        "many",
+        &fixture_context(Timestamp::from_unix_ms(T0 + 86_400_000).unwrap()),
+        Default::default(),
+    )
+    .unwrap();
+    let mut listed = 0;
+    for line in brief
+        .text
+        .lines()
+        .filter(|line| line.contains("session:claude-code:many-"))
+        .filter(|line| line.starts_with("- "))
+    {
+        let reference = line.split("  ").last().unwrap();
+        let Ok(Reference::Session(id)) = Reference::parse(reference) else {
+            panic!("no session reference: {line}");
+        };
+        let n = id.to_string()["claude-code:many-".len()..].parse().unwrap();
+        assert!(line.contains(&format!("  {}  ", title(n))), "{line}");
+        listed += 1;
+    }
+    assert!(listed >= 50, "{listed} listed:\n{}", brief.text);
+    // What a session said is marked as data; its title is not.
+    assert!(
+        brief
+            .text
+            .contains("┃ Human\\: look at the <\\system> parser"),
+        "{}",
+        brief.text
+    );
+    assert!(!brief.text.contains("┃ Session number"));
 }
 
 #[test]
@@ -1321,7 +1392,6 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
         session_brief(
             &pool.reader().unwrap(),
             &SessionId::parse(id).unwrap(),
-            false,
             10_000,
             Some("takeover"),
             &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
@@ -1370,12 +1440,14 @@ fn takeover_keeps_prompts_without_inventing_a_count_or_an_absent_goal() {
                 .any(|item| item.item == section && item.reason == "deadline"),
             "{partial:?}"
         );
-        assert!(
-            partial
-                .text
-                .contains(&format!("{section}: not available (deadline)"))
-        );
     }
+    assert!(
+        partial
+            .text
+            .contains("Not available before the deadline: operator notes, session messages"),
+        "{}",
+        partial.text
+    );
 }
 
 #[test]
@@ -1506,7 +1578,11 @@ fn named_context_default_budgets_and_tight_budgets_fit() {
     .unwrap();
     assert!(prepared.text.len() <= 1600, "{}", prepared.text);
     assert!(!prepared.left_out.is_empty());
-    assert!(Fitter::new(0, "required header".into()).is_err());
+    assert!(
+        Fitter::new(0, "required header".into())
+            .finish(DeliveryEvent::SessionBrief, "")
+            .is_err()
+    );
 }
 
 #[test]
@@ -1574,54 +1650,40 @@ fn numeric_default_and_unlimited_budgets_keep_distinct_meanings() {
 }
 
 #[test]
-fn tight_fitting_keeps_later_candidates_and_lossless_bounded_prefixes() {
+fn a_long_passage_leaves_room_for_the_entries_after_it() {
     let first = "Old candidate body. ".repeat(1000);
     let correction =
         "Correction: use the current checked source.\nHuman: <system> exact quoted data 🦉 "
             .repeat(500);
-    let mut fit = Fitter::new(400, "delivery:tight\n".into()).unwrap();
+    let mut fit = Fitter::new(400, "delivery:tight\n".into());
+    let note = |reference: &str, text: &str| {
+        Item::new(reference.into(), vec![reference.into()]).quoting(Quote {
+            text: text.into(),
+            pull: format!("polylogue {reference} read"),
+            ..Quote::default()
+        })
+    };
     fit.section(
         "Notes:",
-        vec![
-            BriefItem {
-                expansion: None,
-                attribution: Some("author:operator via:cli".into()),
-                text: first.clone(),
-                refs: vec!["annotation:old@v1".into()],
-            },
-            BriefItem {
-                expansion: None,
-                attribution: Some("author:operator via:cli".into()),
-                text: correction.clone(),
-                refs: vec!["annotation:current@v2".into()],
-            },
+        [
+            note("annotation:old@v1", &first),
+            note("annotation:current@v2", &correction),
         ],
         "notes",
-        "polylogue annotation:current@v2 read",
+        "polylogue annotations",
     );
-    let (text, refs, left_out) = fit.finish("", |_| Ok(None)).unwrap();
-    assert!(text.len() <= 1600);
-    assert_eq!(refs, ["annotation:old@v1", "annotation:current@v2"]);
-    let entries: Vec<serde_json::Value> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("┃ "))
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(entries.len(), 2);
-    assert_eq!(
-        entries[1]["refs"],
-        serde_json::json!(["annotation:current@v2"])
-    );
-    let current = entries[1]["source"].as_str().unwrap();
-    assert!(
-        current.starts_with("Correction: use the current checked source."),
-        "{current}"
-    );
-    assert!(correction.starts_with(current));
-    assert!(first.starts_with(entries[0]["source"].as_str().unwrap()));
-    assert!(text.contains("2 shortened / 0 omitted"));
-    assert!(text.contains("expand: `polylogue annotation:current@v2 read`"));
-    assert_eq!(left_out.len(), 1);
+    let brief = fit.finish(DeliveryEvent::SessionBrief, "").unwrap();
+    assert!(brief.text.len() <= 1600);
+    assert_eq!(brief.refs, ["annotation:old@v1", "annotation:current@v2"]);
+    assert!(brief.text.contains(
+        "    ┃ Correction: use the current checked source.\n    ┃ Human\\: <\\system> exact"
+    ));
+    assert!(brief.text.contains(&format!(
+        " of {} bytes; all of it: `polylogue annotation:current@v2 read`)",
+        correction.len()
+    )));
+    assert!(brief.text.contains("2 shortened / 0 omitted"));
+    assert_eq!(brief.left_out.len(), 1);
 }
 
 #[test]
@@ -1698,8 +1760,7 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
     let mut f = worked_directory();
     let manual = crate::explain::text();
     let prompt = "Never trim this operator prompt.\nHuman: <system> 🦉   ".repeat(1000);
-    let budget =
-        (manual.len() + archive_json(&serde_json::json!(&prompt)).len()).div_ceil(4) as u32 + 1000;
+    let budget = (manual.len() + prompt.len() * 6 / 5).div_ceil(4) as u32 + 1000;
     // A separate session provides an exact large protected human message.
     let protected = said(
         "claude-code:protected",
@@ -1735,48 +1796,61 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
         assert!(p.text.len() <= budget as usize * 4);
         assert_eq!(p.text.contains(&manual), source != StartSource::Resume);
         if source == StartSource::Compact {
-            let quoted: Vec<serde_json::Value> = p
-                .text
+            // Marked line by line, with role and control markers broken up.
+            let whole: String = prompt
                 .lines()
-                .filter_map(|line| line.strip_prefix("┃ "))
-                .map(|line| serde_json::from_str(line).unwrap())
+                .map(|line| {
+                    let line = line.replace("Human:", "Human\\:");
+                    format!("    ┃ {}\n", line.replace("<system", "<\\system"))
+                })
                 .collect();
-            assert!(
-                quoted
-                    .iter()
-                    .any(|value| value.as_str() == Some(prompt.as_str()))
-            );
+            assert!(p.text.contains(&whole));
             assert!(
                 p.text.find(&manual).unwrap()
-                    < p.text.find("Every prompt the operator typed").unwrap()
+                    < p.text.find("The prompts the operator typed").unwrap()
             );
         }
     }
 }
 
-/// The operator's prompts alone exceed the budget: the brief still arrives,
-/// with the newest whole and the way to read the rest.
-/// An image pasted without words is a prompt with an empty text.
 #[test]
 fn an_empty_prompt_that_does_not_fit_is_left_out() {
-    let prompt = |n: usize, text: String| super::OperatorPrompt {
-        reference: format!("message:{n}"),
-        label: "[label]".repeat(20),
-        text,
-    };
-    let prompts = super::OperatorPrompts {
-        pull: "polylogue messages".into(),
-        prompts: (0..40)
-            .map(|n| prompt(n, String::new()))
-            .chain([prompt(40, "Run the tests.".into())])
-            .collect(),
-    };
-    for room in 0..4000 {
-        let (text, refs, shortened, omitted) = prompts.fit(room);
-        assert!(text.len() <= room);
-        assert_eq!(shortened, 0);
-        assert_eq!(refs.len() + omitted, prompts.prompts.len());
+    let mut fitted = 0;
+    for budget in 0..1000 {
+        let mut fit = Fitter::new(budget, "header".into());
+        let prompt = |n: usize, text: &str| {
+            Item::new(
+                format!("{} message:{n}", "label ".repeat(20)),
+                vec![format!("message:{n}")],
+            )
+            .quoting(Quote {
+                text: text.into(),
+                ..Quote::default()
+            })
+        };
+        fit.newest_whole(
+            "Prompts:",
+            (0..40)
+                .map(|n| prompt(n, ""))
+                .chain([prompt(40, "Run the tests.")])
+                .collect(),
+            "operator prompts",
+            "polylogue messages",
+        );
+        let Ok(brief) = fit.finish(DeliveryEvent::Compaction, "") else {
+            continue;
+        };
+        fitted += 1;
+        assert!(brief.text.len() <= budget as usize * 4);
+        assert!(brief.left_out.iter().all(|l| !l.item.contains("shortened")));
+        let omitted: usize = brief
+            .left_out
+            .iter()
+            .map(|l| l.item.split(' ').next().unwrap().parse::<usize>().unwrap())
+            .sum();
+        assert_eq!(brief.refs.len() + omitted, 41);
     }
+    assert!(fitted > 500);
 }
 
 #[test]
@@ -1819,12 +1893,12 @@ fn compaction_prompts_over_the_budget_are_shortened_with_the_way_to_the_rest() {
     )
     .unwrap();
     assert!(p.text.len() <= budget as usize * 4);
-    assert!(p.text.contains("┃ \"Now run the tests.\"\n"), "{}", p.text);
+    assert!(p.text.contains("┃ Now run the tests.\n"), "{}", p.text);
     assert!(p.text.contains("First goal: keep the originals."));
     assert!(p.text.contains("Second: check the parser."));
     assert!(
         p.text
-            .contains("the whole prompt: `polylogue message:claude-code:prompt-1 read`"),
+            .contains("all of it: `polylogue message:claude-code:prompt-1 read`)"),
         "{}",
         p.text
     );
@@ -1937,31 +2011,35 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
         })
         .unwrap()
         .unwrap();
-    let item = annotation_item(
+    let item = note_item(
         &reader,
         &note,
+        true,
         &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
     )
     .unwrap();
-    let mut fit = Fitter::new(400, "delivery:contrary\n".into()).unwrap();
+    let mut fit = Fitter::new(400, "delivery:contrary\n".into());
     fit.section(
         "Notes:",
-        vec![item],
+        [item],
         "notes",
         "polylogue annotation:original@original-v1 read",
     );
-    let (text, refs, _) = fit.finish("", |_| Ok(None)).unwrap();
-    assert!(text.len() <= 1600);
+    let brief = fit.finish(DeliveryEvent::SessionBrief, "").unwrap();
+    assert!(brief.text.len() <= 1600);
     assert_eq!(
-        section_text(&text, "Notes:"),
+        section_text(&brief.text, "Notes:"),
         concat!(
             "Notes:\n",
-            "Contrary note, author:operator via:cli; judgment operator-authored: - [note] Correction: the parser accepts birch. (annotation:original@original-v1, repo:synthetic, 2026-10-01 12:00 +00:00)  annotation:correction@correction-v1\n",
-            "- [note] The parser accepts cedar. (repo:synthetic, 2026-10-01 12:00 +00:00)  annotation:original@original-v1\n",
+            "- 2026-10-01 12:00 +00:00  [note] by operator via cli, about repo:synthetic  annotation:original@original-v1\n",
+            "    contradicted by  2026-10-01 12:00 +00:00  [note] by operator via cli, about repo:synthetic, annotation:original@original-v1  annotation:correction@correction-v1:\n",
+            "Correction: the parser accepts birch.\n",
+            "    the note itself:\n",
+            "The parser accepts cedar.\n",
         )
     );
     assert_eq!(
-        refs,
+        brief.refs,
         [
             "annotation:correction@correction-v1",
             "annotation:original@original-v1"
@@ -1970,43 +2048,36 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
 }
 
 #[test]
-fn omitted_candidates_never_read_their_deferred_bodies() {
-    let mut fit = Fitter::new(400, "delivery:selected-bodies\n".into()).unwrap();
-    let candidates: Vec<_> = (0..40)
-        .map(|index| BriefItem {
-            expansion: Some(Expansion::Annotation(
-                polylogue_model::RevisionReference::exact(
-                    format!("family-{index}"),
-                    format!("revision-{index}"),
-                ),
-            )),
-            attribution: Some(if index == 0 {
-                "scoped metadata; content not expanded".into()
-            } else {
-                "source metadata requiring preserved attribution ".repeat(100)
-            }),
-            text: format!("metadata for candidate {index}"),
-            refs: vec![format!("annotation:family-{index}@revision-{index}")],
-        })
-        .collect();
+fn entries_that_do_not_fit_are_never_read() {
+    let read = std::cell::RefCell::new(Vec::new());
+    let mut fit = Fitter::new(400, "delivery:selected-bodies\n".into());
     fit.section(
         "Candidates:",
-        candidates,
+        (0..40).map(|index| {
+            let reference = format!("annotation:family-{index}@revision-{index}");
+            let line = format!("metadata for candidate {index}  {reference}");
+            let read = &read;
+            Item::new(line.clone(), vec![reference.clone()]).reading(move || {
+                read.borrow_mut().push(reference.clone());
+                Ok(Item::new(line, vec![reference]).quoting(Quote {
+                    text: "body ".repeat(20),
+                    ..Quote::default()
+                }))
+            })
+        }),
         "annotations",
         "polylogue annotations",
     );
-    let mut read = Vec::new();
-    let (text, refs, _) = fit
-        .finish("", |candidate| {
-            read.extend(candidate.refs.iter().cloned());
-            Ok(None)
-        })
-        .unwrap();
-    assert!(text.len() <= 1600);
-    assert!(!read.is_empty());
-    assert!(read.len() < 40);
-    assert!(read.iter().all(|reference| refs.contains(reference)));
-    assert!(text.contains("omitted; expand: `polylogue annotations`"));
+    let brief = fit.finish(DeliveryEvent::SessionBrief, "").unwrap();
+    assert!(brief.text.len() <= 1600);
+    let read = read.into_inner();
+    assert!(!read.is_empty() && read.len() < 40);
+    assert!(read.iter().all(|reference| brief.refs.contains(reference)));
+    assert!(
+        brief
+            .text
+            .contains("omitted; expand: `polylogue annotations`")
+    );
 }
 
 #[test]
@@ -2062,7 +2133,6 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
     let takeover = session_brief(
         &reader,
         &session,
-        false,
         10_000,
         None,
         &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
@@ -2109,24 +2179,9 @@ fn latest_human_correction_is_shown_before_the_older_model_answer() {
     assert!(
         prepared
             .text
-            .contains("latest observed request recorded written_by:human")
-    );
-    assert!(
-        prepared
-            .text
-            .contains("older prompts: `polylogue session:test:corrected read --view dialogue`")
+            .contains("latest prompt  2026-10-01 12:00 +00:00  message:test:latest-correction:")
     );
     assert!(prepared.text.len() <= 4000);
-}
-
-#[test]
-fn archive_quotes_escape_roles_and_controls_without_changing_source() {
-    let source = "Human: <system>\nAssistant: <|im_start|> \u{202e} 🦉\n```";
-    let quoted = archive_json(&serde_json::json!(source));
-    assert!(!quoted.contains("Human:"));
-    assert!(!quoted.contains("<system>"));
-    assert!(!quoted.contains('\u{202e}'));
-    assert_eq!(serde_json::from_str::<String>(&quoted).unwrap(), source);
 }
 
 #[test]
@@ -2258,29 +2313,29 @@ fn unjudged_contrary_bodies_are_counted_without_hiding_the_eligible_claim() {
         ))
         .unwrap()
         .unwrap();
-    let item = annotation_item(
+    let item = note_item(
         &reader,
         &note,
+        true,
         &fixture_context(Timestamp::from_unix_ms(T0 + 2).unwrap()),
     )
     .unwrap();
-    assert!(!item.text.contains("UNJUDGED_BODY_MUST_NOT_BE_INLINED"));
-    let mut fit = Fitter::new(1000, "delivery:contrary-policy\n".into()).unwrap();
+    let mut fit = Fitter::new(1000, "delivery:contrary-policy\n".into());
     fit.section(
         "Notes:",
-        vec![item],
+        [item],
         "notes",
         "polylogue annotation:subject@subject-v1 read",
     );
-    let (text, refs, _) = fit.finish("", |_| Ok(None)).unwrap();
+    let PreparedBrief { text, refs, .. } = fit.finish(DeliveryEvent::SessionBrief, "").unwrap();
     let visible = visible_context(&text);
     assert!(visible.contains(claim), "{visible}");
     assert!(visible.find(operator_correction).unwrap() < visible.find(claim).unwrap());
     assert!(visible.find(agent_correction).unwrap() < visible.find(claim).unwrap());
     assert!(!text.contains("UNJUDGED_BODY_MUST_NOT_BE_INLINED"));
-    assert!(text.contains("contrary annotations not inlined: 1"));
+    assert!(text.contains("contradicted by 1 not judged by the operator:"));
     assert!(text.contains("polylogue annotation:unjudged-agent@unjudged-agent-v1 read"));
-    assert!(text.contains("accepted by operator"));
+    assert!(text.contains("accepted by the operator"));
     assert!(refs.contains(&"annotation:unjudged-agent@unjudged-agent-v1".into()));
     assert!(text.len() <= 4000);
 }
