@@ -59,10 +59,10 @@ fn metadata(
         .ok_or_else(|| ScanError::Callback("AI Studio asset evidence has no container".into()))?;
     let Header {
         ai_studio_drive_assets: Container { container },
-    } = serde_json::from_str(&header).map_err(ScanError::Malformed)?;
+    } = serde_json::from_str(&header).map_err(ScanError::json)?;
     for line in lines {
         let line = line.map_err(|error| ScanError::Callback(error.to_string()))?;
-        let Asset { id, blob, size } = serde_json::from_str(&line).map_err(ScanError::Malformed)?;
+        let Asset { id, blob, size } = serde_json::from_str(&line).map_err(ScanError::json)?;
         if id.is_empty()
             || !id
                 .bytes()

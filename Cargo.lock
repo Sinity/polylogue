@@ -2528,6 +2528,7 @@ dependencies = [
  "canonical-json",
  "globset",
  "hex",
+ "memchr",
  "percent-encoding",
  "polylogue-model",
  "proptest",

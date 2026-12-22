@@ -47,18 +47,16 @@ fn naming_and_library_sidecars_map_their_fields() {
 #[test]
 fn malformed_sidecars_cannot_be_accepted_from_a_valid_prefix() {
     let names = "conversation_asset_file_names.json";
-    for (bytes, valid, category, expected, entries) in [
+    for (bytes, valid, expected, entries) in [
         (
             br#"{"file-A":"a"} trailing"#.as_slice(),
             br#"{"file-A":"a"}"#.as_slice(),
-            serde_json::error::Category::Syntax,
             "trailing characters at line 1 column 16",
             vec![("file-A", "a")],
         ),
         (
             br#"{"file-A":"a","file-B":null}"#.as_slice(),
             br#"{"file-A":"a","file-B":"b"}"#.as_slice(),
-            serde_json::error::Category::Data,
             "invalid type: null, expected a string at line 1 column 27",
             vec![("file-A", "a"), ("file-B", "b")],
         ),
@@ -66,7 +64,6 @@ fn malformed_sidecars_cannot_be_accepted_from_a_valid_prefix() {
         let ScanError::Malformed(error) = metadata(names, bytes, |_| Ok(())).unwrap_err() else {
             panic!("expected malformed names sidecar");
         };
-        assert_eq!(error.classify(), category);
         assert_eq!(error.to_string(), expected);
         let mut actual = Vec::new();
         metadata(names, valid, |entry| {
@@ -247,7 +244,6 @@ fn absent_library_fields_are_unknown_and_empty_ids_are_rejected() {
         let ScanError::Malformed(error) = metadata(names, bytes, |_| Ok(())).unwrap_err() else {
             panic!("expected malformed names sidecar");
         };
-        assert_eq!(error.classify(), serde_json::error::Category::Data);
         assert_eq!(
             error.to_string(),
             format!("asset name has an empty provider file ID at line 1 column {column}")

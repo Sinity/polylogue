@@ -1,113 +1,68 @@
-//! Export records and conversation scan state, with a Serde reader that splits
-//! JSON arrays into records.
+//! Export records and conversation scan state: how a parser splits an export
+//! into records, and how each is read.
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("export-reader", 2);
 
-mod nested;
-mod objects;
-mod path;
+mod reader;
+mod scan;
 mod state;
 
-use crate::document::{BYTE_ORDER_MARK, after_byte_order_mark};
 use polylogue_model::Json;
-use serde::Deserialize;
-use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde_json::value::RawValue;
-use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::io::{self, BufReader, Read};
 use std::ops::Range;
-use std::rc::Rc;
-
-#[derive(Default)]
-struct ScanState {
-    position: u64,
-    last: Option<(u64, u8)>,
-    copied: Option<(u64, Vec<u8>)>,
-    stats: ScanStats,
-    failure: Option<ScanError>,
-}
-
-/// Reads one byte at a time and records each byte's position in the input,
-/// which counts a leading byte order mark that the reader does not deliver.
-struct PositionReader<R> {
-    reader: BufReader<R>,
-    scan_state: Rc<RefCell<ScanState>>,
-    started: bool,
-    /// Bytes read ahead while looking for a byte order mark that was not one.
-    pending: VecDeque<u8>,
-}
-impl<R: Read> PositionReader<R> {
-    fn new(reader: R, scan_state: &Rc<RefCell<ScanState>>) -> Self {
-        Self {
-            reader: BufReader::new(reader),
-            scan_state: Rc::clone(scan_state),
-            started: false,
-            pending: VecDeque::new(),
-        }
-    }
-
-    fn skip_byte_order_mark(&mut self) -> io::Result<()> {
-        let mut head = Vec::new();
-        (&mut self.reader)
-            .take(BYTE_ORDER_MARK.len() as u64)
-            .read_to_end(&mut head)?;
-        if head == BYTE_ORDER_MARK {
-            self.scan_state.borrow_mut().position = head.len() as u64;
-        } else {
-            self.pending.extend(head);
-        }
-        Ok(())
-    }
-}
-impl<R: Read> Read for PositionReader<R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        if !self.started {
-            self.started = true;
-            self.skip_byte_order_mark()?;
-        }
-        if let Some(byte) = self.pending.pop_front() {
-            out[0] = byte;
-        } else if self.reader.read(&mut out[..1])? == 0 {
-            return Ok(0);
-        }
-        let mut scan_state = self.scan_state.borrow_mut();
-        let at = scan_state.position;
-        scan_state.position += 1;
-        scan_state.last = Some((at, out[0]));
-        if let Some((start, bytes)) = &mut scan_state.copied {
-            // Copying a map value starts after its colon and whitespace; copying
-            // an array element already contains the value's first byte.
-            if bytes.is_empty() && (out[0].is_ascii_whitespace() || out[0] == b':') {
-                *start = at + 1;
-            } else {
-                bytes.push(out[0]);
-            }
-        }
-        Ok(1)
-    }
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScanError {
     #[error("{}", malformed(.0))]
-    Malformed(serde_json::Error),
+    Malformed(Malformed),
     #[error("reading export: {0}")]
     Input(serde_json::Error),
     #[error("export callback: {0}")]
     Callback(String),
-    #[error("Serde element bytes differ from observed source bytes")]
-    Span,
+}
+
+/// What is wrong with a document's JSON.
+#[derive(Debug, thiserror::Error)]
+#[error("{problem}")]
+pub struct Malformed {
+    problem: String,
+    ends_early: bool,
+}
+
+impl From<serde_json::Error> for Malformed {
+    fn from(error: serde_json::Error) -> Self {
+        Self {
+            ends_early: error.is_eof(),
+            problem: error.to_string(),
+        }
+    }
+}
+
+impl ScanError {
+    pub(crate) fn malformed(problem: impl std::fmt::Display) -> Self {
+        Self::Malformed(Malformed {
+            problem: problem.to_string(),
+            ends_early: false,
+        })
+    }
+
+    fn ends_early(problem: &str) -> Self {
+        Self::Malformed(Malformed {
+            problem: problem.to_owned(),
+            ends_early: true,
+        })
+    }
+
+    pub(crate) fn json(error: serde_json::Error) -> Self {
+        Self::Malformed(error.into())
+    }
 }
 
 /// A malformed export, said so a person can act on it: a file that ends
 /// inside its JSON was cut short or is still being written.
-fn malformed(error: &serde_json::Error) -> String {
-    if error.is_eof() {
+fn malformed(error: &Malformed) -> String {
+    if error.ends_early {
         format!("the file ends inside its JSON (cut short, or still being written): {error}")
     } else {
         format!("malformed export: {error}")
@@ -120,267 +75,12 @@ pub struct ScanStats {
     pub peak_element_bytes: usize,
 }
 
-pub(crate) use nested::{scan_array_or_nested, scan_map, scan_nested, scan_nested_unique};
-pub(crate) use objects::{FieldShape, scan_objects};
-pub(crate) use path::scan_path;
+pub use scan::scan;
+pub(crate) use scan::{
+    FieldShape, scan_array_or_nested, scan_array_or_object, scan_array_or_values, scan_map,
+    scan_nested, scan_nested_unique, scan_objects, scan_path,
+};
 pub use state::MemoryState;
-
-/// Calls `item` once per complete element. Only the current raw element is
-/// buffered. A callback error stops decoding; the outer document is valid only
-/// after this returns successfully, including the trailing EOF check.
-pub fn scan(
-    reader: impl Read,
-    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
-) -> Result<ScanStats, ScanError> {
-    let scan_state = Rc::new(RefCell::new(ScanState::default()));
-    let input = PositionReader::new(reader, &scan_state);
-    let mut de = serde_json::Deserializer::from_reader(input);
-    let result = (|| {
-        ArraySeed {
-            scan_state: &scan_state,
-            item: &mut item,
-        }
-        .deserialize(&mut de)?;
-        de.end()
-    })();
-    finish_scan(result, &scan_state)
-}
-
-/// Reads up to and including the first non-whitespace byte after a byte order
-/// mark, which the caller chains back in front of the reader together with the
-/// mark and the whitespace. `None` when the input is all whitespace.
-pub(crate) fn peek_first_byte<R: std::io::BufRead + ?Sized>(
-    reader: &mut R,
-) -> Result<(Option<u8>, Vec<u8>), ScanError> {
-    let mut prefix = Vec::new();
-    loop {
-        let buffer = reader
-            .fill_buf()
-            .map_err(|error| ScanError::Input(serde_json::Error::io(error)))?;
-        if buffer.is_empty() {
-            return Ok((None, prefix));
-        }
-        let byte = buffer[0];
-        reader.consume(1);
-        prefix.push(byte);
-        if BYTE_ORDER_MARK.starts_with(&prefix) {
-            continue;
-        }
-        if !byte.is_ascii_whitespace() {
-            return Ok((Some(byte), prefix));
-        }
-    }
-}
-
-/// Single-conversation exports use the same item pipeline as an export array.
-/// The array path buffers one conversation, and the object path is one conversation.
-pub(crate) fn scan_array_or_object(
-    reader: &mut dyn Input,
-    mut item: impl FnMut(Range<u64>, &RawValue) -> Result<(), String>,
-) -> Result<ScanStats, ScanError> {
-    let (first, prefix) = peek_first_byte(reader)?;
-    if first != Some(b'{') {
-        return scan(std::io::Cursor::new(prefix).chain(reader), item);
-    }
-    let start = prefix.len() as u64 - 1;
-    let input = std::io::Cursor::new(after_byte_order_mark(&prefix).to_vec()).chain(reader);
-    let mut de = serde_json::Deserializer::from_reader(input);
-    let raw = Box::<RawValue>::deserialize(&mut de).map_err(classify_error)?;
-    de.end().map_err(classify_error)?;
-    let length = raw.get().len();
-    item(start..start + length as u64, &raw).map_err(ScanError::Callback)?;
-    Ok(ScanStats {
-        elements: 1,
-        peak_element_bytes: length,
-    })
-}
-
-fn finish_scan(
-    result: Result<(), serde_json::Error>,
-    scan_state: &Rc<RefCell<ScanState>>,
-) -> Result<ScanStats, ScanError> {
-    result.map_err(|error| scan_error(error, scan_state))?;
-    Ok(scan_state.borrow().stats)
-}
-
-fn scan_error(error: serde_json::Error, scan_state: &Rc<RefCell<ScanState>>) -> ScanError {
-    scan_state
-        .borrow_mut()
-        .failure
-        .take()
-        .unwrap_or_else(|| classify_error(error))
-}
-
-/// A reader failure is an input error; anything else is malformed JSON.
-fn classify_error(error: serde_json::Error) -> ScanError {
-    if error.is_io() {
-        ScanError::Input(error)
-    } else {
-        ScanError::Malformed(error)
-    }
-}
-
-/// Records a failed callback so `scan_error` reports it instead of Serde's
-/// generic message.
-fn callback_failed<E: serde::de::Error>(scan_state: &Rc<RefCell<ScanState>>, error: String) -> E {
-    scan_state.borrow_mut().failure = Some(ScanError::Callback(error));
-    E::custom("export callback failed")
-}
-
-/// Checks that Serde's value is the bytes observed at `start`, counts the
-/// element and hands it to the callback.
-fn emit_element<E: serde::de::Error>(
-    scan_state: &Rc<RefCell<ScanState>>,
-    start: u64,
-    copied: Vec<u8>,
-    raw: &RawValue,
-    mismatch: &'static str,
-    item: impl FnOnce(Range<u64>, &RawValue) -> Result<(), String>,
-) -> Result<(), E> {
-    if !copied.starts_with(raw.get().as_bytes()) {
-        scan_state.borrow_mut().failure = Some(ScanError::Span);
-        return Err(E::custom(mismatch));
-    }
-    {
-        let mut scan_state = scan_state.borrow_mut();
-        scan_state.stats.elements += 1;
-        scan_state.stats.peak_element_bytes = scan_state
-            .stats
-            .peak_element_bytes
-            .max(copied.len() + raw.get().len());
-    }
-    drop(copied);
-    item(start..start + raw.get().len() as u64, raw)
-        .map_err(|error| callback_failed(scan_state, error))
-}
-
-fn map_value<
-    'de,
-    A: serde::de::MapAccess<'de>,
-    F: FnMut(Range<u64>, &RawValue) -> Result<(), String>,
->(
-    map: &mut A,
-    scan_state: &Rc<RefCell<ScanState>>,
-    item: &mut F,
-) -> Result<(), A::Error> {
-    let start = scan_state.borrow().position;
-    scan_state.borrow_mut().copied = Some((start, Vec::new()));
-    let raw = map.next_value::<Box<RawValue>>()?;
-    let (start, copied) = scan_state.borrow_mut().copied.take().expect("copy started");
-    emit_element(
-        scan_state,
-        start,
-        copied,
-        &raw,
-        "Serde map value differs from observed source bytes",
-        item,
-    )
-}
-
-#[derive(Clone, Copy)]
-enum DuplicateKeys {
-    EmitAll,
-    Refuse,
-}
-
-struct MapSeed<'a, F> {
-    scan_state: &'a Rc<RefCell<ScanState>>,
-    duplicates: DuplicateKeys,
-    item: &'a mut F,
-}
-
-impl<'de, F: FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
-    for MapSeed<'_, F>
-{
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        de.deserialize_map(self)
-    }
-}
-
-impl<'de, F: FnMut(Range<u64>, &str, &RawValue) -> Result<(), String>> Visitor<'de>
-    for MapSeed<'_, F>
-{
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a map of export records")
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        use serde::de::Error as _;
-        let mut seen = std::collections::HashSet::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if matches!(self.duplicates, DuplicateKeys::Refuse) && !seen.insert(key.clone()) {
-                return Err(A::Error::custom("duplicate export map key"));
-            }
-            map_value(&mut map, self.scan_state, &mut |range, raw| {
-                (self.item)(range, &key, raw)
-            })?;
-        }
-        Ok(())
-    }
-}
-
-struct ArraySeed<'a, F> {
-    scan_state: &'a Rc<RefCell<ScanState>>,
-    item: &'a mut F,
-}
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
-    for ArraySeed<'_, F>
-{
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        de.deserialize_seq(self)
-    }
-}
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> Visitor<'de> for ArraySeed<'_, F> {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an export array")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(()) = seq.next_element_seed(ItemSeed {
-            scan_state: self.scan_state,
-            item: self.item,
-        })? {}
-        Ok(())
-    }
-}
-struct ItemSeed<'a, F> {
-    scan_state: &'a Rc<RefCell<ScanState>>,
-    item: &'a mut F,
-}
-impl<'de, F: FnMut(Range<u64>, &RawValue) -> Result<(), String>> DeserializeSeed<'de>
-    for ItemSeed<'_, F>
-{
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-        use serde::de::Error;
-        // Serde's IoRead presents the element's first byte to SeqAccess before
-        // invoking the seed. Verify that byte and every subsequent byte against
-        // RawValue; incompatible read-ahead fails instead of inventing a span.
-        let last = self.scan_state.borrow().last;
-        let Some((start, first)) = last else {
-            self.scan_state.borrow_mut().failure = Some(ScanError::Span);
-            return Err(D::Error::custom("missing array element byte"));
-        };
-        self.scan_state.borrow_mut().copied = Some((start, vec![first]));
-        let raw = Box::<RawValue>::deserialize(de)?;
-        let (_, copied) = self
-            .scan_state
-            .borrow_mut()
-            .copied
-            .take()
-            .expect("copy started");
-        emit_element(
-            self.scan_state,
-            start,
-            copied,
-            &raw,
-            "Serde element bytes differ from observed source bytes",
-            self.item,
-        )
-    }
-}
 
 /// Numeric export times sort in total-float order; unknowns follow
 /// known values. Formats with integer or compound keys supply their own bytes.
@@ -473,7 +173,7 @@ pub(crate) fn scan_row_dump(
 pub(crate) fn decode_row_dump_line(raw: &[u8]) -> Result<Json, String> {
     serde_json::from_slice(raw).map_err(|error| {
         if error.is_eof() && !raw.ends_with(b"\n") {
-            malformed(&error)
+            malformed(&error.into())
         } else {
             format!("malformed JSON: {error}")
         }
@@ -566,7 +266,7 @@ pub fn parse_item(
         &mut crate::document::Sink::new(&mut output, &mut records, range.clone()),
         first_sessions,
     )?;
-    if let Some(path) = first_repeated_key(bytes) {
+    if let Some(path) = scan::first_repeated_key(bytes) {
         records.repeated_key("export item", &path);
     }
     Ok(crate::parse::ParseStep {
@@ -576,83 +276,6 @@ pub fn parse_item(
         consumed: range.end,
         repeats_whole_conversations: false,
     })
-}
-
-/// The path of the first object key an element repeats, if any. Readers of
-/// the element see only the key's last value.
-fn first_repeated_key(bytes: &[u8]) -> Option<String> {
-    struct Walk<'a> {
-        path: &'a mut Vec<String>,
-        found: &'a mut Option<String>,
-    }
-    impl<'de> DeserializeSeed<'de> for Walk<'_> {
-        type Value = ();
-        fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
-            de.deserialize_any(self)
-        }
-    }
-    impl<'de> Visitor<'de> for Walk<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a JSON value")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let mut keys = std::collections::HashSet::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if !keys.insert(key.clone()) && self.found.is_none() {
-                    self.path.push(key.clone());
-                    *self.found = Some(self.path.join("."));
-                    self.path.pop();
-                }
-                self.path.push(key);
-                map.next_value_seed(Walk {
-                    path: self.path,
-                    found: self.found,
-                })?;
-                self.path.pop();
-            }
-            Ok(())
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            self.path.push("[]".into());
-            while seq
-                .next_element_seed(Walk {
-                    path: self.path,
-                    found: self.found,
-                })?
-                .is_some()
-            {}
-            self.path.pop();
-            Ok(())
-        }
-        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_str<E>(self, _: &str) -> Result<(), E> {
-            Ok(())
-        }
-        fn visit_unit<E>(self) -> Result<(), E> {
-            Ok(())
-        }
-    }
-    let (mut path, mut found) = (Vec::new(), None);
-    let mut de = serde_json::Deserializer::from_slice(bytes);
-    Walk {
-        path: &mut path,
-        found: &mut found,
-    }
-    .deserialize(&mut de)
-    .ok()?;
-    found
 }
 
 /// One export element the parser could not read: counted as unreadable,

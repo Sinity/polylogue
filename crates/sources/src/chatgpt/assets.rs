@@ -102,8 +102,8 @@ pub fn metadata(
         .chain(std::io::BufReader::new(reader));
     let mut de = serde_json::Deserializer::from_reader(reader);
     de.deserialize_map(Names(&mut emit))
-        .map_err(ScanError::Malformed)?;
-    de.end().map_err(ScanError::Malformed)?;
+        .map_err(ScanError::json)?;
+    de.end().map_err(ScanError::json)?;
     Ok(())
 }
 
