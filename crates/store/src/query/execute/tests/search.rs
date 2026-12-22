@@ -327,10 +327,7 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let program = crate::query::compile(r#"messages where "needle""#, &options).unwrap();
     let rows = pages(&reader, &program);
     let shown = ids(&rows);
-    assert!(
-        !shown.iter().any(|id| *id == "test:hidden-hit"),
-        "{shown:?}"
-    );
+    assert!(!shown.contains(&"test:hidden-hit"), "{shown:?}");
     assert_eq!(
         reader.query_count(&program).unwrap(),
         Some((shown.len() as u64, 0))
