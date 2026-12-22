@@ -29,6 +29,7 @@ use base64::Engine as _;
 use polylogue_model::DeliveryOutcome;
 use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
+use polylogue_model::live::channel::{HookEvent, HookRole};
 use polylogue_sources::Support;
 use polylogue_sources::origin::by_name;
 use polylogue_store::paths::HomePaths;
@@ -988,8 +989,8 @@ fn respond(
     startup: &Startup,
     until: Instant,
 ) -> Option<HookContext> {
-    let (reply, session_start) = match (harness, event) {
-        (Harness::ClaudeCode | Harness::Codex | Harness::GeminiCli, "SessionStart") => {
+    let (reply, session_start) = match (harness, role(harness, event)?) {
+        (_, HookRole::SessionStart) => {
             let source = payload["source"].as_str().unwrap_or("startup");
             // A fork carries its parent's context already.
             if source == "fork" {
@@ -1000,8 +1001,7 @@ fn respond(
                 true,
             )
         }
-        (Harness::ClaudeCode | Harness::Codex, "UserPromptSubmit")
-        | (Harness::GeminiCli, "BeforeAgent") => (
+        (Harness::ClaudeCode | Harness::Codex | Harness::GeminiCli, HookRole::Prompt) => (
             prompt_context(
                 harness,
                 payload,
@@ -1012,7 +1012,7 @@ fn respond(
             false,
         ),
         // Hermes's first turn may carry both its start brief and pasted sessions.
-        (Harness::Hermes, "pre_llm_call") => {
+        (Harness::Hermes, HookRole::Prompt) => {
             let extra = &payload["extra"];
             let prompt = extra["user_message"].as_str().unwrap_or("");
             let brief = (extra["is_first_turn"].as_bool() == Some(true))
@@ -1091,7 +1091,7 @@ fn run_event(
     output: impl FnOnce(Harness, &str, &str) -> bool,
 ) -> ExitCode {
     let observed = environment::snapshot(
-        event,
+        role(harness, event),
         &payload,
         &environment::Environment::observe(&startup.config.identity.host, &startup.hook),
         &startup.config.paths,
@@ -1114,8 +1114,7 @@ fn run_event(
             return ExitCode::SUCCESS;
         }
     };
-    if harness == Harness::ClaudeCode
-        && event == "PermissionRequest"
+    if role(harness, event) == Some(HookRole::Permission)
         && let Some(asking) = event_session(EventUse::StandingAnswer, harness, &payload, startup)
     {
         permission(startup, &asking, &payload, &invocation, until);
@@ -1239,7 +1238,14 @@ pub(crate) fn ran_in(spool: &Path, process: &polylogue_model::live::ProcessIdent
 /// tool result and at a prompt, never before a tool runs. Declared with
 /// the harness's other channels (`polylogue_model::live::channel`).
 fn accepts_mail(harness: Harness, event: &str) -> bool {
-    harness.declaration().mail_events.contains(&event)
+    harness
+        .declaration()
+        .hook_event(event)
+        .is_some_and(HookEvent::takes_mail)
+}
+
+fn role(harness: Harness, event: &str) -> Option<HookRole> {
+    Some(harness.declaration().hook_event(event)?.role)
 }
 
 /// Takes the session's pending messages and notices from the daemon: their

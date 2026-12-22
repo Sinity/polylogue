@@ -6,6 +6,7 @@ use command_surface::{
     AgentSession, Author, Authorship, CallerEvidence, Harness, HookIdentity, Via,
 };
 use polylogue_model::LockExt as _;
+use polylogue_model::live::channel::HookRole;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -347,22 +348,23 @@ impl Process {
                 .and_then(|harness| Harness::new(harness.origin().to_owned()))
                 .map(OpenCall::Undecided),
         };
-        match event.event.as_str() {
-            "SessionStart" | "SessionEnd" => {
+        let role = harness.and_then(|harness| super::role(harness, &event.event));
+        match role {
+            Some(HookRole::SessionStart | HookRole::SessionEnd) => {
                 self.calls.clear();
                 self.latest_start = identity.map(|call| match call {
-                    OpenCall::Session(call) if event.event == "SessionStart" => {
+                    OpenCall::Session(call) if role == Some(HookRole::SessionStart) => {
                         OpenCall::Started(call.process_session)
                     }
                     other => OpenCall::Undecided(other.harness().clone()),
                 });
             }
-            "PreToolUse" => {
+            Some(HookRole::ToolStart) => {
                 if let (Some(tool), Some(call)) = (tool, identity) {
                     self.calls.insert(tool, Open { call, command });
                 }
             }
-            "PostToolUse" | "PostToolUseFailure" | "ToolUseCancelled" => {
+            Some(HookRole::ToolEnd | HookRole::ToolFailure) => {
                 if let Some(tool) = tool {
                     self.calls.remove(&tool);
                 }

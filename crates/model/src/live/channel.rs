@@ -68,22 +68,77 @@ stored_names! {
     }
 }
 
+/// What a hook event says about the session, which decides what the hook
+/// does at it, how long it may take and whether the harness waits for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookRole {
+    /// A session began or was taken up again: it is given its brief.
+    SessionStart,
+    /// The person's prompt, before the model reads it.
+    Prompt,
+    ToolStart,
+    /// A tool's result, which the harness reads together with the hook's
+    /// output.
+    ToolEnd,
+    /// A tool call that ended without a result.
+    ToolFailure,
+    /// The harness waits for a permission decision, which the hook may give.
+    Permission,
+    TurnEnd,
+    SessionEnd,
+    /// Recorded, and nothing else.
+    Record,
+}
+
+/// One hook event of a harness.
+#[derive(Debug, Clone, Copy)]
+pub struct HookEvent {
+    pub name: &'static str,
+    pub role: HookRole,
+    /// The harness version a probe confirmed the event in; it is registered
+    /// only from that one on. `None` for an event every version has.
+    pub since: Option<&'static str>,
+}
+
+impl HookEvent {
+    /// Whether the harness accepts context here between steps: after a tool
+    /// result and at a prompt, never before a tool runs.
+    pub fn takes_mail(&self) -> bool {
+        matches!(self.role, HookRole::Prompt | HookRole::ToolEnd)
+    }
+
+    /// Whether the harness reads what the hook prints, and so waits for it.
+    pub fn answers(&self) -> bool {
+        self.takes_mail() || matches!(self.role, HookRole::SessionStart | HookRole::Permission)
+    }
+}
+
+/// An event every version of the harness has.
+const fn event(name: &'static str, role: HookRole) -> HookEvent {
+    HookEvent {
+        name,
+        role,
+        since: None,
+    }
+}
+
+/// An event the harness has from version `since` on.
+const fn since(since: &'static str, name: &'static str, role: HookRole) -> HookEvent {
+    HookEvent {
+        name,
+        role,
+        since: Some(since),
+    }
+}
+
 /// What one harness offers Polylogue's acts, as probed on its installed
 /// versions.
 #[derive(Debug, Clone, Copy)]
 pub struct Harness {
     /// The origin name of its sessions.
     pub name: &'static str,
-    /// Hook events `polylogue install` registers at any installed version.
-    pub hook_events: &'static [&'static str],
-    /// Hook events registered only from the version a probe confirmed them
-    /// in: (event, version).
-    pub hook_events_from: &'static [(&'static str, &'static str)],
-    /// Hook events at which it accepts context between steps: after a
-    /// tool result and at a prompt, never before a tool runs.
-    pub mail_events: &'static [&'static str],
-    /// The synchronous hook event that may return a permission decision.
-    pub permission_hook: Option<&'static str>,
+    /// The hook events `polylogue install` registers.
+    pub hook_events: &'static [HookEvent],
     /// The program that runs it.
     pub program: &'static str,
     /// The arguments that resume a session in the harness's own terminal
@@ -163,6 +218,18 @@ pub struct UnsafeNativeId {
 }
 
 impl Harness {
+    /// The declared hook event `name`.
+    pub fn hook_event(&self, name: &str) -> Option<&'static HookEvent> {
+        self.hook_events.iter().find(|event| event.name == name)
+    }
+
+    /// The synchronous hook event that may return a permission decision.
+    pub fn permission_hook(&self) -> Option<&'static HookEvent> {
+        self.hook_events
+            .iter()
+            .find(|event| event.role == HookRole::Permission)
+    }
+
     /// Refuses a native ID this harness does not issue. An ID starting with
     /// `-` is always refused.
     pub fn check_native_id(&self, id: &str) -> Result<(), UnsafeNativeId> {
@@ -236,40 +303,40 @@ impl Harness {
     }
 }
 
+use HookRole::{
+    Permission, Prompt, Record, SessionEnd, SessionStart, ToolEnd, ToolFailure, ToolStart, TurnEnd,
+};
+
 /// Every harness acts can reach.
 pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "claude-code",
         hook_events: &[
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "Notification",
-            "Stop",
-            "SubagentStop",
-            "PreCompact",
-            "SessionEnd",
-        ],
-        // They carry the waits and stalls the live state reads: permission
-        // requests, failed stops, subagent starts, questions. A failed call
-        // ends with PostToolUseFailure in place of PostToolUse.
-        hook_events_from: &[
-            ("PostToolUseFailure", "2.1.316"),
-            ("PermissionRequest", "2.1.316"),
-            ("PermissionDenied", "2.1.316"),
-            ("StopFailure", "2.1.316"),
-            ("SubagentStart", "2.1.316"),
-            ("Elicitation", "2.1.316"),
+            event("SessionStart", SessionStart),
+            event("UserPromptSubmit", Prompt),
+            event("PreToolUse", ToolStart),
+            event("PostToolUse", ToolEnd),
+            event("Notification", Record),
+            event("Stop", TurnEnd),
+            event("SubagentStop", Record),
+            event("PreCompact", Record),
+            event("SessionEnd", SessionEnd),
+            // They carry the waits and stalls the live state reads: permission
+            // requests, failed stops, subagent starts, questions. A failed call
+            // ends with PostToolUseFailure in place of PostToolUse.
+            since("2.1.316", "PostToolUseFailure", ToolFailure),
+            since("2.1.316", "PermissionRequest", Permission),
+            since("2.1.316", "PermissionDenied", Record),
+            since("2.1.316", "StopFailure", Record),
+            since("2.1.316", "SubagentStart", Record),
+            since("2.1.316", "Elicitation", Record),
             // Not WorktreeCreate: a hook on it replaces Claude Code's own
             // worktree creation. FileChanged needs the files to watch.
-            ("ElicitationResult", "2.1.355"),
-            ("PostCompact", "2.1.355"),
-            ("CwdChanged", "2.1.355"),
-            ("Setup", "2.1.355"),
+            since("2.1.355", "ElicitationResult", Record),
+            since("2.1.355", "PostCompact", Record),
+            since("2.1.355", "CwdChanged", Record),
+            since("2.1.355", "Setup", Record),
         ],
-        mail_events: &["PostToolUse", "UserPromptSubmit"],
-        permission_hook: Some("PermissionRequest"),
         program: "claude",
         resume: Some(&["--resume={id}"]),
         headless_resume: Some(&["--resume={id}", "-p", "--", "{text}"]),
@@ -296,25 +363,21 @@ pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "codex",
         hook_events: &[
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "Stop",
+            event("SessionStart", SessionStart),
+            event("UserPromptSubmit", Prompt),
+            event("PreToolUse", ToolStart),
+            event("PostToolUse", ToolEnd),
+            event("Stop", TurnEnd),
+            // Not PreModelRequest and PostModelRequest: they run at every model
+            // request and repeat what the transcript holds.
+            since("0.179.0", "PermissionRequest", Record),
+            since("0.179.0", "PreCompact", Record),
+            since("0.179.0", "PostCompact", Record),
+            since("0.179.0", "SubagentStart", Record),
+            since("0.179.0", "SubagentStop", Record),
+            since("0.179.0", "Interrupt", Record),
+            since("0.179.0", "SessionEnd", SessionEnd),
         ],
-        // Not PreModelRequest and PostModelRequest: they run at every model
-        // request and repeat what the transcript holds.
-        hook_events_from: &[
-            ("PermissionRequest", "0.179.0"),
-            ("PreCompact", "0.179.0"),
-            ("PostCompact", "0.179.0"),
-            ("SubagentStart", "0.179.0"),
-            ("SubagentStop", "0.179.0"),
-            ("Interrupt", "0.179.0"),
-            ("SessionEnd", "0.179.0"),
-        ],
-        mail_events: &["PostToolUse", "UserPromptSubmit"],
-        permission_hook: None,
         program: "codex",
         resume: Some(&["resume", "--", "{id}"]),
         headless_resume: Some(&["exec", "resume", "--", "{id}", "{text}"]),
@@ -329,18 +392,15 @@ pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "gemini-cli",
         hook_events: &[
-            "SessionStart",
-            "BeforeAgent",
-            "BeforeTool",
-            "AfterTool",
-            "AfterAgent",
-            "Notification",
-            "PreCompress",
-            "SessionEnd",
+            event("SessionStart", SessionStart),
+            event("BeforeAgent", Prompt),
+            event("BeforeTool", ToolStart),
+            event("AfterTool", ToolEnd),
+            event("AfterAgent", TurnEnd),
+            event("Notification", Record),
+            event("PreCompress", Record),
+            event("SessionEnd", SessionEnd),
         ],
-        hook_events_from: &[],
-        mail_events: &["AfterTool", "BeforeAgent"],
-        permission_hook: None,
         program: "gemini",
         resume: Some(&["--resume={id}"]),
         headless_resume: None,
@@ -355,10 +415,7 @@ pub const HARNESSES: &[Harness] = &[
     Harness {
         name: "hermes",
         // Hermes reads its hooks from its own `config.yaml`.
-        hook_events: &["pre_llm_call"],
-        hook_events_from: &[],
-        mail_events: &["pre_llm_call"],
-        permission_hook: None,
+        hook_events: &[event("pre_llm_call", Prompt)],
         program: "hermes",
         resume: None,
         headless_resume: None,

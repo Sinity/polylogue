@@ -220,7 +220,7 @@ pub(crate) fn run<'p, 'a>(
 
 fn preview(parts: &[Part<'_>], request: &Request, output: &mut dyn io::Write) -> io::Result<()> {
     let content = |part: &Part<'_>| -> io::Result<String> {
-        // A symlink is managed elseplacee: its source needs the part alone.
+        // A symlink is managed elsewhere: its source needs the part alone.
         let current = if request.parts_alone || part.path.is_symlink() {
             None
         } else {

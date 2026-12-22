@@ -3,7 +3,7 @@
 //! its hooks from `config.yaml`; `settings_path` returns the entry to add.
 
 use super::Harness;
-use polylogue_model::live::channel::{self, HARNESSES};
+use polylogue_model::live::channel::{self, HARNESSES, HookRole};
 use serde_json::{Value, json};
 use std::io;
 use std::path::PathBuf;
@@ -72,37 +72,25 @@ pub fn probe_version(harness: Harness, programs: &[PathBuf]) -> Option<HarnessVe
     HarnessVersion::parse(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The events to register for `harness` at `version`: an event of its
-/// `hook_events_from` only when the version is known and not older.
+/// The events to register for `harness` at `version`: one that not every
+/// version has, only when the version is known and not older.
 fn harness_events(harness: Harness, version: Option<&HarnessVersion>) -> Vec<&'static str> {
-    let declared = declared(harness);
-    declared
-        .hook_events
-        .iter()
-        .copied()
-        .chain(
-            declared
-                .hook_events_from
-                .iter()
-                .filter_map(|(event, from)| {
-                    version
-                        .zip(HarnessVersion::parse(from))
-                        .is_some_and(|(v, from)| *v >= from)
-                        .then_some(*event)
-                }),
-        )
+    let has = |from| {
+        version
+            .zip(HarnessVersion::parse(from))
+            .is_some_and(|(version, from)| *version >= from)
+    };
+    let events = declared(harness).hook_events.iter();
+    events
+        .filter(|event| event.since.is_none_or(has))
+        .map(|event| event.name)
         .collect()
 }
 
 /// Every event an install may have registered for `harness`, for removal.
 fn every_event(harness: Harness) -> Vec<&'static str> {
-    let declared = declared(harness);
-    declared
-        .hook_events
-        .iter()
-        .chain(declared.hook_events_from.iter().map(|(event, _)| event))
-        .copied()
-        .collect()
+    let events = declared(harness).hook_events.iter();
+    events.map(|event| event.name).collect()
 }
 
 fn command(harness: Harness, event: &str) -> String {
@@ -182,22 +170,21 @@ fn ours(hook: &Value) -> bool {
         _ => false,
     };
     hook["type"] == "command"
-        && HARNESSES.iter().any(|declared| {
-            declared.hook_events.contains(&event)
-                || declared
-                    .hook_events_from
-                    .iter()
-                    .any(|(known, _)| *known == event)
-        })
+        && HARNESSES
+            .iter()
+            .any(|declared| declared.hook_event(event).is_some())
         && harness_ok
 }
 
 /// One hook entry this installer writes for `event`.
 fn entry(harness: Harness, event: &str) -> Value {
-    let seconds = if matches!(event, "SessionStart" | "UserPromptSubmit" | "BeforeAgent") {
-        10
-    } else {
-        2
+    let declared = declared(harness)
+        .hook_event(event)
+        .expect("only declared events are registered");
+    // Where the hook may give a brief or a pasted session.
+    let seconds = match declared.role {
+        HookRole::SessionStart | HookRole::Prompt => 10,
+        _ => 2,
     };
     let timeout = if harness == Harness::GeminiCli {
         seconds * 1000
@@ -208,13 +195,9 @@ fn entry(harness: Harness, event: &str) -> Value {
         json!({"type": "command", "command": command(harness, event), "timeout": timeout});
     // A recording entry prints nothing the harness reads, so it runs in the
     // background where the settings format has the field (Claude Code's
-    // `async`); context entries and the ones that hand over mail stay
-    // synchronous, because the harness injects or acts on their output.
-    let context = matches!(
-        event,
-        "SessionStart" | "UserPromptSubmit" | "BeforeAgent" | "PermissionRequest"
-    ) || super::accepts_mail(harness, event);
-    if harness == Harness::ClaudeCode && !context {
+    // `async`); the others stay synchronous, because the harness injects or
+    // acts on their output.
+    if harness == Harness::ClaudeCode && !declared.answers() {
         hook["async"] = json!(true);
     }
     json!({"hooks": [hook]})
@@ -225,8 +208,8 @@ fn entry(harness: Harness, event: &str) -> Value {
 /// and formatting stay as written. An entry, event or `hooks` object that
 /// removing Polylogue's commands leaves empty goes too; one that was empty
 /// before stays. Invalid containers are refused instead of replaced.
-/// `version` is the installed harness's, which decides the events of its
-/// `hook_events_from`; removal covers every event an install may have added.
+/// `version` is the installed harness's, which decides the events it is
+/// registered for; removal covers every event an install may have added.
 pub(super) fn edit(
     text: &str,
     harness: Harness,
@@ -366,12 +349,12 @@ impl crate::installation::Content for Settings<'_> {
         Ok(Some(text.into_bytes()))
     }
 
-    /// The harness version decides only which `hook_events_from` events are
-    /// added, so each version that changes them is tried.
+    /// The harness version decides only which events are added, so each
+    /// version that changes them is tried.
     fn made(&self, original: &[u8], current: &[u8]) -> bool {
-        let changes = declared(self.harness).hook_events_from.iter();
+        let events = declared(self.harness).hook_events.iter();
         std::iter::once(None)
-            .chain(changes.map(|(_, from)| HarnessVersion::parse(from)))
+            .chain(events.filter_map(|event| event.since.map(HarnessVersion::parse)))
             .any(|version| {
                 let version = || version.clone();
                 Self {

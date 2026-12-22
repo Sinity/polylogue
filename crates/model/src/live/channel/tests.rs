@@ -399,3 +399,18 @@ fn a_native_id_the_harness_does_not_issue_is_put_in_no_command() {
         );
     }
 }
+
+/// A tool call one hook opens is closed by another, or it would stay open
+/// until the session ends.
+#[test]
+fn every_harness_that_reports_a_tool_starting_reports_it_ending() {
+    for harness in HARNESSES {
+        let has = |role| harness.hook_events.iter().any(|event| event.role == role);
+        assert_eq!(
+            has(HookRole::ToolStart),
+            has(HookRole::ToolEnd),
+            "{}",
+            harness.name
+        );
+    }
+}
