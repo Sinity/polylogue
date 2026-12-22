@@ -681,6 +681,7 @@ fn block_items(
                 call.error_line = pair.error_line.clone().or(call.error_line);
                 call.child = pair.child.clone().map(Box::new);
                 call.edit = pair.edit.clone();
+                call.output_file = pair.output_file.clone();
                 call.result_source = pair.result.as_ref().map(|r| r.source.clone());
                 excerpt_output(
                     &mut call,
@@ -931,6 +932,7 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool, running: bool) ->
         input: full.then(|| input.clone()),
         output,
         output_excerpt: None,
+        output_file: None,
         result_source: None,
         child: None,
         edit: None,

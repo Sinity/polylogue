@@ -734,6 +734,7 @@ fn result_block(
             .or_else(|| item.get("error"))
             .cloned(),
         attachments,
+        output_file: None,
     }
 }
 

@@ -808,6 +808,7 @@ fn tool_result(b: &Json, direction: AttachmentDirection, media: &InlineMedia) ->
         output: (!texts.is_empty()).then(|| texts.join("\n")),
         data: structured,
         attachments,
+        output_file: None,
     }
 }
 

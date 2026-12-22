@@ -205,6 +205,7 @@ fn server_tool_results_pair_and_keep_structured_success_or_failure() {
         data,
         attachments,
         reported_duration_ms,
+        output_file: None,
     } = &result[2]
     else {
         panic!("search result")

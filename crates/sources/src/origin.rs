@@ -671,6 +671,14 @@ impl OriginSpec {
             .or_else(|| (self.open)(path))
     }
 
+    /// Whether an input found at `path` has a parse: an origin that keeps
+    /// other side files reads only its documents and tool outputs.
+    pub fn reads(&self, path: &Path) -> bool {
+        !self.documents_only()
+            || self.native_document(path).is_some()
+            || (self.open)(path).is_some()
+    }
+
     /// Some origins keep other side files without projecting them.
     pub fn documents_only(&self) -> bool {
         self.native_documents && self.support == Support::NoParser
@@ -816,6 +824,18 @@ fn recognizes_nothing(_: &Path, _: &crate::document::Head<'_>) -> bool {
 /// For an origin whose locations alone decide which files are its own.
 fn recognizes_all(_: &Path, _: &crate::document::Head<'_>) -> bool {
     true
+}
+
+/// The side files of every tool that state facts of one session. Its
+/// documents are read by [`OriginSpec::native_document`]; the other side
+/// files stay stored bytes.
+fn open_tool_context(path: &Path) -> Option<Parse> {
+    let side = crate::locations::tool_side_file(path)?;
+    match side.kind {
+        SideKind::ToolOutput => crate::tool_output::open(path, side),
+        SideKind::Workflow => side.session.map(crate::claude_code::workflow_run::open),
+        _ => None,
+    }
 }
 
 fn opens_nothing(_: &Path) -> Option<Parse> {
@@ -1163,9 +1183,14 @@ pub static ORIGINS: &[OriginSpec] = &[
         import: Import::NOT_IMPORTED,
         name: TOOL_CONTEXT,
         native_documents: true,
-        parts: parts!(crate::document::native::PART),
+        parts: parts!(
+            crate::document::native::PART,
+            crate::tool_output::PART,
+            crate::claude_code::workflow_run::PART
+        ),
         support: Support::NoParser,
         recognize: recognizes_all,
+        open: open_tool_context,
         side_file: Some(crate::locations::tool_side_file),
         ..LIVE
     },

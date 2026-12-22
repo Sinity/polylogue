@@ -226,6 +226,24 @@ fn tool_result(
         }
         _ => None,
     };
+    // A long output is replaced by a note naming its file; the record's
+    // metadata names it too when the record holds one result.
+    let output_file = meta
+        .and_then(|meta| meta.str("persistedOutputPath"))
+        .or_else(|| {
+            let note = output
+                .as_deref()
+                .filter(|text| text.starts_with("<persisted-output>"))?;
+            crate::tool_output::path_after(note, "saved to: ")
+        })
+        .and_then(|path| {
+            let session = record.text("sessionId")?;
+            crate::tool_output::named(
+                path,
+                &[session, "tool-results"],
+                super::session_id(session)?,
+            )
+        });
     Block::ToolResult {
         reported_duration_ms: meta
             .and_then(|m| m.get("durationMs").or_else(|| m.get("duration_ms")))
@@ -240,6 +258,7 @@ fn tool_result(
             _ => meta.cloned(),
         },
         attachments,
+        output_file,
     }
 }
 

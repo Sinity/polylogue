@@ -664,6 +664,7 @@ impl AiStudio {
                     output: result.text("output").map(str::to_owned),
                     data: Some(result.clone()),
                     attachments: Vec::new(),
+                    output_file: None,
                 });
             }
             if let Some(inline) = item.get("inlineData") {

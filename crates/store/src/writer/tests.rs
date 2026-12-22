@@ -493,6 +493,7 @@ fn a_tool_result_pairs_with_its_call_in_either_order() {
             output: Some("test failed".into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         }];
         let (first, second) = if result_first {
             (result, call)
@@ -545,6 +546,7 @@ fn prose_and_tool_output_are_searchable_once_a_build_ends() {
         output: Some("compiler said narwhal".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     });
     w.store_reading(
         batch("i", Route::Live, 0, vec![row(0, m)], &["s"]),
@@ -1204,6 +1206,7 @@ fn titles_and_tool_results_are_stored_whole_or_not_at_all() {
         output: Some("done".into()),
         data: None,
         attachments: Vec::new(),
+        output_file: None,
     }];
     let mut b = batch(
         "titles",

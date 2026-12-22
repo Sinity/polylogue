@@ -61,6 +61,10 @@ pub enum Block {
         /// Images or files the tool returned (screenshots, rendered pages).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The file the tool keeps the whole output in, when the output is
+        /// too long for the transcript.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_file: Option<OutputFile>,
     },
     Image(Attachment),
     File(Attachment),
@@ -162,6 +166,14 @@ impl Block {
             _ => None,
         }
     }
+}
+
+/// A file holding a tool's whole output, beside the session that ran it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OutputFile {
+    /// The session whose outputs the tool keeps the file among.
+    pub session: crate::SessionId,
+    pub name: String,
 }
 
 /// How a tool call ended. Kinds never collapse into one success figure.

@@ -136,6 +136,7 @@ An attachment is a stored entity, not a flag on a block:
 ## Sidecars and linked materials
 
 - **A sidecar is read into its session, never as a session:** `.meta.json` files, tool-result overflow files, Gemini tool outputs, Grok terminal logs, workflow journals, compaction files.
+- **A long tool output is read from its file.** Claude Code, Gemini CLI and Grok CLI keep an output too long for the transcript in a file beside the session and leave a shortened text in the result. The file is a `tool_output_file` event of its session (its name, its size, and its call when the name states one). A result names its file: by the path Claude Code and Gemini CLI write into it, by the call ID for a Grok terminal log. A read with full tool output shows the file's text as the call's output and names the file with its size; line limits apply to it as to any output. A path outside the session's own output directory names nothing, and a result whose file is not stored shows the text the transcript has. Word search reads the transcript's text.
 - **Linked materials.** Every URL a conversation cites or an agent produces is recorded as a material observation of its message. Provider-hosted files (download links, sandbox outputs, file previews) are fetched at capture as attachments. Web pages a conversation cites are fetched too, because cited pages disappear; a setting turns this off. Every fetch goes through a guard that refuses private and loopback addresses and unsafe redirects.
 
 ## One conversation through several routes

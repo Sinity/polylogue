@@ -12,7 +12,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 1);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("grok-cli", 2);
 
 use crate::document::{Head, first_key, session_id, text_of};
 use crate::fields::ExpectedType as T;
@@ -229,7 +229,7 @@ impl Parser for GrokCli {
                 None
             }
         };
-        let (role, prompt_kind, blocks) = match kind.as_str() {
+        let (role, prompt_kind, mut blocks) = match kind.as_str() {
             "reasoning" => {
                 let summaries: Vec<&str> = value
                     .array("summary")
@@ -310,6 +310,7 @@ impl Parser for GrokCli {
                     output: text_of(value.get("content")),
                     data: None,
                     attachments: Vec::new(),
+                    output_file: None,
                 }],
             ),
             other => return RecordOutcome::skipped(format!("record type {other}")),
@@ -317,6 +318,21 @@ impl Parser for GrokCli {
         let Some(id) = crate::content_ids::named(&sid, role, &blocks, record.offset) else {
             return RecordOutcome::unreadable("unusable message ID");
         };
+        // The tool keeps a terminal's whole output in a file named by its
+        // call. The history does not say so: the session's files do.
+        for block in &mut blocks {
+            if let Block::ToolResult {
+                call_id: Some(call),
+                output_file,
+                ..
+            } = block
+            {
+                *output_file = Some(polylogue_model::OutputFile {
+                    session: sid.clone(),
+                    name: format!("{call}.log"),
+                });
+            }
+        }
         let production = polylogue_model::Production {
             effort: value.text("reasoning_effort").map(str::to_owned),
             ..Default::default()

@@ -242,6 +242,7 @@ fn tool_pair_uses_declared_relationship_outside_current_record() {
         output: Some("failure remains error".into()),
         data: Some(json!({"exit_code":0})),
         attachments: vec![],
+        output_file: None,
     };
     let source = Source::record("block:test:earlier:call#7");
     let mut facts = LayoutFacts::default();
@@ -294,6 +295,7 @@ fn unknown_call_and_empty_output_are_distinct() {
         output: Some(String::new()),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let items = layout(message(vec![result]), &options, &LayoutFacts::default());
     let ItemKind::Call { call } = &items[1].kind else {
@@ -961,6 +963,7 @@ fn declared_tool_pairs_refuse_conflicting_ids() {
         output: None,
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let pair = ToolPair {
         emit_at: "block:test#0".into(),
@@ -989,6 +992,7 @@ fn result_output(output: String, options: ReadOptions) -> (Record, Box<CallItem>
         output: Some(output),
         data: None,
         attachments: vec![],
+        output_file: None,
     }]);
     let items = layout(record.clone(), &options, &LayoutFacts::default());
     let ItemKind::Call { call } = items[1].kind.clone() else {
@@ -1082,6 +1086,7 @@ fn multiple_result_attachments_keep_individual_availability_and_source() {
         output: None,
         data: None,
         attachments,
+        output_file: None,
     }]);
     let mut facts = LayoutFacts::default();
     facts.attachments.insert(
@@ -1632,6 +1637,7 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
         output: None,
         data: None,
         attachments: vec![Default::default()],
+        output_file: None,
     };
     let call_source = Source::block(
         &MessageId::parse("test:session:message").unwrap(),
@@ -1919,6 +1925,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                     output: Some("original result".into()),
                     data: None,
                     attachments: vec![],
+                    output_file: None,
                 },
             }),
             running: false,
@@ -2020,6 +2027,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                     input: Some(json!({})),
                     output: Some("translated result".into()),
                     output_excerpt: None,
+                    output_file: None,
                     result_source: Some(result_source),
                     child: None,
                     edit: None,
@@ -2199,6 +2207,7 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
         output: Some("original result".into()),
         data: None,
         attachments: vec![],
+        output_file: None,
     };
     let result_source = Source::block(
         &MessageId::parse("test:session:message").unwrap(),
@@ -3553,6 +3562,7 @@ fn every_kind_document() -> ReadDocument {
             output: Some("out".into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         };
         items.extend(
             layout(message(vec![result]), &options, &LayoutFacts::default())
@@ -3606,6 +3616,7 @@ fn every_kind_document() -> ReadDocument {
                 input: None,
                 output: None,
                 output_excerpt: None,
+                output_file: None,
                 result_source: None,
                 child: None,
                 edit: None,

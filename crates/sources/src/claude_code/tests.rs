@@ -1979,3 +1979,40 @@ fn each_failed_mcp_server_is_an_event_and_rendered_text_is_context() {
     assert_eq!(context.prompt_kind, Some(PromptKind::InjectedContext));
     assert_eq!(context.role, Role::System);
 }
+
+/// Agents started under one key are attempts at one task; the result names
+/// the one the run used, and every event names its run.
+#[test]
+fn a_workflow_retry_names_the_attempt_it_repeats() {
+    let bytes = include_bytes!(
+        "../../../../examples/sources/claude-code/workflow-run-attempts/input.jsonl"
+    );
+    let parser = ClaudeCode {
+        file: file("/h/.claude/projects/p/s1/subagents/workflows/wf_1/journal.jsonl"),
+    };
+    let step = run(&parser, &mut ParserState::default(), bytes, 0).unwrap();
+    let facts: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .map(|row| {
+            let data = &row.event.data;
+            assert_eq!(data["run"], "wf_1");
+            (
+                row.event.kind.as_str(),
+                data["agentId"].as_str(),
+                data["attempt"].as_u64(),
+                data["retry_of"].as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        facts,
+        [
+            ("workflow_launched", None, None, None),
+            ("workflow_agent_started", Some("w1"), Some(1), None),
+            ("workflow_agent_started", Some("w2"), Some(2), Some("w1")),
+            ("workflow_agent_result", Some("w2"), Some(2), Some("w1")),
+        ]
+    );
+}

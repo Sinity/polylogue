@@ -1259,3 +1259,40 @@ fn reparse_tool_context_replaces_only_projected_documents() {
         .unwrap();
     assert_eq!(rows[0]["n"], 1);
 }
+
+/// A tool output file already stored is read where it is: its parse is new,
+/// its input and its bytes are the ones the archive has.
+#[test]
+fn a_stored_side_file_is_read_again_under_its_parser_not_stored_twice() {
+    use polylogue_store::writer::Again;
+    let home = ClaudeHome::new();
+    let log = home.home.join(".grok/sessions/%2Fw/s1/terminal/call_1.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "every line\n").unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let state = |engine: &mut crate::Engine| {
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        engine
+            .reads
+            .reader()
+            .unwrap()
+            .query(
+                "SELECT (SELECT count(*) FROM inputs.input) AS inputs,
+                    (SELECT count(*) FROM inputs.revision) AS revisions,
+                    (SELECT count(*) FROM event WHERE kind='tool_output_file') AS events",
+                &[],
+            )
+            .unwrap()
+            .remove(0)
+    };
+    let first = state(&mut engine);
+    assert_eq!(first["events"], 1);
+    assert_eq!(
+        engine
+            .writer
+            .again(Again::Origin("tool-context".into()))
+            .unwrap(),
+        1
+    );
+    assert_eq!(state(&mut engine), first);
+}

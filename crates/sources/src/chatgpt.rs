@@ -1300,6 +1300,7 @@ fn tool_result(
         output,
         data,
         attachments,
+        output_file: None,
     }
 }
 

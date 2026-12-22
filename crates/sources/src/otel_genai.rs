@@ -567,6 +567,7 @@ fn tool_span(span: &Span<'_>, sid: &polylogue_model::SessionId, sink: &mut Sink<
                 }),
                 data: None,
                 attachments: Vec::new(),
+                output_file: None,
             },
             ended,
         );
@@ -614,6 +615,7 @@ fn parts(m: &Json) -> Vec<Block> {
                 },
                 data: None,
                 attachments: Vec::new(),
+                output_file: None,
             }),
             Some(other) => blocks.push(Block::Other {
                 type_name: other.to_owned(),

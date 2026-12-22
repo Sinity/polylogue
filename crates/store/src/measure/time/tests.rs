@@ -586,6 +586,7 @@ fn span_after_append_equals_full_recompute() {
             output: Some("ran".into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         }],
     );
     w.write(

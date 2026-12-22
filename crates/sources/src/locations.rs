@@ -130,6 +130,9 @@ pub struct Location {
 pub enum SessionIn {
     /// The directory at this position (counted from 0).
     Directory(usize),
+    /// The directory at this position, after the prefix the tool writes
+    /// before the ID (`session-<id>`).
+    PrefixedDirectory(usize, &'static str),
     /// The file name up to its first `.`, when the file is at this position.
     FileStem(usize),
 }
@@ -170,6 +173,9 @@ impl Location {
         let (origin, at) = self.session?;
         let native = match at {
             SessionIn::Directory(n) if n + 1 < relative.len() => relative[n],
+            SessionIn::PrefixedDirectory(n, prefix) if n + 1 < relative.len() => {
+                relative[n].strip_prefix(prefix)?
+            }
             SessionIn::FileStem(n) if n + 1 == relative.len() => {
                 relative[n].split('.').next().unwrap_or_default()
             }
@@ -608,7 +614,10 @@ pub static TOOLS: &[Tool] = &[
             at("tmp/*/chats/session-*.jsonl", SideKind::SessionFile),
             at("tmp/*/chats/*/*.json", SideKind::SessionFile),
             at("tmp/*/chats/*/*.jsonl", SideKind::SessionFile),
-            at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput),
+            Location {
+                session: Some(("gemini-cli", SessionIn::PrefixedDirectory(3, "session-"))),
+                ..at("tmp/*/tool-outputs/session-*/*", SideKind::ToolOutput)
+            },
             at("tmp/*/logs.json", SideKind::PromptHistory),
             at("history/**", SideKind::FileHistory),
             at("history/*/.git/refs/**", SideKind::FileHistory),
@@ -730,6 +739,8 @@ pub static TOOLS: &[Tool] = &[
         },
         locations: &[
             at("sessions/*/prompt_history.jsonl", SideKind::PromptHistory),
+            at("sessions/*/*/terminal/*.log", SideKind::ToolOutput)
+                .session_directory("grok-cli", 2),
             at("sessions/*/*/**", SideKind::SessionFile).session_directory("grok-cli", 2),
             at("memory-v2/**", SideKind::Memory),
             at("memtrace/**", SideKind::Memory),

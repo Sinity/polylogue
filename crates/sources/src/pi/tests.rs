@@ -177,6 +177,7 @@ fn pi_tool_images_and_structured_data_survive_even_without_status() {
             output,
             data,
             reported_duration_ms,
+            output_file: None,
         },
     ] = step.output.messages[2].message.blocks.as_slice()
     else {

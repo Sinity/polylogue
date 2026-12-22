@@ -322,6 +322,7 @@ pub(crate) fn blocks(
             output: Some(texts.join("\n")),
             data: (!other.is_empty()).then_some(Json::Array(other)),
             attachments,
+            output_file: None,
         });
     } else {
         blocks.extend(content);

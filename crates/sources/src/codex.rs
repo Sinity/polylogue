@@ -939,6 +939,7 @@ impl Rollout {
                     output: (!raw.is_null()).then_some(text),
                     data: (!raw.is_string() && !raw.is_null()).then(|| raw.clone()),
                     attachments,
+                    output_file: None,
                 };
                 (Role::User, Some(PromptKind::Harness), vec![block])
             }
@@ -970,6 +971,7 @@ impl Rollout {
                         output: None,
                         data: None,
                         attachments: Vec::new(),
+                        output_file: None,
                     },
                 ];
                 (Role::Assistant, None, blocks)
