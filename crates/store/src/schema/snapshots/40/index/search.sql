@@ -18,7 +18,7 @@ CREATE TABLE output_pending (
 CREATE TABLE prose_pending (
   owner             INTEGER PRIMARY KEY,     -- block.pk * 2, or document.pk * 2 + 1
   change            INTEGER NOT NULL,        -- how often it was queued; a settle names the one it answers
-  replaced          INTEGER NOT NULL CHECK (replaced IN (0, 1)) -- its text changed too, not only its facts
+  replaced          INTEGER NOT NULL CHECK (replaced IN (0, 1)) -- a text it held was removed: an entry may still hold it
 ) STRICT;
 
 -- Substring search on tool call commands and paths (content from tool_call).
@@ -78,8 +78,8 @@ END;
 -- message a search filters and orders by.
 CREATE TRIGGER prose_block_added AFTER INSERT ON block
 WHEN NEW.kind IN ('text', 'thinking') AND NEW.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2, 1, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2, 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER prose_block_removed AFTER DELETE ON block
 WHEN OLD.kind IN ('text', 'thinking') AND OLD.text_id IS NOT NULL BEGIN
@@ -98,8 +98,8 @@ WHEN OLD.session_pk IS NOT NEW.session_pk OR OLD.at IS NOT NEW.at OR OLD.at_unti
 END;
 CREATE TRIGGER prose_document_block_added AFTER INSERT ON document_block
 WHEN NEW.kind = 'text' AND NEW.text_id IS NOT NULL BEGIN
-  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.document_pk * 2 + 1, 1, 1)
-    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.document_pk * 2 + 1, 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER prose_document_block_removed AFTER DELETE ON document_block
 WHEN OLD.kind = 'text' AND OLD.text_id IS NOT NULL BEGIN
