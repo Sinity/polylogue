@@ -732,6 +732,81 @@ fn unknown_directories_share_a_bounded_bucket_and_links_are_explicitly_ignored()
     assert!(found.is_empty());
 }
 
+/// A changed file and a full walk are judged by one rule: a look at one path
+/// finds exactly the files the walk finds at and beneath it, for every file
+/// and directory of a home that holds each class of file.
+#[test]
+fn a_look_at_any_changed_path_finds_what_the_walk_finds_there() {
+    let morrow = polylogue_testkit::Morrow::lay_out(polylogue_testkit::MorrowSet::Main);
+    let home = &morrow.home;
+    let external = home.join("elsewhere");
+    for (path, content) in [
+        // At a location, and ignored: git metadata and a database sidecar.
+        (".claude/projects/-home-op-morrow/.git/old.jsonl", "{}\n"),
+        (".hermes/state.db-wal", "x"),
+        (".hermes/profiles/side/state.db", "x"),
+        (".hermes/profiles/side/memories/note.md", "remember"),
+        // A checkout no location names, and one inside a location.
+        (".claude/work/.git/HEAD", "ref: refs/heads/main"),
+        (".claude/work/code.jsonl", "{}\n"),
+        (".claude/memory/.git/HEAD", "ref: refs/heads/main"),
+        (".claude/memory/note.md", "remember"),
+        // Hidden directories, a directory of its own inside another's.
+        (".claude/plans/.cache/plan.md", "no"),
+        (
+            ".gemini/antigravity/brain/1/.system_generated/logs/a",
+            "log",
+        ),
+        (".gemini/antigravity/cache/a", "cached"),
+        (".gemini/history/p/.git/objects/ab/cd", "object"),
+        (".gemini/history/p/.git/config", "config"),
+        // Program files and a name nothing knows.
+        (".codex/worktrees/w/AGENTS.md", "no"),
+        (".codex/new-thing/a.dat", "unknown"),
+        ("elsewhere/rollout-outside.jsonl", "{}\n"),
+    ] {
+        let path = home.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    std::os::unix::fs::symlink(&external, home.join(".codex/sessions/linked")).unwrap();
+    std::os::unix::fs::symlink(&external, home.join(".claude/todos")).unwrap();
+    fs::write(home.join(".codex/AGENTS.md"), "instructions").unwrap();
+    std::os::unix::fs::symlink("AGENTS.md", home.join(".codex/AGENTS.override.md")).unwrap();
+
+    let config = config(home);
+    let files = |found: &[FoundFile]| -> Vec<(PathBuf, &'static str)> {
+        found
+            .iter()
+            .map(|file| (file.path.clone(), file.origin.name))
+            .collect()
+    };
+    let walked = files(&scan_with_file_counts(&config).found);
+    let mut pending = vec![
+        home.clone(),
+        home.join(".claude/todos/rollout-outside.jsonl"),
+    ];
+    let mut looked = 0;
+    while let Some(path) = pending.pop() {
+        looked += 1;
+        let (mut found, unreadable) = scan_paths(&config, &BTreeSet::from([path.clone()]));
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        // The walk reads a file to learn whether its origin claims it;
+        // capture asks that of a changed file.
+        found.retain(|file| file.path.is_symlink() || recognize(file));
+        let expected: Vec<_> = walked
+            .iter()
+            .filter(|(file, _)| file.starts_with(&path))
+            .cloned()
+            .collect();
+        assert_eq!(files(&found), expected, "{}", path.display());
+        if !path.is_symlink() && path.is_dir() {
+            pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        }
+    }
+    assert!(looked > 60 && walked.len() > 12, "{looked} {walked:?}");
+}
+
 /// A file at a location its origin does not claim is declined, not
 /// collected, and capture is not handed it; unmatched files are counted by
 /// top directory and extension (docs/capture.md, Every file in one class).
