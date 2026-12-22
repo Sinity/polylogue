@@ -36,7 +36,7 @@ fn options(fields: &[String]) -> crate::Options {
 }
 
 fn selection_with(text: &str, fields: &[String]) -> Selection {
-    prepare(text, &bindings(), |_| Ok(()))
+    prepare(text, &bindings())
         .unwrap()
         .bound(&options(fields))
         .unwrap()
@@ -45,7 +45,7 @@ fn selection_with(text: &str, fields: &[String]) -> Selection {
 }
 
 fn error(text: &str) -> QueryError {
-    prepare(text, &bindings(), |_| Ok(()))
+    prepare(text, &bindings())
         .unwrap()
         .bound(&options(&[]))
         .unwrap_err()

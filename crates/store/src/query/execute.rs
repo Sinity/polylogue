@@ -1,6 +1,6 @@
 //! Executing the one compiled query and shaping declared public values.
 use super::compile::{PageColumns, page_of};
-use super::{ColKind, Program};
+use super::{ColKind, Explanations, Program};
 use crate::ResultExt as _;
 use crate::search::{HitScope, SearchDriver, SnippetIndex, SnippetQuery};
 use crate::selection::{sql_value, values};
@@ -1342,10 +1342,10 @@ pub struct Explanation {
 /// the request's deadline stops is unknown, and the rest still run.
 pub fn why(
     reader: &Reader<'_>,
-    program: &Program,
-    params: &[SqlValue],
+    explanations: &Explanations,
 ) -> Result<Vec<Explanation>, StoreError> {
-    reader.with_clock(&program.clock, || {
+    let params = &values(&explanations.params);
+    reader.with_clock(&explanations.clock, || {
         let count = |sql: &str| -> Result<Option<u64>, StoreError> {
             let counted = (|| {
                 let rows = reader.query(sql, params)?;
@@ -1370,9 +1370,9 @@ pub fn why(
                 Err(error) => Err(error),
             }
         };
-        let of = count(&program.why_of)?;
+        let of = count(&explanations.of)?;
         // Each default first: the rows it keeps of the rows without it.
-        let defaults = program.why_defaults.iter().map(|w| {
+        let defaults = explanations.defaults.iter().map(|w| {
             Ok(Explanation {
                 clause: w.clause.clone(),
                 matches: match &w.matches_sql {
@@ -1382,7 +1382,7 @@ pub fn why(
                 of: count(&w.sql)?,
             })
         });
-        let clauses = program.why.iter().map(|w| {
+        let clauses = explanations.clauses.iter().map(|w| {
             Ok(Explanation {
                 clause: w.clause.clone(),
                 matches: count(&w.sql)?,
@@ -1411,16 +1411,15 @@ pub struct Relaxation {
 }
 
 /// For an empty answer, each top-level condition whose removal alone gives
-/// rows, read with the counts the compiled plan already holds. A count the
-/// deadline stops names nothing.
+/// rows. A count the deadline stops names nothing.
 pub fn relaxations(
     reader: &Reader<'_>,
-    program: &Program,
-    params: &[SqlValue],
+    explanations: &Explanations,
 ) -> Result<Vec<Relaxation>, StoreError> {
-    reader.with_clock(&program.clock, || {
+    let params = &values(&explanations.params);
+    reader.with_clock(&explanations.clock, || {
         let mut out = vec![];
-        for clause in &program.why {
+        for clause in &explanations.clauses {
             let Some(sql) = &clause.without_sql else {
                 continue;
             };
@@ -1439,7 +1438,7 @@ pub fn relaxations(
                 Some(sql) => match reader.query(sql, params) {
                     Ok(rows) => match rows.first().map(|row| row["nearest"].clone()) {
                         Some(mut at) if !at.is_null() => {
-                            shape_value(ColKind::Time, program.clock.day.zone(), &mut at)?;
+                            shape_value(ColKind::Time, explanations.clock.day.zone(), &mut at)?;
                             at.as_str().map(str::to_owned)
                         }
                         _ => None,

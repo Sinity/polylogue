@@ -695,7 +695,7 @@ fn saved_kept_source_records_its_resolved_definition() {
         },
     );
     let mut bindings = options.bindings();
-    let plan = polylogue_query::plan::prepare("result:example", &bindings, |_| Ok(())).unwrap();
+    let plan = polylogue_query::plan::prepare("result:example", &bindings).unwrap();
     bindings
         .add_saved("kept", &plan, "kept-revision", "kept-first")
         .unwrap();

@@ -5,7 +5,7 @@
 use polylogue_model::user::{LineMatches, LineRelation};
 use polylogue_store::Reader;
 use polylogue_store::measure::Page as MeasurePage;
-use polylogue_store::query::{Options, Program, RowKind, Shape};
+use polylogue_store::query::{Explanations, Options, Program, RowKind, Shape};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -905,11 +905,14 @@ pub struct PreparedQuery<'read, 'pool> {
     query_id: query_language::identity::QueryId,
     here: Option<polylogue_model::query_objects::HereScope>,
     count_program: Option<Program>,
-    /// The program whose explanation counts `--why` asked for.
-    why_program: Option<Program>,
-    /// The program of an empty first page, whose conditions are tried one
-    /// at a time for the one that emptied it.
-    empty_program: Option<Program>,
+    /// The counts that explain the answer, when `--why` or an empty first
+    /// page asks for them.
+    explanations: Option<Explanations>,
+    /// Whether `--why` asked for each condition's count.
+    why: bool,
+    /// Whether the first page is empty: each condition is tried alone for
+    /// the one that emptied it.
+    empty: bool,
     similarity: Option<std::sync::Arc<polylogue_store::vectors::Similarity>>,
 }
 impl PreparedQuery<'_, '_> {
@@ -917,15 +920,23 @@ impl PreparedQuery<'_, '_> {
         self.answer.outcome == Outcome::Empty
     }
 
-    pub(super) fn without_exact_count(self) -> Result<QueryAnswer, Failure> {
-        let mut answer = self.answer;
-        if let Some(program) = &self.why_program {
-            explain_counts(self.reader, program, self.similarity.as_ref(), &mut answer)?;
+    pub(super) fn without_exact_count(mut self) -> Result<QueryAnswer, Failure> {
+        self.explain_answer()?;
+        Ok(self.answer)
+    }
+
+    fn explain_answer(&mut self) -> Result<(), Failure> {
+        let Some(explanations) = &self.explanations else {
+            return Ok(());
+        };
+        let similarity = self.similarity.as_ref();
+        if self.why {
+            explain_counts(self.reader, explanations, similarity, &mut self.answer)?;
         }
-        if let Some(program) = &self.empty_program {
-            name_emptying(self.reader, program, self.similarity.as_ref(), &mut answer)?;
+        if self.empty {
+            name_emptying(self.reader, explanations, similarity, &mut self.answer)?;
         }
-        Ok(answer)
+        Ok(())
     }
 
     /// Completes a listing's page with its optional exact count, run on this
@@ -945,29 +956,22 @@ impl PreparedQuery<'_, '_> {
             // which a cached or cheap count needs and a costly one wastes.
             let optional = limit
                 .optional_until()
-                .filter(|_| self.why_program.is_none())
+                .filter(|_| !self.why)
                 .map(|at| at.max(std::time::Instant::now() + COUNT_MOMENT));
             limit.stop_by(optional.map_or(reply, |at| at.min(reply)));
         }
         self.complete()
     }
 
-    pub fn complete(self) -> Result<QueryAnswer, Failure> {
+    pub fn complete(mut self) -> Result<QueryAnswer, Failure> {
+        self.explain_answer()?;
         let Self {
             reader,
             mut answer,
             count_program,
-            why_program,
-            empty_program,
             similarity,
             ..
         } = self;
-        if let Some(program) = &why_program {
-            explain_counts(reader, program, similarity.as_ref(), &mut answer)?;
-        }
-        if let Some(program) = &empty_program {
-            name_emptying(reader, program, similarity.as_ref(), &mut answer)?;
-        }
         let Some(program) = count_program else {
             return Ok(answer);
         };
@@ -1007,26 +1011,25 @@ impl PreparedQuery<'_, '_> {
 /// counts the deadline stops are unknown and the page is kept.
 fn explain_counts(
     reader: &Reader<'_>,
-    program: &Program,
+    explanations: &Explanations,
     similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
     answer: &mut QueryAnswer,
 ) -> Result<(), Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("explanation counts");
-    let params = values(&program.params);
-    let count = || why(reader, program, &params);
-    let explanations = match similarity {
+    let count = || why(reader, explanations);
+    let counted = match similarity {
         Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), count),
         None => count(),
     }?;
-    let stopped = explanations
+    let stopped = counted
         .iter()
         .any(|explanation| explanation.matches.is_none() || explanation.of.is_none());
     if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
-        rows.why = Some(explanations);
+        rows.why = Some(counted);
         if stopped {
             let note = format!(
                 "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
-                polylogue_render::shell_quote(&program.query)
+                polylogue_render::shell_quote(&explanations.query)
             );
             rows.notes.push(note.clone());
             answer.notes.push(note);
@@ -1036,17 +1039,16 @@ fn explain_counts(
 }
 
 /// An empty first page names each top-level condition whose removal alone
-/// gives rows, and for a time bound the nearest bound that matches, from
-/// the counts its compiled plan holds (docs/query.md: Replies).
+/// gives rows, and for a time bound the nearest bound that matches
+/// (docs/query.md: Replies).
 fn name_emptying(
     reader: &Reader<'_>,
-    program: &Program,
+    explanations: &Explanations,
     similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
     answer: &mut QueryAnswer,
 ) -> Result<(), Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("emptying conditions");
-    let params = values(&program.params);
-    let relax = || polylogue_store::query::execute::relaxations(reader, program, &params);
+    let relax = || polylogue_store::query::execute::relaxations(reader, explanations);
     let emptied_by = match similarity {
         Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), relax),
         None => relax(),
@@ -1389,15 +1391,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
                 answer.count_note("count observed on the first page".into());
             }
         }
-        let why_program = (fixed.is_none()
-            && ask.why
-            && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
-        .then(|| program.clone());
-        let empty_program = (fixed.is_none()
-            && ask.cursor.is_none()
-            && answer.outcome == Outcome::Empty
-            && matches!(answer.value, crate::protocol::query::Answer::Rows(_)))
-        .then(|| program.clone());
+        let listed =
+            fixed.is_none() && matches!(answer.value, crate::protocol::query::Answer::Rows(_));
+        let why = listed && ask.why;
+        let empty = listed && ask.cursor.is_none() && answer.outcome == Outcome::Empty;
+        let explanations = (why || empty)
+            .then(|| reader.explanations(&plan, &opts))
+            .transpose()?;
         // An answer cut to a number of rows is counted by the page that
         // holds them all: its count statement would read the cut again.
         let counted = match &mut answer.value {
@@ -1427,8 +1427,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             query_id,
             here: preview_seed.and_then(|_| opts.here.clone()),
             count_program,
-            why_program,
-            empty_program,
+            explanations,
+            why,
+            empty,
             similarity,
         })
     };
@@ -1824,8 +1825,6 @@ fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position
         index_instance: position.index_instance,
     })
 }
-
-use polylogue_store::selection::values;
 
 use polylogue_store::query::execute::{enrich, present, why};
 

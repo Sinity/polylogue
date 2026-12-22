@@ -1450,27 +1450,18 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
 
 #[test]
 fn explanation_clauses_use_bound_syntax_instead_of_original_byte_spans() {
-    let text = "messages where active:* (((active:false AND (active:false OR active:false)) AND active:false)) walrus";
-    let program = compile(text, &opts(&[])).unwrap();
-    assert!(
-        program
-            .why
-            .iter()
-            .any(|clause| clause.clause.contains("active"))
+    let clauses = |text: &str| -> Vec<String> {
+        let explanation = polylogue_store::query::explain::query(text, &opts(&[])).unwrap();
+        let clauses = explanation.why.clauses.into_iter();
+        clauses.map(|clause| clause.clause).collect()
+    };
+    let written = clauses(
+        "messages where active:* (((active:false AND (active:false OR active:false)) AND active:false)) walrus",
     );
-    assert!(
-        program
-            .why
-            .iter()
-            .any(|clause| clause.clause.contains("walrus"))
-    );
-    let unicode = compile("messages where model:\"Żółw\" AND active:false", &opts(&[])).unwrap();
-    assert!(
-        unicode
-            .why
-            .iter()
-            .any(|clause| clause.clause.contains("Żółw"))
-    );
+    assert!(written.iter().any(|clause| clause.contains("active")));
+    assert!(written.iter().any(|clause| clause.contains("walrus")));
+    let unicode = clauses("messages where model:\"Żółw\" AND active:false");
+    assert!(unicode.iter().any(|clause| clause.contains("Żółw")));
 }
 
 #[test]
