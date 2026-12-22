@@ -4076,9 +4076,8 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
 #[test]
 fn an_encrypted_agent_message_body_says_it_is_encrypted() {
     let items = layout(
-        message(vec![Block::Other {
-            type_name: "encrypted_agent_message".into(),
-            data: json!({"ciphertext": "gAAAAsynthetic"}),
+        message(vec![Block::Encrypted {
+            ciphertext: "gAAAAsynthetic".into(),
         }]),
         &ReadOptions::default(),
         &LayoutFacts::default(),
@@ -4116,9 +4115,8 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
                     "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n{payload}"
                 ),
             },
-            Block::Other {
-                type_name: "encrypted_agent_message".into(),
-                data: json!({"ciphertext": "gAAAAsynthetic"}),
+            Block::Encrypted {
+                ciphertext: "gAAAAsynthetic".into(),
             },
         ])
     };
@@ -4150,6 +4148,33 @@ fn a_codex_agent_message_shows_its_routing_not_an_empty_frame() {
     );
     assert!(plain.contains("run the narrow test"), "{plain}");
     assert!(!plain.contains("Sender:"), "{plain}");
+}
+
+/// A message from another thread has no frame: its heading is the two
+/// threads, and its text is shown whole.
+#[test]
+fn a_message_between_threads_names_both() {
+    let text = encode(
+        &document(layout(
+            message(vec![
+                Block::Other {
+                    type_name: "agent_message".into(),
+                    data: json!({"author": "codex:one", "recipient": "codex:two"}),
+                },
+                Block::Text {
+                    text: "count the crates".into(),
+                },
+            ]),
+            &ReadOptions::default(),
+            &LayoutFacts::default(),
+        )),
+        Format::Terminal,
+    );
+    assert!(
+        text.contains("agent message from codex:one to codex:two"),
+        "{text}"
+    );
+    assert!(text.contains("count the crates"), "{text}");
 }
 
 #[test]

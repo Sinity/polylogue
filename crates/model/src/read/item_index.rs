@@ -253,6 +253,12 @@ impl BlockMetrics {
                     estimate(attachment.name.as_deref().unwrap_or("attachment")) + CALL_LINE;
                 entry.tokens_full = entry.tokens_line;
             }
+            // The body is never shown, so it takes no reading budget.
+            Block::Encrypted { .. } => {
+                entry.kind = EntryKind::Other;
+                entry.tokens_line = CALL_LINE;
+                entry.tokens_full = CALL_LINE;
+            }
             Block::Other { type_name, data } => {
                 let text = data.to_string();
                 entry.kind = EntryKind::Other;

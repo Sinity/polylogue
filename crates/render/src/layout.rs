@@ -362,8 +362,8 @@ fn visit_message(
                 }
                 continue;
             }
-            if index == envelope.header {
-                if let Some(payload) = envelope.payload
+            if let Some(frame) = envelope.frame.as_ref().filter(|frame| frame.at == index) {
+                if let Some(payload) = frame.payload
                     && !block_items(
                         &Block::Text {
                             text: payload.to_owned(),
@@ -420,57 +420,78 @@ fn visit_message(
     }
     Ok(true)
 }
-/// A message between Codex agents: its first block names the author and
-/// recipient, and a text block frames the rest as `Message Type: …`,
-/// `Task name: …`, `Sender: …` and `Payload:` lines. The frame is the
-/// harness's routing, shown once as a heading; only a payload that is
-/// present is shown as text (an encrypted body follows as its own block).
+/// A message between Codex agents or threads: its first block names the
+/// author and recipient. Between agents of one thread tree a text block
+/// frames the rest; the frame is the harness's routing, shown once as a
+/// heading.
 struct AgentEnvelope<'a> {
+    from: &'a str,
+    to: &'a str,
+    frame: Option<AgentFrame<'a>>,
+}
+
+/// `Message Type: …`, `Task name: …`, `Sender: …` and `Payload:` lines. Only
+/// a payload that is present is shown as text (an encrypted body follows as
+/// its own block).
+struct AgentFrame<'a> {
     kind: &'a str,
     task: &'a str,
     sender: &'a str,
     /// The index of the framing text block.
-    header: usize,
+    at: usize,
     payload: Option<&'a str>,
+}
+
+impl<'a> AgentFrame<'a> {
+    fn of(at: usize, block: &'a Block) -> Option<Self> {
+        let Block::Text { text } = block else {
+            return None;
+        };
+        let rest = text.strip_prefix("Message Type: ")?;
+        let (kind, rest) = rest.split_once('\n')?;
+        let (task, rest) = rest.strip_prefix("Task name: ")?.split_once('\n')?;
+        let (sender, rest) = rest.strip_prefix("Sender: ")?.split_once('\n')?;
+        let payload = rest.strip_prefix("Payload:")?;
+        let payload = payload.strip_prefix('\n').unwrap_or(payload);
+        Some(Self {
+            kind,
+            task,
+            sender,
+            at,
+            payload: (!payload.trim().is_empty()).then_some(payload),
+        })
+    }
 }
 
 impl<'a> AgentEnvelope<'a> {
     fn of(blocks: &'a [Block]) -> Option<Self> {
-        let Some(Block::Other { type_name, .. }) = blocks.first() else {
+        let Some(Block::Other { type_name, data }) = blocks.first() else {
             return None;
         };
         if type_name != "agent_message" {
             return None;
         }
-        blocks
+        let frame = blocks
             .iter()
             .enumerate()
             .skip(1)
-            .find_map(|(header, block)| {
-                let Block::Text { text } = block else {
-                    return None;
-                };
-                let rest = text.strip_prefix("Message Type: ")?;
-                let (kind, rest) = rest.split_once('\n')?;
-                let (task, rest) = rest.strip_prefix("Task name: ")?.split_once('\n')?;
-                let (sender, rest) = rest.strip_prefix("Sender: ")?.split_once('\n')?;
-                let payload = rest.strip_prefix("Payload:")?;
-                let payload = payload.strip_prefix('\n').unwrap_or(payload);
-                Some(Self {
-                    kind,
-                    task,
-                    sender,
-                    header,
-                    payload: (!payload.trim().is_empty()).then_some(payload),
-                })
-            })
+            .find_map(|(at, block)| AgentFrame::of(at, block));
+        let named = |field: &str| data.get(field).and_then(Value::as_str);
+        Some(Self {
+            from: named("author").or(frame.as_ref().map(|frame| frame.sender))?,
+            to: named("recipient").or(frame.as_ref().map(|frame| frame.task))?,
+            frame,
+        })
     }
 
     fn heading(&self) -> String {
-        format!(
-            "agent message {} from {} to {}",
-            self.kind, self.sender, self.task
-        )
+        match &self.frame {
+            Some(frame) => format!(
+                "agent message {} from {} to {}",
+                frame.kind, frame.sender, frame.task
+            ),
+            None => format!("agent message from {} to {}", self.from, self.to),
+        }
     }
 }
 
@@ -722,16 +743,13 @@ fn block_items(
         Block::Image(attachment) | Block::File(attachment) => {
             attachment_kind(attachment, &source, 0, facts)?
         }
-        // Codex encrypts the bodies of some messages between agents; the
-        // ciphertext stays in the stored record and is no reading.
-        Block::Other { type_name, .. } if type_name == "encrypted_agent_message" => {
-            ItemKind::Omission {
-                count: ValueState::known(1),
-                unit: "message body".into(),
-                why: "encrypted by the harness".into(),
-                continue_call: None,
-            }
-        }
+        // The ciphertext stays in the stored record and is no reading.
+        Block::Encrypted { .. } => ItemKind::Omission {
+            count: ValueState::known(1),
+            unit: "message body".into(),
+            why: "encrypted by the harness".into(),
+            continue_call: None,
+        },
         Block::Other { type_name, data } => ItemKind::Other {
             type_name: type_name.clone(),
             data: data.clone(),

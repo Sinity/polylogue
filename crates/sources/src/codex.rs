@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 4);
+    crate::origin::ParserPart::new("codex-rollout", 5);
 
 mod fields;
 mod header;
@@ -43,7 +43,8 @@ use items::ItemCompletion;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, Event, IdKind, Json, Link, LinkKind, Message,
     MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
-    Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome, Usage,
+    ReferenceReason, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
+    Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -851,9 +852,8 @@ impl Rollout {
                         .iter()
                         .flat_map(|part| {
                             if let Some(ciphertext) = part.text("encrypted_content") {
-                                vec![Block::Other {
-                                    type_name: "encrypted_agent_message".into(),
-                                    data: serde_json::json!({"ciphertext": ciphertext}),
+                                vec![Block::Encrypted {
+                                    ciphertext: ciphertext.to_owned(),
                                 }]
                             } else {
                                 items::message_blocks(
@@ -867,21 +867,41 @@ impl Rollout {
                 };
                 blocks.insert(
                     0,
-                    Block::Other {
-                        type_name: "agent_message".into(),
-                        data: serde_json::json!({
-                            "author": item.get("author"),
-                            "recipient": item.get("recipient"),
-                        }),
-                    },
+                    items::between_agents(item.get("author"), item.get("recipient")),
                 );
+                (Role::User, Some(PromptKind::Model), blocks)
+            }
+            "function_call_output" if let Some(sent) = items::Delegation::of(item) => {
+                // A thread's message to this one arrives as the output of a
+                // call the sending thread made.
+                let sender = session_id(sent.from)?;
+                let blocks = vec![
+                    items::between_agents(
+                        Some(&sender.to_string().into()),
+                        Some(&session.to_string().into()),
+                    ),
+                    Block::Text {
+                        text: sent.text.to_owned(),
+                    },
+                ];
+                if sender != *session {
+                    out.links.push(Link {
+                        reason: Some(ReferenceReason::Send),
+                        ..Link::new(
+                            LinkKind::Reference,
+                            sender,
+                            session.clone(),
+                            "codex_delegation".into(),
+                        )
+                    });
+                }
                 (Role::User, Some(PromptKind::Model), blocks)
             }
             "reasoning" => (Role::Assistant, None, vec![items::reasoning_block(item)]),
             "function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call" => {
                 let tool = items::tool_name(item)
                     .unwrap_or_else(|| ty.trim_end_matches("_call").to_owned());
-                let input = items::call_input(item);
+                let input = items::without_ciphertext(&tool, items::call_input(item));
                 let id = call_id();
                 let block = Block::ToolCall {
                     written_text: items::written_text(&tool, &input),
@@ -1081,8 +1101,10 @@ impl Rollout {
             }
         }
         match ty {
-            "AgentMessage" | "UserMessage" | "Reasoning" if timed => RecordOutcome::Used,
-            "AgentMessage" | "UserMessage" | "Reasoning" => {
+            "AgentMessage" | "UserMessage" | "Reasoning" | "FunctionCallOutput" if timed => {
+                RecordOutcome::Used
+            }
+            "AgentMessage" | "UserMessage" | "Reasoning" | "FunctionCallOutput" => {
                 RecordOutcome::skipped("mirrors the response item, which is stored")
             }
             "ContextCompaction" => {
@@ -1849,7 +1871,7 @@ fn stored_item_fields(
                 Some(polylogue_model::StoredField {
                     // Block zero records the sender and recipient.
                     block: Some((index + 1) as u64),
-                    field: "/data/ciphertext".into(),
+                    field: "/ciphertext".into(),
                     start: row.offset,
                     end: row.end,
                     pointer: format!("{item_at}/content/{index}/encrypted_content"),

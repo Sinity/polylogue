@@ -64,6 +64,11 @@ pub enum Block {
     },
     Image(Attachment),
     File(Attachment),
+    /// A message body the harness encrypted: present in the source, and
+    /// readable only by the provider.
+    Encrypted {
+        ciphertext: String,
+    },
     /// A block kind this origin's parser does not read yet. Kept whole.
     Other {
         type_name: String,
@@ -145,7 +150,7 @@ impl Block {
             Block::ToolResult { .. } => BlockKind::ToolResult,
             Block::Image(_) => BlockKind::Image,
             Block::File(_) => BlockKind::File,
-            Block::Other { .. } => BlockKind::Other,
+            Block::Encrypted { .. } | Block::Other { .. } => BlockKind::Other,
         }
     }
 
