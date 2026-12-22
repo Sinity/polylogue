@@ -831,3 +831,26 @@ fn library_files_are_read_without_a_conversation() {
         assert_eq!(total(FileState::NoReader), 0, "{round}");
     }
 }
+
+/// The same bytes under a name that is read and one that is not, in either
+/// order: the import ends, and nothing waits.
+#[test]
+fn an_export_ends_when_its_empty_library_list_shares_its_bytes() {
+    for names in [
+        ["library_files.json", "other_files.bin"],
+        ["other_files.bin", "library_files.json"],
+    ] {
+        let w = ClaudeHome::new();
+        let (mut engine, _lock) = engine(&w, 1024);
+        for name in names {
+            let export = w.dir.path().join(format!("export-{name}"));
+            std::fs::create_dir_all(&export).unwrap();
+            std::fs::write(export.join("conversations.json"), conversation()).unwrap();
+            std::fs::write(export.join(name), b"[]").unwrap();
+            let report = engine.import(std::slice::from_ref(&export)).unwrap();
+            assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
+            assert!(matches!(report.readable, Readable::Now), "{names:?}");
+        }
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    }
+}

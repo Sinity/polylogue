@@ -220,7 +220,7 @@ fn declared_registry_keeps_absent_raw_only_origins_valid_and_real_row_dump_versi
         contracts
             .iter()
             .find(|contract| contract.origin() == "export-file"),
-        Some(ParserContract::Kept { .. })
+        Some(ParserContract::Expected { .. })
     ));
 }
 

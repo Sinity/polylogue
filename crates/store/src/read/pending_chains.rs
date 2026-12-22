@@ -341,6 +341,27 @@ impl Reader<'_> {
         Ok(failed)
     }
 
+    /// Whether an input is parsed as `origin`, under the path its chains are
+    /// read by.
+    pub fn reads_input(&self, input: &str, origin: &str) -> Result<bool> {
+        let token = self.scope_token();
+        let path = self
+            .conn()?
+            .prepare_cached(
+                "SELECT COALESCE(i.path_bytes, (SELECT o.path_bytes FROM inputs.observation o
+                     WHERE o.input = i.id ORDER BY o.id LIMIT 1))
+                 FROM inputs.input_reading i WHERE i.id = ?1 AND i.format = ?2",
+            )?
+            .query_row(params![input, origin], |row| {
+                row.get::<_, Option<Vec<u8>>>(0)
+            })
+            .optional()?
+            .flatten()
+            .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        token.check()?;
+        Ok(path.is_some_and(|path| reads_path(origin, Some(&path))))
+    }
+
     /// Like [`Self::pending_chains`] for a page of known inputs.
     pub fn pending_chains_for(
         &self,
