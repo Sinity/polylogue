@@ -416,7 +416,6 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
             origins: vec!["codex".into()],
             ..Default::default()
         },
-        |_| Ok(()),
     )
     .unwrap();
     let explicit = crate::fixture::authored::operator_request(

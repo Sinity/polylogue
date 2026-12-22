@@ -23,11 +23,7 @@ pub struct Output {
     /// Textual provider records without conversation roles or usage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentRow>,
-    /// Partial text observations. Their source coordinates name this input's
-    /// record bytes; the record keeps the span it states in its own source and
-    /// the claims the commit checks.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fragments: Vec<FragmentRow>,
     pub events: Vec<EventRow>,
     /// Exact statements of provider relationships or references.
     pub links: Vec<Link>,
@@ -111,15 +107,6 @@ pub struct DocumentRow {
     pub offset: u64,
     pub end: u64,
     pub document: Document,
-}
-
-/// A selected-text record in the actual receiving input. Sender commit and
-/// original text coordinates remain claims inside `record`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct FragmentRow {
-    pub offset: u64,
-    pub end: u64,
-    pub record: crate::bundle::fragments::TextFragmentRecord,
 }
 
 /// A message as one input holds it. `offset` is where its first record

@@ -8,7 +8,7 @@ pub mod native;
 
 use crate::Records;
 use crate::parse::{MessageRow, Output};
-use polylogue_model::batch::{Alias, DocumentRow, EventRow, FragmentRow};
+use polylogue_model::batch::{Alias, DocumentRow, EventRow};
 use polylogue_model::{Json, JsonExt, MessageId, NativeId, Origin, SessionId};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek};
@@ -65,8 +65,8 @@ pub fn rewind_past_byte_order_mark(file: &mut (impl Read + Seek)) -> io::Result<
 
 /// What a document or conversation parser writes into. A sink is bound to
 /// the evidence range of the record its rows come from: each message,
-/// document, alias and fragment gets that range as it is added, and so does
-/// an event that states no range of its own. The reading order of messages
+/// document and alias gets that range as it is added, and so does an event
+/// that states no range of its own. The reading order of messages
 /// is their order in the step, not their ranges.
 pub struct Sink<'a> {
     pub out: &'a mut Output,
@@ -151,17 +151,6 @@ impl<'a> Sink<'a> {
             end: self.source.end,
             name,
             target,
-        });
-    }
-
-    pub fn push_fragment(
-        &mut self,
-        record: polylogue_model::bundle::fragments::TextFragmentRecord,
-    ) {
-        self.out.fragments.push(FragmentRow {
-            offset: self.source.start,
-            end: self.source.end,
-            record,
         });
     }
 
