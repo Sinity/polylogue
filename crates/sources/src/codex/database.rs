@@ -98,9 +98,7 @@ pub fn open(path: &Path) -> Option<Parse> {
 pub(crate) struct Database;
 
 fn row_session(row: &Json, field: &str) -> Option<polylogue_model::SessionId> {
-    row.str(field)
-        .filter(|s| !s.is_empty())
-        .and_then(session_id)
+    row.text(field).and_then(session_id)
 }
 
 static THREAD_FIELDS: Fields = Fields::new(
@@ -161,7 +159,7 @@ impl Parser for Database {
         if v.get("schema").is_some() {
             return "schema".into();
         }
-        let t = v.str("t").filter(|s| !s.is_empty()).unwrap_or("?");
+        let t = v.text("t").unwrap_or("?");
         if v.get("gone").is_some() {
             format!("{t}/gone")
         } else {
@@ -189,10 +187,9 @@ impl Parser for Database {
                 let Some(id) = row_session(row, "id") else {
                     return RecordOutcome::unreadable("thread row without an ID");
                 };
-                let kind = if row.str("thread_source").filter(|s| !s.is_empty()) == Some("subagent")
+                let kind = if row.text("thread_source") == Some("subagent")
                     || row
-                        .str("source")
-                        .filter(|s| !s.is_empty())
+                        .text("source")
                         .is_some_and(|s| s.contains("\"subagent\""))
                 {
                     SessionKind::Subagent
@@ -200,30 +197,31 @@ impl Parser for Database {
                     SessionKind::Main
                 };
                 let mut s = Session::new(id, kind);
-                if let Some(name) = row.str("name").filter(|s| !s.is_empty()) {
+                if let Some(name) = row.text("name") {
                     s.offer_title(name, TitleSource::Generated);
                 }
                 // Codex fills `title` with the whole first prompt until a
                 // thread is named; that copy is not a title, and the derived
                 // title is its first line.
-                if let Some(title) = row.str("title").filter(|s| !s.is_empty()).filter(|title| {
-                    Some(*title) != row.str("first_user_message").filter(|s| !s.is_empty())
-                }) {
+                if let Some(title) = row
+                    .text("title")
+                    .filter(|title| Some(*title) != row.text("first_user_message"))
+                {
                     s.offer_title(title, TitleSource::Summary);
                 }
-                if let Some(nick) = row.str("agent_nickname").filter(|s| !s.is_empty()) {
+                if let Some(nick) = row.text("agent_nickname") {
                     s.offer_title(nick, TitleSource::AgentName);
                 }
-                if let Some(cwd) = row.str("cwd").filter(|s| !s.is_empty()) {
+                if let Some(cwd) = row.text("cwd") {
                     s.offer_cwd(cwd);
                 }
-                if let Some(b) = row.str("git_branch").filter(|s| !s.is_empty()) {
+                if let Some(b) = row.text("git_branch") {
                     s.git_branch = Some(b.to_owned());
                 }
-                if let Some(v) = row.str("cli_version").filter(|s| !s.is_empty()) {
+                if let Some(v) = row.text("cli_version") {
                     s.tool_version = Some(v.to_owned());
                 }
-                if let Some(sha) = row.str("git_sha").filter(|s| !s.is_empty()) {
+                if let Some(sha) = row.text("git_sha") {
                     s.git_commit = Some(sha.to_owned());
                 }
                 let mut facts: serde_json::Map<String, Json> = THREAD_FACTS
@@ -241,17 +239,14 @@ impl Parser for Database {
                 // A catalog entry is independent evidence even without optional facts.
                 facts.insert("thread_id".into(), row["id"].clone());
                 {
-                    let (at, time_accuracy) = crate::time::parts(None);
                     out.push_event(Event {
-                        session: Some(s.id.clone()),
-                        kind: "thread_facts".into(),
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        after: None,
-                        range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-                        data: Json::Object(facts),
+                        range: Some(record.range()),
+                        ..Event::new(
+                            Some(s.id.clone()),
+                            "thread_facts",
+                            None,
+                            Json::Object(facts),
+                        )
                     });
                 }
                 if let Some(at) = row
@@ -259,8 +254,7 @@ impl Parser for Database {
                     .and_then(time::epoch_millis)
                     .or_else(|| row.get("created_at").and_then(time::epoch_seconds))
                 {
-                    s.offer_start(at.timestamp(), at.accuracy())
-                        .expect("decoded source time is valid");
+                    s.offer_start(at);
                 }
                 out.sessions.push(s);
                 RecordOutcome::Used
@@ -273,16 +267,12 @@ impl Parser for Database {
                 ) else {
                     return RecordOutcome::unreadable("spawn edge without both threads");
                 };
-                out.links.push(Link {
-                    kind: LinkKind::Spawn,
-                    copies_prefix: false,
-                    reason: None,
+                out.links.push(Link::new(
+                    LinkKind::Spawn,
                     parent,
                     child,
-                    branch_point: None,
-                    call_id: None,
-                    evidence: "thread_spawn_edges".into(),
-                });
+                    "thread_spawn_edges",
+                ));
                 RecordOutcome::Used
             }
             "thread_goals" | "stage1_outputs" => {
@@ -301,19 +291,9 @@ impl Parser for Database {
                         row.get("generated_at").and_then(time::epoch_seconds),
                     )
                 };
-                out.push_event({
-                    let (at, time_accuracy) = crate::time::parts(at);
-                    Event {
-                        session: Some(session),
-                        kind: kind.into(),
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        after: None,
-                        range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-                        data: row.clone(),
-                    }
+                out.push_event(Event {
+                    range: Some(record.range()),
+                    ..Event::new(Some(session), kind, at, row.clone())
                 });
                 RecordOutcome::Used
             }
@@ -321,17 +301,14 @@ impl Parser for Database {
                 let Some(session) = row_session(row, "thread_id") else {
                     return RecordOutcome::unreadable("history row without a thread ID");
                 };
-                let (at, accuracy) = crate::time::parts(None);
                 out.push_event(Event {
-                    session: Some(session),
-                    kind: "thread_history".into(),
-                    at,
-                    at_quality: accuracy.quality,
-                    at_precision: accuracy.precision,
-                    at_until: accuracy.until,
-                    after: None,
-                    range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-                    data: serde_json::json!({"table":name,"thread_id":row["thread_id"]}),
+                    range: Some(record.range()),
+                    ..Event::new(
+                        Some(session),
+                        "thread_history",
+                        None,
+                        serde_json::json!({"table":name,"thread_id":row["thread_id"]}),
+                    )
                 });
                 RecordOutcome::Used
             }

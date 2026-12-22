@@ -24,7 +24,7 @@ use crate::export::{ExportParser, ExportState};
 use crate::parse::Parse;
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Event, Json, Message, PromptKind, Role, Session,
-    SessionKind, Usage,
+    SessionKind,
 };
 use std::path::Path;
 
@@ -141,28 +141,14 @@ impl ExportParser for GeminiApp {
         if state.claim_native_id(&native, &sid)?.is_none() {
             let mut s = Session::new(sid.clone(), SessionKind::Main);
             if let Some(at) = e.at {
-                s.offer_start(at.timestamp(), at.accuracy())
-                    .expect("decoded source time is valid");
+                s.offer_start(at);
             }
             sink.out.sessions.push(s);
         }
         if e.verb != "Prompted" {
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(e.at);
-                Event {
-                    session: Some(sid.clone()),
-                    kind: "activity".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: state.last_message(&sid)?,
-                    range: None,
-                    data: serde_json::json!({
+            sink.push_event(Event { after: state.last_message(&sid)?, ..Event::new(Some(sid.clone()), "activity", e.at, serde_json::json!({
                         "verb": e.verb, "text": e.prompt, "notes": e.notes, "detail": e.response, "native_time":e.at_text
-                    }),
-                }
-            });
+                    })) });
             sink.records.record(&e.verb, &RecordOutcome::Used);
             return Ok(());
         }
@@ -227,27 +213,10 @@ fn message(
     at: Option<crate::time::SourceTime>,
     blocks: Vec<Block>,
 ) -> Message {
-    {
-        let (at, time_accuracy) = crate::time::parts(at);
-        Message {
-            id,
-            session: session.clone(),
-            parent: None,
-            role,
-            at,
-            at_quality: time_accuracy.quality,
-            at_precision: time_accuracy.precision,
-            at_until: time_accuracy.until,
-            model: None,
-            prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-            blocks,
-            usage: Usage::default(),
-            stop_reason: None,
-            reported_cost_usd: None,
-            duration_ms: None,
-            attrs: Default::default(),
-            production: Default::default(),
-        }
+    Message {
+        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+        blocks,
+        ..Message::new(id, session.clone(), role, at)
     }
 }
 

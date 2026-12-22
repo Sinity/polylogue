@@ -196,7 +196,7 @@ impl ExportParser for GeminiCli {
             if first_message.is_none() {
                 *first_message = serde_json::from_str::<Json>(raw.get())
                     .ok()
-                    .and_then(|m| m.str("id").filter(|id| !id.is_empty()).map(str::to_owned));
+                    .and_then(|m| m.text("id").map(str::to_owned));
             }
             item.push(
                 range,
@@ -263,11 +263,7 @@ impl ExportParser for GeminiCli {
     ) -> Result<(), String> {
         let m: Json = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let m = &m;
-        let kind = m
-            .str("type")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
+        let kind = m.text("type").unwrap_or("?").to_owned();
         let Some(sid) = self.state.session.clone() else {
             sink.records
                 .record(&kind, &RecordOutcome::unreadable("no session"));
@@ -278,25 +274,18 @@ impl ExportParser for GeminiCli {
             "user" => Role::User,
             "gemini" => Role::Assistant,
             "info" | "error" | "warning" if self.jsonl || kind != "warning" => {
-                sink.push_event({
-                    let (at, time_accuracy) =
-                        crate::time::parts(m.get("timestamp").and_then(time_of));
-                    Event {
-                        session: Some(sid.clone()),
-                        kind: if kind == "error" {
+                sink.push_event(Event {
+                    after: self.state.previous.clone(),
+                    ..Event::new(
+                        Some(sid.clone()),
+                        if kind == "error" {
                             "api_error"
                         } else {
                             "notice"
-                        }
-                        .into(),
-                        at,
-                        at_quality: time_accuracy.quality,
-                        at_precision: time_accuracy.precision,
-                        at_until: time_accuracy.until,
-                        after: self.state.previous.clone(),
-                        range: None,
-                        data: m.get("content").cloned().unwrap_or(Json::Null),
-                    }
+                        },
+                        m.get("timestamp").and_then(time_of),
+                        m.get("content").cloned().unwrap_or(Json::Null),
+                    )
                 });
                 sink.records.record(&kind, &RecordOutcome::Used);
                 return Ok(());
@@ -307,36 +296,18 @@ impl ExportParser for GeminiCli {
                 return Ok(());
             }
         };
-        let Some(id) = m
-            .str("id")
-            .filter(|s| !s.is_empty())
-            .and_then(|i| message_id(ORIGIN, i))
-        else {
+        let Some(id) = m.text("id").and_then(|i| message_id(ORIGIN, i)) else {
             sink.records
                 .record(&kind, &RecordOutcome::unreadable("no id"));
             return Ok(());
         };
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(m.get("timestamp").and_then(time_of));
-            Message {
-                id: id.clone(),
-                session: sid.clone(),
-                parent: self.state.previous.replace(id),
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: m.str("model").filter(|s| !s.is_empty()).map(str::to_owned),
-                prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-                blocks: blocks(m),
-                usage: usage(m.get("tokens")),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                attrs: Default::default(),
-                production: Default::default(),
-            }
+        let message = Message {
+            parent: self.state.previous.replace(id.clone()),
+            model: m.text("model").map(str::to_owned),
+            prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+            blocks: blocks(m),
+            usage: usage(m.get("tokens")),
+            ..Message::new(id, sid.clone(), role, m.get("timestamp").and_then(time_of))
         };
         sink.push_message(polylogue_model::IdKind::Native, message);
         sink.records.record(&kind, &RecordOutcome::Used);
@@ -351,7 +322,7 @@ impl GeminiCli {
                 .records
                 .record("session", &RecordOutcome::unreadable("not an object"));
         }
-        let Some(stated_id) = doc.str("sessionId").filter(|s| !s.is_empty()) else {
+        let Some(stated_id) = doc.text("sessionId") else {
             return sink
                 .records
                 .record("session", &RecordOutcome::unreadable("no sessionId"));
@@ -363,7 +334,7 @@ impl GeminiCli {
         };
         // A kind this parser does not know reads as a main session and is
         // reported with the value the file gave.
-        let stated_kind = doc.str("kind").filter(|s| !s.is_empty());
+        let stated_kind = doc.text("kind");
         let kind = match stated_kind {
             Some("subagent") => SessionKind::Subagent,
             _ => SessionKind::Main,
@@ -382,42 +353,33 @@ impl GeminiCli {
                     &RecordOutcome::skipped("subagent chat with no message yet"),
                 );
             };
-            sink.out.links.push(polylogue_model::Link {
-                kind: polylogue_model::LinkKind::Spawn,
-                copies_prefix: false,
-                reason: None,
+            sink.out.links.push(polylogue_model::Link::new(
+                polylogue_model::LinkKind::Spawn,
                 parent,
-                child: sid.clone(),
-                branch_point: None,
-                call_id: None,
-                evidence: "subagent_document".into(),
-            });
+                sid.clone(),
+                "subagent_document",
+            ));
             sid
         } else {
             parent
         };
         if let Some(unknown) = stated_kind.filter(|kind| !matches!(*kind, "main" | "subagent")) {
-            let (at, time_accuracy) = crate::time::parts(None);
             sink.push_event(Event {
-                session: Some(sid.clone()),
-                kind: "session_kind_unknown".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
                 range: stated.kind,
-                data: serde_json::json!({"kind": unknown}),
+                ..Event::new(
+                    Some(sid.clone()),
+                    "session_kind_unknown",
+                    None,
+                    serde_json::json!({"kind": unknown}),
+                )
             });
         }
         let mut session = Session::new(sid.clone(), kind);
-        if let Some(summary) = doc.str("summary").filter(|s| !s.is_empty()) {
+        if let Some(summary) = doc.text("summary") {
             session.offer_title(summary, TitleSource::Summary);
         }
         if let Some(at) = doc.get("startTime").and_then(time_of) {
-            session
-                .offer_start(at.timestamp(), at.accuracy())
-                .expect("decoded source time is valid");
+            session.offer_start(at);
         }
         for dir in doc
             .array("directories")
@@ -429,20 +391,15 @@ impl GeminiCli {
         }
         sink.out.sessions.push(session);
         sink.records.record("session", &RecordOutcome::Used);
-        if let Some(hash) = doc.str("projectHash").filter(|s| !s.is_empty()) {
-            sink.push_event({
-                let (at, time_accuracy) = crate::time::parts(None);
-                Event {
-                    session: Some(sid.clone()),
-                    kind: "project".into(),
-                    at,
-                    at_quality: time_accuracy.quality,
-                    at_precision: time_accuracy.precision,
-                    at_until: time_accuracy.until,
-                    after: None,
-                    range: stated.project,
-                    data: serde_json::json!({"project_hash": hash}),
-                }
+        if let Some(hash) = doc.text("projectHash") {
+            sink.push_event(Event {
+                range: stated.project,
+                ..Event::new(
+                    Some(sid.clone()),
+                    "project",
+                    None,
+                    serde_json::json!({"project_hash": hash}),
+                )
             });
         }
 
@@ -469,10 +426,7 @@ fn action(tool: &str) -> ToolAction {
 fn blocks(m: &Json) -> Vec<Block> {
     let mut out = Vec::new();
     for t in m.array("thoughts").into_iter().flatten() {
-        let text = match (
-            t.str("subject").filter(|s| !s.is_empty()),
-            t.str("description").filter(|s| !s.is_empty()),
-        ) {
+        let text = match (t.text("subject"), t.text("description")) {
             (Some(s), Some(d)) => Some(format!("{s}\n\n{d}")),
             (s, d) => s.or(d).map(str::to_owned),
         };
@@ -488,11 +442,11 @@ fn blocks(m: &Json) -> Vec<Block> {
     }
     for call in m.array("toolCalls").into_iter().flatten() {
         let args = call.get("args").cloned().unwrap_or(Json::Null);
-        let name = call.str("name").filter(|s| !s.is_empty());
+        let name = call.text("name");
         out.push(Block::ToolCall {
             written_text: None,
             run_by_script: false,
-            call_id: call.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
+            call_id: call.text("id").map(str::to_owned),
             tool: name.map(str::to_owned),
             action: action(name.unwrap_or("")),
             command: args.str("command").map(str::to_owned),

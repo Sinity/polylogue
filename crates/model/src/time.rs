@@ -96,6 +96,79 @@ pub(crate) const fn unknown_quality() -> TimeQuality {
     TimeQuality::Unknown
 }
 
+/// A decoded source time remains paired with its accuracy through parser state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TimeWire", into = "TimeWire")]
+pub struct SourceTime {
+    at: Timestamp,
+    accuracy: TimeAccuracy,
+}
+#[derive(Serialize, Deserialize)]
+struct TimeWire {
+    at: Timestamp,
+    accuracy: TimeAccuracy,
+}
+impl TryFrom<TimeWire> for SourceTime {
+    type Error = TimeAccuracyError;
+    fn try_from(value: TimeWire) -> Result<Self, Self::Error> {
+        Self::new(value.at, value.accuracy)
+    }
+}
+impl From<SourceTime> for TimeWire {
+    fn from(value: SourceTime) -> Self {
+        Self {
+            at: value.at,
+            accuracy: value.accuracy,
+        }
+    }
+}
+impl SourceTime {
+    pub fn new(at: Timestamp, accuracy: TimeAccuracy) -> Result<Self, TimeAccuracyError> {
+        accuracy.validate(Some(at))?;
+        Ok(Self { at, accuracy })
+    }
+    /// A time the source stated itself, to the precision it wrote.
+    pub const fn intrinsic(at: Timestamp, precision: Precision) -> Self {
+        Self {
+            at,
+            accuracy: TimeAccuracy::intrinsic(precision),
+        }
+    }
+    pub fn timestamp(self) -> Timestamp {
+        self.at
+    }
+    pub fn accuracy(self) -> TimeAccuracy {
+        self.accuracy
+    }
+    /// A source-declared interval end, never a guessed rounding boundary.
+    pub fn with_until(mut self, until: Timestamp) -> Option<Self> {
+        self.accuracy.precision = Some(Precision::Bounded);
+        self.accuracy.until = Some(until);
+        Self::new(self.at, self.accuracy).ok()
+    }
+    pub fn unix_ms(self) -> i64 {
+        self.at.unix_ms()
+    }
+    pub fn unix_ns(self) -> i128 {
+        self.at.unix_ns()
+    }
+    /// Only call for a field explicitly defined as a capture observation.
+    pub fn captured(mut self) -> Self {
+        self.accuracy.quality = TimeQuality::Captured;
+        self
+    }
+    /// Only call for a field explicitly defined as source file metadata time.
+    pub fn file_mtime(mut self) -> Self {
+        self.accuracy.quality = TimeQuality::FileMtime;
+        self
+    }
+}
+impl std::fmt::Display for SourceTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.at.fmt(f)
+    }
+}
+
 /// The time accessors of a record that keeps a source time as four fields:
 /// the timestamp, its quality, precision and upper bound.
 macro_rules! source_time {
@@ -109,17 +182,17 @@ macro_rules! source_time {
                 }
             }
 
-            pub fn set_time(
-                &mut self,
-                at: Option<crate::Timestamp>,
-                accuracy: crate::TimeAccuracy,
-            ) -> Result<(), crate::TimeAccuracyError> {
-                accuracy.validate(at)?;
-                self.$at = at;
+            /// The time with its accuracy, when the record has one.
+            pub fn source_time(&self) -> Option<crate::SourceTime> {
+                crate::SourceTime::new(self.$at?, self.time_accuracy()).ok()
+            }
+
+            pub fn set_time(&mut self, at: Option<crate::SourceTime>) {
+                let accuracy = at.map_or(crate::TimeAccuracy::UNKNOWN, crate::SourceTime::accuracy);
+                self.$at = at.map(crate::SourceTime::timestamp);
                 self.$quality = accuracy.quality;
                 self.$precision = accuracy.precision;
                 self.$until = accuracy.until;
-                Ok(())
             }
         }
     };

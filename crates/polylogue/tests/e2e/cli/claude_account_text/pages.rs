@@ -13,10 +13,10 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
         DocumentPurpose::Context,
     );
     doc.set_time(
-        Timestamp::from_unix_ms(1),
-        polylogue_model::TimeAccuracy::intrinsic(polylogue_model::Precision::Instant),
-    )
-    .unwrap();
+        Timestamp::from_unix_ms(1).map(|at| {
+            polylogue_model::SourceTime::intrinsic(at, polylogue_model::Precision::Instant)
+        }),
+    );
     doc.blocks = vec![
         Block::ToolResult {
             reported_duration_ms: None,
@@ -132,10 +132,10 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     let full = cli(&env, &["--json", reference, "read", "--budget", "100000"]);
     assert!(!full.status.success(), "{full:?}");
     doc.set_time(
-        Timestamp::from_unix_ms(2),
-        polylogue_model::TimeAccuracy::intrinsic(polylogue_model::Precision::Instant),
-    )
-    .unwrap();
+        Timestamp::from_unix_ms(2).map(|at| {
+            polylogue_model::SourceTime::intrinsic(at, polylogue_model::Precision::Instant)
+        }),
+    );
     doc.blocks = vec![Block::Text {
         text: "A changed document version".into(),
     }];

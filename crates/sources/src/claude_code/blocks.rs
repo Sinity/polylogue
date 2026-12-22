@@ -258,10 +258,7 @@ pub(crate) fn started_agents(record: &Json, content: &Json) -> Vec<(String, Opti
             .filter(|agent| !agent.is_empty())
             && !agents.iter().any(|(known, _)| known == agent)
         {
-            let call = item
-                .str("tool_use_id")
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned);
+            let call = item.text("tool_use_id").map(str::to_owned);
             agents.push((agent.to_owned(), call));
         }
     }

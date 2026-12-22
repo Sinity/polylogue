@@ -136,8 +136,6 @@ impl Parser for Transcript {
         let Some(index) = value.u64("step_index") else {
             return RecordOutcome::unreadable("step without a nonnegative index");
         };
-        let (at, evidence) =
-            crate::time::parts(value.get("created_at").and_then(crate::time::rfc3339));
         if out.sessions.is_empty() {
             out.sessions
                 .push(Session::new(self.session.clone(), SessionKind::Main));
@@ -151,15 +149,13 @@ impl Parser for Transcript {
                 _ => return RecordOutcome::skipped("system step type has no reader"),
             };
             out.push_event(Event {
-                session: Some(self.session.clone()),
-                kind: kind.into(),
-                at,
-                at_quality: evidence.quality,
-                at_precision: evidence.precision,
-                at_until: evidence.until,
-                after: None,
-                range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-                data: value.clone(),
+                range: Some(record.range()),
+                ..Event::new(
+                    Some(self.session.clone()),
+                    kind,
+                    value.get("created_at").and_then(crate::time::rfc3339),
+                    value.clone(),
+                )
             });
             return RecordOutcome::Used;
         }
@@ -279,36 +275,23 @@ impl Parser for Transcript {
                 parent: parent.clone(),
             });
         }
-        out.messages.push(MessageRow {
-            response: None,
-            page_text: false,
-            id_kind: polylogue_model::IdKind::Native,
-            offset: record.offset,
-            end: record.offset + record.bytes.len() as u64,
-            message: Message {
-                id,
-                session: self.session.clone(),
+        out.messages.push(MessageRow::new(
+            record.range(),
+            polylogue_model::IdKind::Native,
+            Message {
                 parent,
-                role,
-                at,
-                at_quality: evidence.quality,
-                at_precision: evidence.precision,
-                at_until: evidence.until,
-                model: value
-                    .str("model")
-                    .filter(|model| !model.is_empty())
-                    .map(str::to_owned),
+                model: value.text("model").map(str::to_owned),
                 prompt_kind,
                 blocks,
-                usage: Default::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                production: Default::default(),
                 attrs: crate::fields::attributes(value, &FIELDS),
+                ..Message::new(
+                    id,
+                    self.session.clone(),
+                    role,
+                    value.get("created_at").and_then(crate::time::rfc3339),
+                )
             },
-            attributes: Default::default(),
-        });
+        ));
         RecordOutcome::Used
     }
 }

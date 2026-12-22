@@ -20,7 +20,7 @@ use crate::parse::{Output, Parse};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Attachment, AttachmentDirection, Block, Json, Message, PromptKind, Role, Session, SessionKind,
-    TitleSource, ToolAction, ToolOutcome, Usage,
+    TitleSource, ToolAction, ToolOutcome,
 };
 use std::path::Path;
 
@@ -151,11 +151,7 @@ impl ExportParser for OpenAiChat {
         };
         let i = self.state.position;
         self.state.position += 1;
-        let kind = m
-            .str("role")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("?")
-            .to_owned();
+        let kind = m.text("role").unwrap_or("?").to_owned();
         sink.records.fields(&kind, m, &MESSAGE_FIELDS);
         let role = match kind.as_str() {
             "user" => Role::User,
@@ -177,7 +173,7 @@ impl ExportParser for OpenAiChat {
                 .record(&kind, &RecordOutcome::skipped("a message with no content"));
             return Ok(());
         }
-        let (id, id_kind) = match m.str("id").filter(|s| !s.is_empty()) {
+        let (id, id_kind) = match m.text("id") {
             Some(native) => (message_id(ORIGIN, native), polylogue_model::IdKind::Native),
             None => (
                 crate::content_ids::named_blocks(&sid, role, &mut blocks, i),
@@ -190,33 +186,19 @@ impl ExportParser for OpenAiChat {
             return Ok(());
         };
         let harness = matches!(kind.as_str(), "tool" | "function");
-        let message = {
-            let (at, time_accuracy) = crate::time::parts(None);
-            Message {
-                id: id.clone(),
-                session: sid.clone(),
-                parent: self.state.previous.replace(id),
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: (role == Role::Assistant)
-                    .then(|| self.state.model.clone())
-                    .flatten(),
-                prompt_kind: (role == Role::User).then_some(if harness {
-                    PromptKind::Harness
-                } else {
-                    PromptKind::Prose
-                }),
-                blocks,
-                usage: Usage::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                attrs: crate::fields::attributes(m, &MESSAGE_FIELDS),
-                production: Default::default(),
-            }
+        let message = Message {
+            parent: self.state.previous.replace(id.clone()),
+            model: (role == Role::Assistant)
+                .then(|| self.state.model.clone())
+                .flatten(),
+            prompt_kind: (role == Role::User).then_some(if harness {
+                PromptKind::Harness
+            } else {
+                PromptKind::Prose
+            }),
+            blocks,
+            attrs: crate::fields::attributes(m, &MESSAGE_FIELDS),
+            ..Message::new(id, sid.clone(), role, None)
         };
         sink.push_message(id_kind, message);
         sink.records.record(&kind, &RecordOutcome::Used);
@@ -245,23 +227,20 @@ impl OpenAiChat {
         if let Some(h) = header {
             sink.records.fields("chat", h, &DOCUMENT_FIELDS);
         }
-        let native = header
-            .and_then(|h| h.str("id").filter(|s| !s.is_empty()))
-            .unwrap_or(fallback);
+        let native = header.and_then(|h| h.text("id")).unwrap_or(fallback);
         let Some(sid) = session_id(ORIGIN, native) else {
             return sink
                 .records
                 .record("chat", &RecordOutcome::unreadable("unusable session name"));
         };
         let mut session = Session::new(sid.clone(), SessionKind::Main);
-        if let Some(title) = header.and_then(|h| h.str("title").filter(|s| !s.is_empty())) {
+        if let Some(title) = header.and_then(|h| h.text("title")) {
             session.offer_title(title, TitleSource::Generated);
         }
         sink.out.sessions.push(session);
         sink.records.record("chat", &RecordOutcome::Used);
         self.state.session = Some(sid);
-        self.state.model =
-            header.and_then(|h| h.str("model").filter(|s| !s.is_empty()).map(str::to_owned));
+        self.state.model = header.and_then(|h| h.text("model").map(str::to_owned));
     }
 }
 
@@ -274,7 +253,7 @@ pub(crate) fn blocks(
 ) -> Vec<Block> {
     let mut blocks = Vec::new();
     for key in ["reasoning_content", "reasoning"] {
-        if let Some(text) = m.str(key).filter(|s| !s.is_empty()) {
+        if let Some(text) = m.text(key) {
             blocks.push(Block::Thinking {
                 summary: None,
                 text: Some(text.to_owned()),
@@ -295,9 +274,9 @@ pub(crate) fn blocks(
         }
         Some(Json::Array(parts)) => {
             for p in parts {
-                match p.str("type").filter(|s| !s.is_empty()) {
+                match p.text("type") {
                     Some("text") | Some("input_text") | Some("output_text") => {
-                        if let Some(text) = p.str("text").filter(|s| !s.is_empty()) {
+                        if let Some(text) = p.text("text") {
                             content.push(Block::Text {
                                 text: text.to_owned(),
                             });
@@ -320,7 +299,7 @@ pub(crate) fn blocks(
         }
         _ => {}
     }
-    if let Some(call_id) = m.str("tool_call_id").filter(|s| !s.is_empty()) {
+    if let Some(call_id) = m.text("tool_call_id") {
         // A tool's answer: its text is the output, its images and files the
         // result's attachments, and any other part its data.
         let mut attachments = Vec::new();
@@ -347,7 +326,7 @@ pub(crate) fn blocks(
     } else {
         blocks.extend(content);
     }
-    if let Some(refusal) = m.str("refusal").filter(|s| !s.is_empty()) {
+    if let Some(refusal) = m.text("refusal") {
         blocks.push(Block::Other {
             type_name: "refusal".into(),
             data: Json::String(refusal.to_owned()),
@@ -378,11 +357,8 @@ pub(crate) fn blocks(
         blocks.push(Block::ToolCall {
             written_text: None,
             run_by_script: false,
-            call_id: call.str("id").filter(|s| !s.is_empty()).map(str::to_owned),
-            tool: function
-                .str("name")
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
+            call_id: call.text("id").map(str::to_owned),
+            tool: function.text("name").map(str::to_owned),
             action: ToolAction::Other,
             input,
             command: None,

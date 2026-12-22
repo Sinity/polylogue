@@ -92,15 +92,13 @@ impl Parser for Summaries {
         }
         records.fields(table, row, &FIELDS);
         let Some(id) = row
-            .str("conversation_id")
-            .filter(|id| !id.is_empty())
+            .text("conversation_id")
             .and_then(|id| session_id(super::ORIGIN, id))
         else {
             return RecordOutcome::unreadable("summary without a conversation ID");
         };
         let parent = row
-            .str("parent_conversation_id")
-            .filter(|id| !id.is_empty())
+            .text("parent_conversation_id")
             .and_then(|id| session_id(super::ORIGIN, id));
         let mut session = Session::new(
             id.clone(),
@@ -128,29 +126,21 @@ impl Parser for Summaries {
         }
         out.sessions.push(session);
         if let Some(parent) = parent {
-            out.links.push(Link {
-                kind: LinkKind::Spawn,
-                copies_prefix: false,
-                reason: None,
+            out.links.push(Link::new(
+                LinkKind::Spawn,
                 parent,
-                child: id.clone(),
-                branch_point: None,
-                call_id: None,
-                evidence: "parent_conversation_id".into(),
-            });
+                id.clone(),
+                "parent_conversation_id",
+            ));
         }
-        let (at, evidence) =
-            crate::time::parts(row.get("last_modified_time").and_then(crate::time::rfc3339));
         out.push_event(Event {
-            session: Some(id),
-            kind: "antigravity_summary".into(),
-            at,
-            at_quality: evidence.quality,
-            at_precision: evidence.precision,
-            at_until: evidence.until,
-            after: None,
-            range: Some((record.offset, record.offset + record.bytes.len() as u64)),
-            data: row.clone(),
+            range: Some(record.range()),
+            ..Event::new(
+                Some(id),
+                "antigravity_summary",
+                row.get("last_modified_time").and_then(crate::time::rfc3339),
+                row.clone(),
+            )
         });
         RecordOutcome::Used
     }

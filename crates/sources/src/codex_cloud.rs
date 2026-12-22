@@ -7,7 +7,7 @@ use crate::fields::{ExpectedType as T, Fields, KnownKinds, Rule};
 use crate::parse::Parse;
 use polylogue_model::JsonExt;
 use polylogue_model::{
-    Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource, Usage,
+    Block, Event, Json, Message, PromptKind, Role, Session, SessionKind, TitleSource,
 };
 use std::path::Path;
 
@@ -133,18 +133,12 @@ static FIELDS: Fields = Fields::new(
 
 pub(crate) fn task_shape(task: &Json) -> bool {
     task.get("mapping").is_none()
-        && task
-            .str("id")
-            .filter(|s| !s.is_empty())
-            .is_some_and(|id| id.starts_with("task_e_"))
+        && task.text("id").is_some_and(|id| id.starts_with("task_e_"))
         && task.array("turns").is_some_and(|turns| {
             !turns.is_empty()
                 && turns.iter().all(|turn| {
-                    turn.str("id").filter(|s| !s.is_empty()).is_some()
-                        && matches!(
-                            turn.str("role").filter(|s| !s.is_empty()),
-                            Some("user" | "assistant")
-                        )
+                    turn.text("id").is_some()
+                        && matches!(turn.text("role"), Some("user" | "assistant"))
                 })
         })
 }
@@ -181,17 +175,14 @@ impl ExportParser for Cloud {
 /// export, or from a browser capture's provider JSON.
 pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
     sink.records.fields("task", task, &FIELDS);
-    let native = task
-        .str("id")
-        .filter(|s| !s.is_empty())
-        .expect("validated task ID");
+    let native = task.text("id").expect("validated task ID");
     let Some(sid) = session_id(ORIGIN, native) else {
         sink.records
             .record("task", &RecordOutcome::unreadable("unusable task ID"));
         return Ok(());
     };
     let mut session = Session::new(sid.clone(), SessionKind::Main);
-    if let Some(title) = task.str("title").filter(|s| !s.is_empty()) {
+    if let Some(title) = task.text("title") {
         session.offer_title(title, TitleSource::Generated);
     }
     for turn in task["turns"].as_array().expect("validated turns") {
@@ -200,16 +191,10 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
         } else {
             Role::Assistant
         };
-        let id = message_id(
-            ORIGIN,
-            turn.str("id")
-                .filter(|s| !s.is_empty())
-                .expect("validated turn ID"),
-        )
-        .ok_or("unusable turn ID")?;
+        let id = message_id(ORIGIN, turn.text("id").expect("validated turn ID"))
+            .ok_or("unusable turn ID")?;
         let parent = turn
-            .str("previous_turn_id")
-            .filter(|s| !s.is_empty())
+            .text("previous_turn_id")
             .and_then(|id| message_id(ORIGIN, id));
         let mut blocks = Vec::new();
         let items = turn
@@ -221,7 +206,7 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
             .and_then(Json::as_array);
         for item in items.into_iter().flatten() {
             for part in item.array("content").into_iter().flatten() {
-                match part.str("content_type").filter(|s| !s.is_empty()) {
+                match part.text("content_type") {
                     Some("text") => {
                         if let Some(text) = part.str("text") {
                             blocks.push(Block::Text { text: text.into() });
@@ -238,14 +223,10 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
                 }
             }
         }
-        if let Some(instructions) = turn.str("custom_instructions").filter(|s| !s.is_empty()) {
+        if let Some(instructions) = turn.text("custom_instructions") {
             session.instructions = Some(instructions.into());
         }
-        if let Some(branch) = turn
-            .str("branch")
-            .filter(|s| !s.is_empty())
-            .or_else(|| turn.str("branch_name").filter(|s| !s.is_empty()))
-        {
+        if let Some(branch) = turn.text("branch").or_else(|| turn.text("branch_name")) {
             session.git_branch = Some(branch.into());
         }
         let mut attrs = turn.as_object().cloned().unwrap_or_default();
@@ -266,48 +247,28 @@ pub(crate) fn task(task: &Json, sink: &mut Sink<'_>) -> Result<(), String> {
         {
             attrs.remove("external_pull_request_id");
         }
-        sink.push_message(polylogue_model::IdKind::Native, {
-            let (at, time_accuracy) = crate::time::parts(None);
+        sink.push_message(
+            polylogue_model::IdKind::Native,
             Message {
-                id,
-                session: sid.clone(),
                 parent,
-                role,
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                model: None,
                 prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
                 blocks,
-                usage: Usage::default(),
-                stop_reason: None,
-                reported_cost_usd: None,
-                duration_ms: None,
-                production: Default::default(),
                 attrs,
-            }
-        });
+                ..Message::new(id, sid.clone(), role, None)
+            },
+        );
     }
     let mut metadata = task.as_object().cloned().unwrap_or_default();
     for field in ["id", "title", "turns"] {
         metadata.remove(field);
     }
     if !metadata.is_empty() {
-        sink.push_event({
-            let (at, time_accuracy) = crate::time::parts(None);
-            Event {
-                session: Some(sid.clone()),
-                kind: "codex_cloud_task".into(),
-                at,
-                at_quality: time_accuracy.quality,
-                at_precision: time_accuracy.precision,
-                at_until: time_accuracy.until,
-                after: None,
-                range: None,
-                data: Json::Object(metadata),
-            }
-        });
+        sink.push_event(Event::new(
+            Some(sid.clone()),
+            "codex_cloud_task",
+            None,
+            Json::Object(metadata),
+        ));
     }
     sink.out.sessions.push(session);
     sink.records.record("task", &RecordOutcome::Used);

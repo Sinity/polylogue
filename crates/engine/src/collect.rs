@@ -6,10 +6,14 @@
 //! empty backlog.
 
 use crate::Config;
-use polylogue_sources::locations::Matched;
-use polylogue_sources::{Arrival, ORIGINS, OriginSpec};
+use polylogue_model::Failure;
+use polylogue_sources::locations::{Matched, OWN_STATE, TOOLS, Tool, unrecognized_pattern};
+use polylogue_sources::{Arrival, ORIGINS, OriginSpec, Root};
 use polylogue_store::activity;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -65,13 +69,32 @@ fn collected() -> impl Iterator<Item = &'static OriginSpec> {
 pub use polylogue_model::capture::Classification as Class;
 use polylogue_model::capture::{Accessibility, PatternFileCount, RootFileCounts};
 
+#[derive(Default)]
 pub struct Scan {
     pub found: Vec<FoundFile>,
     pub unreadable: Vec<PathBuf>,
     /// Each root's coverage, its entries aggregated during the walk
     /// without reopening source trees.
     pub roots: Vec<RootFileCounts>,
-    pub errors: Vec<polylogue_model::Failure>,
+    pub errors: Vec<Failure>,
+}
+
+impl Scan {
+    /// `path`, under the source directory `root`, could not be looked at.
+    fn unread(&mut self, root: &Path, path: &Path, error: impl Into<crate::EngineError>) {
+        self.unreadable.push(path.to_path_buf());
+        self.errors.push(
+            Failure::new(format!("source root {}", root.display()), &error.into())
+                .doing(&path.display().to_string()),
+        );
+    }
+
+    /// What the file at `path` is could not be decided.
+    fn unidentified(&mut self, path: &Path, error: std::io::Error, doing: &str) {
+        self.unreadable.push(path.to_path_buf());
+        self.errors
+            .push(Failure::new(path.display(), &crate::EngineError::from(error)).doing(doing));
+    }
 }
 
 /// What a discovered file is to the loop.
@@ -153,7 +176,7 @@ pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Resul
     if !path.is_symlink() {
         return Ok(None);
     }
-    for tool in polylogue_sources::locations::TOOLS {
+    for tool in TOOLS {
         let root = config.root(tool.root);
         let Ok(relative) = path.strip_prefix(&root) else {
             continue;
@@ -169,7 +192,7 @@ pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Resul
         }
         let target = match fs::canonicalize(path) {
             Ok(target) => target,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let home = fs::canonicalize(&root)?;
@@ -183,173 +206,68 @@ pub(crate) fn instruction_target(config: &Config, path: &Path) -> std::io::Resul
     Ok(None)
 }
 
-/// Changed files and the contents of newly created or moved directories.
-/// A directory is walked only where an origin's location can match it.
-pub fn scan_paths(
-    config: &Config,
-    paths: &std::collections::BTreeSet<PathBuf>,
-) -> (Vec<FoundFile>, Vec<PathBuf>) {
+/// Changed files and the contents of newly created or moved directories,
+/// each classified as the full walk classifies it. A directory is listed
+/// only where a location can name a file beneath it.
+pub fn scan_paths(config: &Config, paths: &BTreeSet<PathBuf>) -> (Vec<FoundFile>, Vec<PathBuf>) {
+    let mut scan = Scan::default();
     if paths.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (scan.found, scan.unreadable);
     }
-    let mut found = std::collections::BTreeMap::new();
-    let mut unreadable = Vec::new();
-    for origin in collected() {
-        let root = config.root(origin.root);
-        for pattern in origin.locations {
-            let segs: Vec<_> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-            let mut matched = Vec::new();
-            walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
-            for path in matched {
-                if path
-                    .strip_prefix(&root)
-                    .is_ok_and(|relative| Matched::of(relative).location(pattern))
-                {
-                    found.entry(path).or_insert(origin);
+    let sources = Sources::of(config);
+    for path in paths {
+        if path.parent().is_some_and(|parent| under(paths, parent)) {
+            continue;
+        }
+        let within = path
+            .ancestors()
+            .skip(1)
+            .find_map(|root| sources.areas.get_key_value(root))
+            .filter(|(root, _)| real_directories(root, path));
+        let beneath = sources
+            .areas
+            .range::<Path, _>((Bound::Included(path.as_path()), Bound::Unbounded))
+            .take_while(|(root, _)| root.starts_with(path));
+        for (root, tool) in within.into_iter().chain(beneath) {
+            let start = if root.starts_with(path) { root } else { path };
+            let mut files = Vec::new();
+            sources.files(root, start, &mut files, &mut scan, &|directory| {
+                sources.may_hold(root, *tool, directory)
+            });
+            for (path, meta) in files {
+                match sources.classify(root, *tool, &path, &meta) {
+                    Ok(Place::Collected { origin, .. }) => {
+                        scan.found.push(FoundFile { path, origin });
+                    }
+                    Ok(Place::Ignored { .. } | Place::Unrecognized) => {}
+                    Err(error) => {
+                        polylogue_store::log!(
+                            warning,
+                            "cannot resolve instruction alias {}: {error}",
+                            path.display()
+                        );
+                        scan.unreadable.push(path);
+                    }
                 }
             }
         }
     }
-    for tool in polylogue_sources::locations::TOOLS {
-        for root in tool_roots(config, tool, &mut unreadable) {
-            for pattern in tool.locations.iter().map(|location| location.pattern) {
-                let mut matched = Vec::new();
-                let segs: Vec<_> = pattern.split('/').collect();
-                walk_paths(&root, &segs, paths, &mut matched, &mut unreadable);
-                if !pattern.contains('*') {
-                    let file = root.join(pattern);
-                    if under(paths, &file) {
-                        match instruction_target(config, &file) {
-                            Ok(Some(_)) => matched.push(file),
-                            Ok(None) => {}
-                            Err(error) => {
-                                polylogue_store::log!(
-                                    warning,
-                                    "cannot resolve instruction alias {}: {error}",
-                                    file.display()
-                                );
-                                unreadable.push(file);
-                            }
-                        }
-                    }
-                }
-                for path in matched {
-                    let relative = path.strip_prefix(&root).expect("location under root");
-                    let matched = Matched::of(relative);
-                    if !matched.location(pattern) {
-                        continue;
-                    }
-                    if git_metadata(&matched, Some(tool))
-                        || tool
-                            .ignored
-                            .iter()
-                            .any(|(pattern, _)| matched.path(pattern))
-                    {
-                        continue;
-                    }
-                    found
-                        .entry(path)
-                        .or_insert_with_key(|path| context_origin(tool, path));
-                }
-            }
-        }
-    }
-    let found = found
-        .into_iter()
-        .map(|(path, origin)| FoundFile { path, origin })
-        .collect();
-    (found, unreadable)
+    scan.found.sort_by(|a, b| a.path.cmp(&b.path));
+    (scan.found, scan.unreadable)
+}
+
+/// Whether every directory between `root` and `path` is one, not a link to
+/// one: discovery follows no link below a root.
+fn real_directories(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|directory| *directory != root)
+        .all(|directory| fs::symlink_metadata(directory).is_ok_and(|meta| meta.is_dir()))
 }
 
 /// Whether `path` or a directory above it is among `paths`.
-pub(crate) fn under(paths: &std::collections::BTreeSet<PathBuf>, path: &Path) -> bool {
+pub(crate) fn under(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
     path.ancestors().any(|ancestor| paths.contains(ancestor))
-}
-
-/// The members of `paths` at or below `dir`. Paths order by component, so
-/// they are one run from `dir` on.
-fn beneath<'p>(
-    paths: &'p std::collections::BTreeSet<PathBuf>,
-    dir: &'p Path,
-) -> impl Iterator<Item = &'p PathBuf> {
-    paths
-        .range::<Path, _>((std::ops::Bound::Included(dir), std::ops::Bound::Unbounded))
-        .take_while(move |path| path.starts_with(dir))
-}
-
-fn walk_paths(
-    dir: &Path,
-    segs: &[&str],
-    paths: &std::collections::BTreeSet<PathBuf>,
-    out: &mut Vec<PathBuf>,
-    unreadable: &mut Vec<PathBuf>,
-) {
-    if under(paths, dir) {
-        walk(dir, segs, out, unreadable);
-        return;
-    }
-    if beneath(paths, dir).next().is_none() {
-        return;
-    }
-    let Some((seg, rest)) = segs.split_first() else {
-        return;
-    };
-    if *seg == "**" {
-        walk_paths(dir, rest, paths, out, unreadable);
-        // Descend only along changed paths, without listing sibling directories.
-        let children: std::collections::BTreeSet<_> = beneath(paths, dir)
-            .filter_map(|path| {
-                path.strip_prefix(dir)
-                    .ok()?
-                    .components()
-                    .next()
-                    .map(|part| dir.join(part))
-            })
-            .collect();
-        for child in children {
-            let metadata = fs::symlink_metadata(&child);
-            activity::progressed();
-            if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
-                walk_paths(&child, segs, paths, out, unreadable);
-            } else if rest.is_empty() && metadata.is_ok_and(|m| m.is_file()) {
-                // A trailing `**` names every file beneath the directory.
-                out.push(child);
-            }
-        }
-    } else if seg.contains('*') {
-        let children: std::collections::BTreeSet<_> = beneath(paths, dir)
-            .filter_map(|path| {
-                path.strip_prefix(dir)
-                    .ok()?
-                    .components()
-                    .next()
-                    .map(|part| dir.join(part))
-            })
-            .collect();
-        for child in children {
-            activity::progressed();
-            if child
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| query_language::glob::matches(name, seg))
-            {
-                if rest.is_empty() && fs::symlink_metadata(&child).is_ok_and(|m| m.is_file()) {
-                    out.push(child);
-                } else if fs::symlink_metadata(&child).is_ok_and(|m| m.is_dir()) {
-                    walk_paths(&child, rest, paths, out, unreadable);
-                }
-            }
-        }
-    } else {
-        let child = dir.join(seg);
-        if rest.is_empty() {
-            if under(paths, &child) && fs::symlink_metadata(&child).is_ok_and(|m| m.is_file()) {
-                out.push(child);
-            }
-        } else {
-            walk_paths(&child, rest, paths, out, unreadable);
-        }
-    }
 }
 
 /// A database sidecar wakes capture of its database, never a file's capture.
@@ -378,23 +296,20 @@ pub(crate) fn database_path(config: &Config, path: &Path) -> Option<PathBuf> {
 
 /// The directories a tool's locations are matched under: its root, for
 /// Hermes each profile directory, and the other directories its own
-/// configuration names (Codex's SQLite home). A symlinked profile is not followed, as
-/// nowhere in discovery.
-fn tool_roots(
-    config: &Config,
-    tool: &polylogue_sources::locations::Tool,
-    unreadable: &mut Vec<PathBuf>,
-) -> Vec<PathBuf> {
+/// configuration names (Codex's SQLite home). A symlinked profile is not
+/// followed, as nowhere in discovery; a profiles directory that cannot be
+/// read is reported by the walk of the root it lies in.
+fn tool_roots(config: &Config, tool: &Tool) -> Vec<PathBuf> {
     let base = config.root(tool.root);
-    let mut roots = Vec::new();
-    if let Some(profiles) = tool.profiles {
-        roots.extend(
-            entries(&base.join(profiles), unreadable)
-                .into_iter()
-                .filter(|profile| fs::symlink_metadata(profile).is_ok_and(|m| m.is_dir())),
-        );
-    }
-    roots.insert(0, base);
+    let profiles = tool
+        .profiles
+        .and_then(|profiles| fs::read_dir(base.join(profiles)).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|profile| profile.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|profile| profile.path());
+    let mut roots: Vec<_> = std::iter::once(base.clone()).chain(profiles).collect();
     for other in tool.other_roots {
         let other = config.root(*other);
         if !roots.contains(&other) {
@@ -404,260 +319,339 @@ fn tool_roots(
     roots
 }
 
+/// What a file under a source directory is, by its place alone.
+enum Place {
+    /// A location names it.
+    Collected {
+        origin: &'static OriginSpec,
+        pattern: &'static str,
+        /// A link that adds a location to an instruction file.
+        alias: bool,
+    },
+    Ignored {
+        pattern: &'static str,
+        reason: &'static str,
+    },
+    Unrecognized,
+}
+
+/// The directories files are looked for in, and whose they are.
+struct Sources<'c> {
+    config: &'c Config,
+    /// Each directory and the tool whose locations and ignored list hold in
+    /// it. One can lie in another; a file belongs to the innermost.
+    areas: BTreeMap<PathBuf, Option<&'static Tool>>,
+    /// The collected origins with their roots, in the order they are asked.
+    origins: Vec<(PathBuf, &'static OriginSpec)>,
+}
+
+impl<'c> Sources<'c> {
+    fn of(config: &'c Config) -> Self {
+        let mut areas = BTreeMap::new();
+        for tool in TOOLS {
+            for root in tool_roots(config, tool) {
+                areas.insert(root, Some(tool));
+            }
+        }
+        for origin in collected() {
+            for pattern in origin.locations {
+                let base = config.root(origin.root);
+                let root = if origin.root == Root::HOME || origin.root == Root::STATE {
+                    let first = pattern.split('/').next().unwrap_or("");
+                    if first.contains('*') {
+                        continue;
+                    }
+                    base.join(first)
+                } else {
+                    base
+                };
+                if !areas.keys().any(|area| root.starts_with(area)) {
+                    let own = (root == config.state_dir()).then_some(&OWN_STATE);
+                    areas.entry(root).or_insert(own);
+                }
+            }
+        }
+        Self {
+            config,
+            areas,
+            origins: collected()
+                .map(|origin| (config.root(origin.root), origin))
+                .collect(),
+        }
+    }
+
+    /// The one rule for whose a file is, used for a changed file and by the
+    /// full walk alike. `meta` is the entry's own, not that of a file it
+    /// links to. Fails when a link cannot be resolved.
+    fn classify(
+        &self,
+        root: &Path,
+        tool: Option<&'static Tool>,
+        path: &Path,
+        meta: &fs::Metadata,
+    ) -> std::io::Result<Place> {
+        let ignored = |pattern, reason| Ok(Place::Ignored { pattern, reason });
+        let below_root = Matched::of(path.strip_prefix(root).unwrap_or(path));
+        let alias = meta.is_symlink() && instruction_target(self.config, path)?.is_some();
+        if meta.is_symlink() && !alias {
+            return ignored("**", "symbolic link is not followed");
+        }
+        if !meta.is_file() && !alias {
+            return ignored("**", "special filesystem entry is not read");
+        }
+        if git_metadata(&below_root, tool) {
+            return ignored(".git/**", "git metadata");
+        }
+        if let Some((pattern, reason)) =
+            tool.and_then(|tool| tool.ignored.iter().find(|(p, _)| below_root.path(p)))
+        {
+            return ignored(pattern, reason);
+        }
+        // Origins share a few roots; the path is matched once below each.
+        let mut below_origin_roots: Vec<(&Path, Option<Matched<'_>>)> = Vec::new();
+        for (base, origin) in &self.origins {
+            let at = below_origin_roots
+                .iter()
+                .position(|(root, _)| root == base)
+                .unwrap_or_else(|| {
+                    below_origin_roots.push((base, path.strip_prefix(base).ok().map(Matched::of)));
+                    below_origin_roots.len() - 1
+                });
+            let Some(matched) = &below_origin_roots[at].1 else {
+                continue;
+            };
+            if let Some(pattern) = origin.locations.iter().find(|p| matched.location(p)) {
+                return Ok(Place::Collected {
+                    origin,
+                    pattern,
+                    alias,
+                });
+            }
+        }
+        let Some(tool) = tool else {
+            return Ok(Place::Unrecognized);
+        };
+        if let Some(location) = tool
+            .locations
+            .iter()
+            .find(|location| below_root.location(location.pattern))
+        {
+            return Ok(Place::Collected {
+                origin: context_origin(tool, path),
+                pattern: location.pattern,
+                alias,
+            });
+        }
+        // A path a location names is the tool's data whatever git metadata
+        // sits above it; only what no location names can be a user's
+        // checkout.
+        if tool.user_projects && user_project(root, path) {
+            return ignored("**", "user project under tool home");
+        }
+        Ok(Place::Unrecognized)
+    }
+
+    /// Whether a location could name a file somewhere beneath `directory`.
+    fn may_hold(&self, root: &Path, tool: Option<&Tool>, directory: &Path) -> bool {
+        let reaches = |base: &Path, pattern: &str| match directory.strip_prefix(base) {
+            Ok(relative) => reaches_into(pattern, relative),
+            Err(_) => base.starts_with(directory),
+        };
+        self.origins
+            .iter()
+            .any(|(base, origin)| origin.locations.iter().any(|p| reaches(base, p)))
+            || tool.is_some_and(|tool| tool.locations.iter().any(|l| reaches(root, l.pattern)))
+    }
+
+    /// The entries at and beneath `path`, a path in the area of `root`, that
+    /// are not directories, listing the directories `enter` admits. What
+    /// lies in an area of its own is left to it.
+    fn files(
+        &self,
+        root: &Path,
+        path: &Path,
+        files: &mut Vec<(PathBuf, fs::Metadata)>,
+        scan: &mut Scan,
+        enter: &dyn Fn(&Path) -> bool,
+    ) {
+        if path != root && self.areas.contains_key(path) {
+            return;
+        }
+        let metadata = if path == root {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        activity::progressed();
+        let listed = match metadata {
+            Ok(meta) if !meta.is_dir() => {
+                files.push((path.to_path_buf(), meta));
+                return;
+            }
+            Ok(_) if !enter(path) => return,
+            Ok(_) => fs::read_dir(path),
+            Err(error) if error.kind() == ErrorKind::NotFound => return,
+            Err(error) => Err(error),
+        };
+        match listed {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => self.files(root, &entry.path(), files, scan, enter),
+                        Err(error) => scan.unread(root, path, error),
+                    }
+                }
+            }
+            Err(error) => scan.unread(root, path, error),
+        }
+    }
+}
+
+/// Whether `pattern` can match a path beneath the directory `relative`.
+fn reaches_into(pattern: &str, relative: &Path) -> bool {
+    let mut segments = pattern.split('/').peekable();
+    for directory in relative.components() {
+        match segments.next() {
+            Some("**") => return true,
+            Some(segment)
+                if directory
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(|name| query_language::glob::matches(name, segment)) => {}
+            _ => return false,
+        }
+    }
+    segments.peek().is_some()
+}
+
 pub fn scan_with_file_counts(config: &Config) -> Scan {
-    scan_with_known(config, &std::collections::BTreeMap::new())
+    scan_with_known(config, &BTreeMap::new())
 }
 
 pub(crate) fn scan_with_known(
     config: &Config,
-    known: &std::collections::BTreeMap<PathBuf, crate::capture::Location>,
+    known: &BTreeMap<PathBuf, crate::capture::Location>,
 ) -> Scan {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut areas = BTreeMap::new();
-    for tool in polylogue_sources::locations::TOOLS {
-        for root in tool_roots(config, tool, &mut Vec::new()) {
-            areas.insert(root, Some(tool));
-        }
-    }
-    for origin in collected() {
-        for pattern in origin.locations {
-            let base = config.root(origin.root);
-            let root = if origin.root == polylogue_sources::Root::HOME
-                || origin.root == polylogue_sources::Root::STATE
-            {
-                let first = pattern.split('/').next().unwrap_or("");
-                if first.contains('*') {
-                    continue;
-                }
-                base.join(first)
-            } else {
-                base
-            };
-            if !areas.keys().any(|area| root.starts_with(area)) {
-                let own = (root == config.state_dir())
-                    .then_some(&polylogue_sources::locations::OWN_STATE);
-                areas.entry(root).or_insert(own);
-            }
-        }
-    }
-    let roots: BTreeSet<_> = areas.keys().cloned().collect();
-    let mut scan = Scan {
-        found: Vec::new(),
-        unreadable: Vec::new(),
-        roots: Vec::new(),
-        errors: Vec::new(),
-    };
-    let mut rows = BTreeMap::new();
-    for (root, tool) in areas {
+    let sources = Sources::of(config);
+    let mut scan = Scan::default();
+    for (root, tool) in &sources.areas {
         let _doing: activity::ActivityGuard =
             activity::doing_on("walking source files", root.display().to_string());
+        let mut rows = BTreeMap::new();
         let mut files = Vec::new();
         let before = scan.unreadable.len();
-        let mut status = Accessibility::Accessible;
-        all_files(&root, &root, &roots, &mut files, &mut scan, &mut status);
+        let status = match fs::metadata(root) {
+            Ok(_) => Accessibility::Accessible,
+            Err(error) if error.kind() == ErrorKind::NotFound => Accessibility::Absent,
+            Err(_) => Accessibility::Unavailable,
+        };
+        sources.files(root, root, &mut files, &mut scan, &|_| true);
         for (path, meta) in files {
             if let Err(error) =
                 polylogue_store::fault::check("source.walk", &root.to_string_lossy())
             {
-                scan.unreadable.push(path.clone());
-                scan.errors.push(
-                    polylogue_model::Failure::new(
-                        format!("source root {}", root.display()),
-                        &error,
-                    )
-                    .doing(&path.display().to_string()),
-                );
+                scan.unread(root, &path, error);
                 continue;
             }
-            let relative = path.strip_prefix(&root).unwrap_or(&path);
-            let below_root = Matched::of(relative);
-            let alias = if meta.file_type().is_symlink() {
-                match instruction_target(config, &path) {
-                    Ok(target) => target.is_some(),
-                    Err(error) => {
-                        scan.unreadable.push(path.clone());
-                        scan.errors.push(
-                            polylogue_model::Failure::new(
-                                path.display(),
-                                &crate::EngineError::from(error),
-                            )
-                            .doing("resolving instruction alias"),
-                        );
-                        continue;
-                    }
+            let place = match sources.classify(root, *tool, &path, &meta) {
+                Ok(place) => place,
+                Err(error) => {
+                    scan.unidentified(&path, error, "resolving instruction alias");
+                    continue;
                 }
-            } else {
-                false
             };
-            let ignored = (meta.file_type().is_symlink() && !alias)
-                .then_some(("**", "symbolic link is not followed"))
-                .or_else(|| {
-                    (!meta.is_file() && !alias)
-                        .then_some(("**", "special filesystem entry is not read"))
-                })
-                .or_else(|| git_metadata(&below_root, tool).then_some((".git/**", "git metadata")))
-                .or_else(|| {
-                    tool.and_then(|tool| {
-                        tool.ignored
-                            .iter()
-                            .find(|(p, _)| below_root.path(p))
-                            .map(|(pattern, reason)| (*pattern, *reason))
-                    })
-                });
-            let matched = if ignored.is_none() {
-                // Origins share a few roots; the path is matched once below each.
-                let mut below_origin_roots: Vec<(PathBuf, Option<Matched<'_>>)> = Vec::new();
-                collected()
-                    .find_map(|origin| {
-                        let base = config.root(origin.root);
-                        let at = match below_origin_roots.iter().position(|(r, _)| *r == base) {
-                            Some(at) => at,
-                            None => {
-                                let matched = path.strip_prefix(&base).ok().map(Matched::of);
-                                below_origin_roots.push((base, matched));
-                                below_origin_roots.len() - 1
-                            }
-                        };
-                        let matched = below_origin_roots[at].1.as_ref()?;
-                        origin
-                            .locations
-                            .iter()
-                            .find(|p| matched.location(p))
-                            .map(|pattern| (origin, *pattern))
-                    })
-                    .or_else(|| {
-                        tool.and_then(|tool| {
-                            tool.locations
-                                .iter()
-                                .find(|l| below_root.location(l.pattern))
-                                .map(|l| (context_origin(tool, &path), l.pattern))
-                        })
-                    })
-            } else {
-                None
-            };
-            // A path a location names is the tool's data whatever git
-            // metadata sits above it; only what no location names can be a
-            // user's checkout.
-            let ignored = ignored.or_else(|| {
-                (matched.is_none()
-                    && tool.is_some_and(|tool| tool.user_projects)
-                    && user_project(&root, &path))
-                .then_some(("**", "user project under tool home"))
-            });
-            let (class, pattern, origin, reason) = if let Some((pattern, reason)) = ignored {
-                (
-                    Class::Ignored,
-                    pattern.to_owned(),
-                    None,
-                    Some(reason.to_owned()),
-                )
-            } else if let Some((origin, pattern)) = matched {
-                // One decision per file: what capture tracks is what the
-                // walk counts as collected. Reuse the classification when the
-                // file's identity and facts are unchanged since it was tracked.
-                let unchanged_known = known.get(&path).is_some_and(|st| {
-                    st.origin.name == origin.name
-                        && st.facts == Some(polylogue_store::FileFacts::of(&meta))
-                });
-                let claim = if alias || unchanged_known {
-                    Ok(true)
-                } else {
-                    origin.claims(&path)
-                };
-                match claim {
-                    Ok(true) => {
-                        scan.found.push(FoundFile {
-                            path: path.clone(),
-                            origin,
-                        });
-                        (
-                            Class::Collected,
-                            pattern.to_owned(),
-                            Some(origin.name),
-                            None,
-                        )
-                    }
-                    Ok(false) => (
-                        Class::Declined,
-                        pattern.to_owned(),
-                        Some(origin.name),
-                        Some(format!("content does not match the {} format", origin.name)),
-                    ),
-                    Err(error) => {
-                        scan.unreadable.push(path.clone());
-                        scan.errors.push(
-                            polylogue_model::Failure::new(
-                                path.display(),
-                                &crate::EngineError::from(error),
-                            )
-                            .doing("checking its format"),
-                        );
-                        (
-                            Class::Declined,
-                            pattern.to_owned(),
-                            Some(origin.name),
-                            Some("could not read the input to identify its format".to_owned()),
-                        )
-                    }
+            let (class, pattern, origin, reason) = match place {
+                Place::Ignored { pattern, reason } => {
+                    let reason = Some(reason.to_owned());
+                    (Class::Ignored, pattern.to_owned(), None, reason)
                 }
-            } else {
-                (
+                Place::Unrecognized => (
                     Class::Unrecognized,
-                    polylogue_sources::locations::unrecognized_pattern(relative),
+                    unrecognized_pattern(path.strip_prefix(root).unwrap_or(&path)),
                     None,
-                    Some("no declared collection or ignore pattern matched".into()),
-                )
-            };
-            {
-                let row = rows
-                    .entry((root.clone(), class, pattern.clone(), origin, reason.clone()))
-                    .or_insert(PatternFileCount {
-                        class,
-                        pattern,
-                        origin: origin.map(str::to_owned),
-                        reason,
-                        files: 0,
-                        bytes: 0,
-                        newest_mtime_ms: None,
+                    Some("no declared collection or ignore pattern matched".to_owned()),
+                ),
+                Place::Collected {
+                    origin,
+                    pattern,
+                    alias,
+                } => {
+                    // One decision per file: what capture tracks is what the
+                    // walk counts as collected. Reuse the classification when
+                    // the file's identity and facts are unchanged since it
+                    // was tracked.
+                    let unchanged_known = known.get(&path).is_some_and(|st| {
+                        st.origin.name == origin.name
+                            && st.facts == Some(polylogue_store::FileFacts::of(&meta))
                     });
-                row.files += 1;
-                row.bytes += meta.len();
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|duration| duration.as_millis().try_into().ok());
-                row.newest_mtime_ms = row.newest_mtime_ms.max(mtime);
-            }
+                    let claim = if alias || unchanged_known {
+                        Ok(true)
+                    } else {
+                        origin.claims(&path)
+                    };
+                    let (class, reason) = match claim {
+                        Ok(true) => {
+                            scan.found.push(FoundFile {
+                                path: path.clone(),
+                                origin,
+                            });
+                            (Class::Collected, None)
+                        }
+                        Ok(false) => (
+                            Class::Declined,
+                            Some(format!("content does not match the {} format", origin.name)),
+                        ),
+                        Err(error) => {
+                            scan.unidentified(&path, error, "checking its format");
+                            (
+                                Class::Declined,
+                                Some("could not read the input to identify its format".to_owned()),
+                            )
+                        }
+                    };
+                    (class, pattern.to_owned(), Some(origin.name), reason)
+                }
+            };
+            let row = rows
+                .entry((class, pattern.clone(), origin, reason.clone()))
+                .or_insert(PatternFileCount {
+                    class,
+                    pattern,
+                    origin: origin.map(str::to_owned),
+                    reason,
+                    files: 0,
+                    bytes: 0,
+                    newest_mtime_ms: None,
+                });
+            row.files += 1;
+            row.bytes += meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|duration| duration.as_millis().try_into().ok());
+            row.newest_mtime_ms = row.newest_mtime_ms.max(mtime);
             activity::progressed();
         }
-        if status == Accessibility::Accessible && scan.unreadable.len() > before {
-            status = Accessibility::Incomplete;
-        }
+        let unavailable = &scan.unreadable[before..];
+        let status = if status == Accessibility::Accessible && !unavailable.is_empty() {
+            Accessibility::Incomplete
+        } else {
+            status
+        };
         scan.roots.push(RootFileCounts {
             path_bytes: root.as_os_str().as_encoded_bytes().to_vec(),
             status,
-            entries: Vec::new(),
-            unavailable_paths: scan.unreadable[before..]
+            entries: rows.into_values().collect(),
+            unavailable_paths: unavailable
                 .iter()
                 .map(|p| p.as_os_str().as_encoded_bytes().to_vec())
                 .collect(),
         });
     }
     scan.found.sort_by(|a, b| a.path.cmp(&b.path));
-    scan.found.dedup_by(|a, b| a.path == b.path);
     scan.unreadable.sort();
     scan.unreadable.dedup();
-    for ((root, ..), entry) in rows {
-        if let Some(root) = scan
-            .roots
-            .iter_mut()
-            .find(|covered| covered.path_bytes == root.as_os_str().as_encoded_bytes())
-        {
-            root.entries.push(entry);
-        }
-    }
     scan
 }
 
@@ -670,7 +664,7 @@ fn user_project(root: &Path, path: &Path) -> bool {
         .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
 }
 
-fn git_metadata(matched: &Matched<'_>, tool: Option<&polylogue_sources::locations::Tool>) -> bool {
+fn git_metadata(matched: &Matched<'_>, tool: Option<&Tool>) -> bool {
     matched.relative().components().any(|p| p.as_os_str() == ".git")
         // A location that names git data makes that data the tool's.
         && !tool.is_some_and(|tool| {
@@ -680,7 +674,7 @@ fn git_metadata(matched: &Matched<'_>, tool: Option<&polylogue_sources::location
         })
 }
 
-fn context_origin(tool: &polylogue_sources::locations::Tool, path: &Path) -> &'static OriginSpec {
+fn context_origin(tool: &Tool, path: &Path) -> &'static OriginSpec {
     let database = path
         .extension()
         .is_some_and(|e| e == "db" || e == "sqlite" || e == "vscdb");
@@ -697,75 +691,6 @@ fn context_origin(tool: &polylogue_sources::locations::Tool, path: &Path) -> &'s
     polylogue_sources::origin::by_name(name).expect("collection origin")
 }
 
-fn all_files(
-    root: &Path,
-    path: &Path,
-    roots: &std::collections::BTreeSet<PathBuf>,
-    files: &mut Vec<(PathBuf, fs::Metadata)>,
-    scan: &mut Scan,
-    status: &mut Accessibility,
-) {
-    if path != root && roots.contains(path) {
-        return;
-    }
-    let metadata = if path == root {
-        fs::metadata(path)
-    } else {
-        fs::symlink_metadata(path)
-    };
-    activity::progressed();
-    if path == root {
-        *status = match &metadata {
-            Ok(_) => Accessibility::Accessible,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Accessibility::Absent,
-            Err(_) => Accessibility::Unavailable,
-        };
-    }
-    match metadata {
-        Ok(meta) if meta.is_dir() => match fs::read_dir(path) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => all_files(root, &entry.path(), roots, files, scan, status),
-                        Err(error) => {
-                            scan.unreadable.push(path.to_path_buf());
-                            scan.errors.push(
-                                polylogue_model::Failure::new(
-                                    format!("source root {}", root.display()),
-                                    &crate::EngineError::from(error),
-                                )
-                                .doing(&path.display().to_string()),
-                            );
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                scan.unreadable.push(path.to_path_buf());
-                scan.errors.push(
-                    polylogue_model::Failure::new(
-                        format!("source root {}", root.display()),
-                        &crate::EngineError::from(error),
-                    )
-                    .doing(&path.display().to_string()),
-                );
-            }
-        },
-        Ok(meta) => files.push((path.to_path_buf(), meta)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            scan.unreadable.push(path.to_path_buf());
-            scan.errors.push(
-                polylogue_model::Failure::new(
-                    format!("source root {}", root.display()),
-                    &crate::EngineError::from(error),
-                )
-                .doing(&path.display().to_string()),
-            );
-        }
-    }
-}
-
 /// Whether `found.origin` claims the file, from its path and first bytes.
 pub fn recognize(found: &FoundFile) -> bool {
     found.origin.claims(&found.path).unwrap_or(false)
@@ -780,7 +705,7 @@ pub struct WatchRoot {
 }
 
 pub fn roots(config: &Config) -> Vec<WatchRoot> {
-    let mut watches = std::collections::BTreeMap::new();
+    let mut watches = BTreeMap::new();
     for origin in collected() {
         for pattern in origin.locations {
             let fixed: Vec<&str> = pattern
@@ -802,7 +727,7 @@ pub fn roots(config: &Config) -> Vec<WatchRoot> {
             }
         }
     }
-    for tool in polylogue_sources::locations::TOOLS {
+    for tool in TOOLS {
         let target = config.root(tool.root);
         let mut path = target.as_path();
         while !path.is_dir() {
@@ -819,74 +744,6 @@ pub fn roots(config: &Config) -> Vec<WatchRoot> {
         .into_iter()
         .map(|(path, recursive)| WatchRoot { path, recursive })
         .collect()
-}
-
-fn walk(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, unreadable: &mut Vec<PathBuf>) {
-    let Some((seg, rest)) = segs.split_first() else {
-        return;
-    };
-    if *seg == "**" {
-        walk(dir, rest, out, unreadable);
-        for sub in entries(dir, unreadable) {
-            let metadata = fs::symlink_metadata(&sub);
-            if metadata.as_ref().is_ok_and(|m| m.is_dir()) {
-                walk(&sub, segs, out, unreadable);
-            } else if rest.is_empty() && metadata.is_ok_and(|m| m.is_file()) {
-                // A trailing `**` names every file beneath the directory.
-                out.push(sub);
-            }
-        }
-        return;
-    }
-    let last = rest.is_empty();
-    if !seg.contains('*') {
-        let p = dir.join(seg);
-        if last {
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
-                out.push(p);
-            }
-        } else if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-            walk(&p, rest, out, unreadable);
-        }
-        return;
-    }
-    for p in entries(dir, unreadable) {
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !query_language::glob::matches(name, seg) {
-            continue;
-        }
-        if last {
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) {
-                out.push(p);
-            }
-        } else if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-            walk(&p, rest, out, unreadable);
-        }
-    }
-}
-
-fn entries(dir: &Path, unreadable: &mut Vec<PathBuf>) -> Vec<PathBuf> {
-    match fs::read_dir(dir) {
-        Ok(rd) => rd
-            .filter_map(|entry| {
-                activity::progressed();
-                match entry {
-                    Ok(entry) => Some(entry.path()),
-                    Err(_) => {
-                        unreadable.push(dir.to_path_buf());
-                        None
-                    }
-                }
-            })
-            .collect(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => {
-            unreadable.push(dir.to_path_buf());
-            Vec::new()
-        }
-    }
 }
 
 #[cfg(test)]
