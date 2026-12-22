@@ -4,11 +4,26 @@ use crate::Root;
 use polylogue_model::SessionId;
 use std::path::{Component, Path, PathBuf};
 
+/// SQLite's own files beside a database, in any tool's directories.
+const DATABASE_SIDECARS: &[(&str, &str)] = &[
+    ("**/*-wal", "database sidecar"),
+    ("**/*-shm", "database sidecar"),
+    ("**/*-journal", "database sidecar"),
+];
+
+impl Tool {
+    /// The patterns of files left alone, each with why.
+    pub fn ignores(&self) -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+        DATABASE_SIDECARS.iter().chain(self.ignored)
+    }
+}
+
 pub struct Tool {
     pub name: &'static str,
     pub root: Root,
     pub locations: &'static [Location],
-    pub ignored: &'static [(&'static str, &'static str)],
+    /// Read with [`Tool::ignores`], which adds the files any tool has.
+    ignored: &'static [(&'static str, &'static str)],
     /// A directory of the home whose subdirectories are each a full home of
     /// the tool (Hermes profiles).
     pub profiles: Option<&'static str>,
@@ -313,7 +328,7 @@ static DECLARED: std::sync::LazyLock<Declared> = std::sync::LazyLock::new(|| {
         tool.locations
             .iter()
             .map(|location| location.pattern)
-            .chain(tool.ignored.iter().map(|(pattern, _)| *pattern))
+            .chain(tool.ignores().map(|(pattern, _)| *pattern))
     });
     let mut index = std::collections::HashMap::new();
     let mut set = globset::GlobSetBuilder::new();
@@ -406,9 +421,6 @@ pub const HERMES_ROOT: Root = Root {
 
 /// Both Antigravity homes hold the same kinds of program and account files.
 const ANTIGRAVITY_IGNORED: &[(&str, &str)] = &[
-    ("**/*-wal", "database sidecar"),
-    ("**/*-shm", "database sidecar"),
-    ("**/*-journal", "database sidecar"),
     ("oauth_token", "secret or account state"),
     ("bin/**", "program files"),
     ("builtin/**", "program files"),
@@ -531,9 +543,6 @@ pub static TOOLS: &[Tool] = &[
             at("mcp-logs/**", SideKind::McpLog),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             (".credentials.json", "secret or account state"),
             (".claude.json", "secret or account state"),
             ("mcp-needs-auth-cache.json", "secret or account state"),
@@ -572,9 +581,6 @@ pub static TOOLS: &[Tool] = &[
             at("ambient-suggestions/**", SideKind::Suggestion),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("auth.json", "secret or account state"),
             ("logs_*.sqlite*", "diagnostic log"),
             ("log/**", "diagnostic log"),
@@ -626,9 +632,6 @@ pub static TOOLS: &[Tool] = &[
             at("history/*/.git/packed-refs", SideKind::FileHistory),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("oauth_creds.json", "secret or account state"),
             ("google_accounts.json", "secret or account state"),
             ("settings.json", "configuration"),
@@ -713,9 +716,6 @@ pub static TOOLS: &[Tool] = &[
             at("config.yaml", SideKind::Settings),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             (".env", "secret or account state"),
             ("auth*", "secret or account state"),
             ("hermes-agent/**", "program files"),
@@ -747,9 +747,6 @@ pub static TOOLS: &[Tool] = &[
             at("worktrees.db", SideKind::Database),
         ],
         ignored: &[
-            ("**/*-wal", "database sidecar"),
-            ("**/*-shm", "database sidecar"),
-            ("**/*-journal", "database sidecar"),
             ("auth*", "secret or account state"),
             ("bin/**", "program files"),
             ("plugins/**", "program files"),
@@ -771,7 +768,7 @@ pub static TOOLS: &[Tool] = &[
             default: ".config/io.datasette.llm",
         },
         locations: &[],
-        ignored: &[("logs.db-*", "database sidecar")],
+        ignored: &[],
     },
     // The capture files are the `direct-llm-api` origin's location; this
     // entry holds the capture writer's own files.
