@@ -934,12 +934,17 @@ fn classify_accepted(
     container_member: Option<ImportContainerMember>,
     origin: &OriginSpec,
 ) {
+    // Of the files an export carries beside its conversations, only its
+    // lists have a reader.
+    let asset = origin.support == Support::Kept || !origin.reads(at);
     report.members.push(ImportClassification {
         path: at.to_path_buf(),
         container_member,
         origin: Some(origin.name.into()),
         class: match origin.support {
+            _ if asset => "asset",
             Support::Parsed => "parsed",
+            Support::NoParser if origin.documents_only() => "parsed",
             Support::NoParser => "no parser yet",
             Support::Kept => "asset",
         }
@@ -947,7 +952,7 @@ fn classify_accepted(
         reason: None,
         accepted: None,
     });
-    if origin.support == Support::Kept {
+    if asset {
         package.assets += 1;
     }
 }

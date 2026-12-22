@@ -706,7 +706,12 @@ impl OriginSpec {
     pub fn importable(&self) -> bool {
         self.arrival != Arrival::Receiver
             && (self.support == Support::Parsed
-                || (self.support == Support::NoParser && !self.capture.is_row_dump())
+                || (self.support == Support::NoParser
+                    && !self.capture.is_row_dump()
+                    // A file an export holds beside its conversations comes
+                    // in with the export.
+                    && !(self.arrival == Arrival::Import
+                        && matches!(self.import.alone, StandaloneRule::No)))
                 || (self.support == Support::Kept
                     && matches!(self.import.alone, StandaloneRule::Structure(_))))
     }
@@ -1256,7 +1261,10 @@ pub static ORIGINS: &[OriginSpec] = &[
     },
     OriginSpec {
         name: "export-file",
-        support: Support::Kept,
+        support: Support::NoParser,
+        native_documents: true,
+        parts: parts!(crate::chatgpt::library::PART),
+        open: crate::chatgpt::library::open,
         route: Route::Copy,
         side_file: Some(|_| Some(SideFile::unlinked("export-file", SideKind::ExportAsset))),
         ..IMPORTED
