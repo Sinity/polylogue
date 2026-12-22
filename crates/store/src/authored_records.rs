@@ -21,6 +21,30 @@ use polylogue_model::authored::PreparedRequest;
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+/// Live events take effect in archive commit order. Transferred history can
+/// arrive in any order, so its event times and request IDs order its display.
+macro_rules! event_order {
+    ($execution:literal, $alias:literal, $direction:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $execution,
+            "='live' THEN ",
+            $alias,
+            ".commit_number ELSE 0 END",
+            $direction,
+            ", ",
+            $alias,
+            ".at",
+            $direction,
+            ", ",
+            $alias,
+            ".request",
+            $direction
+        )
+    };
+}
+pub(crate) use event_order;
+
 /// A retry is the same request when its accepting machine and authored intent
 /// match; a retry timestamp does not change the committed request. Stored requests
 /// keep this hash, so its bytes carry no tag.

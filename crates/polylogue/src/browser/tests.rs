@@ -304,7 +304,12 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     let a = send(&w, "k1", chat_request(None, false), vec![file.clone()]).unwrap();
     let a_id = a["id"].as_str().unwrap().to_owned();
     // The listing the popup shows names each file the turn sends.
-    let listed = call(&host, "rows", json!({"selection": "chat_actions"})).json();
+    let listed = call(
+        &host,
+        "rows",
+        json!({"selection": "deliveries where chat_state:*"}),
+    )
+    .json();
     let row = listed["reply"]["rows"]
         .as_array()
         .unwrap_or_else(|| panic!("{listed}"))
@@ -313,7 +318,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         .unwrap_or_else(|| panic!("{listed}"))
         .clone();
     assert_eq!(
-        row["attachments"],
+        row["chat"]["attachments"],
         json!([{"name": "notes.txt", "media_type": "text/plain", "size": 14}])
     );
     // The same request again is the same action.
@@ -379,11 +384,11 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     let held = send(&w, "k3", chat_request(Some("conv-9"), true), vec![]).unwrap();
     assert_eq!(held["status"], "awaiting_approval");
     let held_id = held["id"].as_str().unwrap().to_owned();
-    // The popup lists what waits for the operator from the unit `chat_actions`.
+    // The popup lists what waits for the operator among the deliveries.
     let listed = call(
         &host,
         "rows",
-        json!({"selection":"chat_actions where state:awaiting_approval"}),
+        json!({"selection":"deliveries where chat_state:awaiting_approval"}),
     )
     .json();
     assert_eq!(
@@ -392,8 +397,11 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         "{listed}"
     );
     assert_eq!(listed["reply"]["rows"][0]["id"], held_id.as_str());
-    assert_eq!(listed["reply"]["rows"][0]["state"], "awaiting_approval");
-    assert_eq!(listed["reply"]["rows"][0]["conversation"], "conv-9");
+    assert_eq!(
+        listed["reply"]["rows"][0]["chat"]["state"],
+        "awaiting_approval"
+    );
+    assert_eq!(listed["reply"]["rows"][0]["chat"]["conversation"], "conv-9");
     assert_eq!(
         report(
             &host,
@@ -429,14 +437,13 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         .reads
         .reader()
         .unwrap()
-        .chat_action(&held_id)
+        .chat_turn(&held_id)
         .unwrap()
         .unwrap();
     assert_eq!(
         action
-            .events
-            .iter()
-            .filter(|event| event.kind == "approved")
+            .chat_steps()
+            .filter(|(_, step)| step.step == polylogue_model::chat::ChatStepKind::Approved)
             .count(),
         1
     );
@@ -456,7 +463,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     let listed = call(
         &host,
         "rows",
-        json!({"selection":"chat_actions where state:awaiting_approval"}),
+        json!({"selection":"deliveries where chat_state:awaiting_approval"}),
     )
     .json();
     assert_eq!(listed["reply"]["rows"], json!([]));
@@ -859,12 +866,14 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
     );
     assert_eq!(begin().json()["grant"], Value::Null);
     assert_eq!(report(&host, id, claim, update.clone()).status, 409);
-    now.fetch_add(polylogue_model::user::CHAT_CLAIM_MS + 1, Ordering::SeqCst);
-    let listed = crate::test_daemon::Call::new("rows", json!({"selection": "chat_actions"}))
-        .answer(&w.daemon);
-    let action = &listed.value().expect("chat actions")["reply"]["rows"][0];
+    now.fetch_add(polylogue_model::chat::CHAT_CLAIM_MS + 1, Ordering::SeqCst);
+    let listed = crate::test_daemon::Call::new(
+        "rows",
+        json!({"selection": "deliveries where chat_state:*"}),
+    )
+    .answer(&w.daemon);
+    let action = &listed.value().expect("chat turns")["reply"]["rows"][0]["chat"];
     assert_eq!(action["state"], "outcome_unknown");
-    assert_eq!(action["phase"], "sending");
     assert_eq!(action["claimed_by"], Value::Null);
     assert_eq!(
         call(&host, "internal chat claim", json!({"by":"tab-b"})).json()["action"],

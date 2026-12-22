@@ -1,7 +1,8 @@
 use super::*;
 use crate::{Archive, ReadPool, Writer};
-use polylogue_model::user::CHAT_CLAIM_MS;
-use polylogue_model::user::{ChatBinding, ChatFailure};
+use polylogue_model::chat::{CHAT_CLAIM_MS, ChatBinding, ChatFailure};
+use polylogue_model::user::Delivery;
+use polylogue_model::{DeliveryOutcome, DeliverySender};
 use serde_json::json;
 
 fn setup() -> (
@@ -28,16 +29,53 @@ fn write(writer: &Writer, write: UserWrite) -> Result<polylogue_model::user::Use
         ))
 }
 
-fn new(id: &str, key: &str, needs_approval: bool) -> NewChatAction {
-    NewChatAction {
-        id: id.into(),
-        request_key: key.into(),
-        request_hash: BlobHash::of(key.as_bytes()),
-        request: json!({"provider":"chatgpt", "text": key, "submit": needs_approval}),
-        stage_only: !needs_approval,
-        needs_approval,
-        attachments: vec![],
-    }
+/// A turn with this text, into `conversation` or a new one. A submit is held.
+fn turn_with(text: &str, conversation: Option<&str>, submit: bool, held: bool) -> UserWrite {
+    UserWrite::Deliver(Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: conversation.map(|id| format!("chatgpt:{id}")),
+        sender: DeliverySender::Act,
+        event: match conversation {
+            Some(_) => polylogue_model::DeliveryEvent::Message,
+            None => polylogue_model::DeliveryEvent::FirstTurn,
+        },
+        cwd: None,
+        text: text.into(),
+        refs: Vec::new(),
+        left_out: Vec::new(),
+        read_position: None,
+        channel: Some(Channel::Browser),
+        control: None,
+        chat: Some(Box::new(ChatTurn {
+            provider: "chatgpt".into(),
+            conversation: conversation.map(str::to_owned),
+            project: None,
+            model: None,
+            effort: None,
+            submit,
+            needs_approval: held,
+            attachments: Vec::new(),
+        })),
+    })
+}
+
+/// Queues `turn` as the delivery `id`.
+fn queue(
+    writer: &Writer,
+    id: &str,
+    at: i64,
+    turn: UserWrite,
+) -> Result<polylogue_model::user::UserOutcome> {
+    let mut request = crate::fixture::authored::operator_request(id.into(), turn);
+    request.at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
+    writer.archive().user(request)
+}
+
+fn draft_turn(text: &str) -> UserWrite {
+    turn_with(text, None, false, false)
+}
+fn held_submit(text: &str) -> UserWrite {
+    turn_with(text, None, true, true)
 }
 
 fn setting(value: &str) -> UserWrite {
@@ -123,7 +161,7 @@ fn submitted(conversation: &str) -> ChatUpdate {
 
 fn report(id: &str, claim: ChatClaim, update: ChatUpdate) -> UserWrite {
     UserWrite::ChatUpdate {
-        action: id.into(),
+        delivery: id.into(),
         claim,
         update: Box::new(update),
     }
@@ -133,10 +171,13 @@ fn report(id: &str, claim: ChatClaim, update: ChatUpdate) -> UserWrite {
 fn a_committed_send_cannot_be_reclaimed_after_the_clock_steps_back() {
     for sending_at in [1_000, 999] {
         let (_dir, _archive, _lock, writer, reads) = setup();
-        let mut action = new("send", "send-once", false);
-        action.stage_only = false;
-        action.request["submit"] = json!(true);
-        write_at(&writer, 0, UserWrite::ChatEnqueue(action)).unwrap();
+        queue(
+            &writer,
+            "send",
+            0,
+            turn_with("send once", None, true, false),
+        )
+        .unwrap();
         take(&writer, "z-claim", 1_000).unwrap();
         let mut grant = crate::fixture::authored::operator_request(
             "a-send".into(),
@@ -150,32 +191,28 @@ fn a_committed_send_cannot_be_reclaimed_after_the_clock_steps_back() {
             take(&writer, "next", expired),
             Err(StoreError::NotFound(_))
         ));
-        let action = reads
-            .reader()
-            .unwrap()
-            .chat_action("send")
-            .unwrap()
-            .unwrap();
-        assert_eq!(action.status(expired), (ChatStatus::OutcomeUnknown, None));
-        assert_eq!(action.unconfirmed_submitter(expired), Some("profile"));
-        assert_eq!(action.events.len(), 3);
+        let action = reads.reader().unwrap().chat_turn("send").unwrap().unwrap();
+        assert_eq!(
+            action.chat_status(expired),
+            (ChatStatus::OutcomeUnknown, None)
+        );
+        assert_eq!(action.outcome(), Some(DeliveryOutcome::Unknown));
+        assert_eq!(action.events.len(), 2);
     }
 }
 
 #[test]
-fn one_action_is_out_at_a_time_and_a_resent_request_is_the_same_action() {
+fn one_turn_is_out_at_a_time_and_a_resent_request_is_the_same_turn() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    let first = write(&writer, UserWrite::ChatEnqueue(new("a1", "k1", false))).unwrap();
+    let first = queue(&writer, "a1", 0, draft_turn("k1")).unwrap();
     assert_eq!((first.id.as_str(), first.repeat), ("a1", false));
-    let again = write(&writer, UserWrite::ChatEnqueue(new("a9", "k1", false))).unwrap();
+    let again = queue(&writer, "a1", 5, draft_turn("k1")).unwrap();
     assert_eq!((again.id.as_str(), again.repeat), ("a1", true));
-    let mut other = new("a9", "k1", false);
-    other.request_hash = BlobHash::of(b"other content");
     assert!(matches!(
-        write(&writer, UserWrite::ChatEnqueue(other)),
-        Err(StoreError::ChatAction("idempotency_key_reused"))
+        queue(&writer, "a1", 5, draft_turn("other content")),
+        Err(StoreError::Conflict(_))
     ));
-    write(&writer, UserWrite::ChatEnqueue(new("a2", "k2", false))).unwrap();
+    queue(&writer, "a2", 1, draft_turn("k2")).unwrap();
 
     assert_eq!(take(&writer, "run", 1).unwrap().id, "a1");
     assert!(matches!(
@@ -202,46 +239,14 @@ fn one_action_is_out_at_a_time_and_a_resent_request_is_the_same_action() {
         "a2"
     );
     let r = reads.reader().unwrap();
-    let a1 = r.chat_action("a1").unwrap().unwrap();
+    let a1 = r.chat_turn("a1").unwrap().unwrap();
     assert_eq!(a1.status(i64::MAX / 2).0, ChatStatus::Drafted);
-}
-
-#[test]
-fn an_expired_claim_returns_the_action_to_the_queue() {
-    let action = ChatAction {
-        id: "a".into(),
-        request_key: "k".into(),
-        request_hash: BlobHash::of(b"k"),
-        request: serde_json::Value::Null,
-        stage_only: true,
-        needs_approval: false,
-        created_at: 0,
-        execution: polylogue_model::authored::RunsHere::Live,
-        attachments: vec![],
-        events: vec![ChatEvent {
-            request: "event-request".into(),
-            at: 1_000,
-            kind: "claimed".into(),
-            phase: "claimed".into(),
-            detail: None,
-            by: Some("tab".into()),
-            receipt: None,
-        }],
-    };
-    assert_eq!(
-        action.status(1_000 + CHAT_CLAIM_MS),
-        (ChatStatus::Claimed, Some("tab"))
-    );
-    assert_eq!(
-        action.status(1_001 + CHAT_CLAIM_MS),
-        (ChatStatus::Queued, None)
-    );
 }
 
 #[test]
 fn a_held_submit_waits_for_the_operator() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    write(&writer, UserWrite::ChatEnqueue(new("a1", "k1", true))).unwrap();
+    queue(&writer, "a1", 0, held_submit("k1")).unwrap();
     assert!(matches!(
         write(&writer, UserWrite::ChatClaim { by: "tab".into() }),
         Err(StoreError::NotFound(_))
@@ -250,7 +255,7 @@ fn a_held_submit_waits_for_the_operator() {
         write(
             &writer,
             UserWrite::ChatDecide {
-                action: "a1".into(),
+                delivery: "a1".into(),
                 approve,
                 by: "operator".into(),
                 detail: None,
@@ -269,15 +274,9 @@ fn a_held_submit_waits_for_the_operator() {
         "a1"
     );
     let r = reads.reader().unwrap();
-    let kinds: Vec<String> = r
-        .chat_action("a1")
-        .unwrap()
-        .unwrap()
-        .events
-        .into_iter()
-        .map(|e| e.kind)
-        .collect();
-    assert_eq!(kinds, ["awaiting_approval", "approved", "claimed"]);
+    let turn = r.chat_turn("a1").unwrap().unwrap();
+    let steps: Vec<_> = turn.chat_steps().map(|(_, step)| step.step).collect();
+    assert_eq!(steps, [Kind::Approved, Kind::Claimed]);
 }
 
 fn write_at(
@@ -294,11 +293,7 @@ fn write_at(
 #[test]
 fn expired_preparation_can_be_reclaimed_even_by_the_same_profile_but_old_reports_cannot() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    write(
-        &writer,
-        UserWrite::ChatEnqueue(new("draft", "draft-key", false)),
-    )
-    .unwrap();
+    queue(&writer, "draft", 0, draft_turn("draft")).unwrap();
     take(&writer, "before", 1).unwrap();
     let at = CHAT_CLAIM_MS + 2;
     assert_eq!(take(&writer, "after", at).unwrap().id, "draft");
@@ -319,14 +314,10 @@ fn expired_preparation_can_be_reclaimed_even_by_the_same_profile_but_old_reports
         detail: "warning".into(),
     };
     write_at(&writer, at, report("draft", claim("after"), blocked)).unwrap();
-    let action = reads
-        .reader()
-        .unwrap()
-        .chat_action("draft")
-        .unwrap()
-        .unwrap();
-    assert_eq!(action.status(at), (ChatStatus::Blocked, None));
-    assert_eq!(action.events.len(), 4);
+    let action = reads.reader().unwrap().chat_turn("draft").unwrap().unwrap();
+    assert_eq!(action.chat_status(at), (ChatStatus::Blocked, None));
+    assert_eq!(action.outcome(), None, "the operator can still release it");
+    assert_eq!(action.events.len(), 3);
 }
 
 #[test]
@@ -337,13 +328,12 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
 
     for late in [false, true] {
         let (dir, _archive, _lock, writer, reads) = setup();
-        let mut action = new("send", "key", true);
-        action.request["conversation"] = json!("conversation");
-        write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
+        let turn = turn_with("key", Some("conversation"), true, true);
+        queue(&writer, "send", 0, turn).unwrap();
         write(
             &writer,
             UserWrite::ChatDecide {
-                action: "send".into(),
+                delivery: "send".into(),
                 approve: true,
                 by: "operator".into(),
                 detail: None,
@@ -410,12 +400,7 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
             take(&writer, "again", when),
             Err(StoreError::NotFound(_))
         ));
-        write_at(
-            &writer,
-            when,
-            UserWrite::ChatEnqueue(new("next", "next-key", false)),
-        )
-        .unwrap();
+        queue(&writer, "next", when, draft_turn("next")).unwrap();
         if late {
             assert_eq!(take(&writer, "next-run", when).unwrap().id, "next");
         }
@@ -541,22 +526,15 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
                 Err(StoreError::Conflict(_))
             ));
         }
-        let action = reads
-            .reader()
-            .unwrap()
-            .chat_action("send")
-            .unwrap()
-            .unwrap();
-        assert_eq!(action.status(when), (ChatStatus::Submitted, None));
-        assert_eq!(
-            action
-                .events
-                .iter()
-                .filter(|event| event.kind == "submitted")
-                .count(),
-            1
-        );
-        assert_eq!(action.events.last().unwrap().receipt, Some(json!(valid)));
+        let action = reads.reader().unwrap().chat_turn("send").unwrap().unwrap();
+        assert_eq!(action.chat_status(when), (ChatStatus::Submitted, None));
+        assert_eq!(action.outcome(), Some(DeliveryOutcome::Delivered));
+        let submitted: Vec<_> = action
+            .chat_steps()
+            .filter(|(_, step)| step.step == Kind::Submitted)
+            .collect();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].1.receipt, Some(json!(valid)));
         assert!(matches!(
             write_at(&writer, when, send(valid)),
             Err(StoreError::ChatAction("action_finished"))
@@ -567,12 +545,12 @@ fn submit_is_fenced_by_present_policy_actor_and_exact_claim_even_after_unknown()
 #[test]
 fn a_refusal_before_submission_pauses_until_the_operator_releases_it() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    write(&writer, UserWrite::ChatEnqueue(new("held", "key", true))).unwrap();
+    queue(&writer, "held", 0, held_submit("key")).unwrap();
     let decide = |approve| {
         write(
             &writer,
             UserWrite::ChatDecide {
-                action: "held".into(),
+                delivery: "held".into(),
                 approve,
                 by: "operator".into(),
                 detail: Some("provider cleared".into()),
@@ -595,14 +573,9 @@ fn a_refusal_before_submission_pauses_until_the_operator_releases_it() {
     )
     .unwrap();
     let status = || {
-        let action = reads
-            .reader()
-            .unwrap()
-            .chat_action("held")
-            .unwrap()
-            .unwrap();
-        let reason = action.events.last().and_then(|e| e.detail.clone());
-        (action.status(3).0, reason)
+        let action = reads.reader().unwrap().chat_turn("held").unwrap().unwrap();
+        let reason = action.events.last().and_then(|e| e.facts.detail.clone());
+        (action.chat_status(3).0, reason)
     };
     assert_eq!(
         status(),
@@ -644,7 +617,7 @@ fn a_refusal_before_submission_pauses_until_the_operator_releases_it() {
 #[test]
 fn a_blocked_action_can_be_cancelled_instead() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    write(&writer, UserWrite::ChatEnqueue(new("draft", "key", false))).unwrap();
+    queue(&writer, "draft", 0, draft_turn("key")).unwrap();
     take(&writer, "run", 1).unwrap();
     write_at(
         &writer,
@@ -662,35 +635,28 @@ fn a_blocked_action_can_be_cancelled_instead() {
     write(
         &writer,
         UserWrite::ChatDecide {
-            action: "draft".into(),
+            delivery: "draft".into(),
             approve: false,
             by: "operator".into(),
             detail: None,
         },
     )
     .unwrap();
-    let action = reads
-        .reader()
-        .unwrap()
-        .chat_action("draft")
-        .unwrap()
-        .unwrap();
-    assert_eq!(action.status(3).0, ChatStatus::Cancelled);
+    let action = reads.reader().unwrap().chat_turn("draft").unwrap().unwrap();
+    assert_eq!(action.chat_status(3).0, ChatStatus::Cancelled);
 }
 
 #[test]
 fn a_final_refusal_is_retried_only_by_the_operators_answer_on_its_conversation() {
     let (_dir, _archive, _lock, writer, reads) = setup();
-    let mut action = new("turn", "key", true);
-    action.request["conversation"] = json!("conversation");
-    write(&writer, UserWrite::ChatEnqueue(action)).unwrap();
+    let turn = turn_with("key", Some("conversation"), true, true);
+    queue(&writer, "turn", 0, turn).unwrap();
     let session = polylogue_model::SessionId::parse("chatgpt:conversation").unwrap();
     let answer = |approve| {
         write(
             &writer,
             UserWrite::ChatDecideConversation {
                 session: session.clone(),
-                provider: "chatgpt".into(),
                 approve,
                 by: "operator".into(),
                 detail: None,
@@ -716,10 +682,10 @@ fn a_final_refusal_is_retried_only_by_the_operators_answer_on_its_conversation()
         reads
             .reader()
             .unwrap()
-            .chat_action("turn")
+            .chat_turn("turn")
             .unwrap()
             .unwrap()
-            .status(3)
+            .chat_status(3)
             .0
     };
     assert_eq!(status(), ChatStatus::Failed);
@@ -731,4 +697,58 @@ fn a_final_refusal_is_retried_only_by_the_operators_answer_on_its_conversation()
     answer(true).unwrap();
     assert_eq!(status(), ChatStatus::Queued);
     assert_eq!(take(&writer, "retry", 4).unwrap().id, "turn");
+}
+
+/// History from another archive may add what it recorded of a turn only to
+/// its own copy: it cannot allow, claim or finish a turn accepted here.
+#[test]
+fn transferred_steps_never_change_a_turn_accepted_here() {
+    let (_dir, _archive, _lock, writer, reads) = setup();
+    queue(&writer, "shared", 0, held_submit("text")).unwrap();
+    write(
+        &writer,
+        UserWrite::ChatDecide {
+            delivery: "shared".into(),
+            approve: true,
+            by: "operator".into(),
+            detail: None,
+        },
+    )
+    .unwrap();
+    let mut records = Vec::new();
+    let reader = reads.reader().unwrap();
+    reader
+        .visit_authored(&mut |record| {
+            records.push(record.clone());
+            Ok(())
+        })
+        .unwrap();
+
+    // The same turn, still held where the history arrives.
+    let (_dir, _archive, _lock, held, held_reads) = setup();
+    queue(&held, "shared", 0, held_submit("text")).unwrap();
+    let approval = records
+        .iter()
+        .find(|record| matches!(record.request.write, UserWrite::ChatDecide { .. }))
+        .unwrap();
+    assert!(matches!(
+        held.archive().restore_authored(approval.clone()),
+        Err(StoreError::Conflict(_))
+    ));
+    let turn = held_reads.reader().unwrap().chat_turn("shared").unwrap();
+    assert_eq!(turn.unwrap().chat_status(1).0, ChatStatus::AwaitingApproval);
+
+    // An archive without the turn keeps the history and never runs it.
+    let (_dir, _archive, _lock, other, other_reads) = setup();
+    for record in records {
+        if !matches!(record.request.write, UserWrite::SetSetting { .. }) {
+            other.archive().restore_authored(record).unwrap();
+        }
+    }
+    let turn = other_reads.reader().unwrap().chat_turn("shared").unwrap();
+    assert_eq!(turn.unwrap().chat_status(1).0, ChatStatus::Queued);
+    assert!(matches!(
+        take(&other, "run", 1),
+        Err(StoreError::NotFound(_))
+    ));
 }

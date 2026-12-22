@@ -1,22 +1,24 @@
-//! Chat actions as `send`, `start --in` and `answer` make them and the
-//! extension sees them. The daemon's writer stores them
-//! ([`polylogue_store::chat_actions`]); this module checks requests and
-//! shapes the answers.
+//! Web-chat turns as `send`, `start --in` and `answer` make them and the
+//! extension sees them. Each is a delivery through the browser extension,
+//! whose steps the daemon's writer checks ([`polylogue_store::chat_turns`]);
+//! this module checks requests and shapes the answers.
 //!
 //! A new conversation drafts unless it asks to submit; a turn into an
 //! existing conversation, and a submit by anyone but the operator, waits
-//! for the operator's answer. One action is handed out
-//! at a time, as a claim that expires and returns the action to the queue
+//! for the operator's answer. One turn is handed out
+//! at a time, as a claim that expires and returns the turn to the queue
 //! if the extension goes quiet before sending. Once a send may have begun,
 //! an expired claim has an unknown outcome and is not queued again. Replies
 //! come back only through the usual capture.
 
 use polylogue_model::BlobHash;
-use polylogue_model::user::{CHAT_CLAIM_MS, ChatAction, ChatEvent, ChatStatus};
-use polylogue_model::user::{ChatAttachment, NewChatAction};
+use polylogue_model::authored::DeliveryRecord;
+use polylogue_model::chat::{CHAT_CLAIM_MS, ChatAttachment, ChatStatus, ChatStepKind, ChatTurn};
+use polylogue_model::live::channel::Channel;
+use polylogue_model::user::Delivery;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
 /// The providers whose pages the extension can draft and submit on, by
@@ -134,59 +136,50 @@ pub(crate) fn check_request(req: &ChatRequest) -> Result<(), ChatActionRefusal> 
     Ok(())
 }
 
-/// Checks a request and makes the row the writer stores. `files` are the
-/// attachments already stored as blobs. The destination and authenticated
-/// author determine whether the operator must approve a submit.
-pub fn new_action(
-    request_key: &str,
-    req: &ChatRequest,
+/// Checks a request and makes the delivery the writer stores. `files` are
+/// already stored as blobs. The destination and authenticated author
+/// determine whether the operator must approve a submit.
+pub fn new_turn(
+    request: ChatRequest,
     files: Vec<ChatAttachment>,
     authorship: &polylogue_model::authorship::Authorship,
-) -> Result<NewChatAction, ChatActionRefusal> {
-    check_request(req)?;
+) -> Result<Delivery, ChatActionRefusal> {
+    use polylogue_model::{DeliveryEvent, DeliverySender};
+    check_request(&request)?;
     for file in &files {
         check_file_name(&file.name)?;
     }
-    // Only the refusal code crosses the browser boundary, never action contents.
-    let Ok(request) = serde_json::to_value(req) else {
-        return Err(ChatActionRefusal(polylogue_model::Code::InvalidAction));
-    };
-    let mut hashed = request.clone();
-    // A file's name and media type are what the provider is handed with its
-    // bytes, so they are part of what the request asks for.
-    hashed["files"] = json!(
-        files
-            .iter()
-            .map(
-                |f| json!({"blob": f.blob.to_string(), "name": f.name, "media_type": f.media_type})
-            )
-            .collect::<Vec<_>>()
-    );
-    let Ok(hash) = canonical_json::canonical_hash("polylogue-browser-action", &hashed) else {
-        return Err(ChatActionRefusal(polylogue_model::Code::InvalidAction));
-    };
-    let request_hash = BlobHash(*hash.as_bytes());
-    Ok(NewChatAction {
-        id: uuid::Uuid::now_v7().to_string(),
-        request_key: request_key.to_owned(),
-        request_hash,
-        request,
-        stage_only: !req.submit,
-        needs_approval: req.submit
-            && (req.conversation.is_some() || !authorship.may_approve_chat()),
-        attachments: files,
+    let recipient = (request.conversation.as_deref()).and_then(|conversation| {
+        polylogue_sources::browser_capture::session_for(&request.provider, conversation)
+    });
+    Ok(Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: recipient.map(|session| session.to_string()),
+        sender: DeliverySender::Act,
+        event: if request.conversation.is_some() {
+            DeliveryEvent::Message
+        } else {
+            DeliveryEvent::FirstTurn
+        },
+        cwd: None,
+        text: request.text,
+        refs: Vec::new(),
+        left_out: Vec::new(),
+        read_position: None,
+        channel: Some(Channel::Browser),
+        control: None,
+        chat: Some(Box::new(ChatTurn {
+            needs_approval: request.submit
+                && (request.conversation.is_some() || !authorship.may_approve_chat()),
+            provider: request.provider,
+            conversation: request.conversation,
+            project: request.project,
+            model: request.model,
+            effort: request.effort,
+            submit: request.submit,
+            attachments: files,
+        })),
     })
-}
-
-/// A file's attachment row, once its bytes are stored under `blob`.
-pub fn attachment(file: &ChatFile, blob: BlobHash) -> ChatAttachment {
-    ChatAttachment {
-        id: uuid::Uuid::now_v7().to_string(),
-        blob,
-        name: file.name.clone(),
-        media_type: file.media_type.clone(),
-        size: file.bytes.len() as u64,
-    }
 }
 
 pub(super) fn iso(ms: i64) -> Option<String> {
@@ -195,34 +188,34 @@ pub(super) fn iso(ms: i64) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-/// One chat action as the CLI and the extension read it: the request as
+/// One web-chat turn as the CLI and the extension read it: the request as
 /// queued, then where it stands.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ActionSummary {
     #[serde(flatten)]
     pub request: ChatRequest,
+    /// The delivery that carries the turn.
     pub id: String,
     pub attachments: Vec<AttachmentSummary>,
-    #[schemars(with = "String")]
     pub status: ChatStatus,
-    pub phase: String,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
     /// The extension instance whose claim has not expired.
     pub claimed_by: Option<String>,
     pub claim_expires_at: Option<String>,
     pub needs_approval: bool,
-    /// The detail of the latest failed or blocked outcome.
+    /// Why the extension stopped before submitting, while that still holds
+    /// the turn.
     pub last_error: Option<String>,
-    /// What the extension reported last about the sent turn.
+    /// What the extension reported last about the drafted or sent turn.
     pub receipt: Option<Value>,
-    pub events: Vec<ChatEvent>,
 }
 
-/// A file a chat action attaches, without its bytes.
+/// A file a turn attaches, without its bytes.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentSummary {
+    /// Its position in the turn, from 0.
     pub id: String,
     pub name: String,
     pub media_type: String,
@@ -231,57 +224,55 @@ pub struct AttachmentSummary {
     pub hash: String,
 }
 
-/// One action as the CLI and the extension read it, at `now`. Its stored
-/// request is the [`ChatRequest`] it was queued with.
-pub fn view(a: &ChatAction, now: i64) -> Result<ActionSummary, serde_json::Error> {
-    let (status, holder) = a.status(now);
-    let last = a.events.last();
-    let claim = a
-        .events
-        .iter()
+/// The web-chat turn `record` carries, at `now`; none for another delivery.
+pub fn view(record: &DeliveryRecord, now: i64) -> Option<ActionSummary> {
+    let turn = record.prepared.chat.as_deref()?;
+    let (status, holder) = record.chat_status(now);
+    let claim = record
+        .chat_steps()
         .rev()
-        .find(|e| {
-            polylogue_model::user::ChatEventKind::from_name(&e.kind)
-                .is_some_and(polylogue_model::user::ChatEventKind::holds_claim)
-        })
-        .filter(|_| holder.is_some());
-    // The refusal that explains where it stands now: none once the operator
-    // released a blocked action.
-    let failure = matches!(status, ChatStatus::Failed | ChatStatus::Blocked)
-        .then(|| {
-            a.events.iter().rev().find(|e| {
-                matches!(
-                    polylogue_model::user::chat_outcome(&e.kind),
-                    Some(ChatStatus::Failed | ChatStatus::Blocked)
-                )
-            })
-        })
-        .flatten()
-        .map(|e| e.detail.clone().unwrap_or_else(|| e.kind.clone()));
-    Ok(ActionSummary {
-        request: serde_json::from_value(a.request.clone())?,
-        id: a.id.clone(),
-        attachments: a
+        .find(|(_, step)| holder.is_some() && step.step.holds_claim());
+    let refused = record
+        .chat_steps()
+        .rev()
+        .find(|(_, step)| step.step == ChatStepKind::Refused)
+        .filter(|_| matches!(status, ChatStatus::Failed | ChatStatus::Blocked));
+    let last = record.events.last().map_or(record.at, |event| event.at);
+    Some(ActionSummary {
+        request: ChatRequest {
+            provider: turn.provider.clone(),
+            conversation: turn.conversation.clone(),
+            project: turn.project.clone(),
+            text: record.prepared.text.clone(),
+            model: turn.model.clone(),
+            effort: turn.effort.clone(),
+            submit: turn.submit,
+        },
+        id: record.id.clone(),
+        attachments: turn
             .attachments
             .iter()
-            .map(|x| AttachmentSummary {
-                id: x.id.clone(),
-                name: x.name.clone(),
-                media_type: x.media_type.clone(),
-                size: x.size,
-                hash: x.blob.to_string(),
+            .enumerate()
+            .map(|(position, file)| AttachmentSummary {
+                id: position.to_string(),
+                name: file.name.clone(),
+                media_type: file.media_type.clone(),
+                size: file.size,
+                hash: file.blob.to_string(),
             })
             .collect(),
         status,
-        phase: last.map_or("queued", |e| e.phase.as_str()).to_owned(),
-        created_at: iso(a.created_at),
-        updated_at: iso(last.map_or(a.created_at, |e| e.at)),
+        created_at: iso(record.at.unix_ms()),
+        updated_at: iso(last.unix_ms()),
         claimed_by: holder.map(str::to_owned),
-        claim_expires_at: claim.and_then(|e| iso(e.at.saturating_add(CHAT_CLAIM_MS))),
-        needs_approval: a.needs_approval,
-        last_error: failure,
-        receipt: a.events.iter().rev().find_map(|e| e.receipt.clone()),
-        events: a.events.clone(),
+        claim_expires_at: claim
+            .and_then(|(event, _)| iso(event.at.unix_ms().saturating_add(CHAT_CLAIM_MS))),
+        needs_approval: turn.needs_approval,
+        last_error: refused.and_then(|(event, _)| event.facts.detail.clone()),
+        receipt: record
+            .chat_steps()
+            .rev()
+            .find_map(|(_, step)| step.receipt.clone()),
     })
 }
 

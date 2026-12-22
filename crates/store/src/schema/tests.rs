@@ -388,6 +388,7 @@ fn delivery_facts_written_as_text_become_typed_once() {
             channel,
             reason,
             detail: Some(detail.into()),
+            chat: None,
         };
     /// A delivery as a format-2 build wrote it, its expected channel and its
     /// events' expected facts.
@@ -921,6 +922,44 @@ fn a_control_body_that_cannot_be_read_is_refused_by_its_delivery() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert!(!columns.iter().any(|c| c == "control"), "{columns:?}");
+}
+
+/// Web-chat turns from before they were deliveries are refused by the first
+/// one's ID, and their file stays at its format with the turn in it. A file
+/// without any opens, and its tables for them are gone.
+#[test]
+fn separate_chat_turns_are_refused_and_never_dropped() {
+    let open = |turn: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = authored_before_typed_facts(dir.path(), &[]);
+        if turn {
+            conn.execute_batch(
+                "INSERT INTO authored.chat_action(id,request_key,request_hash,request_json,
+                     stage_only,needs_approval,created_at,commit_number)
+                 VALUES('old-turn','key',x'00','{}',1,0,1,1)",
+            )
+            .unwrap();
+        }
+        let opened = archive_file::open(&conn, &AUTHORED, Some(2), &id());
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM authored.sqlite_schema WHERE type='table' AND name LIKE 'chat_action%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (opened, tables)
+    };
+    let (refused, tables) = open(true);
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::ConversionRefused { row, .. } if row == "chat_action old-turn"),
+        "{refused}"
+    );
+    assert_eq!(tables, 3);
+    let (opened, tables) = open(false);
+    assert_eq!(opened.unwrap(), AUTHORED.format());
+    assert_eq!(tables, 0);
 }
 
 /// Inserts a request that wrote nothing of its own but whose stored effect

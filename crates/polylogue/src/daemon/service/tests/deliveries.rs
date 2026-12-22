@@ -425,6 +425,7 @@ fn other_delivery(d: &test_daemon::TestDaemon, event: polylogue_model::DeliveryE
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         }),
     )
     .unwrap();

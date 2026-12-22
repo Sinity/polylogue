@@ -1,7 +1,7 @@
 //! Authored request payloads and their portable values. Storage and the
 //! clock that creates a request belong to the caller.
 
-use crate::{BlobHash, DeliveryOutcome, Timestamp, authorship::Authorship};
+use crate::{DeliveryOutcome, Timestamp, authorship::Authorship};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -315,35 +315,20 @@ pub enum UserWrite {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         machine: Option<String>,
     },
-    /// A chat action the operator queued; a resent request finds the
-    /// action it made.
-    ChatEnqueue(NewChatAction),
-    /// The extension instance `by` takes the oldest queued chat action;
+    /// The extension instance `by` takes the oldest queued web-chat turn;
     /// `NotFound` when none is queued or another is out.
     ChatClaim {
         by: String,
     },
+    /// What the instance holding a turn's claim reports.
     ChatUpdate {
-        action: String,
-        claim: ChatClaim,
-        update: Box<ChatUpdate>,
+        delivery: String,
+        claim: crate::chat::ChatClaim,
+        update: Box<crate::chat::ChatUpdate>,
     },
-    /// Immutable inputs of earlier authored requests. Their canonical hashes
-    /// include the supplied phase. Never admitted as new reports.
-    #[serde(rename = "chat_report")]
-    HistoricalChatReport {
-        action: String,
-        by: String,
-        outcome: String,
-        phase: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        receipt: Option<serde_json::Value>,
-    },
-    /// The operator approves or declines a held submit.
+    /// The operator approves or declines a held web-chat turn.
     ChatDecide {
-        action: String,
+        delivery: String,
         approve: bool,
         by: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -352,7 +337,6 @@ pub enum UserWrite {
     /// Resolve a conversation's held turn when first accepting the answer.
     ChatDecideConversation {
         session: crate::SessionId,
-        provider: String,
         approve: bool,
         by: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -406,6 +390,9 @@ pub struct Delivery {
     /// The act a `control` delivery carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<crate::delivery::Control>,
+    /// The web-chat turn a delivery through the browser extension carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Box<crate::chat::ChatTurn>>,
 }
 
 /// A reference or section a delivery did not include, and why.
@@ -426,6 +413,8 @@ impl UserWrite {
             channel,
             reason,
             detail,
+            // The writer alone records a web-chat turn's steps.
+            chat: _,
         } = facts;
         Self::DeliveryEvent {
             delivery: delivery.into(),
@@ -580,30 +569,6 @@ impl<W> UserRequest<W> {
     }
 }
 
-/// A new chat action, as the writer stores it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct NewChatAction {
-    pub id: String,
-    /// The request's idempotency key: a resent request is the same action.
-    pub request_key: String,
-    /// BLAKE3 of the request's JSON.
-    pub request_hash: BlobHash,
-    pub request: serde_json::Value,
-    pub stage_only: bool,
-    pub needs_approval: bool,
-    pub attachments: Vec<ChatAttachment>,
-}
-
-/// A file attached to a chat action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ChatAttachment {
-    pub id: String,
-    pub blob: BlobHash,
-    pub name: String,
-    pub media_type: String,
-    pub size: u64,
-}
-
 /// A new import job, as the writer stores it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct NewImportJob {
@@ -666,322 +631,6 @@ pub struct ImportJobReport {
     pub counts: ImportJobCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-}
-
-/// The originating claim request distinguishes successive runs by one profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChatClaim {
-    pub by: String,
-    pub generation: String,
-}
-
-/// The document and provider account checked at the end of preparation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChatBinding {
-    pub tab: u64,
-    pub document: String,
-    pub scope: String,
-}
-
-crate::stored_names! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ChatFailure {
-        ProviderWarning => "provider_warning",
-        RateLimited => "rate_limited",
-        SafetyLocked => "safety_locked",
-        AuthChallenge => "auth_challenge",
-        CapabilityMismatch => "capability_mismatch",
-        ProviderDrift => "provider_drift",
-        NetworkError => "network_error",
-        Failed => "failed",
-    }
-}
-
-/// Only BeginSubmit spends permission. A confirmation carries the actual
-/// capture coordinate, even if it arrives after the worker lost its reply.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ChatUpdate {
-    Renew {},
-    BeginSubmit {
-        binding: ChatBinding,
-    },
-    Drafted {
-        url: String,
-        model: Option<String>,
-        effort: Option<String>,
-        project: Option<String>,
-        attachment_count: u64,
-    },
-    FailedBeforeTransfer {
-        reason: ChatFailure,
-        detail: String,
-    },
-    OutcomeUnknown {
-        detail: String,
-    },
-    Submitted {
-        binding: ChatBinding,
-        conversation: String,
-        turn: String,
-        capture: Box<crate::capture_log::Receipt>,
-        evidence: serde_json::Value,
-    },
-}
-
-/// How long an extension's chat claim lasts, in milliseconds.
-pub const CHAT_CLAIM_MS: i64 = 180_000;
-/// One thing that happened to a chat action.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ChatEvent {
-    pub request: String,
-    pub at: i64,
-    pub kind: String,
-    pub phase: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<serde_json::Value>,
-}
-
-crate::stored_names! {
-    /// Where a chat action stands.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ChatStatus {
-        AwaitingApproval => "awaiting_approval",
-        Queued => "queued",
-        Claimed => "claimed",
-        Drafted => "drafted",
-        Submitted => "submitted",
-        OutcomeUnknown => "outcome_unknown",
-        Blocked => "blocked",
-        Failed => "failed",
-        Cancelled => "cancelled",
-    }
-}
-
-impl ChatStatus {
-    pub fn finished(self) -> bool {
-        matches!(
-            self,
-            Self::Drafted | Self::Submitted | Self::Failed | Self::Cancelled
-        )
-    }
-}
-
-crate::stored_names! {
-    /// What a chat action event records, besides a [`ChatFailure`], whose
-    /// name is the event's kind. The writer, the fold, its SQL aggregate and
-    /// the views read these names and no others.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ChatEventKind {
-        /// Queued needing the operator's approval.
-        AwaitingApproval => "awaiting_approval",
-        /// Queued for the extension.
-        Queued => "queued",
-        Approved => "approved",
-        Declined => "declined",
-        /// The operator released an action blocked before submission.
-        Resumed => "resumed",
-        Claimed => "claimed",
-        Renew => "renew",
-        /// Archived inputs only: an older extension's renewal, which with
-        /// phase `sending` began submission.
-        Progress => "progress",
-        BeginSubmit => "begin_submit",
-        Drafted => "drafted",
-        Submitted => "submitted",
-        OutcomeUnknown => "outcome_unknown",
-    }
-}
-
-impl ChatEventKind {
-    /// Whether the event is the holder's: it renews an unexpired claim.
-    pub fn holds_claim(self) -> bool {
-        matches!(
-            self,
-            Self::Claimed | Self::Renew | Self::Progress | Self::BeginSubmit
-        )
-    }
-
-    /// Whether the event spent permission to submit.
-    pub fn began_submission(self, phase: &str) -> bool {
-        self == Self::BeginSubmit || (self == Self::Progress && phase == "sending")
-    }
-
-    /// Whether the event is an operator's answer.
-    pub fn is_answer(self) -> bool {
-        matches!(self, Self::Approved | Self::Declined | Self::Resumed)
-    }
-}
-
-/// Terminal and uncertain outcomes in the retained event history.
-pub fn chat_outcome(kind: &str) -> Option<ChatStatus> {
-    Some(match ChatEventKind::from_name(kind) {
-        Some(ChatEventKind::Drafted) => ChatStatus::Drafted,
-        Some(ChatEventKind::Submitted) => ChatStatus::Submitted,
-        Some(ChatEventKind::OutcomeUnknown) => ChatStatus::OutcomeUnknown,
-        Some(_) => return None,
-        None => match ChatFailure::from_name(kind)? {
-            ChatFailure::RateLimited
-            | ChatFailure::AuthChallenge
-            | ChatFailure::SafetyLocked
-            | ChatFailure::ProviderWarning => ChatStatus::Blocked,
-            ChatFailure::Failed
-            | ChatFailure::NetworkError
-            | ChatFailure::CapabilityMismatch
-            | ChatFailure::ProviderDrift => ChatStatus::Failed,
-        },
-    })
-}
-
-/// A stored chat action with everything that happened to it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ChatAction {
-    pub id: String,
-    pub request_key: String,
-    pub request_hash: BlobHash,
-    pub request: serde_json::Value,
-    pub stage_only: bool,
-    pub needs_approval: bool,
-    pub created_at: i64,
-    pub execution: crate::authored::RunsHere,
-    pub attachments: Vec<ChatAttachment>,
-    pub events: Vec<ChatEvent>,
-}
-
-impl ChatAction {
-    /// Why a fresh decision cannot be applied to a turn that is no longer held.
-    pub fn answer_conflict(&self) -> String {
-        let id = &self.id;
-        let Some(event) = self
-            .events
-            .iter()
-            .rev()
-            .find(|e| ChatEventKind::from_name(&e.kind).is_some_and(ChatEventKind::is_answer))
-        else {
-            return format!("the chat action {id} is not held for an answer");
-        };
-        let decision = match event.kind.as_str() {
-            "approved" => "allowed",
-            "resumed" => "released",
-            _ => "denied",
-        };
-        let by = event.by.as_deref().unwrap_or("someone");
-        format!("already_answered: the held turn {id} was {decision} by {by}")
-    }
-
-    /// The state at `now`, and the instance holding an unexpired claim.
-    pub fn status(&self, now: i64) -> (ChatStatus, Option<&str>) {
-        chat_state(self.needs_approval, &self.events).status(now)
-    }
-
-    /// The instance that started sending may still confirm the outcome, without
-    /// renewing its claim.
-    pub fn unconfirmed_submitter(&self, now: i64) -> Option<&str> {
-        let state = chat_state(self.needs_approval, &self.events);
-        (state.status(now).0 == ChatStatus::OutcomeUnknown)
-            .then_some(state.sending_by)
-            .flatten()
-    }
-}
-
-/// The same constant-space fold serves history and ordered SQL aggregates.
-/// The writer checks generations before appending live facts. A historical
-/// sending phase also spends permission, even if later progress changed it.
-pub struct ChatState<S> {
-    status: ChatStatus,
-    claim: Option<(S, i64)>,
-    sending_by: Option<S>,
-}
-
-impl<S: Clone + Eq> ChatState<S> {
-    pub fn new(needs_approval: bool) -> Self {
-        Self {
-            status: if needs_approval {
-                ChatStatus::AwaitingApproval
-            } else {
-                ChatStatus::Queued
-            },
-            claim: None,
-            sending_by: None,
-        }
-    }
-
-    pub fn observe(&mut self, kind: &str, phase: &str, by: Option<S>, at: i64) {
-        use ChatEventKind as K;
-        let expires = at.saturating_add(CHAT_CLAIM_MS);
-        let Some(named) = K::from_name(kind) else {
-            if let Some(next) = chat_outcome(kind) {
-                self.status = next;
-                self.claim = None;
-            }
-            return;
-        };
-        match named {
-            K::Approved => self.status = ChatStatus::Queued,
-            // The operator releases an action refused before submission,
-            // blocked or final. Approval stays in its history.
-            K::Resumed
-                if self.sending_by.is_none()
-                    && matches!(self.status, ChatStatus::Blocked | ChatStatus::Failed) =>
-            {
-                self.status = ChatStatus::Queued;
-            }
-            K::Declined => self.status = ChatStatus::Cancelled,
-            K::Claimed
-                if self.sending_by.is_none()
-                    && matches!(self.status, ChatStatus::Queued | ChatStatus::Claimed) =>
-            {
-                self.status = ChatStatus::Claimed;
-                self.claim = by.map(|by| (by, expires));
-            }
-            K::Renew | K::Progress | K::BeginSubmit => {
-                if self.status == ChatStatus::Claimed
-                    && let Some((holder, until)) = &mut self.claim
-                    && by.as_ref() == Some(&*holder)
-                    && at <= *until
-                {
-                    if named.began_submission(phase) {
-                        self.sending_by.get_or_insert_with(|| holder.clone());
-                    }
-                    *until = expires;
-                }
-            }
-            K::Drafted | K::Submitted | K::OutcomeUnknown => {
-                if let Some(next) = chat_outcome(kind) {
-                    self.status = next;
-                    self.claim = None;
-                }
-            }
-            K::AwaitingApproval | K::Queued | K::Resumed | K::Claimed => {}
-        }
-    }
-
-    pub fn status(&self, now: i64) -> (ChatStatus, Option<S>) {
-        match (self.status, &self.claim) {
-            (ChatStatus::Claimed, Some((by, until))) if *until >= now => {
-                (self.status, Some(by.clone()))
-            }
-            (ChatStatus::Claimed, _) if self.sending_by.is_some() => {
-                (ChatStatus::OutcomeUnknown, None)
-            }
-            (ChatStatus::Claimed, _) => (ChatStatus::Queued, None),
-            _ => (self.status, None),
-        }
-    }
-}
-
-fn chat_state(needs_approval: bool, events: &[ChatEvent]) -> ChatState<&str> {
-    let mut state = ChatState::new(needs_approval);
-    for e in events {
-        state.observe(&e.kind, &e.phase, e.by.as_deref(), e.at);
-    }
-    state
 }
 
 /// How long an extension's import job claim lasts, in milliseconds.

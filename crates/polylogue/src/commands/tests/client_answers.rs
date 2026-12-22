@@ -33,7 +33,6 @@ const ASKED: &[(&str, &[&str])] = &[
     ("rows", &["session:claude-code:s1", "brief"]),
     ("rows", &["session:claude-code:missing", "brief"]),
     ("rows", &["parser", "brief", "--cwd", "/synthetic"]),
-    ("rows", &["chat_actions"]),
     ("rows", &["import_jobs where state:waiting"]),
     (
         "rows",

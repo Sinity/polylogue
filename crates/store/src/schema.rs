@@ -152,6 +152,17 @@ DROP TABLE annotation_current;",
         // when written (`reading_version`), so a reader can tell a re-parse
         // from a changed source. Earlier links have none: unknown.
         "ALTER TABLE annotation_link ADD COLUMN reading_version TEXT;",
+        // A turn for a web chat is a delivery through the browser extension:
+        // what it carries besides its text (`delivery.chat`) and the step an
+        // event records (`delivery_event.chat`), each as JSON.
+        // `refuse_separate_chat_turns` stops here at a file whose turns are in the
+        // tables the next addition drops.
+        "ALTER TABLE delivery ADD COLUMN chat TEXT;
+ALTER TABLE delivery_event ADD COLUMN chat TEXT;
+CREATE INDEX delivery_chat ON delivery(at, id) WHERE chat IS NOT NULL;",
+        "DROP TABLE chat_action_event;
+DROP TABLE chat_action_attachment;
+DROP TABLE chat_action;",
     ],
     conversions: &[
         Conversion {
@@ -162,8 +173,32 @@ DROP TABLE annotation_current;",
             format: 6,
             run: crate::annotations::current_revisions::convert,
         },
+        Conversion {
+            format: 8,
+            run: refuse_separate_chat_turns,
+        },
     ],
 };
+
+/// Web-chat turns stored before they were deliveries have no reader: the
+/// file stays at its format, whole, for the build that wrote them.
+fn refuse_separate_chat_turns(conn: &Connection, schema: &str) -> Result<()> {
+    use crate::row::Rows as _;
+    let turn: Option<String> = conn.scalar_optional(
+        &format!("SELECT id FROM {schema}.chat_action ORDER BY created_at, id LIMIT 1"),
+        [],
+    )?;
+    match turn {
+        None => Ok(()),
+        Some(id) => Err(StoreError::ConversionRefused {
+            database: "authored",
+            row: format!("chat_action {id}"),
+            problem: "it is a web-chat turn from before turns were deliveries, which this build cannot read"
+                .into(),
+        }),
+    }
+}
+
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,
     base: include_str!("schema/queries.sql"),

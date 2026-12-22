@@ -369,6 +369,7 @@ pub(crate) fn context(
         read_position: Some(prepared_position),
         channel: None,
         control: None,
+        chat: None,
     });
     // The advisory's cooldown starts when it is handed to the hook.
     if record.is_some()
@@ -420,6 +421,7 @@ pub(crate) fn delivery_event(
             | polylogue_model::DeliveryOutcome::Tracking
             | polylogue_model::DeliveryOutcome::Closed
             | polylogue_model::DeliveryOutcome::Routed
+            | polylogue_model::DeliveryOutcome::Progress
     ) {
         return Failure::bad_value("that event requires native delivery evidence").answer();
     }

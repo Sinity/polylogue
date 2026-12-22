@@ -91,6 +91,7 @@ fn accepted() -> Vec<PreparedRequest> {
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         }),
     ];
     let mut ids = Vec::new();

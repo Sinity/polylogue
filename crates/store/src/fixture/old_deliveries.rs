@@ -95,6 +95,7 @@ pub fn write(conn: &Connection, deliveries: &[OldDelivery<'_>]) -> Result<()> {
             channel: None,
             reason: None,
             detail: Some(detail.into()),
+            chat: None,
         },
     };
     for old in deliveries {
@@ -112,6 +113,7 @@ pub fn write(conn: &Connection, deliveries: &[OldDelivery<'_>]) -> Result<()> {
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         };
         let mut record = DeliveryRecord {
             signal: None,

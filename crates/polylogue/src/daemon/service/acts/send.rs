@@ -261,6 +261,7 @@ pub(crate) fn send(
                 read_position: None,
                 channel: chosen.as_ref().ok().copied(),
                 control: None,
+                chat: None,
             }),
         )?;
         if prepared.repeat {

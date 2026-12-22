@@ -49,6 +49,8 @@ stored_names! {
         /// idle session; Claude Code's also adds a message to a running turn
         /// at its next tool result.
         Inbox => "inbox",
+        /// The browser extension, which writes a turn into a web chat's page.
+        Browser => "browser",
     }
 }
 

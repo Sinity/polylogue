@@ -4,7 +4,7 @@ use crate::row::decode_name;
 use crate::row::{Rows as _, row};
 use polylogue_model::Timestamp;
 use polylogue_model::authored::*;
-use polylogue_model::user::{ChatAction, ImportJob};
+use polylogue_model::user::ImportJob;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
@@ -15,8 +15,6 @@ row! {
     statements {
         const DELIVERIES_AT = "SELECT id FROM authored.delivery WHERE commit_number=?1
             UNION SELECT delivery FROM authored.delivery_event WHERE commit_number=?1 ORDER BY 1";
-        const CHATS_AT = "SELECT id FROM authored.chat_action WHERE commit_number=?1
-            UNION SELECT action FROM authored.chat_action_event WHERE commit_number=?1 ORDER BY 1";
         const IMPORT_JOBS_AT = "SELECT id FROM authored.import_job WHERE commit_number=?1
             UNION SELECT job FROM authored.import_job_event WHERE commit_number=?1 ORDER BY 1";
     }
@@ -30,11 +28,12 @@ row! {
         request: String,
         channel: Option<String>,
         reason: Option<String>,
+        chat: Option<String>,
     }
     statements {
-        const OF_DELIVERY = "SELECT outcome,at,detail,request,channel,reason FROM authored.delivery_event
-            WHERE delivery=?1 ORDER BY at,request";
-        const OF_DELIVERY_AT = "SELECT outcome,at,detail,request,channel,reason FROM authored.delivery_event
+        const OF_DELIVERY = concat!("SELECT outcome,at,detail,request,channel,reason,chat FROM authored.delivery_event ev
+            WHERE delivery=?1 ORDER BY ", event_order!("(SELECT execution FROM authored.delivery WHERE id=?1)", "ev", ""));
+        const OF_DELIVERY_AT = "SELECT outcome,at,detail,request,channel,reason,chat FROM authored.delivery_event
             WHERE delivery=?1 AND commit_number=?2 ORDER BY at,request";
     }
 }
@@ -53,9 +52,10 @@ row! {
         read_position: Option<String>,
         channel: Option<String>,
         control: Option<String>,
+        chat: Option<String>,
     }
     statements {
-        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,read_position,channel,control
+        const OF_ID = "SELECT recipient_kind,recipient_id,sender,event,cwd,at,body,refs_json,left_out_json,read_position,channel,control,chat
             FROM authored.delivery WHERE id=?1";
     }
 }
@@ -81,6 +81,10 @@ pub(crate) fn delivery_events(
                     .map(|json| serde_json::from_str(&json))
                     .transpose()?,
                 detail: row.detail,
+                chat: row
+                    .chat
+                    .map(|json| serde_json::from_str(&json))
+                    .transpose()?,
             },
         });
         Ok(ControlFlow::Continue(()))
@@ -134,6 +138,10 @@ fn delivery(conn: &Connection, id: &str) -> Result<DeliveryRecord> {
                 .control
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?,
+            chat: row
+                .chat
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?,
         },
         at: time(row.at)?,
         events: Vec::new(),
@@ -161,16 +169,6 @@ pub(crate) fn capture(
         effect.deliveries.push(DeliveryChange {
             delivery: delivery(conn, &id)?,
             added_events: delivery_events(conn, &id, Some(counter))?,
-        });
-    }
-    for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::CHATS_AT, [counter])? {
-        let mut action = crate::chat_actions::read(conn, &id)?
-            .ok_or_else(|| StoreError::NotFound(id.clone()))?;
-        let mut added_events = std::mem::take(&mut action.events);
-        added_events.retain(|event| event.request == request.id);
-        effect.chats.push(ChatChange {
-            action,
-            added_events,
         });
     }
     for AuthoredIdRow { id } in conn.all(&AuthoredIdRow::IMPORT_JOBS_AT, [counter])? {
@@ -264,7 +262,7 @@ pub(crate) fn insert_delivery(
     } else {
         RunsHere::Live
     };
-    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution,channel,control) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str(),d.channel.map(|c| c.as_str()),d.control.as_ref().map(serde_json::to_string).transpose()?])?;
+    conn.execute("INSERT INTO authored.delivery(id,recipient_kind,recipient_id,sender,event,cwd,at,content_hash,bytes,body,refs_json,left_out_json,commit_number,read_position,execution,channel,control,chat) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",params![value.id,d.recipient_kind,d.recipient_id,d.sender.as_str(),d.event.as_str(),d.cwd,value.at.unix_ms(),&blake3::hash(d.text.as_bytes()).as_bytes()[..],crate::to_i64(d.text.len(), "delivery size is out of range")?,crate::encoding::pack_text(&d.text)?,serde_json::to_string(&d.refs)?,serde_json::to_string(&d.left_out)?,counter,d.read_position.as_ref().map(ToString::to_string),execution.as_str(),d.channel.map(|c| c.as_str()),d.control.as_ref().map(serde_json::to_string).transpose()?,d.chat.as_ref().map(serde_json::to_string).transpose()?])?;
     if let Some(mut signal) = value.signal.clone() {
         if historical {
             signal.execution = RunsHere::Historical;
@@ -315,65 +313,27 @@ pub(crate) fn insert_delivery_event(
             facts.outcome.as_str()
         )));
     }
-    conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number,channel,reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![delivery,facts.outcome.as_str(),event.at.unix_ms(),facts.detail,event.request,counter,facts.channel.map(|c| c.as_str()),facts.reason.as_ref().map(serde_json::to_string).transpose()?])?;
+    conn.execute("INSERT INTO authored.delivery_event(delivery,outcome,at,detail,request,commit_number,channel,reason,chat) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![delivery,facts.outcome.as_str(),event.at.unix_ms(),facts.detail,event.request,counter,facts.channel.map(|c| c.as_str()),facts.reason.as_ref().map(serde_json::to_string).transpose()?,facts.chat.as_ref().map(serde_json::to_string).transpose()?])?;
     Ok(())
 }
-fn append_delivery(conn: &Connection, change: &DeliveryChange, counter: i64) -> Result<()> {
+fn append_delivery(
+    conn: &Connection,
+    change: &DeliveryChange,
+    counter: i64,
+    historical: bool,
+) -> Result<()> {
     let id = &change.delivery.id;
+    let known = delivery_events(conn, id, None)?;
+    if historical {
+        let steps = change.delivery.events.iter().chain(&change.added_events);
+        crate::chat_turns::refuse_foreign_steps(conn, id, &known, steps)?;
+    }
     append_new(
-        &delivery_events(conn, id, None)?,
+        &known,
         &change.delivery.events,
         &change.added_events,
         |e| &e.request,
         |event| insert_delivery_event(conn, id, event, counter),
-    )
-}
-fn insert_chat(
-    conn: &Connection,
-    change: &ChatChange,
-    counter: i64,
-    historical: bool,
-) -> Result<()> {
-    let value: &ChatAction = &change.action;
-    if let Some(old) = crate::chat_actions::read(conn, &value.id)? {
-        // Transferred history cannot grant a local action permission, revoke
-        // its lease, or supply a confirmation for a different execution.
-        if (historical
-            && old.execution == RunsHere::Live
-            && value
-                .events
-                .iter()
-                .chain(&change.added_events)
-                .any(|event| !old.events.contains(event)))
-            || old.request_key != value.request_key
-            || old.request_hash != value.request_hash
-            || old.request != value.request
-            || old.stage_only != value.stage_only
-            || old.needs_approval != value.needs_approval
-            || old.created_at != value.created_at
-            || old.attachments != value.attachments
-        {
-            return Err(StoreError::Conflict(value.id.clone()));
-        }
-        return Ok(());
-    }
-    let mut value = value.clone();
-    if historical {
-        value.execution = RunsHere::Historical;
-    }
-    crate::chat_actions::insert(conn, &value, counter)
-}
-fn append_chat(conn: &Connection, change: &ChatChange, counter: i64) -> Result<()> {
-    let id = &change.action.id;
-    let known = crate::chat_actions::read(conn, id)?
-        .ok_or_else(|| StoreError::NotFound(id.into()))?
-        .events;
-    append_new(
-        &known,
-        &change.action.events,
-        &change.added_events,
-        |e| &e.request,
-        |event| crate::chat_actions::insert_event(conn, id, event, counter),
     )
 }
 fn insert_import_job(
@@ -427,11 +387,7 @@ pub(super) fn apply(
     }
     for value in &effect.deliveries {
         insert_delivery(conn, &value.delivery, counter, historical)?;
-        append_delivery(conn, value, counter)?;
-    }
-    for value in &effect.chats {
-        insert_chat(conn, value, counter, historical)?;
-        append_chat(conn, value, counter)?;
+        append_delivery(conn, value, counter, historical)?;
     }
     crate::notices::apply(conn, effect, counter, historical)?;
     for value in &effect.import_jobs {
