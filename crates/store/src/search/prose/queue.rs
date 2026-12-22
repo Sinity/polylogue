@@ -47,9 +47,11 @@ fn owner(key: Key) -> Owner {
 /// The number of the last commit of the index `conn` has open.
 fn index_commit(conn: &Connection) -> Result<u64> {
     crate::meta_get(conn, "commit_number")?.map_or(Ok(0), |number| {
-        number
-            .parse()
-            .map_err(|_| StoreError::stored_data("the index's commit number is not a number"))
+        number.parse().map_err(|error| {
+            StoreError::stored_data(format!(
+                "the index's commit number is not a number: {error}"
+            ))
+        })
     })
 }
 
