@@ -98,6 +98,7 @@ pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
 pub use record::{AppendBucket, AppendCost, PerMessage, WriterRecord, append_cost, record};
 pub(crate) use record::{content_decoded, folded, records_summary};
+pub(crate) use session_rows::messages::key_ranges;
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;
@@ -709,6 +710,7 @@ impl IndexWriter {
                 stop.child(),
                 crate::memory::mib(crate::memory::SEARCH_CACHE),
             )?,
+            queue: queue.clone(),
             location: archive.clone(),
         };
 
@@ -1079,6 +1081,8 @@ struct IndexWriterThread {
     search: Search,
     /// Runs summary passes, sending their values here to be applied.
     summaries: summary_thread::SummaryThread,
+    /// This index's own queue, for the workers lent to it.
+    queue: Arc<WriterQueue>,
     location: Archive,
     /// Sessions whose current pending summaries serve a foreground write.
     /// Background arrivals keep their live deadline until the final summary
@@ -2012,6 +2016,10 @@ impl IndexWriterThread {
             // catch-up groups and nothing in this turn needs its commit:
             // every message below either waits for committed rows or
             // writes a transaction of its own.
+            if self.unread_fill && self.batch.is_some() {
+                // Nobody waits to see the archive's commits.
+                self.archive_behind |= std::mem::take(&mut follow_now);
+            }
             let waits = follow_now
                 || filled
                 || !(replacements.is_empty()
@@ -2044,6 +2052,7 @@ impl IndexWriterThread {
             });
             if let Some(ended) = ended {
                 self.commit_batch(ended);
+                follow_now |= self.unread_fill && self.archive_behind;
             }
             if follow_now {
                 self.follow_and_report();
@@ -2181,20 +2190,46 @@ impl IndexWriterThread {
                 // reads left to it in the same transaction.
                 let index = &self.index;
                 let steps = crate::write_failure::Steps::new(index, INDEX_WRITER, "index start");
+                let workers = self.queue.fold_workers(
+                    &self.files,
+                    &self.stop,
+                    summary_thread::after_fill_slots,
+                );
                 let cleared =
                     (|| -> std::result::Result<bool, crate::write_failure::StepFailed> {
+                        // Every batch has committed and only this thread
+                        // writes, so what the workers read holds below.
+                        let started = std::time::Instant::now();
+                        let apart = steps.step("apart read", {
+                            crate::index::file::IndexStart::recorded(index).and_then(|start| {
+                                start
+                                    .map(|_| {
+                                        session_rows::messages::statements_apart(
+                                            index,
+                                            workers.as_ref(),
+                                        )
+                                    })
+                                    .transpose()
+                            })
+                        })?;
+                        if let Some(workers) = &workers {
+                            steps.step(
+                                "read ahead",
+                                crate::summary::unread_fill::read_ahead(index, workers),
+                            )?;
+                        }
                         let tx = steps.step("begin", crate::unit::Unit::begin(index))?;
                         let cleared =
                             steps.step("clear start", crate::index::file::clear_start(&tx))?;
-                        if cleared {
-                            let started = std::time::Instant::now();
-                            let apart = steps.step(
+                        if let Some(apart) = apart {
+                            steps.step(
                                 "apart update",
-                                session_rows::messages::fill_statements_apart(&tx),
+                                session_rows::messages::mark_apart(&tx, &apart),
                             )?;
                             crate::log!(
                                 info,
-                                "writer: the filled index marks {apart} statements apart in {:.3} s",
+                                "writer: the filled index marks {} statements apart in {:.3} s",
+                                apart.len(),
                                 started.elapsed().as_secs_f64()
                             );
                         }
@@ -2348,7 +2383,8 @@ impl IndexWriterThread {
     /// The inputs.db commits are taken in newest first, [`FOLLOW_STEP`]
     /// commits to a transaction, so that from an empty index the newest
     /// inputs are in the catch-up order within seconds and parsed while
-    /// older commits are still being taken in. This returns after one step;
+    /// older commits are still being taken in; a fill nobody reads takes them
+    /// in at once. This returns after one step;
     /// the writer comes back while `archive_behind` says commits are left,
     /// and publishes the position once every commit up to it is in.
     fn follow_archive(&mut self) -> Result<()> {
@@ -2381,7 +2417,12 @@ impl IndexWriterThread {
         let (through, below) = taking.unwrap_or((followed.inputs, followed.inputs));
         let mut done = through >= followed.inputs;
         if through > kept.inputs {
-            let after = below.saturating_sub(FOLLOW_STEP).max(kept.inputs);
+            let step = if self.unread_fill {
+                u64::MAX
+            } else {
+                FOLLOW_STEP
+            };
+            let after = below.saturating_sub(step).max(kept.inputs);
             let before = tx.total_changes();
             capture::take_in_inputs(&tx, after, below, through)?;
             crate::assets::take_in_members(&tx, after, below)?;

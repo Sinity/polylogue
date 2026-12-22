@@ -22,6 +22,34 @@ pub(super) struct SummaryWorkers {
     pub submit: Arc<dyn Fn(SummaryJob) -> bool + Send + Sync>,
 }
 
+impl WriterQueue {
+    /// The parse workers lent to this index, `slots` of them at most, each
+    /// reading it with a page cache of `cache_mib`.
+    pub(super) fn fold_workers(
+        &self,
+        files: &IndexFiles,
+        stop: &crate::cancellation::Cancellation,
+        cache_mib: impl FnOnce(usize) -> (usize, i64),
+    ) -> Option<crate::summary::parallel::FoldWorkers> {
+        let workers = self.summary_workers.locked().clone()?;
+        let (slots, cache_mib) = cache_mib(workers.slots);
+        (slots > 0).then(|| crate::summary::parallel::FoldWorkers {
+            slots,
+            submit: workers.submit,
+            archive: self.location.clone(),
+            path: files.path.clone(),
+            cache_mib,
+            stop: stop.clone(),
+        })
+    }
+}
+
+/// Every lent worker, sharing the caches of the end of a fill.
+pub(super) fn after_fill_slots(slots: usize) -> (usize, i64) {
+    let mib = crate::memory::mib(crate::memory::AFTER_FILL_CACHES);
+    (slots, (mib / slots.max(1) as i64).max(1))
+}
+
 impl WriterSender {
     /// Lends parse workers that would otherwise be idle to independent folds.
     /// Submission returns false when a fold should run on the summary thread.
@@ -420,22 +448,16 @@ impl Worker {
         if crate::summary::unread_fill::running(conn)? {
             return Ok(0); // Its end marks every session and asks again.
         }
+        let remote_cache = self.cache_mib / 2;
+        let after_fill = self.after_fill;
         let workers = self
             .queue
-            .summary_workers
-            .locked()
-            .clone()
-            .and_then(|workers| {
-                let remote_cache = self.cache_mib / 2;
-                let slots = workers.slots.min(remote_cache as usize);
-                (slots > 0).then(|| crate::summary::parallel::FoldWorkers {
-                    slots,
-                    submit: workers.submit,
-                    archive: self.queue.location.clone(),
-                    path: self.files.path.clone(),
-                    cache_mib: remote_cache / slots as i64,
-                    stop: self.stopping.clone(),
-                })
+            .fold_workers(&self.files, &self.stopping, |slots| {
+                if after_fill {
+                    return after_fill_slots(slots);
+                }
+                let slots = slots.min(remote_cache as usize);
+                (slots, remote_cache / slots.max(1) as i64)
             });
         let local_cache = if workers.is_some() {
             (self.cache_mib + 1) / 2

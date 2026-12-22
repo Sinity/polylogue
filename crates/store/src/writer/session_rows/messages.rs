@@ -558,31 +558,61 @@ fn store_claim(tx: &Connection, existing: &MessageStatement, old: Option<i64>) -
     Ok(())
 }
 
-/// Sets every statement's `apart` at the end of a fill from empty, which
-/// left it unset; only the few statements that stand apart are written.
-pub(crate) fn fill_statements_apart(conn: &Connection) -> Result<usize> {
-    // UPDATE FROM stages all matching rows before writing. Bound each
-    // statement's temporary storage while keeping the whole fill in the
-    // transaction that clears index_start. Seek over gaps after withdrawals.
-    const KEYS: i64 = 65_536;
-    let mut update = conn.prepare(
-        "UPDATE message_parse SET apart=a.apart FROM statement_apart a
-         WHERE a.pk=message_parse.pk AND a.apart IS NOT NULL
-           AND message_parse.apart IS NOT a.apart
-           AND message_parse.pk BETWEEN ?1 AND ?2",
-    )?;
-    let mut changed = 0;
+/// Primary keys one read or write of a whole table covers at the end of a
+/// fill: a bounded share of the work for each worker.
+const KEYS: i64 = 65_536;
+
+/// The ranges of [`KEYS`] primary keys that hold rows of `table`. Keys of
+/// withdrawn rows leave gaps, which are sought over.
+pub(crate) fn key_ranges(conn: &Connection, table: &str) -> Result<Vec<(i64, i64)>> {
+    let mut ranges = Vec::new();
     let mut next =
-        conn.scalar_optional::<i64>("SELECT pk FROM message_parse ORDER BY pk LIMIT 1", [])?;
+        conn.scalar_optional::<i64>(&format!("SELECT pk FROM {table} ORDER BY pk LIMIT 1"), [])?;
     while let Some(first) = next {
         let last = first.saturating_add(KEYS - 1);
-        changed += update.execute([first, last])?;
+        ranges.push((first, last));
         next = conn.scalar_optional(
-            "SELECT pk FROM message_parse WHERE pk>?1 ORDER BY pk LIMIT 1",
+            &format!("SELECT pk FROM {table} WHERE pk>?1 ORDER BY pk LIMIT 1"),
             [last],
         )?;
     }
-    Ok(changed)
+    Ok(ranges)
+}
+
+/// The statements that stand apart, with how, for the end of a fill from
+/// empty, which left `apart` unset. The rows are read on `workers`, each
+/// from storage once the index has outgrown memory.
+pub(crate) fn statements_apart(
+    conn: &Connection,
+    workers: Option<&crate::summary::parallel::FoldWorkers>,
+) -> Result<Vec<(i64, i64)>> {
+    fn read(conn: &Connection, range: (i64, i64)) -> Result<Vec<(i64, i64)>> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT a.pk, a.apart FROM statement_apart a
+                 WHERE a.pk BETWEEN ?1 AND ?2 AND a.apart IS NOT NULL",
+            )?
+            .query_map(range, |row| <(i64, i64)>::try_from(row))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    let ranges = key_ranges(conn, "message_parse")?;
+    let apart = match workers {
+        Some(workers) => workers.map(conn, ranges, read)?,
+        None => ranges
+            .into_iter()
+            .map(|range| read(conn, range))
+            .collect::<Result<_>>()?,
+    };
+    Ok(apart.into_iter().flatten().collect())
+}
+
+/// Sets what [`statements_apart`] found; the other statements hold NULL.
+pub(crate) fn mark_apart(tx: &Connection, apart: &[(i64, i64)]) -> Result<()> {
+    let mut update = tx.prepare("UPDATE message_parse SET apart=?2 WHERE pk=?1")?;
+    for row in apart {
+        update.execute(*row)?;
+    }
+    Ok(())
 }
 
 pub(super) fn set_membership(

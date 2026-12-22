@@ -72,7 +72,7 @@ Recovery:
 
 ### A full disk or an I/O error in the index
 
-The index writer names the step of its work that failed in its failure report and journal line: `writer: index start: apart update: database or disk is full` for the end of a fill (`begin`, `clear start`, `apart update`, `deferred indexes`, `commit`), `writer: an index batch did not commit: commit: …` for a batch. When the failure is a full disk (`SQLITE_FULL`) or an I/O error (`SQLITE_IOERR…`), one more error line, starting with the connection and the step (`index writer: index start: apart update: SQLITE_FULL (13); …`), says what was left at that moment: each database file of the connection with its pages, its page limit and its log's size, and the free bytes and inodes of the filesystem holding the index and of the directory SQLite puts temporary files in (the first usable of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the working directory). An I/O error carries the operating system's error number where SQLite kept one. A full disk carries none, and the line says so: SQLite reports neither its cause nor the file, so a database at its page limit is the only full disk the line can attribute. SQLite's own error log reaches the journal as `sqlite:` lines, which name the file of an I/O error. The fill's end is tried again when catch-up next finds nothing pending.
+The index writer names the step of its work that failed in its failure report and journal line: `writer: index start: apart update: database or disk is full` for the end of a fill (`apart read`, `read ahead`, `begin`, `clear start`, `apart update`, `unread fill`, `commit`), `writer: an index batch did not commit: commit: …` for a batch. When the failure is a full disk (`SQLITE_FULL`) or an I/O error (`SQLITE_IOERR…`), one more error line, starting with the connection and the step (`index writer: index start: apart update: SQLITE_FULL (13); …`), says what was left at that moment: each database file of the connection with its pages, its page limit and its log's size, and the free bytes and inodes of the filesystem holding the index and of the directory SQLite puts temporary files in (the first usable of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the working directory). An I/O error carries the operating system's error number where SQLite kept one. A full disk carries none, and the line says so: SQLite reports neither its cause nor the file, so a database at its page limit is the only full disk the line can attribute. SQLite's own error log reaches the journal as `sqlite:` lines, which name the file of an I/O error. The fill's end is tried again when catch-up next finds nothing pending.
 
 ### Restoring one archive file
 
@@ -197,7 +197,8 @@ Every cache and every kind of work in flight has a fixed size. None depends on h
 | input bytes being parsed and held for the writer | 512 MiB |
 | composed message values a writer batch keeps | 256 MiB |
 | summary work in flight | 256 MiB |
-| what the first summary pass after a [fill nobody reads](architecture.md#one-path) may add to it, from the page cache that fill's writer gives back | 1.5 GiB |
+| what the first summary pass after a [fill nobody reads](architecture.md#one-path) may add to it, from the page cache that fill's writer gives back | 1.25 GiB |
+| the page caches of the workers in that pass and at the end of that fill, together | 256 MiB |
 | prepared sessions ([resident sessions](#the-daemons-cache)) | 512 MiB |
 
 Parse workers are as many as the usable physical cores (within the CPU quota), and no more than the read pool has connections for. More workers share the same bytes in flight rather than add to them, so the worker count is not limited by memory.

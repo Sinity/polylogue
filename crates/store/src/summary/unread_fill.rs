@@ -111,6 +111,32 @@ pub(crate) fn build_indexes(index: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Reads the tables the missing indexes are built from on `workers`: the
+/// writer builds an index by reading its table row by row, which from
+/// storage takes several times as long as from memory.
+pub(crate) fn read_ahead(index: &Connection, workers: &super::parallel::FoldWorkers) -> Result<()> {
+    fn read(index: &Connection, (table, first, last): (&str, i64, i64)) -> Result<()> {
+        // Named as no index, the count walks the table's own pages.
+        index.scalar::<i64>(
+            &format!("SELECT count(*) FROM {table} NOT INDEXED WHERE pk BETWEEN ?1 AND ?2"),
+            [first, last],
+        )?;
+        Ok(())
+    }
+    if missing_indexes(index)?.is_empty() {
+        return Ok(());
+    }
+    // The statements standing apart were found by reading `message`.
+    for table in ["event", "tool_call"] {
+        let ranges = crate::writer::key_ranges(index, table)?
+            .into_iter()
+            .map(|(first, last)| (table, first, last))
+            .collect();
+        workers.map(index, ranges, read)?;
+    }
+    Ok(())
+}
+
 fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
     let mut missing = Vec::new();
     for name in READ_INDEXES {

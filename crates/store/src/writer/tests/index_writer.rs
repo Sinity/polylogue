@@ -143,7 +143,6 @@ fn another_index_follows_the_existing_archive_writer() {
         .unwrap();
     assert!(writer.flush_rows().unwrap().errors.is_empty());
     let reader = private.reader().unwrap();
-    assert!(reader.item_state(&session).unwrap().unwrap().entries > 0);
     let checkpoint = reader.chain_state("input-during", source.chain).unwrap();
     let mut names = writer
         .chain_rows(
