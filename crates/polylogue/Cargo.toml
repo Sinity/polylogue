@@ -26,7 +26,6 @@ publish.workspace = true
 "../../docs/live-sessions.md" = ["every_docs_example_parses"]
 "../../docs/measures.md" = ["every_docs_example_parses"]
 "../../docs/operations.md" = ["every_docs_example_parses"]
-"../../docs/page-templates.md" = ["every_docs_example_parses"]
 "../../docs/page-text.md" = ["every_docs_example_parses"]
 "../../docs/page-working-copy.md" = ["every_docs_example_parses"]
 "../../docs/pages.md" = ["every_docs_example_parses"]
@@ -41,6 +40,7 @@ publish.workspace = true
 "../../docs/terminal.md" = ["every_docs_example_parses"]
 "../../docs/testing.md" = ["every_docs_example_parses"]
 "../../docs/transcripts.md" = ["every_docs_example_parses"]
+"../../docs/unbuilt.md" = ["every_docs_example_parses"]
 "../../docs/web-views.md" = ["every_docs_example_parses"]
 "../../docs/web.md" = ["every_docs_example_parses"]
 
