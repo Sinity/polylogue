@@ -3028,7 +3028,6 @@ impl IndexWriterThread {
                 ..Default::default()
             },
             settling,
-            ..Default::default()
         };
         write(&tx, &archive, &unit.changes, &mut unit.names)?;
         crate::fault::check(

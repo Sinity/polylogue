@@ -31,7 +31,7 @@ type FoldResult = Result<Option<(SessionWrite, u64)>>;
 /// What a lent worker did for one session.
 enum Done {
     Charged(Result<Option<Prepared>>),
-    Folded(FoldResult),
+    Folded(Box<FoldResult>),
     /// The parse pool was replaced with the job still in it, or the job
     /// panicked.
     Lost,
@@ -427,9 +427,9 @@ impl<'p, 'v> Rolling<'p, 'v> {
         let fold = fold.clone();
         let states = self.pass.end_states.clone();
         (self.workers.submit)(self.workers.job(move |read| {
-            answer.send(Done::Folded(
+            answer.send(Done::Folded(Box::new(
                 read.and_then(|read| fold.run(read, states.as_deref())),
-            ));
+            )));
         }))
         .then_some(ticket)
     }
@@ -487,7 +487,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
                 fold, kib, claim, ..
             } = entry.remove();
             let result = match done {
-                Done::Folded(result) => result?,
+                Done::Folded(result) => (*result)?,
                 _ => fold.run(read, self.pass.end_states.as_deref())?,
             };
             finish_fold(result, &mut progress.whole, &mut self.written.sessions);
