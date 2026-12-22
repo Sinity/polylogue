@@ -1,17 +1,17 @@
-//! Full-text search over prose (`text_fts`) and tool output (`output_fts`),
+//! Full-text search over prose ([`prose`]) and tool output (`output_fts`),
 //! and trigram search over commands and paths. Every search runs through
 //! the query language (`polylogue_query`), which applies the units'
-//! visibility rules; this module splits words as the index does, writes the
-//! statements that search the full-text files, and cuts a query result's
-//! snippet. The entries are held in several files beside the index
-//! ([`files`]) and ranked with the statistics of all of them ([`rank`]). The
-//! search thread computes entries shortly after their text commits
-//! (`search_pending`) and the writer applies them, and a flush writes every
-//! waiting entry before it returns; a recomputed search group queues every
-//! text again ([`files::refill`]).
+//! visibility rules; this module splits words as the indexes do, writes the
+//! statements that search them, and cuts a query result's snippet. The
+//! prose index is beside the index database, and so are the several files
+//! that hold tool output ([`files`]), ranked with the statistics of all of
+//! them ([`rank`]). The search threads write entries shortly after their
+//! rows commit (`prose_pending`, `output_pending`), and a flush writes
+//! every waiting entry before it returns; a recomputed search group queues
+//! everything again ([`files::refill`]).
 //!
-//! The indexes are contentless: a hit is a `text.id`, and its snippet is
-//! selected and cut from stored text.
+//! The indexes hold no text: a hit is a block, or for tool output a
+//! `text.id`, and its snippet is selected and cut from stored text.
 //! Text is folded the same way when
 //! indexed and when searched ([`polylogue_model::text`]): the tokenizer
 //! folds case and accents, and letters with a stroke are folded first, so
@@ -101,28 +101,67 @@ impl SnippetQuery<'_> {
 
 pub(crate) mod files;
 mod hits;
+pub(crate) mod prose;
 mod rank;
 
-/// The full-text table `index` names in each file.
-pub(crate) fn table(index: SnippetIndex) -> &'static str {
-    match index {
-        SnippetIndex::Prose => "text_fts",
-        SnippetIndex::Output => "output_fts",
-    }
-}
+/// The full-text table of tool output in each file.
+pub(crate) const OUTPUT_TABLE: &str = "output_fts";
 
-/// The full-text table of the index of `role` (`block.role`,
-/// `search_pending.role`): 1 prose, 2 tool output.
-pub(crate) fn table_of_role(role: impl Into<i64>) -> &'static str {
-    match role.into() {
-        1 => table(SnippetIndex::Prose),
-        _ => table(SnippetIndex::Output),
-    }
+/// How a statement names the prose hits it reads, and their relevance.
+const PROSE_CALL: &str = "AS prose_hit";
+const PROSE_RANK: &str = "prose_hit.rank";
+
+/// A statement of the prose entries of `kind` matching the expression bound
+/// at `expression`, as `(block, message, session, at, own)` and, when
+/// `ranked`, their relevance `rank`, lower first. `narrowed` adds
+/// conditions on `prose_hit`; `limit` keeps the best that many, ties by
+/// block.
+///
+/// An entry whose owner waits in the queue counts only while the rows still
+/// say what it says, so a hit never names a row that is gone.
+pub(crate) fn prose_hits(
+    kind: prose::Kind,
+    expression: &str,
+    narrowed: &str,
+    ranked: bool,
+    limit: Option<&str>,
+) -> String {
+    let rank = if ranked {
+        format!(",{PROSE_RANK} AS rank")
+    } else {
+        String::new()
+    };
+    let current = match kind {
+        prose::Kind::Document => {
+            // A document's changed text keeps its place, so nothing here
+            // tells an old entry from the current one.
+            "prose_hit.message*2+1 NOT IN (SELECT owner FROM main.prose_pending)".to_owned()
+        }
+        _ => format!(
+            "(prose_hit.block*2 NOT IN (SELECT owner FROM main.prose_pending) \
+             OR EXISTS(SELECT 1 FROM block pb JOIN message pm ON pm.pk=pb.message_pk \
+               WHERE pb.pk=prose_hit.block AND pm.pk=prose_hit.message \
+               AND pm.session_pk=prose_hit.session AND pm.at IS prose_hit.at \
+               AND ({})=prose_hit.own AND {}=prose_hit.eligible))",
+            crate::session_sql::own_messages("pm", None),
+            prose::queue::eligible("pm")
+        ),
+    };
+    let limit = limit.map_or_else(String::new, |limit| {
+        format!(" ORDER BY {PROSE_RANK},prose_hit.block LIMIT {limit}")
+    });
+    format!(
+        "SELECT prose_hit.block,prose_hit.message,prose_hit.session,prose_hit.at,prose_hit.own{rank} \
+         FROM {}({expression}) {PROSE_CALL} WHERE prose_hit.kind={} AND {current}{narrowed}{limit}",
+        prose::table::NAME,
+        kind as i64
+    )
 }
 
 /// The summed statistics of every file for the expression bound at
 /// `expression`, as the CTE `search_stats` ([`rank`]).
-fn statistics(table: &str, expression: &str) -> String {
+fn statistics(expression: &str) -> String {
+    let table = OUTPUT_TABLE;
     let files = (0..files::FILES)
         .map(|n| {
             format!(
@@ -137,17 +176,12 @@ fn statistics(table: &str, expression: &str) -> String {
     format!("search_stats AS MATERIALIZED (SELECT pl_search_total(s) AS s FROM ({files}))")
 }
 
-/// A statement of `(text_id, rank)` for the texts in `index` matching the
+/// A statement of `(text_id, rank)` for the tool output matching the
 /// expression bound at `expression`, ranked over every file as over one;
 /// lower ranks first. `texts` names a relation of `text_id`s that bounds
 /// the texts looked up; `limit` keeps the best that many, ties by key.
-pub(crate) fn ranked_texts(
-    index: SnippetIndex,
-    expression: &str,
-    texts: Option<&str>,
-    limit: Option<&str>,
-) -> String {
-    let table = table(index);
+pub(crate) fn ranked_texts(expression: &str, texts: Option<&str>, limit: Option<&str>) -> String {
+    let table = OUTPUT_TABLE;
     let arms = (0..files::FILES)
         .map(|n| {
             let file = files::schema(n);
@@ -170,14 +204,14 @@ pub(crate) fn ranked_texts(
     });
     format!(
         "WITH {} SELECT text_id,rank FROM ({arms}){limit}",
-        statistics(table, expression)
+        statistics(expression)
     )
 }
 
-/// A statement of the `text_id`s in `index` matching the expression bound at
-/// `expression`, unranked, in no order.
-pub(crate) fn matching_texts(index: SnippetIndex, expression: &str) -> String {
-    let table = table(index);
+/// A statement of the `text_id`s of the tool output matching the expression
+/// bound at `expression`, unranked, in no order.
+pub(crate) fn matching_texts(expression: &str) -> String {
+    let table = OUTPUT_TABLE;
     (0..files::FILES)
         .map(|n| {
             format!(
@@ -189,10 +223,28 @@ pub(crate) fn matching_texts(index: SnippetIndex, expression: &str) -> String {
         .join(" UNION ALL ")
 }
 
-/// The same source wins query ranking and snippet selection.
+/// A statement of one row for each entry of `index` holding the word that
+/// the SQL value `word` gives.
+#[cfg(test)]
+pub(crate) fn matching_rows(index: SnippetIndex, word: &str) -> String {
+    match index {
+        SnippetIndex::Prose => [prose::Kind::Text, prose::Kind::Document]
+            .map(|kind| prose_hits(kind, &format!("'\"' || {word} || '\"'"), "", false, None))
+            .join(" UNION ALL "),
+        SnippetIndex::Output => matching_texts(word),
+    }
+}
+
+/// The best hit of each `group` in `source`, which has `rank`, `at`,
+/// `message` (a row key) and `block`. The same source wins query ranking and
+/// snippet selection. Equal hits go by message ID, which outlives an index
+/// rebuild, and only those read it.
 pub(crate) fn best_source(source: &str, group: &str) -> String {
     format!(
-        "SELECT * FROM (SELECT *,row_number() OVER(PARTITION BY {group} ORDER BY rank,at DESC,message,block) AS choice FROM {source}) WHERE choice=1"
+        "SELECT * FROM (SELECT *,row_number() OVER(PARTITION BY {group} \
+           ORDER BY (SELECT id FROM message WHERE pk=message_key),block) AS choice \
+         FROM (SELECT *,message AS message_key,rank() OVER(PARTITION BY {group} ORDER BY rank,at DESC) AS place \
+           FROM {source}) WHERE place=1) WHERE choice=1"
     )
 }
 

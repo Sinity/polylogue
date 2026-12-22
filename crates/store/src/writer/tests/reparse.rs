@@ -350,7 +350,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
         r.query(
             &format!(
                 "SELECT count(*) AS n FROM ({})",
-                crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'removed'")
+                crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'removed'")
             ),
             &[]
         )
@@ -1197,7 +1197,8 @@ fn assert_totals(w: &TestArchive, parse_states: &[(&str, u64)], unread: u64) {
     assert_eq!(status.unused, unused);
     assert_eq!(
         status.search_pending,
-        count("SELECT count(*) AS n FROM search_pending")
+        count("SELECT count(*) AS n FROM output_pending")
+            + count("SELECT count(*) AS n FROM prose_pending")
     );
     assert_eq!(
         status.sessions_physical,

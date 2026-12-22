@@ -82,7 +82,7 @@ fn the_example_archive_built_twice_holds_the_same_rows() {
             "tool_call",
             "event",
             "transcript_line",
-            "search text_fts",
+            "search prose",
             "search output_fts",
         ],
     );

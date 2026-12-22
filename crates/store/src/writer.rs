@@ -175,7 +175,7 @@ enum IndexWriterMessage {
         bool,
         SyncSender<Result<crate::summary::Applied>>,
     ),
-    /// Full-text entries a search thread wrote into its file, whose queue
+    /// Search entries a search thread wrote and committed, whose queue
     /// rows the writer settles; answered with the number settled.
     SearchSettle(
         Box<crate::text_rows::WrittenEntries>,
@@ -2401,9 +2401,20 @@ impl IndexWriterThread {
     fn finish_search(&self, reply: SearchReply) {
         let boundary = (|| {
             self.stop.check()?;
-            Ok(self.index.prepare_cached(
-                "SELECT text_id, role FROM search_pending ORDER BY text_id DESC, role DESC LIMIT 1"
-            )?.query_row([], |row| <crate::text_rows::SearchKey>::try_from(row)).optional()?)
+            let last: (Option<i64>, Option<i64>) = self
+                .index
+                .prepare_cached(
+                    "SELECT (SELECT max(text_id) FROM output_pending),
+                            (SELECT max(owner) FROM prose_pending)",
+                )?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(match last {
+                (None, None) => None,
+                (output, prose) => Some(search::Boundaries {
+                    output: output.unwrap_or(crate::text_rows::FIRST_SEARCH_KEY),
+                    prose: prose.unwrap_or(crate::text_rows::FIRST_SEARCH_KEY),
+                }),
+            })
         })();
         match boundary {
             Ok(Some(through)) => self.search.finish_through(through, reply),

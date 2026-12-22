@@ -518,10 +518,11 @@ pub struct LatestChain {
 /// is a minimum, so a backfill's queue costs status a bounded scan.
 pub const SEARCH_PENDING_BOUND: u64 = 1_000_000;
 
-/// The pending search texts, counted up to `bound`, and whether there are
+/// The pending search entries, counted up to `bound`, and whether there are
 /// more: the scan reads at most `bound + 1` rows of the queue.
 pub(crate) const SEARCH_PENDING_COUNT: &str =
-    "SELECT count(*) FROM (SELECT 1 FROM main.search_pending LIMIT ?1)";
+    "SELECT count(*) FROM (SELECT 1 FROM main.output_pending
+     UNION ALL SELECT 1 FROM main.prose_pending LIMIT ?1)";
 
 fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     let limit = i64::try_from(bound).unwrap_or(i64::MAX - 1) + 1;
@@ -1057,6 +1058,7 @@ impl Drop for Reader<'_> {
                         .busy_timeout(std::time::Duration::from_secs(30))
                         .is_ok()
                     && conn.execute_batch("ROLLBACK").is_ok()
+                    && crate::search::publication::release(conn).is_ok()
             });
         let mut state = self.pool.state.locked();
         if let Some(held) = state.holders.get_mut(&self.holder) {

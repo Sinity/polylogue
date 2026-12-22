@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub struct SearchPosition {
     pub set: String,
     pub revisions: [u64; FILES],
+    pub prose: u64,
 }
 
 /// Pins the full-text files while the reader holds the snapshot lock.
@@ -19,7 +20,17 @@ pub(crate) fn pin(conn: &Connection) -> Result<bool> {
         return Ok(true);
     }
     crate::fault::check("search.before_pin", conn.path().unwrap_or_default())?;
+    conn.scalar::<bool>("SELECT pl_prose_pin()", [])?;
     super::files::matches_selected(conn)
+}
+
+/// Lets go of the prose entries a finished read held, whose files a merge
+/// may since have replaced.
+pub(crate) fn release(conn: &Connection) -> Result<()> {
+    if super::files::attached(conn)? {
+        conn.scalar::<bool>("SELECT pl_prose_release()", [])?;
+    }
+    Ok(())
 }
 
 fn has_revision(conn: &Connection, schema: &str) -> Result<bool> {
@@ -54,18 +65,23 @@ pub(crate) fn position(conn: &Connection) -> Result<Option<SearchPosition>> {
             *revision = conn.scalar(&format!("SELECT revision FROM {schema}.search_file"), [])?;
         }
     }
-    Ok(Some(SearchPosition { set, revisions }))
+    let prose = conn.scalar("SELECT pl_prose_revision()", [])?;
+    Ok(Some(SearchPosition {
+        set,
+        revisions,
+        prose,
+    }))
 }
 
 /// Only full-text statements consult these independently committed files.
 /// Each names every file by the schema it is attached under.
 pub(crate) fn reads_postings(sql: &str) -> bool {
-    sql.contains(&format!("{}.", schema(0)))
+    sql.contains(&format!("{}.", schema(0))) || sql.contains(super::PROSE_CALL)
 }
 
 /// Whether a compiled relation can consume corpus-wide relevance scores.
 pub(crate) fn ranks_postings(sql: &str) -> bool {
-    sql.contains(&format!("{}(", super::rank::NAME))
+    sql.contains(&format!("{}(", super::rank::NAME)) || sql.contains(super::PROSE_RANK)
 }
 
 /// The snapshot lock keeps the shard commits out of snapshot

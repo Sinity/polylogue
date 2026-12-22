@@ -249,19 +249,13 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
     let frozen = polylogue_query::plan::rerun(&object).unwrap();
     for plan in [plan, frozen] {
         let mut program = lower(&plan, &options).unwrap();
-        let rows = &mut program.statements;
+        let rows = &program.statements;
         assert!(rows.hydration.is_some(), "ranked search should page by key");
-        rows.selected = rows
-            .search
-            .as_ref()
-            .unwrap()
-            .scope
-            .as_ref()
-            .unwrap()
-            .by_scope
-            .clone();
-        rows.search = None;
+        // The whole ranking, and the plan that reads the best hits first.
+        let plans = answer(&fixture, &program);
+        program.statements.search = None;
         let rows = answer(&fixture, &program);
+        assert_eq!(rows, plans);
         let ids: Vec<_> = rows.iter().map(|row| &row["id"]).collect();
         assert_eq!(ids, [&serde_json::json!("claude-code:user")]);
     }

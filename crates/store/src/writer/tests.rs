@@ -558,21 +558,21 @@ fn prose_and_tool_output_are_searchable_once_a_build_ends() {
     assert_eq!(
         n(&format!(
             "SELECT count(*) AS n FROM ({})",
-            crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'walrus'")
+            crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'walrus'")
         )),
         1
     );
     assert_eq!(
         n(&format!(
             "SELECT count(*) AS n FROM ({})",
-            crate::search::matching_texts(crate::search::SnippetIndex::Output, "'narwhal'")
+            crate::search::matching_rows(crate::search::SnippetIndex::Output, "'narwhal'")
         )),
         1
     );
     assert_eq!(
         n(&format!(
             "SELECT count(*) AS n FROM ({})",
-            crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'narwhal'")
+            crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'narwhal'")
         )),
         0
     );
@@ -629,7 +629,7 @@ fn the_search_thread_indexes_live_writes_without_a_flush() {
             .query(
                 &format!(
                     "SELECT count(*) AS n FROM ({})",
-                    crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'okapi'")
+                    crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'okapi'")
                 ),
                 &[],
             )

@@ -20,6 +20,7 @@ polylogue-sources.workspace = true
 hashed-blobs.workspace = true
 shared-signals.workspace = true
 rusqlite.workspace = true
+tantivy.workspace = true
 blake3.workspace = true
 sha2 = "0.10"
 zstd.workspace = true

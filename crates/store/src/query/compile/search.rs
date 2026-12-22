@@ -58,6 +58,108 @@ enum ScopeRows<'a> {
 }
 
 impl Compiler<'_> {
+    /// Narrows a ranked search of prose for messages by what the selection
+    /// asks besides its words, where the hits themselves say it: when the
+    /// message was, which sessions it may be in, and whether its session
+    /// shows it. The conditions stay on the rows, so a condition left out
+    /// here changes the cost and never the answer. Returns whether the hits
+    /// alone are the selection's rows.
+    pub(super) fn narrow_prose(
+        &mut self,
+        selection: &Selection,
+        ranking: &mut ranking::TextRank,
+        applied: &[(units::DefaultId, String)],
+        only_these: bool,
+        cx: LoweringContext<'_>,
+    ) -> Result<bool, QueryError> {
+        use units::DefaultId;
+        if ranking.leg.prose.is_none() || selection.unit != Unit::Messages {
+            return Ok(false);
+        }
+        let mut conjuncts = vec![];
+        if let Some(filter) = &selection.filter {
+            conditions::flatten(std::slice::from_ref(filter), &mut conjuncts);
+        }
+        let mut covered = only_these;
+        let mut hits = RowContext::plain(Unit::Messages);
+        hits.a.m = "prose_hit".into();
+        let mut on_hits = vec![];
+        let mut on_sessions = vec![];
+        let mut visible = vec![];
+        for filter in conjuncts {
+            match filter {
+                Filter::Word(_) => {}
+                Filter::Related { prefix, .. } if prefix == "session" => {
+                    on_sessions.push(self.lower(filter, &hits, cx.inner())?);
+                }
+                Filter::Field(field) if field.field.declaration().unit == Unit::Sessions => {
+                    on_sessions.push(self.lower(filter, &hits, cx.inner())?);
+                }
+                Filter::Field(field)
+                    if matches!(field.field.declaration().name, "since" | "until") =>
+                {
+                    // A period without a known end counts from its start,
+                    // as an instant does, so its precision changes nothing.
+                    let window = self.lower(filter, &hits, cx.inner())?;
+                    on_hits.push(window.replace("prose_hit.at_precision", "'instant'"));
+                }
+                _ => covered = false,
+            }
+        }
+        let holds = |id| applied.iter().any(|(default, _)| *default == id);
+        if holds(DefaultId::NotDuplicate) && holds(DefaultId::OnActivePath) {
+            on_hits.push("prose_hit.own=1".into());
+        } else {
+            covered = false;
+        }
+        for (id, sql) in applied {
+            match id {
+                DefaultId::NotDuplicate | DefaultId::OnActivePath => {}
+                DefaultId::Visible => visible.push(sql.clone()),
+                _ => covered = false,
+            }
+        }
+        let in_sessions = |conditions: &[String]| {
+            format!(
+                "prose_hit.session IN (SELECT {s}.pk FROM session {s} WHERE {})",
+                and_all(conditions),
+                s = hits.a.s
+            )
+        };
+        if !on_sessions.is_empty() {
+            on_hits.push(in_sessions(&on_sessions));
+        }
+        let leg = &mut ranking.leg;
+        if let Some((_, conditions)) = &mut leg.prose {
+            for condition in on_hits {
+                conditions.push_str(" AND ");
+                conditions.push_str(&condition);
+            }
+        }
+        self.ctes[leg.ctes.start] = format!(
+            "{} AS MATERIALIZED ({})",
+            leg.name,
+            leg.hits("", true, None)
+        );
+        if let Some(hits) = leg.matching.first().cloned() {
+            debug_assert!(hits.starts_with(&leg.name));
+            // Few sessions are hidden, and finding which reads them all: only
+            // the membership, which a count may read alone, asks it of the
+            // hits.
+            let visible = if visible.is_empty() {
+                String::new()
+            } else {
+                format!(" AND {}", in_sessions(&visible))
+            };
+            leg.matching[0] = format!(
+                "{} AS MATERIALIZED ({})",
+                leg.name,
+                leg.hits(&visible, false, None)
+            );
+        }
+        Ok(covered)
+    }
+
     /// The scope that can drive a ranked text search: the selection's
     /// conditions without the ranked words, and the recency order. `None`
     /// when the search cannot run scoped, or only the unit's defaults
@@ -117,28 +219,37 @@ impl Compiler<'_> {
         // boundary without a second ranked scan.
         let prefix = format!("{}_prefix", leg.name);
         let with_boundary = format!("CASE WHEN {input}<0 THEN -1 ELSE {input}+1 END");
-        let ranked =
-            crate::search::ranked_texts(leg.index, &leg.parameter, None, Some(&with_boundary));
+        let ranked = leg.hits("", true, Some(&with_boundary));
+        let hit = leg.key();
         indexed[leg.ctes.start] = format!(
             "{prefix} AS MATERIALIZED ({ranked}), {} AS MATERIALIZED (\
-             SELECT text_id,rank FROM {prefix} ORDER BY rank,text_id LIMIT {input})",
+             SELECT * FROM {prefix} ORDER BY rank,{hit} LIMIT {input})",
             leg.name,
         );
         let boundary = format!(
             "CASE WHEN {input}>=0 THEN (SELECT rank FROM {prefix} \
-             ORDER BY rank,text_id LIMIT 1 OFFSET {input}) END AS _next_rank"
+             ORDER BY rank,{hit} LIMIT 1 OFFSET {input}) END AS _next_rank"
         );
         TextSearch {
             index: leg.index,
             expression: leg.expression.clone(),
             by_index: keys(&with(&indexed), None, Some(&boundary)),
+            more: format!(
+                "{}SELECT 1 FROM {prefix} LIMIT 1 OFFSET {input}",
+                with(&indexed)
+            ),
             scope: search_scope.map(|search_scope| {
                 let scoped = |rows| self.scoped_ctes(scope, leg, search_scope, rows);
                 ScopedSearch {
-                    blocks: format!(
-                        "{}SELECT block FROM {}_scope_blocks",
+                    units: format!(
+                        "{}SELECT * FROM {}_scope_{}",
                         with(&scoped(ScopeRows::Probe)),
-                        leg.name
+                        leg.name,
+                        if leg.prose.is_some() {
+                            "units"
+                        } else {
+                            "blocks"
+                        }
                     ),
                     by_scope: keys(&with(&scoped(ScopeRows::All)), None, None),
                     recent: search_scope.recent.as_ref().map(|hidden| RecentSearch {
@@ -165,7 +276,8 @@ impl Compiler<'_> {
     }
 
     /// The CTE list with the search reading the scope's blocks: the ranked
-    /// texts are only those the scope's blocks hold.
+    /// texts are only those the scope's blocks hold. Prose hits name their
+    /// message and session, so the scope's own are looked for among them.
     fn scoped_ctes(
         &self,
         scope: &RowContext,
@@ -181,19 +293,6 @@ impl Compiler<'_> {
         } = search_scope;
         let name = &leg.name;
         let scope_rows = format!("{name}_scope_rows");
-        let blocks = format!("{name}_scope_blocks");
-        let candidates = leg.candidates();
-        let hits = units::Hits {
-            cte: name,
-            index: match leg.index {
-                polylogue_query::search::SnippetIndex::Prose => Index::Prose,
-                polylogue_query::search::SnippetIndex::Output => Index::Output,
-            },
-            rank: units::HitRank::None,
-            scope: None,
-        };
-        let kind = hits.block_kind("b");
-        let writer = hits.writer("m");
         let scope_row_sql = match rows {
             ScopeRows::Batch(batch) => format!(
                 "SELECT {key} AS pk FROM json_each({batch}) chosen CROSS JOIN {from} \
@@ -203,33 +302,56 @@ impl Compiler<'_> {
                 format!("SELECT {key} AS pk FROM {from} WHERE {condition}")
             }
         };
-        let eligible = match scope.unit {
-            Unit::Sessions => {
-                // The probe adds scope rows one at a time: seeding every row
-                // would read the full scope before its first block.
-                let seeds = if rows == ScopeRows::Probe {
-                    format!(
-                        "SELECT min(pk) FROM {scope_rows} UNION \
+        // The scope's sessions and the subagent sessions under them.
+        let tree = || {
+            // The probe adds scope rows one at a time: seeding every row
+            // would read the full scope before its first block.
+            let seeds = if rows == ScopeRows::Probe {
+                format!(
+                    "SELECT min(pk) FROM {scope_rows} UNION \
                          SELECT c.pk FROM tree t CROSS JOIN session p ON p.pk=t.pk \
                          CROSS JOIN session_link l ON l.parent_id=p.id AND l.kind IN ({STRUCTURAL_KINDS}) \
                          CROSS JOIN session c ON c.id=l.child_id UNION \
                          SELECT (SELECT min(pk) FROM {scope_rows} WHERE pk>t.pk) \
                          FROM tree t WHERE t.pk IS NOT NULL"
-                    )
-                } else {
-                    format!(
-                        "SELECT pk FROM {scope_rows} UNION \
+                )
+            } else {
+                format!(
+                    "SELECT pk FROM {scope_rows} UNION \
                          SELECT c.pk FROM tree t CROSS JOIN session p ON p.pk=t.pk \
                          CROSS JOIN session_link l ON l.parent_id=p.id AND l.kind IN ({STRUCTURAL_KINDS}) \
                          CROSS JOIN session c ON c.id=l.child_id"
-                    )
-                };
+                )
+            };
+            format!("WITH RECURSIVE tree(pk) AS ({seeds})")
+        };
+        if leg.prose.is_some() {
+            let units = format!("{name}_scope_units");
+            let (column, unit_sql) = match scope.unit {
+                Unit::Sessions => ("session", format!("{} SELECT pk FROM tree", tree())),
+                _ => ("message", format!("SELECT pk FROM {scope_rows}")),
+            };
+            let among = format!(" AND prose_hit.{column} IN (SELECT pk FROM {units})");
+            let mut ctes = self.ctes.clone();
+            ctes[leg.ctes.start] =
+                format!("{name} AS MATERIALIZED ({})", leg.hits(&among, true, None));
+            ctes.push(format!(
+                "{scope_rows} AS NOT MATERIALIZED ({scope_row_sql})"
+            ));
+            ctes.push(format!("{units} AS NOT MATERIALIZED ({unit_sql})"));
+            return ctes;
+        }
+        let blocks = format!("{name}_scope_blocks");
+        let candidates = leg.candidates();
+        let kind = units::output_block("b");
+        let eligible = match scope.unit {
+            Unit::Sessions => {
                 format!(
-                    "WITH RECURSIVE tree(pk) AS ({seeds}) \
-                     SELECT b.pk AS block,b.text_id FROM tree t \
+                    "{} SELECT b.pk AS block,b.text_id FROM tree t \
                      CROSS JOIN message m ON m.session_pk=t.pk \
                      CROSS JOIN block b ON b.message_pk=m.pk \
-                     WHERE b.text_id IS NOT NULL AND {kind}{writer} AND {}",
+                     WHERE b.text_id IS NOT NULL AND {kind} AND {}",
+                    tree(),
                     fields::own_messages("m", None)
                 )
             }
@@ -237,7 +359,7 @@ impl Compiler<'_> {
                 "SELECT b.pk AS block,b.text_id FROM {scope_rows} o \
                  CROSS JOIN message m ON m.pk=o.pk \
                  CROSS JOIN block b ON b.message_pk=m.pk \
-                 WHERE b.text_id IS NOT NULL AND {kind}{writer}"
+                 WHERE b.text_id IS NOT NULL AND {kind}"
             ),
             _ => unreachable!("scope-driven source units"),
         };
@@ -246,7 +368,7 @@ impl Compiler<'_> {
             "{name} AS MATERIALIZED (WITH scoped_texts AS MATERIALIZED (\
                SELECT DISTINCT text_id FROM {candidates}) \
              SELECT text_id,rank FROM ({}))",
-            crate::search::ranked_texts(leg.index, &leg.parameter, Some("scoped_texts"), None)
+            crate::search::ranked_texts(&leg.parameter, Some("scoped_texts"), None)
         ));
         ctes.extend(leg.scoped.iter().flatten().cloned());
         ctes.extend(self.ctes[leg.ctes.end..].iter().cloned());

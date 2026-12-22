@@ -558,7 +558,12 @@ impl From<rusqlite::Error> for StoreError {
         }
         if matches!(
             error.sqlite_error_code(),
-            Some(rusqlite::ErrorCode::OperationInterrupted | rusqlite::ErrorCode::DatabaseBusy)
+            Some(
+                rusqlite::ErrorCode::OperationInterrupted
+                    | rusqlite::ErrorCode::DatabaseBusy
+                    // An interrupt while a table function is declared.
+                    | rusqlite::ErrorCode::Unknown
+            )
         ) && let Some(limit) = read::limit::ReadLimit::current()
             && let Err(stopped) = limit.check()
         {

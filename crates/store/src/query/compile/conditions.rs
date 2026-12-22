@@ -5,6 +5,20 @@
 use super::*;
 use polylogue_query::filter::{FieldTest, Filter, SpecialCondition, Test, TimeTest};
 
+/// The conditions of `all`, those of a group of conditions among them each
+/// on its own.
+pub(super) fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
+    query_language::depth::deeper(|| {
+        for filter in all {
+            if let Filter::All(inner) = filter {
+                flatten(inner, output);
+            } else {
+                output.push(filter);
+            }
+        }
+    })
+}
+
 /// The condition that session row `alias` has `id` as its `column` (`id`
 /// or `native_id`), or with `prefix` an ID starting with it, written over
 /// the indexed `id`: a native ID is the ID it forms under each of
@@ -126,17 +140,6 @@ impl<'a> Compiler<'a> {
         // AND is associative: a parenthesised group of conditions is the
         // same conjunction, so its search terms and time bounds meet the
         // ones written beside it.
-        fn flatten<'b>(all: &'b [Filter], output: &mut Vec<&'b Filter>) {
-            query_language::depth::deeper(|| {
-                for filter in all {
-                    if let Filter::All(inner) = filter {
-                        flatten(inner, output);
-                    } else {
-                        output.push(filter);
-                    }
-                }
-            })
-        }
         let mut flat = vec![];
         flatten(all, &mut flat);
         // Conditions through one single-valued relation (`session.`) test
@@ -439,17 +442,25 @@ impl<'a> Compiler<'a> {
         // Keep the compound FTS lookup separate from correlated predicates.
         // Flattening it into the call-or-result block test can include calls
         // with no matching output.
-        let posting_matches = format!(
-            "{cte} AS MATERIALIZED ({})",
-            crate::search::matching_texts(text_index, &param)
-        );
+        let leg = ranking::FullTextPart {
+            index: text_index,
+            expression: String::new(),
+            parameter: param.clone(),
+            name: cte.clone(),
+            prose: units::Hits::prose(index, scope.unit)
+                .map(|(kind, conditions)| (kind, conditions.to_owned())),
+            ctes: start..start,
+            matching: vec![],
+            scoped: scoped_ctes,
+        };
+        let posting_matches = format!("{cte} AS MATERIALIZED ({})", leg.hits("", false, None));
         let mut matching = vec![];
         if top.is_some() {
             matching.push(posting_matches);
             matching.extend(hits_relation.matching);
             self.ctes.push(format!(
                 "{cte} AS MATERIALIZED ({})",
-                crate::search::ranked_texts(text_index, &param, None, None)
+                leg.hits("", true, None)
             ));
         } else {
             self.ctes.push(posting_matches);
@@ -502,13 +513,10 @@ impl<'a> Compiler<'a> {
                 },
                 source: hits_relation.source,
                 leg: ranking::FullTextPart {
-                    index: text_index,
                     expression: match_text,
-                    parameter: param,
-                    name: cte,
                     ctes: start..self.ctes.len(),
                     matching,
-                    scoped: scoped_ctes,
+                    ..leg
                 },
                 plans,
             });

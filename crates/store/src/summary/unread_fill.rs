@@ -3,8 +3,8 @@
 //! only store what the inputs state. Its end composes every session once
 //! from those statements, range by range ([`Stage`]), and its last
 //! transaction computes the marks transcripts and folds read, builds the
-//! indexes only reads use, which the fill leaves out, and marks every
-//! session, whose fold then publishes its transcript once
+//! indexes only reads use, which the fill leaves out, queues all prose for
+//! search, and marks every session, whose fold then publishes its transcript once
 //! ([`super::lines::unpublished`]). The result is the one the same
 //! statements give transaction by transaction.
 
@@ -66,6 +66,17 @@ const READ_INDEXES: &[&str] = &[
     "tool_call_time",
 ];
 
+/// The triggers that queue prose. A fill changes a message's facts several
+/// times, so its end queues each block once ([`crate::search::prose`]).
+const PROSE_TRIGGERS: &[&str] = &[
+    "prose_block_added",
+    "prose_block_removed",
+    "prose_message_changed",
+    "prose_document_block_added",
+    "prose_document_block_removed",
+    "prose_document_changed",
+];
+
 pub(crate) fn running(index: &Connection) -> Result<bool> {
     index.exists(
         "SELECT EXISTS(SELECT 1 FROM main.meta WHERE key = ?1)",
@@ -90,6 +101,9 @@ pub(crate) fn begin(index: &Connection) -> Result<()> {
     set_stage(&tx, Stage::Storing)?;
     for name in READ_INDEXES {
         tx.execute_batch(&format!("DROP INDEX IF EXISTS main.{name}"))?;
+    }
+    for name in PROSE_TRIGGERS {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS main.{name}"))?;
     }
     tx.commit()
 }
@@ -116,6 +130,10 @@ pub(crate) fn finish(tx: &Connection) -> Result<()> {
          ON CONFLICT(session_pk) DO UPDATE SET from_order = X'', marked = marked + 1",
         [],
     )?;
+    for name in PROSE_TRIGGERS {
+        tx.execute_batch(declaration("TRIGGER", name, "\nEND;"))?;
+    }
+    crate::search::prose::queue::refill(tx)?;
     tx.execute("DELETE FROM main.meta WHERE key = ?1", [UNREAD_FILL])?;
     crate::log!(
         info,
@@ -134,7 +152,7 @@ pub(crate) fn build_indexes(index: &Connection) -> Result<()> {
     }
     let started = std::time::Instant::now();
     for name in &missing {
-        index.execute_batch(declaration(name))?;
+        index.execute_batch(declaration("INDEX", name, ";"))?;
     }
     crate::log!(
         info,
@@ -184,16 +202,21 @@ fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
     Ok(missing)
 }
 
-/// The statement that creates the index `name`, from the table groups' SQL.
-fn declaration(name: &str) -> &'static str {
-    let start = format!("CREATE INDEX {name} ON ");
+/// The statement that creates the index or trigger `name`, from the table
+/// groups' SQL.
+fn declaration(what: &str, name: &str, end: &str) -> &'static str {
+    let start = format!("CREATE {what} {name}");
     crate::schema::groups::GROUPS
         .iter()
         .find_map(|group| {
-            let sql = &group.sql[group.sql.find(&start)?..];
-            Some(&sql[..=sql.find(';')?])
+            let (at, _) = group
+                .sql
+                .match_indices(&start)
+                .find(|(at, _)| group.sql[at + start.len()..].starts_with(char::is_whitespace))?;
+            let sql = &group.sql[at..];
+            Some(&sql[..sql.find(end)? + end.len()])
         })
-        .expect("a table group declares every index left out")
+        .expect("a table group declares everything a fill leaves out")
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
-//! Relevance over several full-text files, equal to relevance over one.
+//! Relevance of tool output over its several full-text files, equal to
+//! relevance over one.
 //!
 //! FTS5's own `bm25()` reads the statistics of the table it runs on: its row
 //! count, its token count and how many of its rows hold each phrase. Over
@@ -108,8 +109,14 @@ unsafe fn create(api: *mut ffi::fts5_api, name: &CStr, function: Function) -> Re
 }
 
 /// FTS5's `bm25()` constants.
-const K1: f64 = 1.2;
-const B: f64 = 0.75;
+pub(super) const K1: f64 = 1.2;
+pub(super) const B: f64 = 0.75;
+
+/// How much a phrase held by `hits` of `rows` entries tells them apart.
+pub(super) fn idf(rows: i64, hits: i64) -> f64 {
+    let idf = (((rows - hits) as f64 + 0.5) / (hits as f64 + 0.5)).ln();
+    if idf <= 0.0 { 1e-6 } else { idf }
+}
 
 /// What one statement's `pl_bm25` computes once: each phrase's IDF and the
 /// average row length, from the summed statistics.
@@ -203,13 +210,7 @@ unsafe extern "C" fn bm25(
                 return fail(ctx, c"pl_bm25 statistics are for another expression");
             }
             let (rows, tokens) = (stats[0], stats[1]);
-            let idf = stats[2..]
-                .iter()
-                .map(|&hits| {
-                    let idf = (((rows - hits) as f64 + 0.5) / (hits as f64 + 0.5)).ln();
-                    if idf <= 0.0 { 1e-6 } else { idf }
-                })
-                .collect();
+            let idf = stats[2..].iter().map(|&hits| idf(rows, hits)).collect();
             let made = Box::into_raw(Box::new(Bm25Statistics {
                 idf,
                 average: tokens as f64 / rows as f64,

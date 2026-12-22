@@ -511,7 +511,7 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
         .query(
             &format!(
                 "SELECT count(*) AS n FROM ({})",
-                crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'albatross'")
+                crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'albatross'")
             ),
             &[],
         )
