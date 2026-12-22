@@ -1274,15 +1274,7 @@ fn metadata_attachments(meta: &Json, direction: AttachmentDirection) -> Vec<Bloc
             source_id: a.text("id").map(str::to_owned),
             direction,
         };
-        let image = attachment
-            .media_type
-            .as_deref()
-            .is_some_and(|m| m.starts_with("image/"));
-        out.push(if image {
-            Block::Image(attachment)
-        } else {
-            Block::File(attachment)
-        });
+        out.push(attachment.into_block());
     }
     for v in meta.array("ada_visualizations").into_iter().flatten() {
         if let Some(id) = v.text("file_id").map(str::to_owned) {

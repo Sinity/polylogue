@@ -268,6 +268,22 @@ pub struct Attachment {
     pub direction: AttachmentDirection,
 }
 
+impl Attachment {
+    /// The block a file makes by its media type: an image when the type
+    /// says so, else a file.
+    pub fn into_block(self) -> Block {
+        if self
+            .media_type
+            .as_deref()
+            .is_some_and(|kind| kind.starts_with("image/"))
+        {
+            Block::Image(self)
+        } else {
+            Block::File(self)
+        }
+    }
+}
+
 crate::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum AttachmentFailure {

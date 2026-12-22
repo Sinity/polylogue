@@ -996,15 +996,7 @@ fn design_chat(chat: &Json, sink: &mut Sink<'_>) {
                     .filter(|kind| !kind.is_empty())
                     .map(str::to_owned)
             });
-            let image = attachment
-                .media_type
-                .as_deref()
-                .is_some_and(|kind| kind.starts_with("image/"));
-            blocks.push(if image {
-                Block::Image(attachment)
-            } else {
-                Block::File(attachment)
-            });
+            blocks.push(attachment.into_block());
         }
         let message = Message {
             parent: previous.replace(id.clone()),

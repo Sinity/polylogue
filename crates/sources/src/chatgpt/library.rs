@@ -92,15 +92,7 @@ fn document(entry: &Json) -> Option<Document> {
         direction: AttachmentDirection::Unknown,
         ..Attachment::default()
     };
-    let image = attachment
-        .media_type
-        .as_deref()
-        .is_some_and(|media| media.starts_with("image/"));
-    document.blocks.push(if image {
-        Block::Image(attachment)
-    } else {
-        Block::File(attachment)
-    });
+    document.blocks.push(attachment.into_block());
     Some(document)
 }
 

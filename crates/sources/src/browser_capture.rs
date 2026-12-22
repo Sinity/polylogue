@@ -811,15 +811,7 @@ fn attachment(a: &Json, direction: AttachmentDirection, bytes: AttachmentBytes) 
         direction,
         media_type,
     };
-    let mut out = vec![if file
-        .media_type
-        .as_deref()
-        .is_some_and(|m| m.starts_with("image/"))
-    {
-        Block::Image(file)
-    } else {
-        Block::File(file)
-    }];
+    let mut out = vec![file.into_block()];
     if let Some(text) = a.text("extracted_content").map(str::to_owned) {
         out.push(Block::Other {
             type_name: "attachment_text".into(),
