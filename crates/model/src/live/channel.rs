@@ -426,16 +426,25 @@ pub fn resumable(state: LiveState, settled: bool) -> bool {
     settled && !state.running()
 }
 
+stored_names! {
+    /// Which rule refused an act a channel.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RefusalReason {
+        Unsupported => "unsupported",
+        SessionNotLive => "session_not_live",
+        SessionRunning => "session_running",
+        SessionUnsettled => "session_unsettled",
+    }
+}
+
 /// Why an act cannot reach a session now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Refusal {
-    /// `unsupported`, `session_not_live`, `session_running` or
-    /// `session_unsettled`.
-    pub reason: &'static str,
+    pub reason: RefusalReason,
     pub detail: String,
 }
 
-fn refuse<T>(reason: &'static str, detail: String) -> Result<T, Refusal> {
+fn refuse<T>(reason: RefusalReason, detail: String) -> Result<T, Refusal> {
     Err(Refusal { reason, detail })
 }
 
@@ -469,7 +478,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
     // parent, or a resume of an ID the harness cannot resume.
     if probe.subagent {
         return refuse(
-            "unsupported",
+            RefusalReason::Unsupported,
             "the session is a subagent, which Polylogue cannot address on its own yet; act on its parent session".into(),
         );
     }
@@ -480,14 +489,14 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             Ok(Channel::Hook)
         } else {
             refuse(
-                "unsupported",
+                RefusalReason::Unsupported,
                 format!("{harness} has no hook installed to take {what}"),
             )
         }
     };
     let unsettled = || {
         refuse(
-            "session_unsettled",
+            RefusalReason::SessionUnsettled,
             "its live state is not settled yet and it may be running; act again once it is".into(),
         )
     };
@@ -507,7 +516,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
                 }
             } else if live {
                 refuse(
-                    "session_not_live",
+                    RefusalReason::SessionNotLive,
                     format!(
                         "the session is {}; a live send never resumes it",
                         state.as_str()
@@ -516,7 +525,10 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             } else if probe.headless_resume {
                 Ok(Channel::Resume)
             } else {
-                refuse("unsupported", format!("{harness} has no headless resume"))
+                refuse(
+                    RefusalReason::Unsupported,
+                    format!("{harness} has no headless resume"),
+                )
             }
         }
         SessionAct::Notice => {
@@ -524,7 +536,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
                 running_channel("a notice")
             } else {
                 refuse(
-                    "session_not_live",
+                    RefusalReason::SessionNotLive,
                     format!(
                         "the session is {}; a notice never starts or resumes a session",
                         state.as_str()
@@ -535,7 +547,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
         SessionAct::Answer => {
             if !state.running() {
                 refuse(
-                    "session_not_live",
+                    RefusalReason::SessionNotLive,
                     format!(
                         "the session is {}; nothing waits for an answer",
                         state.as_str()
@@ -547,7 +559,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
                 Ok(Channel::Hook)
             } else {
                 refuse(
-                    "unsupported",
+                    RefusalReason::Unsupported,
                     format!(
                         "{harness} offers no channel for answers to a session Polylogue does not host"
                     ),
@@ -557,14 +569,14 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
         SessionAct::Interrupt => {
             if !runs(state, probe) {
                 refuse(
-                    "session_not_live",
+                    RefusalReason::SessionNotLive,
                     format!("the session is {}; no turn runs", state.as_str()),
                 )
             } else if probe.hosted {
                 Ok(Channel::Protocol)
             } else {
                 refuse(
-                    "unsupported",
+                    RefusalReason::Unsupported,
                     format!("{harness} can be interrupted only through a session Polylogue hosts"),
                 )
             }
@@ -572,7 +584,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
         SessionAct::Resume => {
             if runs(state, probe) {
                 refuse(
-                    "session_running",
+                    RefusalReason::SessionRunning,
                     format!(
                         "the session is {}",
                         if probe.inbox {
@@ -589,7 +601,10 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             } else if probe.headless_resume {
                 Ok(Channel::Resume)
             } else {
-                refuse("unsupported", format!("{harness} has no headless resume"))
+                refuse(
+                    RefusalReason::Unsupported,
+                    format!("{harness} has no headless resume"),
+                )
             }
         }
     }
@@ -604,11 +619,11 @@ pub fn host_protocol(harness: &str) -> Result<HostProtocol, Refusal> {
             ..
         }) => Ok(*protocol),
         Some(_) => refuse(
-            "unsupported",
+            RefusalReason::Unsupported,
             format!("{harness} has no control protocol Polylogue can host it through"),
         ),
         None => refuse(
-            "unsupported",
+            RefusalReason::Unsupported,
             format!("{harness} is not a harness Polylogue starts"),
         ),
     }

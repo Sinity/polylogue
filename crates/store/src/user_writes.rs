@@ -411,7 +411,7 @@ pub(crate) fn prepare_delivery(
                     id: r.id.clone(),
                     prepared: delivery.clone(),
                     at,
-                    events: events.clone(),
+                    events: Vec::new(),
                 },
                 added_events: events,
             }],

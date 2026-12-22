@@ -57,6 +57,8 @@ row! {
     statements {
         const OF_JOB = concat!("SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", ""));
+        const OF_JOB_AT = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
+            FROM authored.import_job_event WHERE job = ?1 AND commit_number = ?2 ORDER BY at, request";
         const LATEST_OF_JOB = concat!("SELECT at, kind, by, NULL AS provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", " DESC"), " LIMIT 1");
 
@@ -140,13 +142,29 @@ fn read_events(
     id: &str,
     event_rows: &crate::row::Statement<ImportJobEventRow>,
 ) -> Result<Option<ImportJob>> {
-    let Some(row) = conn.maybe(&ImportJobRow::OF_ID, [id])? else {
+    let Some(mut job) = header(conn, id)? else {
         return Ok(None);
     };
-    let events = conn
-        .all(event_rows, [id, row.execution.as_str()])?
+    job.events = conn
+        .all(event_rows, [id, job.execution.as_str()])?
         .into_iter()
-        .map(|event| ImportJobEvent {
+        .map(ImportJobEvent::from)
+        .collect();
+    Ok(Some(job))
+}
+
+/// The events commit `counter` added to the job.
+pub(crate) fn events_at(conn: &Connection, id: &str, counter: i64) -> Result<Vec<ImportJobEvent>> {
+    Ok(conn
+        .all(&ImportJobEventRow::OF_JOB_AT, params![id, counter])?
+        .into_iter()
+        .map(ImportJobEvent::from)
+        .collect())
+}
+
+impl From<ImportJobEventRow> for ImportJobEvent {
+    fn from(event: ImportJobEventRow) -> Self {
+        Self {
             request: event.request,
             at: event.at,
             kind: event.kind,
@@ -159,8 +177,15 @@ fn read_events(
                 failed: event.failed,
             },
             detail: event.detail,
-        })
-        .collect();
+        }
+    }
+}
+
+/// One import job as it was started, without its events.
+pub(crate) fn header(conn: &Connection, id: &str) -> Result<Option<ImportJob>> {
+    let Some(row) = conn.maybe(&ImportJobRow::OF_ID, [id])? else {
+        return Ok(None);
+    };
     Ok(Some(ImportJob {
         id: id.to_owned(),
         provider: row.provider,
@@ -168,7 +193,7 @@ fn read_events(
         created_at: row.created_at,
         execution: polylogue_model::authored::RunsHere::from_name(&row.execution)
             .ok_or_else(|| StoreError::stored(3, "unknown execution eligibility"))?,
-        events,
+        events: Vec::new(),
     }))
 }
 
