@@ -13,7 +13,7 @@ use std::path::Path;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
 pub const PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("antigravity-database", 1);
+    crate::origin::ParserPart::new("antigravity-database", 2);
 
 pub(crate) const LOCATIONS: &[&str] = &[".gemini/antigravity-cli/conversation_summaries.db"];
 
@@ -138,7 +138,10 @@ impl Parser for Summaries {
             ..Event::new(
                 Some(id),
                 "antigravity_summary",
-                row.get("last_modified_time").and_then(crate::time::rfc3339),
+                row.str("last_modified_time")
+                    // Go's zero time: the summary states none.
+                    .filter(|time| !time.starts_with("0001-01-01"))
+                    .and_then(|time| crate::time::rfc3339(&time.into())),
                 row.clone(),
             )
         });

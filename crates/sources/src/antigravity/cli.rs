@@ -7,7 +7,7 @@ use crate::parse::{MessageRow, Output, Parse, Parser};
 use crate::{RecordOutcome, Records};
 use polylogue_model::{
     Block, Event, Json, JsonExt, Message, MessageId, PromptKind, Role, Session, SessionId,
-    SessionKind, ToolAction, ToolOutcome, UnknownReason,
+    SessionKind, ToolAction, ToolOutcome, UnknownReason, Usage,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -15,7 +15,7 @@ use std::path::Path;
 
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("antigravity-cli", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("antigravity-cli", 3);
 
 pub const LOCATION: &str =
     ".gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl";
@@ -33,6 +33,7 @@ const TYPES: &[&str] = &[
     "ERROR_MESSAGE",
     "SYSTEM_MESSAGE",
 ];
+const SOURCES: &[&str] = &["MODEL", "USER_EXPLICIT", "SYSTEM", "SYSTEM_SDK"];
 static FIELDS: Fields = Fields::new(
     "step",
     &[
@@ -44,6 +45,9 @@ static FIELDS: Fields = Fields::new(
         ("content", Rule::Read(T::String)),
         ("thinking", Rule::Read(T::String)),
         ("model", Rule::Read(T::String)),
+        ("input_tokens", Rule::Read(T::Number)),
+        ("cache_read_tokens", Rule::Read(T::Number)),
+        ("output_tokens", Rule::Read(T::Number)),
         ("tool_calls", Rule::Read(T::Array)),
         ("tool_calls[].name", Rule::Read(T::String)),
         (
@@ -59,7 +63,7 @@ static FIELDS: Fields = Fields::new(
     &[
         KnownKinds {
             path: "source",
-            values: &["MODEL", "USER_EXPLICIT", "SYSTEM"],
+            values: SOURCES,
         },
         KnownKinds {
             path: "type",
@@ -130,7 +134,7 @@ impl Parser for Transcript {
         let kind = value.str("type").unwrap_or("?");
         records.fields(kind, value, &FIELDS);
         let source = value.str("source").unwrap_or("?");
-        if !TYPES.contains(&kind) || !["MODEL", "USER_EXPLICIT", "SYSTEM"].contains(&source) {
+        if !TYPES.contains(&kind) || !SOURCES.contains(&source) {
             return RecordOutcome::skipped(format!("step type {kind} from {source} has no reader"));
         }
         let Some(index) = value.u64("step_index") else {
@@ -140,7 +144,13 @@ impl Parser for Transcript {
             out.sessions
                 .push(Session::new(self.session.clone(), SessionKind::Main));
         }
-        if source == "SYSTEM" {
+        // A conversation begins with its first step.
+        if index == 0
+            && let Some(at) = value.get("created_at").and_then(crate::time::rfc3339)
+        {
+            out.sessions[0].offer_start(at);
+        }
+        if source.starts_with("SYSTEM") {
             let kind = match kind {
                 "CHECKPOINT" => "antigravity_checkpoint",
                 "CONVERSATION_HISTORY" => "antigravity_history",
@@ -172,15 +182,30 @@ impl Parser for Transcript {
             }
         });
         let (role, prompt_kind, blocks) = match (source, kind) {
-            ("USER_EXPLICIT", "USER_INPUT") => (
-                Role::User,
-                Some(PromptKind::Prose),
-                value
-                    .str("content")
-                    .map(|text| Block::Text { text: text.into() })
-                    .into_iter()
-                    .collect(),
-            ),
+            ("USER_EXPLICIT", "USER_INPUT") => {
+                let content = value.str("content");
+                let (request, added) = content.map_or((None, ""), |text| {
+                    let (request, added) = request(text);
+                    (Some(request), added)
+                });
+                if !added.is_empty() {
+                    out.push_event(Event {
+                        range: Some(record.range()),
+                        ..Event::new(
+                            Some(self.session.clone()),
+                            "antigravity_prompt_context",
+                            value.get("created_at").and_then(crate::time::rfc3339),
+                            serde_json::json!({"step_index": index, "content": added}),
+                        )
+                    });
+                }
+                let text = request.map(|text| Block::Text { text: text.into() });
+                (
+                    Role::User,
+                    Some(PromptKind::Prose),
+                    text.into_iter().collect(),
+                )
+            }
             ("MODEL", "PLANNER_RESPONSE") => {
                 let mut blocks = Vec::new();
                 let mut pending = VecDeque::new();
@@ -282,6 +307,13 @@ impl Parser for Transcript {
             Message {
                 parent,
                 model: value.text("model").map(str::to_owned),
+                usage: Usage {
+                    // The input count leaves out what was read from the cache.
+                    input: value.u64("input_tokens"),
+                    cached_input: value.u64("cache_read_tokens"),
+                    output: value.u64("output_tokens"),
+                    ..Usage::default()
+                },
                 prompt_kind,
                 blocks,
                 attrs: crate::fields::attributes(value, &FIELDS),
@@ -295,6 +327,17 @@ impl Parser for Transcript {
         ));
         RecordOutcome::Used
     }
+}
+
+/// What the person asked, and what the tool added after it (its metadata and
+/// changed settings). A prompt written without the wrapper is all request.
+fn request(content: &str) -> (&str, &str) {
+    content
+        .strip_prefix("<USER_REQUEST>")
+        .and_then(|rest| rest.split_once("\n</USER_REQUEST>"))
+        .map_or((content, ""), |(request, added)| {
+            (request.trim_start_matches('\n'), added.trim())
+        })
 }
 
 fn action(tool: &str) -> ToolAction {
