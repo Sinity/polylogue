@@ -1358,17 +1358,7 @@ pub fn why(
                         )
                     })
             })();
-            match counted {
-                Ok(count) => Ok(Some(count)),
-                Err(crate::StoreError::ReadDeadlineExceeded) => {
-                    reader.scope_token().check()?;
-                    if let Some(limit) = reader.limit() {
-                        limit.cancellation.check()?;
-                    }
-                    Ok(None)
-                }
-                Err(error) => Err(error),
-            }
+            reader.by_deadline(counted)
         };
         let of = count(&explanations.of)?;
         // Each default first: the rows it keeps of the rows without it.

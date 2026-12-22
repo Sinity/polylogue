@@ -1002,19 +1002,44 @@ impl Reader<'_> {
         self.lower_bound_plan(plan, None, options)
     }
 
-    /// The counts that explain the answer `plan` gives under `options`.
+    /// The counts that explain the answer `plan` gives under `options`, or
+    /// `None` when the read deadline passed first: the answer stands without
+    /// them.
     pub fn explanations(
         &self,
         plan: &Plan,
         options: &Options,
-    ) -> Result<crate::query::Explanations, StoreError> {
-        let options = self.with_saved_results(plan, options)?;
-        Ok(crate::query::compile::explanations(
-            plan,
-            None,
-            &options,
-            crate::query::compile::Methods::Read(self),
-        )?)
+    ) -> Result<Option<crate::query::Explanations>, StoreError> {
+        let compiled = self.with_saved_results(plan, options).and_then(|options| {
+            Ok(crate::query::compile::explanations(
+                plan,
+                None,
+                &options,
+                crate::query::compile::Methods::Read(self),
+            )?)
+        });
+        // A condition that reads the archive reports its own error for a read
+        // the deadline stopped.
+        self.by_deadline(compiled.map_err(|error| self.check().err().unwrap_or(error)))
+    }
+
+    /// What was read, or `None` when the read deadline stopped it. A
+    /// cancelled read is still an error.
+    pub(crate) fn by_deadline<T>(
+        &self,
+        read: Result<T, StoreError>,
+    ) -> Result<Option<T>, StoreError> {
+        match read {
+            Ok(value) => Ok(Some(value)),
+            Err(StoreError::ReadDeadlineExceeded) => {
+                self.scope_token().check()?;
+                if let Some(limit) = self.limit() {
+                    limit.cancellation.check()?;
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn lower_bound_plan(

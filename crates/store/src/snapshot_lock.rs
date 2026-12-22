@@ -164,8 +164,12 @@ pub(crate) fn sync_at_start(paths: &HomePaths, schema: ArchiveSchema) -> Result<
 /// index's own log may reach the disk first: a power cut would then lose
 /// entries nothing asks for again. A failed sync stops writing as one of an
 /// archive file does, because rewriting the entries would append them after
-/// frames that may never have been written.
+/// frames that may never have been written, and a later sync could succeed
+/// without them.
 pub(crate) fn sync_full_text(database: &Path) -> Result<()> {
+    if let Some(failure) = crate::storage_failure::recorded() {
+        return Err(StoreError::StorageFailed(failure));
+    }
     let log = log_of(database);
     let synced = crate::fault::check("search.sync", "").and_then(|()| sync_log(&log));
     synced.map_err(|error| {

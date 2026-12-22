@@ -993,7 +993,9 @@ impl OperatorPrompts {
                         high = mid - 1;
                     }
                 }
-                if low < preview_len(&prompt.text) {
+                // Nothing of an empty prompt can be shortened: its label
+                // alone does not fit.
+                if prompt.text.is_empty() || low < preview_len(&prompt.text) {
                     omitted += 1;
                     continue;
                 }

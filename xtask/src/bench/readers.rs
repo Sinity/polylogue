@@ -702,7 +702,8 @@ pub(super) fn run(
 
     // Whole sessions, page by page, and their rows in the stable views.
     let mut probes = fixed_probes();
-    for session in &chosen {
+    for (n, session) in chosen.iter().enumerate() {
+        let n = n + 1;
         let reference = format!("session:{session}");
         let walks = served
             .iter()
@@ -731,17 +732,17 @@ pub(super) fn run(
         let at = |n: usize| -> Vec<_> { walks.iter().map(|walk| &walk.cursors[n]).collect() };
         let pages = walks.iter().map(|walk| walk.pages.len()).min().unwrap_or(1);
         probes.push(page_probe(
-            format!("first page of a session of {lines} lines"),
+            format!("first page of session {n}, of {lines} lines"),
             session,
             &at(0),
         ));
         probes.push(page_probe(
-            format!("a page from the middle of a session of {lines} lines"),
+            format!("a page from the middle of session {n}, of {lines} lines"),
             session,
             &at(pages / 2),
         ));
         probes.push(page_probe(
-            format!("a page near the end of a session of {lines} lines"),
+            format!("a page near the end of session {n}, of {lines} lines"),
             session,
             &at(pages - 1),
         ));
@@ -825,6 +826,7 @@ pub(super) fn run(
     // Every call: its content compared, then timed cold and warm.
     let mut timings = Vec::new();
     let mut figures = vec![Figures::default(); sides.len()];
+    let mut failed = vec![false; sides.len()];
     for probe in &probes {
         let mut cold = Vec::new();
         let mut warm = Vec::new();
@@ -840,6 +842,7 @@ pub(super) fn run(
             }
             for (attempt, call) in std::iter::once(&first).chain(&later).enumerate() {
                 if let Some(problem) = &call.failure {
+                    failed[n] = true;
                     failures.push(format!("{} request {}: {problem}", label, attempt + 1));
                 }
             }
@@ -913,14 +916,14 @@ pub(super) fn run(
         );
     }
     let run = run_id("readers");
-    for (side, figures) in sides.iter().zip(figures) {
+    for ((side, figures), failed) in sides.iter().zip(figures).zip(failed) {
         let results = Results {
             workload: "readers",
             run: run.clone(),
             binary: results::binary(&side.binary, true)?,
             sample: json!({"sessions_read_whole": chosen, "messages_read_with_trace": messages}),
             conditions: json!({"index_root": index_root}),
-            outcome: "completed".into(),
+            outcome: if failed { "failed" } else { "completed" }.into(),
             quiet: None,
             figures,
             detail: json!({

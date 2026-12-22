@@ -148,8 +148,12 @@ fn test_arguments(args: &[String]) -> Vec<String> {
 
 fn test(run: &mut Run, args: &[String]) -> devkit::Result {
     let mut options = nextest(test_arguments(args));
-    // One shard of a selection may hold none of its tests.
-    options.allow_no_tests = args.iter().any(|arg| arg.starts_with("--partition"));
+    // One shard of a selection, or the changes, may leave none of its tests.
+    options.allow_no_tests = args.iter().any(|arg| {
+        ["--partition", "--changed", "--base"]
+            .iter()
+            .any(|flag| arg.starts_with(flag))
+    });
     run.nextest("test", &options)
 }
 

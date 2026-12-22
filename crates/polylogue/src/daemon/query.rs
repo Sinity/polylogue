@@ -1027,15 +1027,21 @@ fn explain_counts(
     if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
         rows.why = Some(counted);
         if stopped {
-            let note = format!(
-                "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
-                polylogue_render::shell_quote(&explanations.query)
-            );
-            rows.notes.push(note.clone());
-            answer.notes.push(note);
+            note_unfinished_counts(answer, &explanations.query);
         }
     }
     Ok(())
+}
+
+fn note_unfinished_counts(answer: &mut QueryAnswer, query: &str) {
+    let note = format!(
+        "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
+        polylogue_render::shell_quote(query)
+    );
+    if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
+        rows.notes.push(note.clone());
+    }
+    answer.notes.push(note);
 }
 
 /// An empty first page names each top-level condition whose removal alone
@@ -1397,7 +1403,11 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         let empty = listed && ask.cursor.is_none() && answer.outcome == Outcome::Empty;
         let explanations = (why || empty)
             .then(|| reader.explanations(&plan, &opts))
-            .transpose()?;
+            .transpose()?
+            .flatten();
+        if why && explanations.is_none() {
+            note_unfinished_counts(&mut answer, plan.text());
+        }
         // An answer cut to a number of rows is counted by the page that
         // holds them all: its count statement would read the cut again.
         let counted = match &mut answer.value {

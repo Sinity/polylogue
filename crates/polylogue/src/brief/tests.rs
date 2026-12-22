@@ -1756,6 +1756,29 @@ fn startup_manual_and_compaction_prompts_fit_whole() {
 
 /// The operator's prompts alone exceed the budget: the brief still arrives,
 /// with the newest whole and the way to read the rest.
+/// An image pasted without words is a prompt with an empty text.
+#[test]
+fn an_empty_prompt_that_does_not_fit_is_left_out() {
+    let prompt = |n: usize, text: String| super::OperatorPrompt {
+        reference: format!("message:{n}"),
+        label: "[label]".repeat(20),
+        text,
+    };
+    let prompts = super::OperatorPrompts {
+        pull: "polylogue messages".into(),
+        prompts: (0..40)
+            .map(|n| prompt(n, String::new()))
+            .chain([prompt(40, "Run the tests.".into())])
+            .collect(),
+    };
+    for room in 0..4000 {
+        let (text, refs, shortened, omitted) = prompts.fit(room);
+        assert!(text.len() <= room);
+        assert_eq!(shortened, 0);
+        assert_eq!(refs.len() + omitted, prompts.prompts.len());
+    }
+}
+
 #[test]
 fn compaction_prompts_over_the_budget_are_shortened_with_the_way_to_the_rest() {
     let id = "claude-code:long";

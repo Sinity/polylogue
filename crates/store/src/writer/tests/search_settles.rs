@@ -350,7 +350,8 @@ fn a_power_cut_after_a_settle_leaves_each_text_written_or_queued() {
     );
 }
 
-/// The entries are not settled when their log could not be synced.
+/// The entries are not settled when their log could not be synced, nor by a
+/// later turn whose sync would succeed.
 #[test]
 fn a_failed_sync_of_a_full_text_log_leaves_its_entries_queued() {
     let mut s = Settles::start(1);
@@ -359,8 +360,12 @@ fn a_failed_sync_of_a_full_text_log_leaves_its_entries_queued() {
     assert!(matches!(s.next(), Event::Done(_)));
     s.take_sent();
     assert!(s.unanswered.is_empty());
-    assert!(s.pending(s.texts[0]));
     assert!(crate::storage_failure::recorded().is_some());
+    s.step(Vec::new());
+    assert!(matches!(s.next(), Event::Done(_)));
+    s.take_sent();
+    assert!(s.unanswered.is_empty());
+    assert!(s.pending(s.texts[0]));
     s.answer_all();
     s.finish();
 }

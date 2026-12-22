@@ -23,7 +23,6 @@ pub struct Output {
     /// Textual provider records without conversation roles or usage.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentRow>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventRow>,
     /// Exact statements of provider relationships or references.
     pub links: Vec<Link>,
