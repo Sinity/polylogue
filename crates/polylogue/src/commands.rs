@@ -637,6 +637,19 @@ pub static COMMANDS: &[Command] = &[
         ..cli(CommandRunner::Daemon(daemon::<H::ImportStatus>()))
     },
     Command {
+        name: "dev input",
+        examples: &[
+            "polylogue dev input 0000000000000000000000000000000000000000000000000000000000000000 --to original.jsonl",
+        ],
+        help: "The stored bytes of one input, whether or not a parser reads it",
+        reason: "Read an original no parser reads, or compare a parsed one with its source",
+        calling_process: Some(calling_process::schema::<calling_process::StoredInputOutput>),
+        output: Some(crate::cli::stored_input::output),
+        tool: Some(ToolAccess::Read),
+        http: true,
+        ..cli(CommandRunner::Daemon(daemon::<H::StoredInput>()))
+    },
+    Command {
         name: "dev sql",
         examples: &["polylogue dev sql 'SELECT id FROM v1_sessions'"],
         help: "Read-only SQL. Programs read the views v1_sessions, v1_messages, v1_tool_calls, v1_links and v1_annotations, whose names and columns stay; the tables change with the index format",

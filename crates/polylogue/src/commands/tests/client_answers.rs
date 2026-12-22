@@ -18,6 +18,7 @@ const ASKED: &[(&str, &[&str])] = &[
     ("rows", &["sessions where"]),
     ("help", &["units"]),
     ("dev sql", &["SELECT id FROM v1_sessions ORDER BY id"]),
+    ("dev input", &["missing"]),
     ("dev schema infer", &[]),
     ("dev schema unread", &[]),
     ("rows", &["query:running"]),

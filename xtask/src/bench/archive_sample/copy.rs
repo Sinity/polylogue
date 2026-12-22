@@ -32,12 +32,7 @@ fn rule(table: &str) -> Option<Rule> {
     Some(match table {
         "meta" | "machine" | "commit_identity" => Rule::Whole,
         "input" => Rule::ByInput("id"),
-        "revision"
-        | "chain"
-        | "extent"
-        | "observation"
-        | "hook_original_admission"
-        | "hook_carrier_selection" => Rule::ByInput("input"),
+        "revision" | "chain" | "extent" | "observation" => Rule::ByInput("input"),
         "container" | "container_member" | "blob" | "segment_file" => Rule::Rebuilt,
         _ => return None,
     })

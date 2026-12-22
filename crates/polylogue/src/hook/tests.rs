@@ -934,6 +934,30 @@ fn newer_events_are_registered_only_for_a_confirmed_version() {
     assert_eq!(removed, json!({}));
 }
 
+/// Codex 0.179.0 has the events that say a turn waits, was interrupted or
+/// handed work to a subagent; an older Codex gets none of them.
+#[test]
+fn codex_registers_the_events_its_version_has() {
+    use super::settings::HarnessVersion;
+    let events = |version| {
+        let version = HarnessVersion::parse(version).unwrap();
+        let settings = merge_hooks(json!({}), Harness::Codex, Some(&version), true).unwrap();
+        let hooks = settings["hooks"].as_object().unwrap();
+        let mut events: Vec<_> = hooks.keys().cloned().collect();
+        events.sort();
+        events.join(" ")
+    };
+    assert_eq!(
+        events("codex-cli 0.164.0"),
+        "PostToolUse PreToolUse SessionStart Stop UserPromptSubmit"
+    );
+    assert_eq!(
+        events("codex-cli 0.179.0"),
+        "Interrupt PermissionRequest PostCompact PostToolUse PreCompact PreToolUse SessionEnd \
+         SessionStart Stop SubagentStart SubagentStop UserPromptSubmit"
+    );
+}
+
 /// Messages and notices are claimed only after a tool result or at a prompt,
 /// never before a tool runs.
 #[test]

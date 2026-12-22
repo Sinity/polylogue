@@ -19,7 +19,6 @@ use crate::{EngineError, has_parse, read};
 use polylogue_model::{ChainFailure, HasCause as _, Json};
 use polylogue_sources::chain_names::SettleError;
 use polylogue_sources::{OriginSpec, Parse};
-use polylogue_store::archive::writer::HookInterpretation;
 use polylogue_store::blobs::StoredChain;
 use polylogue_store::read::PendingChain;
 use polylogue_store::staging::PreparedBytes;
@@ -37,7 +36,6 @@ pub(crate) struct Pending {
     pub input: InputKey,
     pub origin: &'static OriginSpec,
     version: String,
-    hook: HookInterpretation,
     pub(crate) sidecar: Option<polylogue_store::assets::Sidecar>,
     /// The recorded path selects the parser for the stored bytes.
     pub path: Option<PathBuf>,
@@ -86,14 +84,13 @@ impl Pending {
         };
         let export = pending.sidecar.is_some() || matches!(parser, Some(Parse::Export(_)));
         let whole = parser.as_ref().is_some_and(Parse::is_document);
-        let version = pending.hook.version(&origin.parse_version()).into_owned();
+        let version = origin.parse_version();
         let reparse = from == 0 && has_rows(&pending.state, &version);
         let left = pending.stored - from;
         Some(Self {
             input: input_key(pending.input, origin, pending.imported),
             origin,
             version,
-            hook: pending.hook,
             sidecar: pending.sidecar,
             reparse,
             // A document is read whole. A parse that keeps what its parts
@@ -169,18 +166,6 @@ impl Pending {
         } else if !self.checkpoint().current(&reader)? {
             return Ok(false);
         }
-        // The opening walk selects historical hook evidence at its
-        // cutoff. A newer selection may already be in the reader.
-        if self.walked
-            && self.chain == 1
-            && reader.hook_parse_version(
-                &self.input.id,
-                self.chain,
-                &self.origin.parse_version(),
-            )? != self.version
-        {
-            return Ok(false);
-        }
         if self.from == 0 {
             return Ok(true);
         }
@@ -216,23 +201,6 @@ impl Pending {
 
     fn parser(&self) -> Option<Parse> {
         let path = self.path();
-        match &self.hook {
-            HookInterpretation::Original => {
-                return polylogue_sources::hook_spool::open_archived(
-                    path,
-                    true,
-                    Default::default(),
-                );
-            }
-            HookInterpretation::Carrier { excluded, .. } => {
-                return polylogue_sources::hook_spool::open_archived(
-                    path,
-                    false,
-                    Arc::clone(excluded),
-                );
-            }
-            HookInterpretation::Ordinary => {}
-        }
         self.origin
             .open_input(path, &self.input.id, self.chain)
             .or_else(|| {
@@ -958,7 +926,6 @@ impl<'p> ChainParse<'p> {
         }
         // The scheduler needs just the hand-over identity and result.
         chain.resume = None;
-        chain.hook = HookInterpretation::Ordinary;
         let diagnosis = chain.sidecar.is_none().then_some(writer);
         Parsed {
             chain,

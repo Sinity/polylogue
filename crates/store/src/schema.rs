@@ -91,6 +91,9 @@ CREATE INDEX hook_carrier_selection_commit_number ON hook_carrier_selection(comm
         // Seal committed cuts without changing the meaning of earlier formats.
         crate::archive::commit_identity::SCHEMA,
         include_str!("schema/import_reading.sql"),
+        // The recovery of original hook files these served was never run.
+        "DROP TABLE hook_carrier_selection;
+DROP TABLE hook_original_admission;",
     ],
     conversions: &[],
 };

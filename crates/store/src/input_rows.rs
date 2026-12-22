@@ -251,16 +251,6 @@ impl InputRows {
     /// one stored there, which keeps its first commit, or is refused.
     /// Inserting the rows twice changes nothing.
     pub fn insert(&self, tx: &Connection, seq: i64) -> Result<()> {
-        self.insert_rows(tx, seq, false)
-    }
-
-    /// The predecessor recorded machine identity but not the observed host.
-    /// Its observation IDs remain the identities of the restored sightings.
-    pub(crate) fn insert_historical(&self, tx: &Connection, seq: i64) -> Result<()> {
-        self.insert_rows(tx, seq, true)
-    }
-
-    fn insert_rows(&self, tx: &Connection, seq: i64, historical: bool) -> Result<()> {
         self.validate_source_read()?;
         tx.prepare_cached("INSERT OR IGNORE INTO inputs.input(id, origin) VALUES (?1, ?2)")?
             .execute(params![self.input, self.origin])?;
@@ -350,12 +340,12 @@ impl InputRows {
                     "INSERT OR IGNORE INTO inputs.machine(id, host, first_seen_at) VALUES (?1, ?2, ?3)",
                 )?
                 .execute(params![o.machine, host, o.seen_at])?;
-            } else if !historical {
+            } else {
                 return Err(crate::StoreError::internal(
                     "a new observation needs its host name",
                 ));
             }
-            let written = tx.prepare_cached(
+            tx.prepare_cached(
                 "INSERT OR IGNORE INTO inputs.observation(id, input, machine, kind, revision, length,
                      file_device, file_inode, file_length, file_mtime_ns, file_ctime_ns,
                      polylogue_version, seen_at, commit_number, details_json, chain, path_bytes,
@@ -383,9 +373,6 @@ impl InputRows {
                 o.path_bytes,
                 o.host,
             ])?;
-            if historical && written != 1 {
-                return Err(crate::StoreError::Conflict(o.id.clone()));
-            }
             // The member's container and every container it is nested in,
             // each recorded once: a repeated import adds no row.
             let (new_container, new_member) = crate::container_members::record(

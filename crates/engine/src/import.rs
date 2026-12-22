@@ -414,19 +414,7 @@ impl AcceptedImport {
                     continue;
                 }
                 let state = reader.chain_state(input, member.stored.chain)?;
-                let mut facts = import_chain_facts(member.origin, &member.stored);
-                if member.origin.name == polylogue_sources::hook_spool::ORIGIN {
-                    facts.parser = Some(
-                        reader.hook_parse_version(
-                            input,
-                            member.stored.chain,
-                            facts
-                                .parser
-                                .as_deref()
-                                .expect("a parsed import has a version"),
-                        )?,
-                    );
-                }
+                let facts = import_chain_facts(member.origin, &member.stored);
                 let outcomes = state.counts();
                 if state.version() == facts.parser.as_deref()
                     && (outcomes.skipped != 0 || outcomes.unreadable != 0)

@@ -509,6 +509,8 @@ impl LiveFacts {
                     self.set_waiting(WaitingOn::Question, at);
                 }
             }
+            // The turn the operator stopped.
+            "interrupt" => self.stop(at),
             "stop_failure" => {
                 self.stop(at);
                 self.stall = Some(ValueSince {

@@ -5,7 +5,6 @@
 //! model's [`parse_need`] judges each; nothing here decides by itself whether a
 //! chain is caught up.
 use super::*;
-use crate::archive::writer::{HookInterpretation, hook_version};
 use polylogue_model::chain::{
     ChainFacts, ChainState, ChainStatusName, ParseNeed, parse_need, status,
 };
@@ -49,8 +48,6 @@ pub struct PendingChain {
     /// clock: a file time or message time in the future counts as that
     /// moment, so work observed after it goes first.
     pub observed_at: Option<i64>,
-    /// Evidence-selected interpretation of an immutable historical hook input.
-    pub hook: HookInterpretation,
     /// An additional role declared by a receiving observation of these bytes.
     pub sidecar: Option<crate::assets::Sidecar>,
 }
@@ -182,18 +179,7 @@ impl ChainCount {
 
 /// The facts of a chain of `stored` bytes whose origin's parser version is
 /// `parser` (`None`: it has no parser).
-fn chain_facts(
-    stored: u64,
-    base: Option<&str>,
-    imported: bool,
-    original: bool,
-    carrier_commit: Option<i64>,
-) -> ChainFacts {
-    let version = base.map(|base| hook_version(base, original, carrier_commit));
-    facts(stored, version.as_deref(), imported)
-}
-
-fn facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
+fn chain_facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts {
     ChainFacts {
         not_expanded: None,
         stored,
@@ -266,22 +252,6 @@ fn ordered_inputs(
 }
 
 impl Reader<'_> {
-    /// The exact interpretation applied to a hook chain in this read.
-    /// A second import sighting does not change the chosen interpretation.
-    pub fn hook_parse_version(&self, input: &str, chain: i64, base: &str) -> Result<String> {
-        if chain != 1 {
-            return Ok(base.to_owned());
-        }
-        let (original, carrier): (bool, Option<i64>) = self.conn()?.query_row(
-            "SELECT
-               EXISTS(SELECT 1 FROM inputs.hook_original_admission WHERE input=?1),
-               (SELECT commit_number FROM inputs.hook_carrier_selection WHERE input=?1)",
-            [input],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(hook_version(base, original, carrier).into_owned())
-    }
-
     /// The next `inputs` inputs in catch-up order after `after` (newest
     /// activity first, then input, both descending), with every chain of
     /// theirs that is pending under the parser `versions`: an input's
@@ -325,10 +295,6 @@ impl Reader<'_> {
                  SELECT e.input FROM inputs.extent e WHERE e.commit_number > ?1 AND e.commit_number <= ?2
                  UNION
                  SELECT o.input FROM inputs.observation o WHERE o.commit_number > ?1 AND o.commit_number <= ?2
-                 UNION
-                 SELECT h.input FROM inputs.hook_original_admission h WHERE h.commit_number > ?1 AND h.commit_number <= ?2
-                 UNION
-                 SELECT h.input FROM inputs.hook_carrier_selection h WHERE h.commit_number > ?1 AND h.commit_number <= ?2
              )
              SELECT t.input FROM touched t
              LEFT JOIN catch_up_order w ON w.input = t.input
@@ -425,7 +391,6 @@ impl Reader<'_> {
                 state: ChainState::Unparsed,
                 parse_from: 0,
                 observed_at: row.get(5)?,
-                hook: HookInterpretation::Ordinary,
                 sidecar: Some(crate::assets::Sidecar {
                     revision: row.get(1)?,
                     kind: row.get(2)?,
@@ -477,21 +442,14 @@ impl Reader<'_> {
              )
              SELECT c.input, c.chain, c.length, s.current_chain = c.chain, s.imported,
                  i.format,
-                 CASE WHEN h.input IS NOT NULL OR carrier.input IS NOT NULL THEN (
-                     SELECT o.path_bytes FROM inputs.observation o
-                     WHERE o.input=c.input AND o.commit_number<=c.commit_number
-                     ORDER BY o.commit_number DESC, o.id DESC LIMIT 1
-                 ) ELSE COALESCE(i.path_bytes, fp.path_bytes) END,
+                 COALESCE(i.path_bytes, fp.path_bytes),
                  CASE WHEN w.observed_at > se.seen_at THEN se.seen_at ELSE w.observed_at END,
-                 h.input IS NOT NULL, carrier.commit_number, carrier.excluded_ranges,
                  {state}
              FROM chains c JOIN inputs.input_reading i ON i.id = c.input
              JOIN latest s ON s.input = c.input
              LEFT JOIN catch_up_order w ON w.input = c.input
              LEFT JOIN seen se ON se.input = c.input
              LEFT JOIN first_paths fp ON fp.input = c.input
-             LEFT JOIN inputs.hook_original_admission h ON h.input=c.input AND c.chain=1 AND h.commit_number<=?2
-             LEFT JOIN inputs.hook_carrier_selection carrier ON carrier.input=c.input AND c.chain=1 AND carrier.commit_number<=?2
              LEFT JOIN input_key ir ON ir.id = c.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = c.chain
              WHERE c.length > 0
@@ -514,10 +472,7 @@ impl Reader<'_> {
                 format: row.get(5)?,
                 path: path_bytes.map(|bytes| std::ffi::OsString::from_vec(bytes).into()),
                 observed_at: row.get(7)?,
-                historical_original: row.get(8)?,
-                carrier_commit: row.get(9)?,
-                excluded_ranges: row.get(10)?,
-                state: crate::parse_state::ParseStateRow::planned(row, 11)?,
+                state: crate::parse_state::ParseStateRow::planned(row, 8)?,
             });
         }
         token.check()?;
@@ -571,16 +526,14 @@ impl Reader<'_> {
                 .collect::<Vec<_>>(),
         )?;
         let revisions_sql = format!(
-            "SELECT r.input, r.chain, r.length, i.format, h.input IS NOT NULL,
-                    hcs.commit_number, r.kind = 'imported', i.not_expanded,
+            "SELECT r.input, r.chain, r.length, i.format,
+                    r.kind = 'imported', i.not_expanded,
                     CASE WHEN i.format IN (SELECT value FROM json_each(?2))
                      THEN COALESCE(i.path_bytes,(SELECT o.path_bytes FROM inputs.observation o
                           WHERE o.input=r.input ORDER BY o.id LIMIT 1)) END,
                     {state}
              FROM inputs.revision r
              CROSS JOIN inputs.input_reading i ON i.id = r.input
-             LEFT JOIN inputs.hook_original_admission h ON h.input=r.input AND r.chain=1
-             LEFT JOIN inputs.hook_carrier_selection hcs ON hcs.input=r.input AND r.chain=1
              LEFT JOIN input_key ir ON ir.id = r.input
              LEFT JOIN parse_state p ON p.input_pk = ir.pk AND p.chain = r.chain
              {revisions_where}
@@ -599,20 +552,20 @@ impl Reader<'_> {
                 }
                 let origin: String = row.get(3)?;
                 let path = row
-                    .get::<_, Option<Vec<u8>>>(8)?
+                    .get::<_, Option<Vec<u8>>>(6)?
                     .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)));
                 let reads = reads_path(&origin, path.as_deref());
                 current = Some(CountedInput {
                     id: input,
                     reads,
                     origin,
-                    not_expanded: row.get(7)?,
+                    not_expanded: row.get(5)?,
                     imported: false,
                     chains: BTreeMap::new(),
                 });
             }
             let current = current.as_mut().expect("a revision has an input");
-            current.imported |= row.get::<_, bool>(6)?;
+            current.imported |= row.get::<_, bool>(4)?;
             let chain = row.get(1)?;
             let stored = row.get(2)?;
             match current.chains.entry(chain) {
@@ -624,9 +577,7 @@ impl Reader<'_> {
                 std::collections::btree_map::Entry::Vacant(chain) => {
                     chain.insert(CountedChain {
                         stored,
-                        original: row.get(4)?,
-                        carrier_commit: row.get(5)?,
-                        state: crate::parse_state::ParseStateRow::planned(row, 9)?,
+                        state: crate::parse_state::ParseStateRow::planned(row, 7)?,
                     });
                 }
             }
@@ -650,8 +601,6 @@ struct CountedInput {
 
 struct CountedChain {
     stored: u64,
-    original: bool,
-    carrier_commit: Option<i64>,
     state: ChainState<()>,
 }
 
@@ -666,14 +615,8 @@ impl CountedInput {
             .copied()
             .flatten()
             .filter(|_| self.reads);
-        for CountedChain {
-            stored,
-            original,
-            carrier_commit,
-            state,
-        } in self.chains.into_values()
-        {
-            let mut facts = chain_facts(stored, base, self.imported, original, carrier_commit);
+        for CountedChain { stored, state } in self.chains.into_values() {
+            let mut facts = chain_facts(stored, base, self.imported);
             facts.not_expanded = self.not_expanded.clone();
             let parser = facts.parser.as_deref();
             let name = status(&state, &facts).name();
@@ -711,9 +654,6 @@ struct ChainRow {
     path: Option<PathBuf>,
     observed_at: Option<i64>,
     state: ChainState<()>,
-    historical_original: bool,
-    carrier_commit: Option<i64>,
-    excluded_ranges: Option<String>,
 }
 
 impl ChainRow {
@@ -723,26 +663,11 @@ impl ChainRow {
             parser(versions, &self.format)
                 .filter(|_| reads_path(&self.format, self.path.as_deref())),
             self.imported,
-            self.historical_original,
-            self.carrier_commit,
         );
         let parse_from = match parse_need(&self.state, &facts) {
             ParseNeed::Extend { from } => from,
             ParseNeed::Whole => 0,
             ParseNeed::No => return Ok(None),
-        };
-        let hook = match (
-            self.historical_original,
-            self.carrier_commit,
-            self.excluded_ranges,
-        ) {
-            (true, None, None) => HookInterpretation::Original,
-            (false, Some(commit), Some(ranges)) => HookInterpretation::Carrier {
-                commit,
-                excluded: serde_json::from_str::<Vec<[u64; 2]>>(&ranges)?.into(),
-            },
-            (false, None, None) => HookInterpretation::Ordinary,
-            _ => return Err(StoreError::stored_data("conflicting hook interpretations")),
         };
         Ok(Some(PendingChain {
             input: self.input,
@@ -755,7 +680,6 @@ impl ChainRow {
             state: self.state,
             parse_from,
             observed_at: self.observed_at,
-            hook,
             sidecar: None,
         }))
     }

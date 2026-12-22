@@ -302,7 +302,17 @@ pub const HARNESSES: &[Harness] = &[
             "PostToolUse",
             "Stop",
         ],
-        hook_events_from: &[],
+        // Not PreModelRequest and PostModelRequest: they run at every model
+        // request and repeat what the transcript holds.
+        hook_events_from: &[
+            ("PermissionRequest", "0.179.0"),
+            ("PreCompact", "0.179.0"),
+            ("PostCompact", "0.179.0"),
+            ("SubagentStart", "0.179.0"),
+            ("SubagentStop", "0.179.0"),
+            ("Interrupt", "0.179.0"),
+            ("SessionEnd", "0.179.0"),
+        ],
         mail_events: &["PostToolUse", "UserPromptSubmit"],
         permission_hook: None,
         program: "codex",
