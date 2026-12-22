@@ -521,7 +521,7 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
                 &RecordOutcome::skipped("the provider payload is not the captured conversation"),
             );
         } else {
-            append(sink.out, parsed);
+            sink.out.append(parsed);
         }
     }
     sink.records.set_wire_origin(None);
@@ -576,32 +576,6 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
     if observation.is_none() {
         attach_files(capture, origin, first_message, sink);
     }
-}
-
-/// Adds a decoded payload's rows after those the document already holds.
-fn append(out: &mut Output, parsed: Output) {
-    let Output {
-        sessions,
-        messages,
-        documents,
-        events,
-        links,
-        aliases,
-        copies,
-        background,
-        blobs,
-        repo_lookups,
-    } = parsed;
-    out.sessions.extend(sessions);
-    out.messages.extend(messages);
-    out.documents.extend(documents);
-    out.events.extend(events);
-    out.links.extend(links);
-    out.aliases.extend(aliases);
-    out.copies.extend(copies);
-    out.background.extend(background);
-    out.blobs.extend(blobs);
-    out.repo_lookups.extend(repo_lookups);
 }
 
 /// Why a capture's normalized turns are not this conversation's: its page

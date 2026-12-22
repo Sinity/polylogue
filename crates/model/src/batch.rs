@@ -229,6 +229,33 @@ impl Output {
     pub fn push_event(&mut self, event: Event) {
         self.events.push(event.into());
     }
+
+    /// Adds another step's rows after these. Every field is named, so a new
+    /// one cannot be left behind.
+    pub fn append(&mut self, next: Self) {
+        let Self {
+            sessions,
+            messages,
+            documents,
+            events,
+            links,
+            aliases,
+            copies,
+            background,
+            blobs,
+            repo_lookups,
+        } = next;
+        self.sessions.extend(sessions);
+        self.messages.extend(messages);
+        self.documents.extend(documents);
+        self.events.extend(events);
+        self.links.extend(links);
+        self.aliases.extend(aliases);
+        self.copies.extend(copies);
+        self.background.extend(background);
+        self.blobs.extend(blobs);
+        self.repo_lookups.extend(repo_lookups);
+    }
 }
 
 impl MessageRow {
