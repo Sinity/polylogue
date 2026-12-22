@@ -96,7 +96,7 @@ Polylogue keeps every input, and can parse it again at any time; the deletion st
 
 ## Bodies without an input
 
-Earlier builds converted historical hook event files into day files, which are the inputs that are parsed. The converted files' originals stay stored as bodies that no input names. A body no input names is therefore still an original: nothing removes or reports it, and `status --verify` reads it like any other.
+Earlier builds converted historical hook event files into day files, which are the inputs that are parsed. The converted files' originals stay stored as bodies that no input names. A body no input names is therefore still an original: nothing removes or reports it, and `status --verify` reads it like any other. `polylogue dev input HASH` writes it back.
 
 ## Parses
 

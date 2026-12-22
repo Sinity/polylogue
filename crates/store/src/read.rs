@@ -2109,6 +2109,25 @@ impl Reader<'_> {
             .read_range(store, start, end)
     }
 
+    /// The length of the stored body `hash`, also of one no input names.
+    pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
+        self.conn()?.scalar(
+            "SELECT length FROM inputs.blob WHERE hash=?1",
+            [hash.0.as_slice()],
+        )
+    }
+
+    /// Reads a range of the stored body `hash`, with its integrity checks.
+    pub fn stored_body_range(
+        &self,
+        hash: &polylogue_model::BlobHash,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        self.blob_reader()?
+            .read_range(&hashed_blobs::Hash(hash.0), start, end - start)
+    }
+
     fn current_attachment(
         &self,
         asset: &crate::assets::AssetMatch,
