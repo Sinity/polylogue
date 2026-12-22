@@ -142,6 +142,31 @@ enum Charge {
     Read(Option<Prepared>),
 }
 
+/// Folded sessions written in one transaction, which shares the pages
+/// their rows land on, and how long a finished one waits for others.
+const SESSIONS_PER_WRITE: usize = 64;
+const WRITE_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Finished folds not written yet, with what they keep reserved.
+#[derive(Default)]
+struct Finished {
+    sessions: Vec<SessionWrite>,
+    claims: Vec<owners::Claim>,
+    kib: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl Finished {
+    fn is_empty(&self) -> bool {
+        self.since.is_none()
+    }
+
+    fn age(&self) -> std::time::Duration {
+        self.since
+            .map_or(std::time::Duration::ZERO, |at| at.elapsed())
+    }
+}
+
 struct Folding {
     ticket: u64,
     fold: Fold,
@@ -161,6 +186,8 @@ pub(super) struct Rolling<'p, 'v> {
     workers: &'p FoldWorkers,
     due: VecDeque<(i64, Charge)>,
     folding: HashMap<i64, Folding>,
+    written: Finished,
+    /// Reserved by the folds at work and by [`Self::written`].
     kib: u64,
     charging: usize,
     tickets: u64,
@@ -185,6 +212,7 @@ impl<'p, 'v> Rolling<'p, 'v> {
             workers,
             due: VecDeque::new(),
             folding: HashMap::new(),
+            written: Finished::default(),
             kib: 0,
             charging: 0,
             tickets: 0,
@@ -216,48 +244,59 @@ impl<'p, 'v> Rolling<'p, 'v> {
                     None => pages_left = false,
                 }
             }
-            let mut written = Vec::new();
-            let mut claims = Vec::new();
+            if self.is_write_due() {
+                let Finished {
+                    sessions,
+                    claims,
+                    kib,
+                    ..
+                } = std::mem::take(&mut self.written);
+                applied += write_folds(write, sessions, claims)?;
+                self.kib -= kib;
+                between()?;
+            }
             let batch = self.admit(read, waiting, stopping)?;
             if !batch.sessions.is_empty() {
-                self.start(
-                    read,
-                    write,
-                    batch,
-                    stopping,
-                    &mut written,
-                    &mut claims,
-                    progress,
-                )?;
+                self.start(read, write, batch, stopping, progress)?;
             }
             self.read_ahead();
-            if written.is_empty() && self.folding.is_empty() && self.charging == 0 {
-                if self.due.is_empty() && !pages_left {
+            if self.folding.is_empty() && self.charging == 0 {
+                if self.written.is_empty() && self.due.is_empty() && !pages_left {
                     return Ok(applied);
                 }
                 continue;
             }
-            // Wait for one job when there is nothing to write, then take
-            // every other that has ended.
-            let mut next = if written.is_empty() {
+            // Wait for one job, or until the finished folds are due, then
+            // take every other that has ended.
+            let mut next = if self.written.is_empty() {
                 self.finished.recv().ok()
             } else {
-                self.finished.try_recv().ok()
+                let left = WRITE_WITHIN.saturating_sub(self.written.age());
+                self.finished.recv_timeout(left).ok()
             };
             while let Some((ticket, pk, done)) = next {
-                self.take(
-                    read,
-                    (ticket, pk),
-                    done,
-                    &mut written,
-                    &mut claims,
-                    progress,
-                )?;
+                self.take(read, (ticket, pk), done, progress)?;
                 next = self.finished.try_recv().ok();
             }
-            applied += write_folds(write, written, claims)?;
-            between()?;
         }
+    }
+
+    /// Whether the finished folds are written now: they are enough, hold a
+    /// quarter of the allowance, have waited, or nothing else is at work.
+    fn is_write_due(&self) -> bool {
+        !self.written.is_empty()
+            && (self.written.sessions.len() >= SESSIONS_PER_WRITE
+                || self.written.kib >= self.pass.work_kib / 4
+                || self.written.age() >= WRITE_WITHIN
+                || self.folding.is_empty())
+    }
+
+    fn finish(&mut self, claim: Option<owners::Claim>, kib: u64) {
+        self.written.claims.extend(claim);
+        self.written.kib += kib;
+        self.written
+            .since
+            .get_or_insert_with(std::time::Instant::now);
     }
 
     /// The next sessions that fit beside those being folded, claimed. One
@@ -275,7 +314,8 @@ impl<'p, 'v> Rolling<'p, 'v> {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
-            let idle = self.folding.is_empty() && batch.sessions.is_empty();
+            let idle =
+                self.folding.is_empty() && self.written.is_empty() && batch.sessions.is_empty();
             let Some((pk, charge)) = self.due.get_mut(at) else {
                 break;
             };
@@ -332,15 +372,12 @@ impl<'p, 'v> Rolling<'p, 'v> {
     }
 
     /// Lends the folds of admitted sessions.
-    #[expect(clippy::too_many_arguments, reason = "one step of the pass's own loop")]
     fn start(
         &mut self,
         read: &Connection,
         write: &mut dyn FnMut(Write) -> Result<Applied>,
         batch: Batch,
         stopping: &dyn Fn() -> bool,
-        written: &mut Vec<SessionWrite>,
-        written_claims: &mut Vec<owners::Claim>,
         progress: &mut Progress,
     ) -> Result<()> {
         let charges: HashMap<i64, u64> = batch.sessions.iter().map(|p| (p.pk, p.kib)).collect();
@@ -352,8 +389,9 @@ impl<'p, 'v> Rolling<'p, 'v> {
         let pass = self.pass;
         let (folds, cleared) = pass.begin(read, write, batch.sessions, stopping)?;
         for session in cleared {
-            written_claims.extend(claims.remove(&session.pk));
-            written.push(session);
+            let claim = claims.remove(&session.pk);
+            self.written.sessions.push(session);
+            self.finish(claim, 0);
         }
         for fold in folds {
             let pk = fold.pk;
@@ -374,9 +412,9 @@ impl<'p, 'v> Rolling<'p, 'v> {
                 finish_fold(
                     fold.run(read, self.pass.end_states.as_deref())?,
                     &mut progress.whole,
-                    written,
+                    &mut self.written.sessions,
                 );
-                written_claims.extend(claim);
+                self.finish(claim, 0);
             }
         }
         Ok(())
@@ -440,8 +478,6 @@ impl<'p, 'v> Rolling<'p, 'v> {
         read: &Connection,
         (ticket, pk): (u64, i64),
         done: Done,
-        written: &mut Vec<SessionWrite>,
-        claims: &mut Vec<owners::Claim>,
         progress: &mut Progress,
     ) -> Result<()> {
         if let std::collections::hash_map::Entry::Occupied(entry) = self.folding.entry(pk)
@@ -450,13 +486,12 @@ impl<'p, 'v> Rolling<'p, 'v> {
             let Folding {
                 fold, kib, claim, ..
             } = entry.remove();
-            self.kib -= kib;
             let result = match done {
                 Done::Folded(result) => result?,
                 _ => fold.run(read, self.pass.end_states.as_deref())?,
             };
-            finish_fold(result, &mut progress.whole, written);
-            claims.extend(claim);
+            finish_fold(result, &mut progress.whole, &mut self.written.sessions);
+            self.finish(claim, kib);
         } else if let Some((_, charge)) = self
             .due
             .iter_mut()
