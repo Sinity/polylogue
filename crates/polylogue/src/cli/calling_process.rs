@@ -12,6 +12,13 @@ pub(crate) struct SchemaOutput {
     pub to: Option<String>,
 }
 
+/// `dev input`: where the bytes go.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub(crate) struct StoredInputOutput {
+    /// Write the bytes to this local file (default: standard output)
+    pub to: Option<String>,
+}
+
 /// The schema of a row's calling-process options, for the command table.
 pub(crate) fn schema<T: JsonSchema>() -> schemars::Schema {
     schemars::schema_for!(T)

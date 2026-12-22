@@ -84,6 +84,57 @@ impl Operation for Sql {
     }
 }
 
+pub(crate) struct StoredInput;
+impl Operation for StoredInput {
+    type Arguments = protocol::input::Arguments;
+    type Reply = protocol::input::Page;
+
+    fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
+        Ok(Policy::READ)
+    }
+
+    fn run(arguments: Self::Arguments, call: &Call<'_>) -> Result<Answer<Self::Reply>, Failure> {
+        use base64::Engine as _;
+        let protocol::input::Arguments {
+            input,
+            offset,
+            length,
+            chain,
+        } = arguments;
+        let reader = call.reader()?;
+        let Some((chain, size)) = reader.stored_input(&input, chain)? else {
+            return Ok(error(
+                polylogue_model::Code::NotFound,
+                format!("the archive holds no such input: {input}"),
+            ));
+        };
+        if offset > size {
+            return Err(Failure::bad_request(format!(
+                "the input holds {size} bytes"
+            )));
+        }
+        let most = protocol::input::RANGE_BYTES;
+        let length = length.unwrap_or(most).min(most);
+        if length == 0 {
+            return Err(Failure::bad_request("ask for at least one byte"));
+        }
+        let end = size.min(offset.saturating_add(length));
+        let bytes = if end == offset {
+            Vec::new()
+        } else {
+            reader.stored_range(&input, chain, offset, end, &reader.blob_reader()?)?
+        };
+        Ok(Answer::ok(protocol::input::Page {
+            input,
+            chain,
+            size,
+            offset,
+            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            next_offset: (end < size).then_some(end),
+        }))
+    }
+}
+
 pub(crate) struct ImportStatus;
 impl Operation for ImportStatus {
     type Arguments = protocol::import::StatusArguments;

@@ -341,3 +341,50 @@ fn import_prints_a_runnable_next_call() {
         serde_json::json!(["grok"])
     );
 }
+
+/// A file no parser reads comes back byte for byte: whole to standard output
+/// or a file, or from an offset.
+#[test]
+fn an_unparsed_input_reads_back_as_it_was_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let env = crate::Fixture::new(
+        &dir.path().join("archive"),
+        &home,
+        &dir.path().join("config"),
+    );
+    // Several ranges long, and not text.
+    let bytes: Vec<u8> = (0..200_000u32)
+        .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
+        .take(200_001)
+        .collect();
+    let source = dir.path().join("damaged.ndjson");
+    std::fs::write(&source, &bytes).unwrap();
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
+    let source = source.to_str().unwrap();
+    // Stored, and never readable as sessions.
+    let out = cli(&env, &["import", source, "--origin", "tool-context"]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let id = blake3::hash(&bytes).to_string();
+
+    let out = cli(&env, &["dev", "input", &id]);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert!(out.stdout == bytes);
+    let out = cli(&env, &["dev", "input", &id, "--offset", "150000"]);
+    assert!(out.stdout == bytes[150_000..]);
+
+    let copy = dir.path().join("copy");
+    let to = copy.to_str().unwrap();
+    let out = cli(&env, &["dev", "input", &id, "--to", to]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(std::fs::read(&copy).unwrap() == bytes);
+
+    let unknown = "0".repeat(64);
+    let out = cli(&env, &["dev", "input", &unknown, "--to", to]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        std::fs::read(&copy).unwrap() == bytes,
+        "a refusal leaves the file alone"
+    );
+}
