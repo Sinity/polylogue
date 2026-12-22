@@ -305,7 +305,7 @@ impl ExportParser for GeminiCli {
             parent: self.state.previous.replace(id.clone()),
             model: m.text("model").map(str::to_owned),
             prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-            blocks: blocks(m, sid),
+            blocks: blocks(m, &sid),
             usage: usage(m.get("tokens")),
             ..Message::new(id, sid.clone(), role, m.get("timestamp").and_then(time_of))
         };

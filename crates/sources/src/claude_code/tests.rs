@@ -1988,7 +1988,10 @@ fn a_workflow_retry_names_the_attempt_it_repeats() {
         "../../../../examples/sources/claude-code/workflow-run-attempts/input.jsonl"
     );
     let parser = ClaudeCode {
-        file: file("/h/.claude/projects/p/s1/subagents/workflows/wf_1/journal.jsonl"),
+        file: File::from_path(std::path::Path::new(
+            "/h/.claude/projects/p/s1/subagents/workflows/wf_1/journal.jsonl",
+        ))
+        .unwrap(),
     };
     let step = run(&parser, &mut ParserState::default(), bytes, 0).unwrap();
     let facts: Vec<_> = step

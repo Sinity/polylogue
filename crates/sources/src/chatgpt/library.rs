@@ -13,7 +13,7 @@ use crate::document::{Sink, message_id, session_id};
 use crate::parse::{DocumentParser, Parse};
 use crate::time;
 use polylogue_model::{
-    Attachment, AttachmentDirection, Block, Document, DocumentId, DocumentPurpose, Json, JsonExt,
+    Attachment, AttachmentDirection, Document, DocumentId, DocumentPurpose, Json, JsonExt,
     NativeId, Origin,
 };
 use std::path::Path;

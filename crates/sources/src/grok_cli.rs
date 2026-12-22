@@ -327,10 +327,10 @@ impl Parser for GrokCli {
                 ..
             } = block
             {
-                *output_file = Some(polylogue_model::OutputFile {
+                *output_file = Some(Box::new(polylogue_model::OutputFile {
                     session: sid.clone(),
                     name: format!("{call}.log"),
-                });
+                }));
             }
         }
         let production = polylogue_model::Production {

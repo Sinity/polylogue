@@ -116,7 +116,9 @@ impl Records {
         let counts = &mut self.counts;
         observed.declarations[at]
             .1
-            .walk(value, declared, |path| counts.unread(kind, path));
+            .walk(value, declared, self.field_checks, |path| {
+                counts.unread(kind, path)
+            });
     }
 
     /// Source database table names are schema identifiers. Row scalar bodies
@@ -229,11 +231,15 @@ impl Records {
     pub(crate) fn finish(mut self) -> Result<RecordCounts, CountMismatch> {
         self.counts.check()?;
         for (Scope { kind, table }, observed) in self.observations {
-            for mut shape in observed
+            let mut shapes: Vec<_> = observed
                 .declarations
                 .iter()
                 .flat_map(|(_, places)| places.shapes())
-            {
+                .collect();
+            // Where two declarations say something of one path, the one
+            // that met it first is kept.
+            shapes.sort_by_key(|(met, _)| *met);
+            for (_, mut shape) in shapes {
                 let path = &shape.path;
                 let key = match &table {
                     Some(table) => serde_json::to_string(&(&kind, table, path)),

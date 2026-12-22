@@ -12,13 +12,13 @@ struct Observed {
 fn inspect(value: &Json, fields: &Fields) -> Observed {
     let mut places = Places::default();
     let mut unused = Vec::new();
-    places.walk(value, fields, |path| unused.push(path.to_owned()));
+    places.walk(value, fields, 0, |path| unused.push(path.to_owned()));
     unused.sort();
     Observed {
         unused,
         shapes: places
             .shapes()
-            .map(|shape| (shape.path.clone(), shape))
+            .map(|(_, shape)| (shape.path.clone(), shape))
             .collect(),
     }
 }

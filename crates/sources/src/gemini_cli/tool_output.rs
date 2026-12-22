@@ -63,7 +63,10 @@ pub(super) fn result(call: &Json, session: &SessionId) -> Block {
             data.insert(key.into(), value.clone());
         }
     }
-    let output_file = text.as_deref().and_then(|text| file(text, session));
+    let output_file = text
+        .as_deref()
+        .and_then(|text| file(text, session))
+        .map(Box::new);
     Block::ToolResult {
         reported_duration_ms: None,
         call_id: call.text("id").map(str::to_owned),

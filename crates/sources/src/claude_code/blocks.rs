@@ -243,7 +243,8 @@ fn tool_result(
                 &[session, "tool-results"],
                 super::session_id(session)?,
             )
-        });
+        })
+        .map(Box::new);
     Block::ToolResult {
         reported_duration_ms: meta
             .and_then(|m| m.get("durationMs").or_else(|| m.get("duration_ms")))

@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::Block;
 
 /// Entries keep their own identity when they name the same file, and one
 /// naming a file the export lacks is listed with where it came from.

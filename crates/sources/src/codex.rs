@@ -891,7 +891,7 @@ impl Rollout {
                             LinkKind::Reference,
                             sender,
                             session.clone(),
-                            "codex_delegation".into(),
+                            "codex_delegation",
                         )
                     });
                 }

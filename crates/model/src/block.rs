@@ -64,7 +64,7 @@ pub enum Block {
         /// The file the tool keeps the whole output in, when the output is
         /// too long for the transcript.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        output_file: Option<OutputFile>,
+        output_file: Option<Box<OutputFile>>,
     },
     Image(Attachment),
     File(Attachment),

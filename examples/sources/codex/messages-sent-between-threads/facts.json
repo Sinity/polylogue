@@ -14,7 +14,7 @@
             {
               "name": "collaboration.send_message",
               "result": {
-                "outcome": "unknown",
+                "outcome": "ok",
                 "text": "delivered"
               }
             }
@@ -37,7 +37,7 @@
             {
               "name": "codex_tui.send_message_to_thread",
               "result": {
-                "outcome": "unknown",
+                "outcome": "ok",
                 "text": "sent"
               }
             }

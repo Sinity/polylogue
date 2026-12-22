@@ -249,6 +249,7 @@ fn tool_pair_uses_declared_relationship_outside_current_record() {
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: "block:test:session:message#0".into(),
             call: SourceBlock {
                 source: source.clone(),
@@ -966,6 +967,7 @@ fn declared_tool_pairs_refuse_conflicting_ids() {
         output_file: None,
     };
     let pair = ToolPair {
+        output_file: None,
         emit_at: "block:test#0".into(),
         call: SourceBlock {
             source: Source::record("block:test#0"),
@@ -1655,6 +1657,7 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -1911,6 +1914,7 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
     facts.tool_pairs.insert(
         1,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,
@@ -2232,6 +2236,7 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
     facts.tool_pairs.insert(
         0,
         ToolPair {
+            output_file: None,
             emit_at: call_source.reference.clone(),
             call: SourceBlock {
                 source: call_source,

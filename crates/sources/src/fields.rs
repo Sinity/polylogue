@@ -166,6 +166,8 @@ const fn names_many(path: &[u8]) -> bool {
 /// worked out once, when the path is first met.
 #[derive(Clone)]
 struct Place {
+    /// The record that first held the path, by the caller's count.
+    met: u64,
     /// The path in shape form.
     path: String,
     /// Read, or kept with a value above it: its leaves are not unused.
@@ -200,7 +202,7 @@ fn wire_type(value: &Json) -> usize {
 }
 
 impl Place {
-    fn new(path: String, above: Option<&Place>, fields: &Fields) -> Self {
+    fn new(path: String, met: u64, above: Option<&Place>, fields: &Fields) -> Self {
         let compiled = fields.compiled();
         let rule = compiled.rules.get(&path);
         let open = above.is_some_and(|above| above.open || above.dynamic);
@@ -220,6 +222,7 @@ impl Place {
         let kept = above.is_some_and(|above| above.kept)
             || matches!(rule, Some(Rule::Kept(_) | Rule::ReadWhole(_)));
         Self {
+            met,
             accounted: kept || matches!(rule, Some(Rule::Read(_))),
             kept,
             dynamic: compiled.dynamic_maps.contains(&path),
@@ -248,7 +251,7 @@ pub(crate) struct Places(Vec<Place>);
 
 impl Places {
     /// The place of the values at `step` below `at`.
-    fn below(&mut self, at: usize, step: PathStep<'_>, fields: &Fields) -> usize {
+    fn below(&mut self, at: usize, step: PathStep<'_>, met: u64, fields: &Fields) -> usize {
         let place = &self.0[at];
         let known = match step {
             PathStep::Element => place.element,
@@ -264,7 +267,7 @@ impl Places {
             PathStep::Key(key) => escape(key),
         };
         let path = [place.path.as_str(), "/", &segment].concat();
-        let new = Place::new(path, Some(place), fields);
+        let new = Place::new(path, met, Some(place), fields);
         let index = self.0.len();
         let place = &mut self.0[at];
         match step {
@@ -280,10 +283,17 @@ impl Places {
 
     /// One walk accounts for leaves and observes shape without keeping
     /// scalar bodies. A leaf neither read nor kept is given to `unused` by
-    /// its dotted path, which is written out only then.
-    pub(crate) fn walk(&mut self, value: &Json, fields: &Fields, mut unused: impl FnMut(&str)) {
+    /// its dotted path, which is written out only then. `met` counts the
+    /// records before this one, whichever declaration reads them.
+    pub(crate) fn walk(
+        &mut self,
+        value: &Json,
+        fields: &Fields,
+        met: u64,
+        mut unused: impl FnMut(&str),
+    ) {
         if self.0.is_empty() {
-            self.0.push(Place::new(String::new(), None, fields));
+            self.0.push(Place::new(String::new(), met, None, fields));
         }
         // Each node's parent and step from it; node 0 is the root.
         let mut nodes: Vec<(usize, PathStep<'_>)> = vec![(0, PathStep::Element)];
@@ -303,13 +313,13 @@ impl Places {
                     for (key, child) in map.iter().rev() {
                         let step = PathStep::Key(key);
                         nodes.push((node, step));
-                        pending.push((child, nodes.len() - 1, self.below(at, step, fields)));
+                        pending.push((child, nodes.len() - 1, self.below(at, step, met, fields)));
                     }
                 }
                 Json::Array(items) if !items.is_empty() => {
                     nodes.push((node, PathStep::Element));
                     let element = nodes.len() - 1;
-                    let below = self.below(at, PathStep::Element, fields);
+                    let below = self.below(at, PathStep::Element, met, fields);
                     pending.extend(items.iter().rev().map(|child| (child, element, below)));
                 }
                 _ if !place.accounted => {
@@ -321,24 +331,30 @@ impl Places {
         }
     }
 
-    pub(crate) fn shapes(&self) -> impl Iterator<Item = polylogue_model::WireShape> {
+    /// The shape at each path, with the record that first held it.
+    pub(crate) fn shapes(&self) -> impl Iterator<Item = (u64, polylogue_model::WireShape)> {
         let names = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
-        self.0.iter().map(move |place| polylogue_model::WireShape {
-            path: place.path.clone(),
-            types: TYPES
-                .iter()
-                .zip(place.types)
-                .filter(|(_, count)| *count > 0)
-                .map(|(name, count)| ((*name).to_owned(), count))
-                .collect(),
-            expected: names(place.expected),
-            dynamic_map: place.dynamic,
-            known_kinds: place
-                .known
-                .map_or_else(Vec::new, |known| names(known.values)),
-            unknown_kind_count: place.unknown_kinds,
-            unused_count: place.unused,
-            ..Default::default()
+        self.0.iter().map(move |place| {
+            (
+                place.met,
+                polylogue_model::WireShape {
+                    path: place.path.clone(),
+                    types: TYPES
+                        .iter()
+                        .zip(place.types)
+                        .filter(|(_, count)| *count > 0)
+                        .map(|(name, count)| ((*name).to_owned(), count))
+                        .collect(),
+                    expected: names(place.expected),
+                    dynamic_map: place.dynamic,
+                    known_kinds: place
+                        .known
+                        .map_or_else(Vec::new, |known| names(known.values)),
+                    unknown_kind_count: place.unknown_kinds,
+                    unused_count: place.unused,
+                    ..Default::default()
+                },
+            )
         })
     }
 }

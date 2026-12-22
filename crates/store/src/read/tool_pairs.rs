@@ -239,33 +239,6 @@ row! {
     }
 }
 
-/// The whole output a result names, from the file its tool keeps beside
-/// the session; `None` when no file of that name is stored for it.
-pub fn output_file(&self, file: &polylogue_model::OutputFile) -> Result<Option<Vec<u8>>> {
-    let kind = polylogue_sources::locations::SideKind::ToolOutput.as_str();
-    let conn = self.conn()?;
-    let files = conn.all(
-        &SideFileAt::OF_SESSION,
-        params![file.session.to_string(), kind],
-    )?;
-    self.check()?;
-    let Some(stored) = files
-        .iter()
-        .find(|stored| stored.path.rsplit(|b| *b == b'/').next() == Some(file.name.as_bytes()))
-    else {
-        return Ok(None);
-    };
-    let Some(newest) = super::ArchivedChain::latest(conn, &stored.input)? else {
-        return Ok(None);
-    };
-    if newest.stored == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    let blobs = self.blob_reader()?;
-    self.stored_range(&stored.input, newest.chain, 0, newest.stored, &blobs)
-        .map(Some)
-}
-
 struct BlockFact {
     pk: BlockPk,
     index: usize,
@@ -314,6 +287,33 @@ struct PairFact {
     result: Option<BlockFact>,
 }
 impl Reader<'_> {
+    /// The whole output a result names, from the file its tool keeps beside
+    /// the session; `None` when no file of that name is stored for it.
+    pub fn output_file(&self, file: &polylogue_model::OutputFile) -> Result<Option<Vec<u8>>> {
+        let kind = polylogue_sources::locations::SideKind::ToolOutput.as_str();
+        let conn = self.conn()?;
+        let files = conn.all(
+            &SideFileAt::OF_SESSION,
+            params![file.session.to_string(), kind],
+        )?;
+        self.check()?;
+        let Some(stored) = files
+            .iter()
+            .find(|stored| stored.path.rsplit(|b| *b == b'/').next() == Some(file.name.as_bytes()))
+        else {
+            return Ok(None);
+        };
+        let Some(newest) = super::ArchivedChain::latest(conn, &stored.input)? else {
+            return Ok(None);
+        };
+        if newest.stored == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let blobs = self.blob_reader()?;
+        self.stored_range(&stored.input, newest.chain, 0, newest.stored, &blobs)
+            .map(Some)
+    }
+
     /// One selected original call or result position. An unavailable
     /// or orphan result stays absent; only current shown blocks are read.
     /// The caller releases this pair before preparing another call's payload.
