@@ -875,6 +875,7 @@ fn fresh_sparse_message_places_lines_without_reading_bodies() {
             output: Some("one\ntwo".into()),
             data: None,
             attachments: vec![],
+            output_file: None,
         },
     ]);
     let selection = ShownBlocks {
@@ -1385,6 +1386,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
                 output: Some("done".into()),
                 data: None,
                 attachments: vec![],
+                output_file: None,
             }];
             m
         };
@@ -1470,6 +1472,7 @@ fn appending_to_a_long_session_folds_each_row_once() {
                         output: Some(format!("step-{} done", n - 1)),
                         data: None,
                         attachments: vec![],
+                        output_file: None,
                     });
                 }
                 m.blocks.push(Block::ToolCall {
@@ -1556,7 +1559,7 @@ fn an_unplaced_event_folds_only_the_session_tail() {
     let mut side = batch("i2-side-file", Route::Live, 0, vec![], &[]);
     side.parse[0].output.push_event(polylogue_model::Event {
         session: Some(sid("s")),
-        kind: "tool_result_file".into(),
+        kind: "tool_output_file".into(),
         at: None,
         at_quality: polylogue_model::TimeQuality::Unknown,
         at_precision: None,

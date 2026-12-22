@@ -31,7 +31,7 @@ Each product has one validity kind, which decides the evidence it needs before i
 |---|---|---|
 | **exact** | a count, sum, join or ordering over recorded fields; its name states its definition | properties checked by property tests, and hand-checked values on Morrow |
 | **parameterized** | exact once a declared constant is fixed | as exact, plus the constant printed wherever the value is shown |
-| **extracted** | read from tool output or command text by declared per-tool patterns | no coverage or precision figure is recorded |
+| **extracted** | read from tool output or command text by declared per-tool patterns | a declared product states its precision, with the sample and date; the products the catalog alone lists have no figure yet |
 | **judged** | a label, segment or ranking standing for something the records do not state | no agreement figure is recorded |
 
 ### Grain and storage
@@ -140,7 +140,8 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Display title | `title` when none is recorded | session | exact |
 | Working directories and repository | `session_directory`; `repo:`, `project` | session | extracted |
 | Logical session | `root`, `depth`, `root_pending` | session | exact |
-| Session counts | messages, prompts, words, tool calls, errors, … | session | exact |
+| Session counts | messages, words, tool calls, errors, … | session | exact |
+| Prompt count | `human_prompts` | session | extracted |
 | Message cost | `cost` on a response | row | exact |
 | Session cost | `cost`, `cost_with_parents`, `tree_cost`, `subagent_cost`, `cost_complete` | session | exact |
 | Usage over a selection | `measure usage` | read | exact |
@@ -187,6 +188,8 @@ Hermes uses the platform or tool message ID when both the state database and the
 **Working directories and repository.** One row per (session, directory) in first-use order: the directory, the longest repository lookup at or above it (by whole path components), the repository identity (the first of its root commits; the roots are common `git-identity`'s set: every root reachable from `HEAD`, sorted, shallow-clone boundaries left out, the same set the session hook records and Sinex attributes by), a display name, and `project` (the repository name, else the directory under `/<…>/project/<name>`, else NULL). A directory with no lookup has NULL identity and counts as "no repository", never as another repository. A lookup is written only from a read that answered and names a remote or a root: a read that fails, runs past its deadline or names neither leaves the last written lookup in place. `repo:X` matches any directory of the session; `group by project` counts a two-project session under each. Cross-session cause: a new or changed repository lookup. Evidence: coverage on a real archive (share of agent sessions with an identity).
 
 **Logical session.** `root` is the session reached by walking parent links of kind `continuation`, `fork`, `spawn` and `resume` to a session with no such parent; `depth` counts the steps; `reference` links never join. A pending link (the parent is absent or only a stub) leaves root and depth unknown with `root_pending` set. Multiple recorded parent identities and cycles also leave root and depth unknown, with a typed conflict or cycle issue. Alternative branch points to the same parent remain distinct links and have the same structural root and depth. Links come only from source markers ([sessions.md](sessions.md#session-links)). Stored because `group by root` and logical counts run over the whole archive. The store owns one indexed ancestry walk for derivation, the current reader and root/depth query fields. Link mutations and endpoint arrival or stub resolution mark only affected descendants in the same transaction; a read while those marks are pending computes the current value through that same walk. The root also stores its logical activity: the `last_active` of the latest session whose stored root it is, written in the transaction that changes any member's activity or stored root, for the session and its roots before and after; every other session stores its own. Logical listings order and show by it. The root is independent of link arrival order; Morrow #2 and #3 share root #2, and #5 and #6 share #5. The physically copied #4 has no recorded provider relationship and remains its own root.
+
+**Prompt count.** `human_prompts` counts the messages a person wrote as prose. Harnesses and other agents also write user messages, and those are told apart by the markers their text carries, so the count is extracted: on 2026-12-22, 191 of 197 sampled rows (0.97) were a person's. The rest were messages another agent sent without a marker.
 
 **Session counts.** Messages, human prompts, human commands, words, words per author, thinking messages, compactions, tool calls, errors and calls by action, over the session's own rows. Stored as session columns, because they are fields sorted and grouped across the archive. A threshold such as "substantive" messages is stated in the query (`messages where words>=3`), never stored.
 

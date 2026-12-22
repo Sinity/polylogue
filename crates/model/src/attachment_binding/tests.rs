@@ -176,6 +176,7 @@ fn tool_result_binding_indexes_inside_its_block() {
         output: None,
         data: None,
         attachments: vec![another, original],
+        output_file: None,
     };
     value.source_version = value.message.content_hash().unwrap();
     value.bindings[0].source_version = value.source_version;

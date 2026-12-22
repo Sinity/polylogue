@@ -36,6 +36,7 @@ fn filled() -> TestArchive {
         output: Some("needle in the output".into()),
         data: None,
         attachments: Vec::new(),
+        output_file: None,
     }];
     let chat = batch(
         "chat",

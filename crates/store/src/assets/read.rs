@@ -177,6 +177,52 @@ impl Supplier {
 }
 
 impl Reader<'_> {
+    /// Give each file a document names by its provider's ID the stored
+    /// bytes of the one export member holding that ID. The member must have
+    /// come in the same import as the document. None, or several with
+    /// different bytes, leave the file as the source states it.
+    pub fn find_document_files(&self, document: &mut polylogue_model::Document) -> Result<()> {
+        let named = |block: &polylogue_model::Block| {
+            block
+                .attachments()
+                .iter()
+                .any(|file| file.blob.is_none() && file.source_id.is_some())
+        };
+        if !document.blocks.iter().any(named) {
+            return Ok(());
+        }
+        let conn = self.conn()?;
+        let source: Option<(String, i64)> = conn
+            .prepare_cached(
+                "SELECT i.id,d.source_chain FROM document d JOIN input_key i ON i.pk=d.input_pk
+                 WHERE d.id=?1",
+            )?
+            .query_row([document.id.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let Some((input, chain)) = source else {
+            return Ok(());
+        };
+        let scopes = import_scopes(conn, &input, chain)?;
+        for block in &mut document.blocks {
+            for file in block.attachments_mut() {
+                let Some(id) = file.source_id.as_deref().filter(|_| file.blob.is_none()) else {
+                    continue;
+                };
+                let mut matches = BTreeMap::new();
+                for scope in &scopes {
+                    self.check()?;
+                    scope_matches(conn, scope, id, file.size, &mut matches)?;
+                }
+                if let (Some(found), None) = (matches.pop_first(), matches.first_key_value()) {
+                    file.blob = found.1.blob;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Open an address against the currently selected layout.
     pub fn attachment(
         &self,

@@ -49,6 +49,7 @@ pub mod repo_lookup;
 pub mod row_dump;
 pub mod schema;
 pub mod time;
+mod tool_output;
 
 pub use lines::Record;
 pub use origin::{Arrival, Capture, InputIdentity, ORIGINS, OriginSpec, Root, Support};

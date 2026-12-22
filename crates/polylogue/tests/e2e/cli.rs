@@ -971,6 +971,7 @@ mod read_pages;
 mod seen;
 
 mod stored_text;
+mod tool_output_files;
 
 mod search_snippets;
 

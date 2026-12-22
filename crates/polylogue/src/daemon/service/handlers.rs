@@ -176,6 +176,8 @@ impl Operation for ImportStatus {
                     } if origin == *expected => Some(version.clone()),
                     _ => None,
                 });
+                let reads = reader.reads_input(&name, &origin)?;
+                let parser_version = parser_version.filter(|_| reads);
                 let state = status(
                     &chain.state,
                     &ChainFacts {

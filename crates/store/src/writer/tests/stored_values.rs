@@ -135,6 +135,37 @@ fn encrypted_reasoning_and_restated_history_are_read_from_the_record_when_shown(
     assert_ne!(signature, SIGNATURE);
 }
 
+/// An encrypted message body is marked encrypted, takes no reading budget
+/// and is read from its record.
+#[test]
+fn an_encrypted_message_body_is_stored_as_encrypted() {
+    let w = test_archive();
+    let mut batch = stored_batch(&w);
+    let row = &mut batch.batch_mut().parse[0].output.messages[0];
+    let body = Block::Encrypted {
+        ciphertext: SIGNATURE.into(),
+    };
+    row.message.blocks = vec![body.clone()];
+    row.attributes.stored_fields[0].field = "/ciphertext".into();
+    w.writer
+        .store_group(vec![batch])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    w.writer.flush().unwrap();
+    let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let stored: (String, i64) = conn
+        .query_row("SELECT kind, encrypted FROM block", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(stored, ("other".into(), 1));
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let messages = pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+    assert_eq!(messages[0].blocks, [body]);
+}
+
 fn event_id(conn: &rusqlite::Connection) -> String {
     conn.query_row("SELECT id FROM event", [], |r| r.get(0))
         .unwrap()

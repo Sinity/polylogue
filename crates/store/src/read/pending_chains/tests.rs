@@ -338,7 +338,11 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         &c,
         "export-file",
         Change::First,
-        at(b"/home/op/export-only", 100, Some(Some("export-file"))),
+        at(
+            b"/home/op/library_files.json",
+            100,
+            Some(Some("export-file")),
+        ),
         &[b'c'; 10],
         10,
     );
@@ -393,7 +397,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
             1,
             10,
             true,
-            ("export-file", Some("/home/op/export-only")),
+            ("export-file", Some("/home/op/library_files.json")),
             true,
             None,
         ),

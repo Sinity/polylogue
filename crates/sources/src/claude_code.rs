@@ -17,12 +17,13 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 6);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 7);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
 mod fields;
 pub mod instructions;
+pub(crate) mod workflow_run;
 
 pub mod side;
 
@@ -185,6 +186,9 @@ pub(crate) struct ParserState {
     /// them. A result record names that record (`sourceToolAssistantUUID`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_calls: BTreeMap<String, Vec<String>>,
+    /// The agents a Workflow run started for each of its tasks, in order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attempts: BTreeMap<String, Vec<String>>,
 }
 
 impl ParserState {
@@ -1034,7 +1038,31 @@ impl ClaudeCode {
                 state(out, agent);
             }
         }
-        self.event(parser_state, decoded, kind, out)
+        let (key, agent) = (v.text("key"), v.text("agentId"));
+        let outcome = self.event(parser_state, decoded, kind, out);
+        if outcome != RecordOutcome::Used {
+            return outcome;
+        }
+        let event = &mut out.events.last_mut().expect("the event just sent").event;
+        if let (Some(data), File::Journal { run, .. }) = (event.data.as_object_mut(), &self.file) {
+            data.insert("run".into(), run.as_str().into());
+            // A task keeps its key when the run starts another agent for
+            // it, so the agents started under one key are its attempts. The
+            // result names the one whose answer the run took.
+            if let (Some(key), Some(agent)) = (key, agent) {
+                let attempts = parser_state.attempts.entry(key.to_owned()).or_default();
+                let known = attempts.iter().position(|started| started == agent);
+                let at = known.unwrap_or(attempts.len());
+                if known.is_none() {
+                    attempts.push(agent.to_owned());
+                }
+                data.insert("attempt".into(), (at + 1).into());
+                if at > 0 {
+                    data.insert("retry_of".into(), attempts[at - 1].as_str().into());
+                }
+            }
+        }
+        outcome
     }
 
     fn title(&self, v: &Json, field: &str, source: TitleSource, out: &mut Output) -> RecordOutcome {

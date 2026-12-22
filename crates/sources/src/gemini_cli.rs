@@ -10,7 +10,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 4);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("gemini-cli", 5);
 
 mod jsonl;
 mod tool_output;
@@ -305,7 +305,7 @@ impl ExportParser for GeminiCli {
             parent: self.state.previous.replace(id.clone()),
             model: m.text("model").map(str::to_owned),
             prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-            blocks: blocks(m),
+            blocks: blocks(m, &sid),
             usage: usage(m.get("tokens")),
             ..Message::new(id, sid.clone(), role, m.get("timestamp").and_then(time_of))
         };
@@ -423,7 +423,7 @@ fn action(tool: &str) -> ToolAction {
     }
 }
 
-fn blocks(m: &Json) -> Vec<Block> {
+fn blocks(m: &Json, session: &polylogue_model::SessionId) -> Vec<Block> {
     let mut out = Vec::new();
     for t in m.array("thoughts").into_iter().flatten() {
         let text = match (t.text("subject"), t.text("description")) {
@@ -458,7 +458,7 @@ fn blocks(m: &Json) -> Vec<Block> {
                 .map(str::to_owned),
             input: args,
         });
-        out.push(tool_output::result(call));
+        out.push(tool_output::result(call, session));
     }
     out
 }

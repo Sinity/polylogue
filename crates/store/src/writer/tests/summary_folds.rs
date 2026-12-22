@@ -205,6 +205,7 @@ fn parsed(records: &[Record]) -> Vec<Parsed> {
                             output: Some(output.into()),
                             data: None,
                             attachments: vec![],
+                            output_file: None,
                         }],
                     );
                     m.prompt_kind = None;

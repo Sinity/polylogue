@@ -133,16 +133,18 @@ fn tool_results_without_a_status_keep_the_body_and_an_unknown_outcome() {
             .into_iter()
             .filter(|block| block["type"] == "tool_result")
             .collect::<Vec<_>>();
-        assert_eq!(
-            results,
-            [&json!({
-                "type":"tool_result",
-                "call_id":call,
-                "outcome":{"kind":"unknown","reason":"status_field_unreadable"},
-                "output":output,
-            })],
-            "{origin}"
-        );
+        let mut expected = json!({
+            "type":"tool_result",
+            "call_id":call,
+            "outcome":{"kind":"unknown","reason":"status_field_unreadable"},
+            "output":output,
+        });
+        if origin == "grok-cli" {
+            // Its terminal log, if it has one, is named by the call.
+            expected["output_file"] =
+                json!({"session":"grok-cli:synthetic","name":"grok-call.log"});
+        }
+        assert_eq!(results, [&expected], "{origin}");
     }
 }
 

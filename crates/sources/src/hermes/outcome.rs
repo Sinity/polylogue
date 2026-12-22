@@ -39,6 +39,7 @@ pub(super) fn result(
                     output: raw.map(str::to_owned),
                     data: content.cloned(),
                     attachments: vec![],
+                    output_file: None,
                 }],
                 Some(reason),
             );
@@ -56,6 +57,7 @@ pub(super) fn result(
         output,
         data: Some(data),
         attachments: vec![],
+        output_file: None,
     }];
     if let Some(notes) = notes.filter(|notes| !notes.is_empty()) {
         blocks.push(Block::Text {

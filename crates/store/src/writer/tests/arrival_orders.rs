@@ -418,6 +418,7 @@ fn message(session: &str, names: &[&str], turn: &Turn) -> (Message, Option<Shown
             output: Some(format!("output of {}", turn.name)),
             data: None,
             attachments: Vec::new(),
+            output_file: None,
         }],
     };
     message.at = turn.at.and_then(Timestamp::from_unix_ms);

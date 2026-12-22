@@ -311,6 +311,14 @@ fn session_messages(
                     .collect();
                 value.insert("attributes".into(), Value::Object(listed));
             }
+            let encrypted = message
+                .blocks
+                .iter()
+                .filter(|block| matches!(block, Block::Encrypted { .. }))
+                .count();
+            if encrypted > 0 {
+                value.insert("encrypted".into(), json!(encrypted));
+            }
             let thinking: Vec<&str> = message
                 .blocks
                 .iter()

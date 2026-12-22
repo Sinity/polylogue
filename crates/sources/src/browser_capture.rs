@@ -521,7 +521,7 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
                 &RecordOutcome::skipped("the provider payload is not the captured conversation"),
             );
         } else {
-            append(sink.out, parsed);
+            sink.out.append(parsed);
         }
     }
     sink.records.set_wire_origin(None);
@@ -576,32 +576,6 @@ fn project(capture: &Json, bytes: &[u8], sink: &mut Sink<'_>) {
     if observation.is_none() {
         attach_files(capture, origin, first_message, sink);
     }
-}
-
-/// Adds a decoded payload's rows after those the document already holds.
-fn append(out: &mut Output, parsed: Output) {
-    let Output {
-        sessions,
-        messages,
-        documents,
-        events,
-        links,
-        aliases,
-        copies,
-        background,
-        blobs,
-        repo_lookups,
-    } = parsed;
-    out.sessions.extend(sessions);
-    out.messages.extend(messages);
-    out.documents.extend(documents);
-    out.events.extend(events);
-    out.links.extend(links);
-    out.aliases.extend(aliases);
-    out.copies.extend(copies);
-    out.background.extend(background);
-    out.blobs.extend(blobs);
-    out.repo_lookups.extend(repo_lookups);
 }
 
 /// Why a capture's normalized turns are not this conversation's: its page
@@ -811,15 +785,7 @@ fn attachment(a: &Json, direction: AttachmentDirection, bytes: AttachmentBytes) 
         direction,
         media_type,
     };
-    let mut out = vec![if file
-        .media_type
-        .as_deref()
-        .is_some_and(|m| m.starts_with("image/"))
-    {
-        Block::Image(file)
-    } else {
-        Block::File(file)
-    }];
+    let mut out = vec![file.into_block()];
     if let Some(text) = a.text("extracted_content").map(str::to_owned) {
         out.push(Block::Other {
             type_name: "attachment_text".into(),

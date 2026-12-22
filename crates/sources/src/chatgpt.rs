@@ -19,12 +19,13 @@ use crate::document::first_byte;
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 9);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("chatgpt", 10);
 pub const EXPORT_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("chatgpt-export", 2);
 
 use crate::fields::ExpectedType as T;
 pub mod assets;
+pub mod library;
 
 use crate::RecordOutcome;
 use crate::document::{Sink, message_id, session_id, time_of};
@@ -416,6 +417,20 @@ fn conversation_with_sessions(
         // The same parse as the stored time, so a string time
         // orders a message where it is stored.
         let time = m.at.map_or(i128::MIN, |time| time.unix_ns());
+        for cited in cited_conversations(msg) {
+            if cited != sid {
+                sink.out.links.push(Link {
+                    reason: Some(polylogue_model::ReferenceReason::Mention),
+                    branch_point: Some(m.id.clone()),
+                    ..Link::new(
+                        LinkKind::Reference,
+                        sid.clone(),
+                        cited,
+                        "a citation of the conversation's page",
+                    )
+                });
+            }
+        }
         rows.push((time, index, m));
         sink.records.record(kind, &RecordOutcome::Used);
     }
@@ -811,6 +826,7 @@ fn message(
     if let Some(task) = async_task(meta) {
         blocks.push(task);
     }
+    blocks.extend(widgets(content, meta));
 
     // The model that answered, else the message's default, else the
     // conversation's.
@@ -872,6 +888,82 @@ fn conversation_facts(conv: &Json, native: &str) -> Json {
         facts.insert("template".into(), Json::String(template.into()));
     }
     Json::Object(facts)
+}
+
+/// The charts, diagrams, writing and small apps an answer embeds, as its
+/// references supply them: data to read, never code to run. A widget has a
+/// place in the text only where the text there is what the reference says
+/// it replaces; otherwise it belongs to the message as a whole.
+fn widgets(content: &Json, meta: &Json) -> Vec<Block> {
+    let text = content_text(content).unwrap_or_default();
+    meta.array("content_references")
+        .into_iter()
+        .flatten()
+        .filter(|reference| reference.str("type") == Some("client_defined_widget"))
+        .filter_map(|reference| {
+            let mut data: serde_json::Map<String, Json> = reference
+                .as_object()?
+                .iter()
+                .filter(|(key, value)| {
+                    !value.is_null()
+                        && !matches!(
+                            key.as_str(),
+                            "type" | "matched_text" | "start_idx" | "end_idx"
+                        )
+                })
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            // The provider counts characters.
+            let place = || {
+                let (start, end) = (reference.u64("start_idx")?, reference.u64("end_idx")?);
+                let length = usize::try_from(end.checked_sub(start)?).ok()?;
+                let there: String = text
+                    .chars()
+                    .skip(usize::try_from(start).ok()?)
+                    .take(length)
+                    .collect();
+                (length > 0 && reference.str("matched_text") == Some(there.as_str()))
+                    .then(|| serde_json::json!([start, end]))
+            };
+            if let Some(place) = place() {
+                data.insert("characters".into(), place);
+            }
+            Some(Block::Other {
+                type_name: "widget".into(),
+                data: Json::Object(data),
+            })
+        })
+        .collect()
+}
+
+/// The conversations a message's references cite, by their page's address.
+fn cited_conversations(msg: &Json) -> Vec<polylogue_model::SessionId> {
+    let mut cited = Vec::new();
+    let references = msg
+        .get("metadata")
+        .and_then(|meta| meta.array("content_references"));
+    for reference in references.into_iter().flatten() {
+        let items = reference.array("items").into_iter().flatten();
+        for url in std::iter::once(reference)
+            .chain(items)
+            .filter_map(|item| item.str("url"))
+        {
+            let page = url
+                .strip_prefix("https://chatgpt.com/")
+                .or_else(|| url.strip_prefix("https://chat.openai.com/"));
+            let native = page.and_then(|page| {
+                let mut parts = page.split(['/', '?', '#']);
+                parts.by_ref().find(|part| *part == "c")?;
+                parts.next().filter(|id| !id.is_empty())
+            });
+            if let Some(session) = native.and_then(|id| session_id(ORIGIN, id))
+                && !cited.contains(&session)
+            {
+                cited.push(session);
+            }
+        }
+    }
+    cited
 }
 
 /// An asynchronous task's facts on the message that started it or carries
@@ -1016,6 +1108,10 @@ fn content_blocks(content: &Json, direction: AttachmentDirection) -> Vec<Block> 
                 }
                 blocks.push(part_block(part, direction));
             }
+            blocks.extend(generated_images(content).map(|data| Block::Other {
+                type_name: "image_generation".into(),
+                data,
+            }));
         }
         "thoughts" => {
             let thoughts = content.array("thoughts");
@@ -1051,9 +1147,20 @@ fn content_blocks(content: &Json, direction: AttachmentDirection) -> Vec<Block> 
                 });
             }
         }
-        "user_editable_context" => {
-            // Custom instructions, sent as a hidden system message.
-            let parts: Vec<String> = ["user_profile", "user_instructions"]
+        "user_editable_context" | "model_editable_context" => {
+            // Custom instructions, and what the model keeps about the user
+            // and the repository, sent as hidden system messages.
+            let keys: &[&str] = if kind == "user_editable_context" {
+                &["user_profile", "user_instructions"]
+            } else {
+                &[
+                    "model_set_context",
+                    "repository",
+                    "repo_summary",
+                    "structured_context",
+                ]
+            };
+            let parts: Vec<String> = keys
                 .iter()
                 .filter_map(|k| content.text(k).map(str::to_owned))
                 .collect();
@@ -1096,15 +1203,47 @@ fn part_block(part: &Json, direction: AttachmentDirection) -> Block {
     }
 }
 
+/// How each generated image of a message was made (the prompt, size and
+/// seed the image tool recorded), by the image's file ID.
+fn generated_images(content: &Json) -> Option<Json> {
+    let images: Vec<Json> = content
+        .array("parts")
+        .into_iter()
+        .flatten()
+        .filter_map(|part| {
+            let meta = part.get("metadata")?;
+            let mut image = serde_json::Map::new();
+            for key in ["dalle", "generation"] {
+                if let Some(made) = meta
+                    .get(key)
+                    .filter(|v| v.as_object().is_some_and(|made| !made.is_empty()))
+                {
+                    image.insert(key.into(), made.clone());
+                }
+            }
+            if image.is_empty() {
+                return None;
+            }
+            if let Some(file) = pointer_id(part) {
+                image.insert("source_id".into(), file.into());
+            }
+            Some(Json::Object(image))
+        })
+        .collect();
+    (!images.is_empty()).then(|| Json::Array(images))
+}
+
+/// The file ID a pointer ends in.
+fn pointer_id(part: &Json) -> Option<&str> {
+    part.text("asset_pointer")?.rsplit('/').next()
+}
+
 /// A file the export stores apart, by its pointer (`file-service://…`,
 /// `sediment://…`). The pointer's last segment is the file ID the
 /// export's asset files are named by.
 fn asset(part: &Json, direction: AttachmentDirection) -> Attachment {
     let pointer = part.text("asset_pointer").map(str::to_owned);
-    let source_id = pointer
-        .as_deref()
-        .and_then(|p| p.rsplit('/').next())
-        .map(str::to_owned);
+    let source_id = pointer_id(part).map(str::to_owned);
     Attachment {
         name: None,
         media_type: part.text("mime_type").map(str::to_owned),
@@ -1135,15 +1274,7 @@ fn metadata_attachments(meta: &Json, direction: AttachmentDirection) -> Vec<Bloc
             source_id: a.text("id").map(str::to_owned),
             direction,
         };
-        let image = attachment
-            .media_type
-            .as_deref()
-            .is_some_and(|m| m.starts_with("image/"));
-        out.push(if image {
-            Block::Image(attachment)
-        } else {
-            Block::File(attachment)
-        });
+        out.push(attachment.into_block());
     }
     for v in meta.array("ada_visualizations").into_iter().flatten() {
         if let Some(id) = v.text("file_id").map(str::to_owned) {
@@ -1287,10 +1418,21 @@ fn tool_result(
             let joined = texts.join("\n");
             (!joined.is_empty()).then_some(joined)
         }
+        // The page a screenshot shows. A desktop has neither field.
+        None if kind == "computer_output" => {
+            let page: Vec<&str> = ["title", "url"]
+                .iter()
+                .filter_map(|key| content.get("state")?.text(key))
+                .collect();
+            (!page.is_empty()).then(|| page.join("\n"))
+        }
         None => content_text(content),
     };
     let data = browsing.or_else(|| match kind {
-        "text" | "execution_output" | "multimodal_text" if !unrepresented => None,
+        "text" | "execution_output" | "multimodal_text" if !unrepresented => {
+            generated_images(content)
+                .map(|images| serde_json::json!({ "image_generation": images }))
+        }
         _ => Some(content.clone()),
     });
     Block::ToolResult {
@@ -1300,6 +1442,7 @@ fn tool_result(
         output,
         data,
         attachments,
+        output_file: None,
     }
 }
 

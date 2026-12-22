@@ -57,6 +57,9 @@ pub struct ToolPair {
     pub child: Option<DelegationCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<EditView>,
+    /// Set when the result's output was read from its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<super::OutputFileRead>,
 }
 impl ToolPair {
     pub fn validate(&self) -> Result<(), ReadError> {
