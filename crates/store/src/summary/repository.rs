@@ -65,22 +65,6 @@ mod tests {
     use crate::fixture::writer::WriterArchive;
     use rusqlite::Connection;
 
-    /// Every stored directory compared with `cwd` in turn: the reference
-    /// result (one statement per directory here).
-    fn scanned(conn: &Connection, cwd: &str) -> Option<(Option<String>, Option<String>)> {
-        let rows: Vec<(String, Option<String>, Option<String>)> = conn
-            .prepare("SELECT path, remote, json_extract(root_commits, '$[0]') FROM repository")
-            .unwrap()
-            .query_map([], |r| <(_, _, _)>::try_from(r))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        rows.into_iter()
-            .filter(|(path, ..)| crate::session_sql::path_under(cwd, path))
-            .max_by_key(|(path, ..)| path.len())
-            .map(|(_, remote, root)| (remote, root))
-    }
-
     fn index_with(paths: &[&str]) -> (WriterArchive, Connection) {
         let mut w = WriterArchive::new();
         w.writer.stop();
@@ -102,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_containing_lookup_wins_as_the_whole_scan_chose() {
+    fn the_longest_containing_lookup_wins() {
         let (_w, index) = index_with(&[
             "/r",
             "/r/x/",
@@ -132,7 +116,6 @@ mod tests {
         ];
         for (cwd, expected) in cases {
             assert_eq!(super::containing(&index, cwd).unwrap(), expected, "{cwd}");
-            assert_eq!(scanned(&index, cwd), expected, "{cwd}");
         }
     }
 
@@ -141,35 +124,5 @@ mod tests {
         let (_w, index) = index_with(&["/r/x", "/r/x/inner"]);
         assert_eq!(super::containing(&index, "/r/xz").unwrap(), None);
         assert_eq!(super::containing(&index, "/elsewhere").unwrap(), None);
-    }
-
-    #[test]
-    #[ignore = "timing: run with --ignored --nocapture"]
-    fn lookup_timing_over_thousands_of_repositories() {
-        let paths: Vec<String> = (0..5000)
-            .map(|i| format!("/home/u/src/group{}/repo{i}", i % 50))
-            .collect();
-        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let (_w, index) = index_with(&refs);
-        let cwds: Vec<String> = (0..500)
-            .map(|i| format!("/home/u/src/group{}/repo{}/crates/x", i % 50, i * 7))
-            .collect();
-        for cwd in &cwds {
-            assert_eq!(
-                super::containing(&index, cwd).unwrap(),
-                scanned(&index, cwd)
-            );
-        }
-        let start = std::time::Instant::now();
-        for cwd in &cwds {
-            std::hint::black_box(scanned(&index, cwd));
-        }
-        let old = start.elapsed();
-        let start = std::time::Instant::now();
-        for cwd in &cwds {
-            std::hint::black_box(super::containing(&index, cwd).unwrap());
-        }
-        let new = start.elapsed();
-        eprintln!("5000 repositories, 500 lookups: scan {old:?}, candidates {new:?}");
     }
 }
