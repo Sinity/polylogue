@@ -153,7 +153,7 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
 fn a_host_started_without_capture_leaves_the_spool_untouched() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    let env = crate::Fixture::under(&dir);
+    let env = crate::Fixture::under(dir);
     let bin = fake_harness(
         dir,
         "claude",
