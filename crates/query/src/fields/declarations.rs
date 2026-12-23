@@ -780,9 +780,16 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "output_tokens",
                     Number,
-                    "summed over own model responses; unknown when none reports it",
+                    "without reasoning_tokens; summed over own model responses; unknown when none reports it",
                 )
                 => Rule::NONE.sql_fn(sessions_output_tokens),
+            SessionsReasoningTokens = f(
+                    Sessions,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens, summed over own model responses; unknown when none reports it",
+                )
+                => Rule::NONE.sql_fn(sessions_reasoning_tokens),
             SessionsCacheReadTokens = f(
                     Sessions,
                     "cache_read_tokens",
@@ -801,9 +808,16 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "cost",
                     Money,
-                    "own cost; unknown when nothing is priced",
+                    "own cost; a lower bound when unpriced_responses is above 0; unknown when nothing is priced",
                 )
                 => Rule::NONE.sql_fn(sessions_cost),
+            SessionsUnpricedResponses = f(
+                    Sessions,
+                    "unpriced_responses",
+                    Number,
+                    "own responses without a price",
+                )
+                => Rule::NONE.sql_fn(sessions_unpriced_responses),
             SessionsTreeCost = f(
                     Sessions,
                     "tree_cost",
@@ -811,6 +825,13 @@ macro_rules! polylogue_field_declarations {
                     "own cost plus every session below in the subagent tree",
                 )
                 => Rule::NONE.sql_fn(sessions_tree_cost),
+            SessionsTreeUnpricedResponses = f(
+                    Sessions,
+                    "tree_unpriced_responses",
+                    Number,
+                    "responses without a price in the session and every session below in the subagent tree",
+                )
+                => Rule::NONE.sql_fn(sessions_tree_unpriced_responses),
             SessionsWallSpan = f(
                     Sessions,
                     "wall_span",
@@ -946,7 +967,15 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::has),
             MessagesWords = f(Messages, "words", Number, "words in its text") => Rule::NONE.sql("{m}.words"),
             MessagesInputTokens = f(Messages, "input_tokens", Number, "") => Rule::NONE.sql("{m}.input_tokens"),
-            MessagesOutputTokens = f(Messages, "output_tokens", Number, "") => Rule::NONE.sql("{m}.output_tokens"),
+            MessagesOutputTokens = f(Messages, "output_tokens", Number, "without reasoning_tokens")
+                => Rule::NONE.sql("{m}.output_tokens"),
+            MessagesReasoningTokens = f(
+                    Messages,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql("{m}.reasoning_tokens"),
             MessagesCacheReadTokens = f(Messages, "cache_read_tokens", Number, "")
                 => Rule::NONE.sql("{m}.cache_read_tokens"),
             MessagesCacheWriteTokens = f(Messages, "cache_write_tokens", Number, "")
@@ -1547,7 +1576,15 @@ macro_rules! polylogue_field_declarations {
             TurnsErrors = f(Turns, "errors", Number, "tool calls with outcome error")
                 => Rule::NONE.sql("{r}.errors"),
             TurnsInputTokens = f(Turns, "input_tokens", Number, "") => Rule::NONE.sql("{r}.input_tokens"),
-            TurnsOutputTokens = f(Turns, "output_tokens", Number, "") => Rule::NONE.sql("{r}.output_tokens"),
+            TurnsOutputTokens = f(Turns, "output_tokens", Number, "without reasoning_tokens")
+                => Rule::NONE.sql("{r}.output_tokens"),
+            TurnsReasoningTokens = f(
+                    Turns,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql("{r}.reasoning_tokens"),
             TurnsCost = f(Turns, "cost", Money, "") => Rule::NONE.sql("{r}.cost_nusd"),
             TurnsCostComplete = f(Turns, "cost_complete", Bool, "Every own model response in the turn has a known cost")
                 => Rule::NONE.sql("{r}.cost_complete"),
