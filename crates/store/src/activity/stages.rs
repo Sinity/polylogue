@@ -7,30 +7,18 @@
 //! cheap to clone). It ends when [`StageHandle::finish`] is called or the
 //! last clone is dropped. Its time, count and rate go to the log for long
 //! work, and remain available through status for routine checks.
-//! Samples of `done` are taken as work is added, at most one per
-//! [`SAMPLE_EVERY`] and kept for [`KEPT_FOR`]; the rate is measured over
-//! [`RATE_OVER`]. A time left is given from at least [`ESTIMATE_AFTER`] of
-//! samples: one figure when the two halves of the span agree within a
-//! fifth, the times at the faster and the slower half when both are
-//! positive but differ more, and otherwise from earlier runs of the stage.
+//! Its rate and time left are measured by [`Pace`] from samples taken as
+//! work is added; without enough of them, the time left is judged by
+//! earlier runs of the stage.
+use super::pace::{Count, Pace, RATE_OVER, Rate, STEADY_WITHIN};
 use polylogue_model::{LockExt as _, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use polylogue_model::missing::stages as names;
 
-pub const SAMPLE_EVERY: Duration = Duration::from_secs(10);
-pub const KEPT_FOR: Duration = Duration::from_secs(15 * 60);
-/// The span the rate is measured over.
-pub const RATE_OVER: Duration = Duration::from_secs(5 * 60);
-/// Less measured time than this gives a rate but no estimate from it.
-pub const ESTIMATE_AFTER: Duration = Duration::from_secs(60);
-/// How far the two halves' rates may differ, as a share of the whole
-/// span's rate, for one figure rather than a range.
-const STEADY_WITHIN: f64 = 0.2;
 /// Seconds without progress after which a running stage is a problem
 /// (docs/operations.md, the halt state).
 pub const STALLED_AFTER: f64 = 600.;
@@ -183,7 +171,7 @@ struct State {
     last_progress: (Timestamp, Instant),
     subject: Option<String>,
     reached: Option<Timestamp>,
-    samples: VecDeque<(Instant, u64)>,
+    pace: Pace,
     children: Vec<Arc<Cell>>,
     plan: Vec<String>,
     logged_at: Instant,
@@ -206,11 +194,15 @@ impl State {
             last_progress: (at, now),
             subject: None,
             reached: None,
-            samples: VecDeque::new(),
+            pace: Pace::default(),
             children: Vec::new(),
             plan: Vec::new(),
             logged_at: now,
         }
+    }
+
+    fn rate(&self, now: Instant) -> Option<Rate> {
+        self.pace.rate(now, Count::done(self.done as f64))
     }
 }
 
@@ -334,23 +326,10 @@ impl Cell {
         state.done = done;
         state.last_progress = (now_timestamp(), now);
         super::progressed();
-        if state
-            .samples
-            .back()
-            .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= SAMPLE_EVERY)
-        {
-            while state
-                .samples
-                .front()
-                .is_some_and(|(at, _)| now.saturating_duration_since(*at) > KEPT_FOR)
-            {
-                state.samples.pop_front();
-            }
-            state.samples.push_back((now, done));
-        }
+        state.pace.record(now, Count::done(done as f64));
         if self.top && now.saturating_duration_since(state.logged_at) >= LOG_EVERY {
             state.logged_at = now;
-            let rate = rate(state, now).map(|(rate, _)| rate);
+            let rate = state.rate(now).map(|rate| rate.per_second);
             crate::log!(progress, "{}", progress_words(state, rate));
         }
     }
@@ -420,13 +399,12 @@ impl Cell {
             children: Vec::new(),
         };
         if state.ended.is_none() {
-            if let Some((per_second, seconds)) = rate(&state, until) {
-                stage.per_second = Some(per_second);
-                stage.rate_seconds = Some(seconds);
-            }
+            let rate = state.rate(until);
+            stage.per_second = rate.map(|rate| rate.per_second);
+            stage.rate_seconds = rate.map(|rate| rate.seconds);
             let left = stage.total.map(|total| total.saturating_sub(state.done));
             if let Some(left) = left.filter(|left| *left > 0) {
-                if let Some(range) = recent_estimate(&state, until, left) {
+                if let Some(range) = rate.and_then(|rate| rate.time_left(left as f64, None)) {
                     stage.left_seconds = Some(range);
                     stage.estimate_from = Some(EstimateFrom::Recent);
                 } else if let Some(range) = earlier_estimate(&stage.name, earlier, Some(left)) {
@@ -473,72 +451,6 @@ impl Stage {
             estimate_from: None,
             children: Vec::new(),
         }
-    }
-}
-
-/// The oldest sample within [`RATE_OVER`] of `now`, or the newest before
-/// it when none is that recent: a stage that stalled still has a rate,
-/// measured over a longer span.
-fn baseline(state: &State, now: Instant) -> Option<(Instant, u64)> {
-    state
-        .samples
-        .iter()
-        .find(|(at, _)| now.saturating_duration_since(*at) <= RATE_OVER)
-        .or_else(|| state.samples.back())
-        .copied()
-}
-
-/// Units per second from the baseline to `now`, and the seconds measured.
-fn rate(state: &State, now: Instant) -> Option<(f64, f64)> {
-    let (from, done) = baseline(state, now)?;
-    let seconds = now.saturating_duration_since(from).as_secs_f64();
-    (seconds > 0.).then(|| (state.done.saturating_sub(done) as f64 / seconds, seconds))
-}
-
-/// Seconds left at the recent rate: one figure for a steady rate, the times
-/// at the faster and the slower half when both halves are positive but
-/// differ by more than a fifth (and the newest sample is recent), none for
-/// a stall or too short a span.
-fn recent_estimate(state: &State, now: Instant, left: u64) -> Option<[u64; 2]> {
-    let (per_second, seconds) = rate(state, now)?;
-    if seconds < ESTIMATE_AFTER.as_secs_f64() || per_second <= 0. {
-        return None;
-    }
-    let (from, _) = baseline(state, now)?;
-    // Samples are taken as work is added, so the halves are measured
-    // between samples; a rate up to now would count the time since the last
-    // addition as slower work.
-    let newest = *state.samples.back()?;
-    let middle = from + newest.0.saturating_duration_since(from) / 2;
-    let between = |a: (Instant, u64), b: (Instant, u64)| {
-        let seconds = b.0.saturating_duration_since(a.0).as_secs_f64();
-        (seconds > 0.).then(|| b.1.saturating_sub(a.1) as f64 / seconds)
-    };
-    let first = state.samples.iter().find(|(at, _)| *at == from).copied()?;
-    let halves = state
-        .samples
-        .iter()
-        .filter(|(at, _)| *at > from && *at < newest.0)
-        .min_by_key(|(at, _)| {
-            if *at > middle {
-                *at - middle
-            } else {
-                middle - *at
-            }
-        })
-        .and_then(|split| between(first, *split).zip(between(*split, newest)));
-    let at = |rate: f64| (left as f64 / rate).ceil() as u64;
-    match halves {
-        Some((a, b)) if (a - b).abs() <= STEADY_WITHIN * per_second => {
-            let t = at(per_second);
-            Some([t, t])
-        }
-        Some((a, b))
-            if a > 0. && b > 0. && now.saturating_duration_since(newest.0) <= ESTIMATE_AFTER =>
-        {
-            Some([at(a.max(b).max(per_second)), at(a.min(b).min(per_second))])
-        }
-        _ => None,
     }
 }
 

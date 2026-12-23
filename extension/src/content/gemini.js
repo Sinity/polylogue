@@ -114,6 +114,13 @@
     }).filter((turn) => turn.text);
   }
 
+  // A turn the page marks with its message's ID. An unmarked one names no
+  // message, so it takes no note.
+  function messageAt(node) {
+    const element = (node?.nodeType === 1 ? node : node?.parentElement)?.closest("[data-message-id]");
+    return element ? { element, id: element.getAttribute("data-message-id") } : null;
+  }
+
   // The conversation's title as the page's own list of conversations shows it.
   function shownTitle(id) {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
@@ -180,6 +187,6 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "gemini", conversationId, currentConversation, fetchConversation, list, fetchFile, generating,
+    name: "gemini", conversationId, currentConversation, fetchConversation, list, fetchFile, generating, messageAt,
   };
 })();

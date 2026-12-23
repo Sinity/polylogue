@@ -1,16 +1,21 @@
 //! Pages share the directory scope and the brief's encoded byte budget.
-use super::*;
-use polylogue_model::annotation::{LinkRole, TargetState, values};
+use super::BriefContext;
+use super::fit::{Item, Quote};
+use crate::daemon::query::annotations;
+use polylogue_model::Reference;
+use polylogue_model::annotation::{AnnotationKind, LinkRole, TargetState, values};
 use polylogue_model::page::{PlacedSlot, SlotBody, page_reference, reading_order};
 use polylogue_model::read::{PageReview, SlotContent};
+use polylogue_store::StoreError;
 use polylogue_store::annotations::StoredPage;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::ops::ControlFlow;
 
 pub(super) fn scoped(
     brief: &BriefContext<'_, '_>,
     targets: &[Reference],
-) -> Result<Vec<BriefItem>, StoreError> {
+) -> Result<Vec<Item<'static>>, StoreError> {
     let reader = brief.reader;
     let mut roots = BTreeSet::new();
     for target in targets {
@@ -56,7 +61,7 @@ pub(super) fn entry_for(
     brief: &BriefContext<'_, '_>,
     page: &StoredPage,
     full: bool,
-) -> Result<BriefItem, StoreError> {
+) -> Result<Item<'static>, StoreError> {
     let reader = brief.reader;
     let target = page_reference(&page.root);
     let caller = &brief.context.invocation().authorship.author;
@@ -163,30 +168,25 @@ pub(super) fn entry_for(
         .as_ref()
         .and_then(|value| value["title"].as_str())
         .unwrap_or(page.name());
-    let attribution = Some(format!(
-        "{} · polylogue page:{} read",
-        page.record.fact.author,
-        page.name()
-    ));
-    let summary = format!(
-        "{title} · {} open {} · {change} · {} changed sources {} · {proposals} proposals",
-        open.len(),
-        open.join(" "),
-        sources.len(),
-        sources.join(" ")
+    let target = target.to_string();
+    let mut item = Item::new(
+        format!(
+            "{title}  {target}  by {} · {} open {} · {change} · {} changed sources {} · {proposals} proposals",
+            page.record.fact.author,
+            open.len(),
+            open.join(" "),
+            sources.len(),
+            sources.join(" ")
+        ),
+        vec![target.clone()],
     );
-    let expansion = full.then(|| {
-        Expansion::Page(Box::new(BriefItem {
-            expansion: None,
-            attribution: attribution.clone(),
+    if full {
+        item.quotes.push(Quote {
+            text: body,
+            pull: format!("polylogue {target} read"),
             refs,
-            text: format!("{summary}\n{body}"),
-        }))
-    });
-    Ok(BriefItem {
-        expansion,
-        attribution,
-        text: summary,
-        refs: vec![target.to_string()],
-    })
+            ..Quote::default()
+        });
+    }
+    Ok(item)
 }

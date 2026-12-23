@@ -15,6 +15,9 @@ pub struct Error {
     pub staging: PathBuf,
 }
 type Result<T> = std::result::Result<T, Error>;
+/// A step inside the staging directory; [`Bundle::error`] adds where it is.
+type Staged<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
 #[derive(Debug)]
 pub struct Summary {
     pub destination: PathBuf,
@@ -30,9 +33,9 @@ pub struct Bundle {
     /// The reading's header as the stream opened it, without the snapshot
     /// and options, which the manifest records.
     header: ReadHeader,
-    manifest: Option<Manifest>,
+    manifest: Manifest,
     format: Format,
-    items: Option<ExportItems>,
+    items: ExportItems,
     received: Counts,
     failed: bool,
     frames: u64,
@@ -56,7 +59,7 @@ impl Bundle {
             })?
             .keep();
         let opening = header.snapshot.take().zip(header.options.take());
-        let build = || -> std::result::Result<(ExportItems, Manifest), String> {
+        let build = || -> Staged<(ExportItems, Manifest)> {
             let (snapshot, options) =
                 opening.ok_or("the read stream's header has no snapshot or options")?;
             let manifest = Manifest::from_snapshot(
@@ -71,27 +74,27 @@ impl Bundle {
                 },
                 None,
             );
-            manifest.validate().map_err(string)?;
+            manifest.validate()?;
             check_destination(destination)?;
             let internal = staging.join("_staging");
-            fs::create_dir(&internal).map_err(string)?;
-            let mut opened = File::create(internal.join("begin.json")).map_err(string)?;
-            serde_json::to_writer(&mut opened, &header).map_err(string)?;
-            opened.sync_all().map_err(string)?;
-            let items = ExportItems::in_directory(&internal).map_err(|e| e.to_string())?;
+            fs::create_dir(&internal)?;
+            let mut opened = File::create(internal.join("begin.json"))?;
+            serde_json::to_writer(&mut opened, &header)?;
+            opened.sync_all()?;
+            let items = ExportItems::in_directory(&internal)?;
             Ok((items, manifest))
         };
-        let (items, manifest) = build().map_err(|message| Error {
-            message,
+        let (items, manifest) = build().map_err(|error| Error {
+            message: error.to_string(),
             staging: staging.clone(),
         })?;
         Ok(Self {
             destination: destination.to_owned(),
             staging,
             header,
-            manifest: Some(manifest),
+            manifest,
             format,
-            items: Some(items),
+            items,
             received: Counts::default(),
             failed: false,
             frames: 0,
@@ -104,9 +107,7 @@ impl Bundle {
     pub fn error(&mut self, message: impl ToString) -> Error {
         self.failed = true;
         let mut message = message.to_string();
-        if let Some(items) = &mut self.items
-            && let Err(error) = items.checkpoint()
-        {
+        if let Err(error) = self.items.checkpoint() {
             message.push_str(&format!("; staging checkpoint failed: {error}"));
         }
         Error {
@@ -118,36 +119,33 @@ impl Bundle {
         if self.failed {
             return Err(self.error("bundle delivery already failed"));
         }
+        self.accept(item).map_err(|error| self.error(error))
+    }
+    /// Stages a record, joined with what an earlier one said under the same
+    /// reference.
+    fn accept(&mut self, item: ReadRecord) -> Staged<()> {
         self.frames += 1;
         let (mut record, mut parts) = match item {
             ReadRecord::Original { record, parts } => (*record, parts),
             presentation @ ReadRecord::Presentation { .. } => {
                 if presentation.parts().is_empty() {
-                    return Err(self.error("empty presentation transfer"));
+                    return Err("empty presentation transfer".into());
                 }
                 return self.stage(&presentation, None);
             }
         };
-        record.validate().map_err(|e| self.error(e))?;
-        self.received
-            .count_output(&record)
-            .map_err(|error| self.error(error))?;
+        record.validate()?;
+        self.received.count_output(&record)?;
         let reference = record.reference().expect("non-manifest").to_owned();
-        let previous = self
-            .items
-            .as_ref()
-            .expect("open staging")
-            .source_item(&reference)
-            .map_err(|e| self.error(e))?;
+        let previous = self.items.source_item(&reference)?;
         if let Some(previous) = previous {
-            let previous: ReadRecord =
-                serde_json::from_reader(previous.reader).map_err(|e| self.error(e))?;
+            let previous: ReadRecord = serde_json::from_reader(previous.reader)?;
             let ReadRecord::Original {
                 record: previous,
                 parts: previous_parts,
             } = previous
             else {
-                return Err(self.error("the staging identity names a presentation"));
+                return Err("the staging identity names a presentation".into());
             };
             match (&mut record, &*previous) {
                 (Record::Message(new), Record::Message(old))
@@ -155,12 +153,13 @@ impl Bundle {
                         && new.owner == old.owner
                         && new.order == old.order =>
                 {
-                    let merged = old
-                        .block_selection()
-                        .merge(&old.message, &new.block_selection(), &new.message)
-                        .map_err(|e| self.error(e))?;
+                    let merged = old.block_selection().merge(
+                        &old.message,
+                        &new.block_selection(),
+                        &new.message,
+                    )?;
                     let Some((message, block_selection)) = merged else {
-                        return Err(self.error("conflicting message source versions"));
+                        return Err("conflicting message source versions".into());
                     };
                     new.message = message;
                     new.source_version = block_selection.source_version;
@@ -183,7 +182,7 @@ impl Bundle {
                     parts = merged;
                 }
                 (new, old) if *new == *old && parts == previous_parts => return Ok(()),
-                _ => return Err(self.error("conflicting duplicate bundle reference")),
+                _ => return Err("conflicting duplicate bundle reference".into()),
             }
         }
         self.stage(
@@ -194,8 +193,8 @@ impl Bundle {
             Some(&reference),
         )
     }
-    fn stage(&mut self, item: &ReadRecord, reference: Option<&str>) -> Result<()> {
-        let bytes = serde_json::to_vec(item).map_err(|e| self.error(e))?;
+    fn stage(&mut self, item: &ReadRecord, reference: Option<&str>) -> Staged<()> {
+        let bytes = serde_json::to_vec(item)?;
         let key = if let Some(record) = item.record() {
             order_key(record)
         } else {
@@ -207,10 +206,8 @@ impl Bundle {
         alternate.push(0);
         alternate.extend_from_slice(&key);
         self.items
-            .as_mut()
-            .expect("open staging")
-            .push_grouped(0..bytes.len() as u64, key, alternate, reference, &bytes)
-            .map_err(|e| self.error(e))
+            .push_grouped(0..bytes.len() as u64, key, alternate, reference, &bytes)?;
+        Ok(())
     }
     /// Chunks are contiguous per hash; each descriptor is checked at finish.
     pub fn blob_chunk(&mut self, hash: BlobHash, offset: u64, bytes: &[u8]) -> Result<()> {
@@ -239,103 +236,59 @@ impl Bundle {
         if footer.next.is_some() {
             return Err(self.error("read completed with a continuation"));
         }
-        let written = self.write_members(&footer).map_err(|e| self.error(e))?;
-        self.items
-            .take()
-            .expect("open staging")
-            .close()
-            .map_err(|e| self.error(e))?;
-        fs::remove_dir_all(self.staging.join("_staging")).map_err(|e| self.error(e))?;
-        File::open(&self.staging)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| self.error(e))?;
-        check_destination(&self.destination).map_err(|e| self.error(e))?;
-        let parent = parent_of(&self.destination);
-        let parent_file = File::open(parent).map_err(|e| self.error(e))?;
-        let replacing = self.destination.exists();
-        if replacing {
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                &self.staging,
-                rustix::fs::CWD,
-                &self.destination,
-                rustix::fs::RenameFlags::EXCHANGE,
-            )
-            .map_err(|e| self.error(e))?;
-            if let Err(error) = parent_file.sync_all() {
-                if let Err(rollback) = rustix::fs::renameat_with(
-                    rustix::fs::CWD,
-                    &self.staging,
-                    rustix::fs::CWD,
-                    &self.destination,
-                    rustix::fs::RenameFlags::EXCHANGE,
-                ) {
-                    return Err(self.error(format!("published directory sync failed: {error}; rollback failed: {rollback}; inspect destination and staging")));
-                }
-                return Err(self.error(error));
-            }
-            // The previous complete bundle remains recoverable at staging.
-        } else {
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                &self.staging,
-                rustix::fs::CWD,
-                &self.destination,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )
-            .map_err(|e| self.error(e))?;
-            if let Err(error) = parent_file.sync_all() {
-                if let Err(rollback) = fs::rename(&self.destination, &self.staging) {
-                    return Err(self.error(format!("published directory sync failed: {error}; rollback failed: {rollback}; inspect destination and staging")));
-                }
-                return Err(self.error(error));
-            }
+        let counts = self
+            .write_members(&footer)
+            .map_err(|error| self.error(error))?;
+        let Self {
+            destination,
+            staging,
+            items,
+            ..
+        } = self;
+        match publish(&destination, &staging, items) {
+            Ok(replaced) => Ok(Summary {
+                destination,
+                counts,
+                previous: replaced.then_some(staging),
+            }),
+            Err(error) => Err(Error {
+                message: error.to_string(),
+                staging,
+            }),
         }
-        Ok(Summary {
-            destination: self.destination,
-            counts: written,
-            previous: replacing.then_some(self.staging),
-        })
     }
-    fn next(&mut self) -> std::result::Result<Option<ReadRecord>, String> {
-        self.items
-            .as_mut()
-            .expect("open staging")
-            .next_item()
-            .map_err(|e| e.to_string())?
-            .map(|i| serde_json::from_reader(i.reader).map_err(|e| e.to_string()))
-            .transpose()
+    fn next(&mut self) -> Staged<Option<ReadRecord>> {
+        let Some(item) = self.items.next_item()? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_reader(item.reader)?))
     }
-    fn write_members(&mut self, footer: &ReadFooter) -> std::result::Result<Counts, String> {
-        let mut inventory = File::create(self.staging.join("members.jsonl")).map_err(string)?;
+    fn write_members(&mut self, footer: &ReadFooter) -> Staged<Counts> {
+        let mut inventory = File::create(self.staging.join("members.jsonl"))?;
         let counts = self.write_blob_members(&mut inventory)?;
-        let mut manifest = self.manifest.take().expect("open bundle");
-        manifest.counts = counts;
-        manifest.coverage = footer.coverage.clone();
+        self.manifest.counts = counts;
+        self.manifest.coverage = footer.coverage.clone();
         if self.format != Format::Jsonl {
             self.write_grouped_members(&mut inventory, footer)?;
         }
-        self.finish_members(inventory, manifest, counts)
+        self.finish_members(&inventory)?;
+        Ok(counts)
     }
 
     /// Counts the records and checks each blob's bytes against its
     /// descriptor, listing each blob in the inventory; a rendered bundle's
     /// `records.jsonl` is written in the same pass.
-    fn write_blob_members(&mut self, inventory: &mut File) -> std::result::Result<Counts, String> {
+    fn write_blob_members(&mut self, inventory: &mut File) -> Staged<Counts> {
         let mut counts = Counts::default();
         let mut records = if matches!(self.format, Format::Markdown | Format::Html) {
-            Some(File::create(self.staging.join("records.jsonl")).map_err(string)?)
+            Some(File::create(self.staging.join("records.jsonl"))?)
         } else {
             None
         };
-        self.items
-            .as_mut()
-            .expect("open staging")
-            .reset(Order::Primary)
-            .map_err(string)?;
+        self.items.reset(Order::Primary)?;
         while let Some(item) = self.next()? {
             if let Some(record) = item.record() {
-                counts.count_output(record).map_err(string)?;
+                counts.count_output(record)?;
                 if let Some(records) = &mut records {
                     line(records, record)?;
                 }
@@ -360,28 +313,20 @@ impl Bundle {
             }
         }
         if self.staging.join("blobs").exists() {
-            for entry in fs::read_dir(self.staging.join("blobs")).map_err(string)? {
-                let entry = entry.map_err(string)?;
+            for entry in fs::read_dir(self.staging.join("blobs"))? {
+                let entry = entry?;
                 let Ok(name) = entry.file_name().into_string() else {
                     return Err("blob name is not UTF-8".into());
                 };
                 let reference = format!("blob:{name}");
-                if !entry.file_type().map_err(string)?.is_file()
-                    || self
-                        .items
-                        .as_ref()
-                        .expect("open staging")
-                        .source_item(&reference)
-                        .map_err(string)?
-                        .is_none()
-                {
+                if !entry.file_type()?.is_file() || self.items.source_item(&reference)?.is_none() {
                     return Err("blob bytes have no stored descriptor".into());
                 }
             }
         }
         if let Some(records) = records {
             // Listed only once every blob is verified.
-            records.sync_all().map_err(string)?;
+            records.sync_all()?;
             line(
                 inventory,
                 &InventoryRecord {
@@ -396,39 +341,28 @@ impl Bundle {
 
     /// One member per session or group: its records as JSON, or its page as
     /// Markdown or HTML with an index page linking them.
-    fn write_grouped_members(
-        &mut self,
-        inventory: &mut File,
-        footer: &ReadFooter,
-    ) -> std::result::Result<(), String> {
+    fn write_grouped_members(&mut self, inventory: &mut File, footer: &ReadFooter) -> Staged<()> {
         {
-            self.items
-                .as_mut()
-                .expect("open staging")
-                .reset(Order::Grouped)
-                .map_err(string)?;
+            self.items.reset(Order::Grouped)?;
             let mut pending = self.next()?;
             let rendered = matches!(self.format, Format::Markdown | Format::Html);
             let mut index = if rendered {
-                Some(
-                    File::create(self.staging.join(if self.format == Format::Html {
+                Some(File::create(self.staging.join(
+                    if self.format == Format::Html {
                         "index.html"
                     } else {
                         "index.md"
-                    }))
-                    .map_err(string)?,
-                )
+                    },
+                ))?)
             } else {
                 None
             };
             if let Some(index) = &mut index {
-                index
-                    .write_all(if self.format == Format::Html {
-                        b"<!doctype html><meta charset=\"utf-8\"><ul>"
-                    } else {
-                        b"# Sessions\n\n"
-                    })
-                    .map_err(string)?;
+                index.write_all(if self.format == Format::Html {
+                    b"<!doctype html><meta charset=\"utf-8\"><ul>"
+                } else {
+                    b"# Sessions\n\n"
+                })?;
             }
             while let Some(first) = pending.take() {
                 if self.format == Format::Json && first.record().is_none() {
@@ -438,27 +372,24 @@ impl Bundle {
                 let name = group(&first);
                 let records_path = format!("{name}.json");
                 let absolute = self.staging.join(&records_path);
-                fs::create_dir_all(absolute.parent().expect("member parent")).map_err(string)?;
+                fs::create_dir_all(absolute.parent().expect("member parent"))?;
                 let mut file = if rendered {
                     None
                 } else {
-                    Some(File::create(absolute).map_err(string)?)
+                    Some(File::create(absolute)?)
                 };
                 if let Some(file) = &mut file {
-                    file.write_all(b"[").map_err(string)?;
+                    file.write_all(b"[")?;
                 }
                 let mut rendered_file = if rendered {
-                    Some(
-                        File::create(self.staging.join(format!(
-                            "{name}.{}",
-                            if self.format == Format::Html {
-                                "html"
-                            } else {
-                                "md"
-                            }
-                        )))
-                        .map_err(string)?,
-                    )
+                    Some(File::create(self.staging.join(format!(
+                        "{name}.{}",
+                        if self.format == Format::Html {
+                            "html"
+                        } else {
+                            "md"
+                        }
+                    )))?)
                 } else {
                     None
                 };
@@ -481,14 +412,8 @@ impl Bundle {
                         header.target = reference(&first).to_owned();
                         let session_record = if let Some(id) = first.record().and_then(session_id) {
                             self.items
-                                .as_ref()
-                                .expect("open staging")
-                                .source_item(&format!("session:{id}"))
-                                .map_err(string)?
-                                .map(|item| {
-                                    serde_json::from_reader::<_, ReadRecord>(item.reader)
-                                        .map_err(string)
-                                })
+                                .source_item(&format!("session:{id}"))?
+                                .map(|item| serde_json::from_reader::<_, ReadRecord>(item.reader))
                                 .transpose()?
                         } else {
                             None
@@ -508,23 +433,20 @@ impl Bundle {
                                 .unwrap_or_default();
                         }
                         target = Some(header.target.clone());
-                        Some(
-                            polylogue_render::Encoder::new(
-                                &header,
-                                if self.format == Format::Html {
-                                    polylogue_render::Format::Html
-                                } else {
-                                    polylogue_render::Format::Markdown
-                                },
-                                polylogue_render::EncodeOptions {
-                                    commands: Some(crate::commands::declarations()),
-                                    standalone_html: true,
-                                    ..Default::default()
-                                },
-                                file,
-                            )
-                            .map_err(string)?,
-                        )
+                        Some(polylogue_render::Encoder::new(
+                            &header,
+                            if self.format == Format::Html {
+                                polylogue_render::Format::Html
+                            } else {
+                                polylogue_render::Format::Markdown
+                            },
+                            polylogue_render::EncodeOptions {
+                                commands: Some(crate::commands::declarations()),
+                                standalone_html: true,
+                                ..Default::default()
+                            },
+                            file,
+                        )?)
                     }
                 };
                 let mut current = Some(first);
@@ -532,15 +454,15 @@ impl Bundle {
                 while let Some(item) = current.take() {
                     if let (Some(file), Some(record)) = (&mut file, item.record()) {
                         if separator {
-                            file.write_all(b",").map_err(string)?;
+                            file.write_all(b",")?;
                         }
-                        serde_json::to_writer(file, record).map_err(string)?;
+                        serde_json::to_writer(file, record)?;
                     }
                     separator |= item.record().is_some();
                     if let Some(encoder) = &mut encoder {
                         for part in item.parts() {
                             if let ReadPart::Item(item) = part {
-                                encoder.push(item).map_err(string)?;
+                                encoder.push(item)?;
                             }
                         }
                     }
@@ -551,16 +473,14 @@ impl Bundle {
                     }
                 }
                 if let Some(encoder) = encoder {
-                    encoder
-                        .finish(&ReadFooter {
-                            counts: Default::default(),
-                            ..footer.clone()
-                        })
-                        .map_err(string)?;
+                    encoder.finish(&ReadFooter {
+                        counts: Default::default(),
+                        ..footer.clone()
+                    })?;
                 }
                 if let Some(mut file) = file {
-                    file.write_all(b"]\n").map_err(string)?;
-                    file.sync_all().map_err(string)?;
+                    file.write_all(b"]\n")?;
+                    file.sync_all()?;
                     line(
                         inventory,
                         &InventoryRecord {
@@ -571,7 +491,7 @@ impl Bundle {
                     )?;
                 }
                 if let Some(file) = rendered_file {
-                    file.sync_all().map_err(string)?;
+                    file.sync_all()?;
                     let path = format!(
                         "{name}.{}",
                         if self.format == Format::Html {
@@ -590,22 +510,21 @@ impl Bundle {
                     )?;
                     if let Some(index) = &mut index {
                         if self.format == Format::Html {
-                            writeln!(index, "<li><a href=\"{path}\">{path}</a></li>")
-                                .map_err(string)?;
+                            writeln!(index, "<li><a href=\"{path}\">{path}</a></li>")?;
                         } else {
-                            writeln!(index, "- [{path}]({path})").map_err(string)?;
+                            writeln!(index, "- [{path}]({path})")?;
                         }
                     }
                 }
             }
             if let Some(mut index) = index {
                 let path = if self.format == Format::Html {
-                    index.write_all(b"</ul>\n").map_err(string)?;
+                    index.write_all(b"</ul>\n")?;
                     "index.html"
                 } else {
                     "index.md"
                 };
-                index.sync_all().map_err(string)?;
+                index.sync_all()?;
                 line(
                     inventory,
                     &InventoryRecord {
@@ -621,45 +540,63 @@ impl Bundle {
 
     /// The inventory and the primary member: `manifest.json`, or for JSON
     /// lines `records.jsonl` with the manifest first.
-    fn finish_members(
-        &mut self,
-        inventory: File,
-        mut manifest: Manifest,
-        counts: Counts,
-    ) -> std::result::Result<Counts, String> {
-        inventory.sync_all().map_err(string)?;
-        manifest.inventory = Some(describe(&self.staging, "members.jsonl")?);
-        manifest.validate().map_err(string)?;
+    fn finish_members(&mut self, inventory: &File) -> Staged<()> {
+        inventory.sync_all()?;
+        self.manifest.inventory = Some(describe(&self.staging, "members.jsonl")?);
+        self.manifest.validate()?;
         let primary_path = if self.format == Format::Jsonl {
             "records.jsonl"
         } else {
             "manifest.json"
         };
-        let mut primary = File::create(self.staging.join(primary_path)).map_err(string)?;
-        line(&mut primary, &Record::Manifest(Box::new(manifest)))?;
+        let mut primary = File::create(self.staging.join(primary_path))?;
+        line(
+            &mut primary,
+            &Record::Manifest(Box::new(self.manifest.clone())),
+        )?;
         if self.format == Format::Jsonl {
-            self.items
-                .as_mut()
-                .expect("open staging")
-                .reset(Order::Primary)
-                .map_err(string)?;
+            self.items.reset(Order::Primary)?;
             while let Some(item) = self.next()? {
                 if let Some(record) = item.record() {
                     line(&mut primary, record)?;
                 }
             }
         }
-        primary.sync_all().map_err(string)?;
-        sync_directories(&self.staging)?;
-        Ok(counts)
+        primary.sync_all()?;
+        sync_directories(&self.staging)
     }
 }
-fn string(e: impl ToString) -> String {
-    e.to_string()
+
+/// Puts the staged bundle at its destination in one rename, and says whether
+/// it replaced one; the replaced bundle is then at the staging path. A
+/// rename that could not be made durable is undone.
+fn publish(destination: &Path, staging: &Path, items: ExportItems) -> Staged<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    items.close()?;
+    fs::remove_dir_all(staging.join("_staging"))?;
+    File::open(staging)?.sync_all()?;
+    check_destination(destination)?;
+    let parent = File::open(parent_of(destination))?;
+    let replacing = destination.exists();
+    let flags = if replacing {
+        RenameFlags::EXCHANGE
+    } else {
+        RenameFlags::NOREPLACE
+    };
+    renameat_with(CWD, staging, CWD, destination, flags)?;
+    if let Err(error) = parent.sync_all() {
+        if let Err(rollback) = renameat_with(CWD, destination, CWD, staging, flags) {
+            return Err(format!("published directory sync failed: {error}; rollback failed: {rollback}; inspect destination and staging").into());
+        }
+        return Err(error.into());
+    }
+    Ok(replacing)
 }
-fn line(file: &mut File, value: &impl serde::Serialize) -> std::result::Result<(), String> {
-    serde_json::to_writer(&mut *file, value).map_err(string)?;
-    file.write_all(b"\n").map_err(string)
+
+fn line(file: &mut File, value: &impl serde::Serialize) -> Staged<()> {
+    serde_json::to_writer(&mut *file, value)?;
+    file.write_all(b"\n")?;
+    Ok(())
 }
 /// Records follow their commit order, and a session's messages follow their
 /// reading order within one commit, not the alphabet of their IDs.
@@ -730,13 +667,13 @@ fn session_path(id: &SessionId) -> String {
     };
     format!("{origin}/{name}")
 }
-fn describe(root: &Path, path: &str) -> std::result::Result<FileDescriptor, String> {
-    let mut file = File::open(root.join(path)).map_err(string)?;
+fn describe(root: &Path, path: &str) -> Staged<FileDescriptor> {
+    let mut file = File::open(root.join(path))?;
     let mut hash = blake3::Hasher::new();
     let mut buffer = [0; 65536];
     let mut size = 0;
     loop {
-        let n = file.read(&mut buffer).map_err(string)?;
+        let n = file.read(&mut buffer)?;
         if n == 0 {
             break;
         }
@@ -745,28 +682,29 @@ fn describe(root: &Path, path: &str) -> std::result::Result<FileDescriptor, Stri
     }
     Ok(FileDescriptor {
         path: path.into(),
-        hash: BlobHash::parse(hash.finalize().to_hex().as_ref()).map_err(string)?,
+        hash: BlobHash::parse(hash.finalize().to_hex().as_ref())?,
         size,
     })
 }
-fn sync_directories(root: &Path) -> std::result::Result<(), String> {
-    for entry in fs::read_dir(root).map_err(string)? {
-        let entry = entry.map_err(string)?;
-        if entry.file_type().map_err(string)?.is_dir() {
+fn sync_directories(root: &Path) -> Staged<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
             sync_directories(&entry.path())?;
         }
     }
-    File::open(root).map_err(string)?.sync_all().map_err(string)
+    File::open(root)?.sync_all()?;
+    Ok(())
 }
-fn check_destination(path: &Path) -> std::result::Result<(), String> {
+fn check_destination(path: &Path) -> Staged<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(string(e)),
+        Err(e) => Err(e.into()),
         Ok(meta) => {
             if !meta.is_dir() || meta.file_type().is_symlink() {
                 return Err("destination must be a bundle directory".into());
             }
-            if fs::read_dir(path).map_err(string)?.next().is_none() {
+            if fs::read_dir(path)?.next().is_none() {
                 return Ok(());
             }
             let file = File::open(path.join("manifest.json"))
@@ -776,13 +714,13 @@ fn check_destination(path: &Path) -> std::result::Result<(), String> {
                 })
                 .map_err(|error| match error.kind() {
                     io::ErrorKind::NotFound => {
-                        "destination is not a current bundle directory".to_owned()
+                        "destination is not a current bundle directory".into()
                     }
-                    _ => string(error),
+                    _ => Box::<dyn std::error::Error + Send + Sync>::from(error),
                 })?;
             polylogue_sources::polylogue_bundle::manifest(file)
-                .ok_or_else(|| "destination has no manifest".to_owned())?
-                .map(|_| ())
+                .ok_or("destination has no manifest")??;
+            Ok(())
         }
     }
 }

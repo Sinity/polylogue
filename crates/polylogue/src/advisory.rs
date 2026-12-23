@@ -293,13 +293,12 @@ pub fn prepare(
         let Some(target) = selected else {
             continue;
         };
-        let pointer = serde_json::json!({"target": target.to_string(), "read": format!("polylogue {} read", polylogue_render::shell_quote(&reference.to_string()))});
         let text = format!(
-            "[polylogue advice delivery:{}] Operator-judged {}: {}\n",
-            polylogue_render::terminal::escape(delivery),
+            "[polylogue advice delivery:{delivery}] Operator-judged {} about {target}: `polylogue {} read`",
             note.fact.kind.as_str(),
-            crate::brief::archive_json(&pointer)
+            polylogue_render::shell_quote(&reference.to_string())
         );
+        let text = polylogue_render::terminal::escape(&text.replace('\n', " ")) + "\n";
         return Ok(PreparedBrief {
             event: polylogue_model::DeliveryEvent::Advice,
             text,

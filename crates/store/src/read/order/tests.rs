@@ -75,7 +75,7 @@ fn message_ordinal_seek_uses_stored_physical_order() {
         .unwrap();
     for (ordinal, id) in ["codex:z", "codex:a", "codex:m"].into_iter().enumerate() {
         let expected = selected
-            .locate(Some(&MessageId::parse(id).unwrap()))
+            .locate(&MessageId::parse(id).unwrap())
             .unwrap()
             .unwrap();
         let located = selected.locate_ordinal(ordinal as u64).unwrap().unwrap();

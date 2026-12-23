@@ -21,7 +21,7 @@ The arguments are those of `cargo nextest run`: `-p` takes a package name or a q
 Run `cargo fmt --all` and stage the formatted files. The commit hook checks staged whitespace and Rust formatting, including partial staging and renames.
 
 Run `cargo xtask gen` on the pinned dependency graph to update workspace-hack
-and regenerate `extension/src/background/providers.js` from the origin registry. Unlink
+and regenerate `extension/src/providers.js` from the origin registry. Unlink
 local overrides first. Use `cargo xtask gen --check` to compare the generated
 files without rewriting them. It also validates the JSON representation of
 the operation declarations in memory.

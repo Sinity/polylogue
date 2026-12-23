@@ -213,22 +213,36 @@ fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
     assert!(text.contains("session:claude-code:pager"), "{text}");
 }
 
-#[test]
-fn read_on_terminal_shows_whole_session_through_pager() {
+/// Runs a read on a terminal of `rows` rows and answers its result with
+/// what the terminal showed.
+fn on_terminal(
+    env: &crate::Fixture,
+    rows: u16,
+    pager: &str,
+    args: &[&str],
+) -> (std::process::Output, String) {
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
     use std::io::Read;
-    let dir = tempfile::tempdir().unwrap();
-    let (env, _daemon) = three_prompts(dir.path());
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let master = openpt(flags).unwrap();
     grantpt(&master).unwrap();
     unlockpt(&master).unwrap();
+    rustix::termios::tcsetwinsize(
+        &master,
+        rustix::termios::Winsize {
+            ws_row: rows,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
     let slave = ioctl_tiocgptpeer(&master, flags).unwrap();
     let mut command = env.command();
     command
-        .env("PAGER", "cat")
+        .env("PAGER", pager)
         .env("NO_COLOR", "")
-        .args(SMALL_PAGE)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::fs::File::from(slave))
         .stderr(std::process::Stdio::piped());
@@ -242,8 +256,40 @@ fn read_on_terminal_shows_whole_session_through_pager() {
         bytes
     });
     let output = child.wait_with_output().unwrap();
+    (output, String::from_utf8(reader.join().unwrap()).unwrap())
+}
+
+#[test]
+fn the_pager_starts_only_for_output_longer_than_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = three_prompts(dir.path());
+    let read = &["claude-code:pager", "read"];
+    let failing = "cat >/dev/null; exit 3";
+    let (short, shown) = on_terminal(&env, 200, failing, read);
+    assert!(short.status.success(), "{short:?}");
+    assert!(shown.contains("third marker gamma"), "{shown}");
+    let (long, _) = on_terminal(&env, 3, failing, read);
+    assert!(!long.status.success(), "{long:?}");
+    let error = String::from_utf8(long.stderr).unwrap();
+    assert!(
+        error.contains("pager exited with exit status: 3"),
+        "{error}"
+    );
+    let (asked, _) = on_terminal(
+        &env,
+        200,
+        failing,
+        &["claude-code:pager", "read", "--to", "pager"],
+    );
+    assert!(!asked.status.success(), "{asked:?}");
+}
+
+#[test]
+fn read_on_terminal_shows_whole_session_through_pager() {
+    let dir = tempfile::tempdir().unwrap();
+    let (env, _daemon) = three_prompts(dir.path());
+    let (output, shown) = on_terminal(&env, 3, "cat", SMALL_PAGE);
     assert!(output.status.success(), "{output:?}");
-    let shown = String::from_utf8(reader.join().unwrap()).unwrap();
     // One document under one header, every message once.
     assert_eq!(
         shown

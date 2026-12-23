@@ -282,11 +282,7 @@ fn generate(check: bool) -> Result<(), String> {
         "--example",
         "extension_providers",
     ]))?;
-    tools::generated(
-        Path::new("extension/src/background/providers.js"),
-        &data,
-        check,
-    )?;
+    tools::generated(Path::new("extension/src/providers.js"), &data, check)?;
     // The configuration names devkit by its Git source, which a linked
     // checkout replaces with a path.
     if let Some(reason) = workspace_hack_skip_reason(Path::new(".")) {

@@ -4024,6 +4024,11 @@ fn a_duration_changes_unit_at_each_boundary_and_is_floored() {
 #[test]
 fn a_cut_counts_display_cells_and_keeps_colours() {
     assert_eq!(cut("0123456789", 10, true), "0123456789");
+    // Wrapped and empty lines take their rows; colours take none.
+    assert_eq!(
+        crate::screen_rows("0123456789a\n\n\x1b[1m0123456789\x1b[0m\n", 10),
+        4
+    );
     assert_eq!(cut("0123456789abc", 10, true), "012345678…");
     assert_eq!(cut("0123456789abc", 10, false), "0123456789");
     assert_eq!(cut("日本語の文", 6, true), "日本…");

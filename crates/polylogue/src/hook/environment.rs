@@ -1,6 +1,7 @@
 //! Process, terminal and Git observations the hook command makes and states in its spool line.
 use crate::config::Paths;
 use polylogue_model::JsonExt as _;
+use polylogue_model::live::channel::HookRole;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
@@ -24,7 +25,7 @@ impl Environment {
 }
 
 pub(super) fn snapshot(
-    event: &str,
+    role: Option<HookRole>,
     payload: &Value,
     environment: &Environment,
     paths: &Paths,
@@ -43,8 +44,8 @@ pub(super) fn snapshot(
             "boot_id": environment.boot,
         });
     }
-    let starting = event == "SessionStart"
-        || (event == "pre_llm_call"
+    let starting = role == Some(HookRole::SessionStart)
+        || (role == Some(HookRole::Prompt)
             && payload
                 .pointer("/extra/is_first_turn")
                 .and_then(Value::as_bool)
@@ -66,7 +67,7 @@ pub(super) fn snapshot(
             unstated.push("git identity: no source cwd".into());
         }
     }
-    if records_repo_state(event) {
+    if matches!(role, Some(HookRole::Prompt | HookRole::TurnEnd)) {
         let observation = payload
             .str("cwd")
             .ok_or_else(|| "repository state: no source cwd".to_owned())
@@ -77,15 +78,6 @@ pub(super) fn snapshot(
         result["unstated"] = json!(unstated);
     }
     result
-}
-
-/// The events whose line carries the repository state: each harness's
-/// prompt and its end of turn.
-fn records_repo_state(event: &str) -> bool {
-    matches!(
-        event,
-        "UserPromptSubmit" | "BeforeAgent" | "pre_llm_call" | "Stop" | "AfterAgent"
-    )
 }
 
 /// The repository state a prompt or a stop saw: HEAD, branch, the changed

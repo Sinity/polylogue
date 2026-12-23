@@ -132,20 +132,21 @@ it("forwards a selection's request ID and the popup's answer by operation name",
     "internal selection-note": () => ({ json: { id: "note-id", repeat: true } }),
     "internal chat answer": () => ({ json: { action: { status: "denied" } } }),
   } });
-  const { handlers } = start(chrome, { indexedDB: new IDBFactory() });
+  start(chrome, { indexedDB: new IDBFactory() });
   const source = { provider: "chatgpt", conversation_id: "c1", message_id: "m1", page_url: "https://chatgpt.com/c/c1", selected_at: "2026-10-26T00:00:00Z" };
   const note = { request_id: "note-id", body: "my note", quote: "selected text", source };
-  const sender = { tab: { url: source.page_url }, url: source.page_url, frameId: 0 };
+  const sender = { tab: { id: 1, url: source.page_url }, url: source.page_url, frameId: 0 };
   for (let i = 0; i < 2; i += 1) {
-    expect(await handlers["polylogue.note"]({ note }, sender)).toEqual({ note: { id: "note-id", repeat: true } });
+    expect(await chrome.runtime.sendMessage({ type: "polylogue.note", note }, sender)).toEqual({ note: { id: "note-id", repeat: true } });
   }
   expect(chrome.calls.slice(0, 2)).toEqual(Array.from({ length: 2 }, () => ({ version: 2, type: "call", operation: "internal selection-note",
     arguments: { body: note.body, quote: note.quote, ...source }, request_id: "note-id" })));
-  expect(await handlers["polylogue.answer"]({ id: "a/1", value: "deny" })).toEqual({ action: { status: "denied" } });
+  expect(await chrome.runtime.sendMessage({ type: "polylogue.answer", id: "a/1", value: "deny" })).toEqual({ action: { status: "denied" } });
   expect(chrome.calls[2]).toMatchObject({ operation: "internal chat answer", arguments: { id: "a/1", value: "deny" } });
   // Lose the response, then retry after the worker has restarted.
-  const restarted = start(chrome, { indexedDB: new IDBFactory() });
-  const answer = restarted.handlers["polylogue.answer"];
+  chrome.runtime.onMessage.listeners.length = 0;
+  start(chrome, { indexedDB: new IDBFactory() });
+  const answer = (decision) => chrome.runtime.sendMessage({ type: "polylogue.answer", ...decision });
   await answer({ id: "a/1", value: "deny" });
   expect(chrome.calls[3]).toEqual(chrome.calls[2]);
   await answer({ id: "a/1", value: "allow" });
@@ -156,9 +157,9 @@ it("forwards a selection's request ID and the popup's answer by operation name",
 it("opens the reader address returned by the daemon", async () => {
   const url = "http://127.0.0.1:8102/";
   const chrome = fakeChrome({ operations: { "internal reader-url": () => ({ json: { url } }) } });
-  const { handlers } = start(chrome, { indexedDB: new IDBFactory() });
-  expect(await handlers["polylogue.reader"]()).toEqual({});
-  expect(chrome.calls[0]).toMatchObject({ operation: "internal reader-url", arguments: {} });
+  start(chrome, { indexedDB: new IDBFactory() });
+  expect(await chrome.runtime.sendMessage({ type: "polylogue.reader", session: "chatgpt:c1" })).toEqual({});
+  expect(chrome.calls[0]).toMatchObject({ operation: "internal reader-url", arguments: { session: "chatgpt:c1" } });
   expect(chrome.tabs.list.map((tab) => tab.url)).toContain(url);
 });
 
@@ -167,6 +168,6 @@ it("returns the reader refusal sentence to the popup", async () => {
   const chrome = fakeChrome({ operations: { "internal reader-url": () => ({ status: 503, json: {
     error: "reader_unavailable", message, reason: { name: "reader_not_running", fields: {} },
   } }) } });
-  const { handlers } = start(chrome, { indexedDB: new IDBFactory() });
-  expect(await handlers["polylogue.reader"]()).toEqual({ error: "reader_unavailable", message });
+  start(chrome, { indexedDB: new IDBFactory() });
+  expect(await chrome.runtime.sendMessage({ type: "polylogue.reader" })).toEqual({ error: "reader_unavailable", message });
 });

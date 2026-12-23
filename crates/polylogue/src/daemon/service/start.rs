@@ -145,67 +145,54 @@ impl Runtime {
                 super::state::STOP_WAIT.as_secs()
             );
         }
+        // Every worker is joined; the first failure is the one reported.
         let mut failure = None;
-        if let Some(worker) = self.status_worker.as_mut() {
-            steps.next("status worker");
-            if let Err(error) = worker.shutdown() {
+        let mut ended = |result: std::io::Result<()>| {
+            if let Err(error) = result {
                 failure.get_or_insert(error);
             }
+        };
+        if let Some(mut worker) = self.status_worker.take() {
+            steps.next("status worker");
+            ended(worker.shutdown());
         }
-        self.status_worker.take();
         if let Some(stop) = self.live_events_stop.take() {
             // A closed receiver means the worker exited. Its join reports why.
             stop.send(()).ok();
         }
         if let Some(worker) = self.live_events.take() {
             steps.next("live event worker");
-            let result = join_worker(worker, "live event worker").flatten();
-            if let Err(error) = result {
-                failure.get_or_insert(error);
-            }
+            ended(join_worker(worker, "live event worker").flatten());
         }
         if let Some(worker) = self.acts.take() {
             steps.next("acts worker");
             self.daemon.acts.stop_reports();
-            if worker.join().is_err() {
-                failure.get_or_insert_with(|| std::io::Error::other("acts worker panicked"));
-            }
+            ended(join_worker(worker, "acts worker"));
         }
-        if let Some(notice_worker) = self.notice_worker.take() {
+        if let Some(worker) = self.notice_worker.take() {
             steps.next("signal worker");
-            let result = join_worker(notice_worker, "signal worker").flatten();
-            if let Err(error) = result {
-                failure.get_or_insert(error);
-            }
+            ended(join_worker(worker, "signal worker").flatten());
         }
-        if let Some(engine) = self.engine.take() {
+        if let Some(worker) = self.engine.take() {
             steps.next("engine drain");
-            match engine.join() {
-                Ok((result, engine)) => {
-                    if let Err(error) = result {
-                        failure.get_or_insert(error);
-                    }
+            ended(
+                join_worker(worker, "loop thread").and_then(|(result, engine)| {
                     // Engine owns the writer. Its final acknowledgments precede close.
                     steps.next("writer drain");
                     drop(engine);
-                }
-                Err(_) => {
-                    failure.get_or_insert_with(|| std::io::Error::other("loop thread panicked"));
-                }
-            }
+                    result
+                }),
+            );
         }
-        if let Some(warm) = self.warm.take() {
-            // The closed reader pool ends its reads.
-            steps.next("read preparation");
-            if warm.join().is_err() {
-                failure.get_or_insert_with(|| std::io::Error::other("read preparation panicked"));
-            }
-        }
-        if let Some(embedding) = self.embedding.take() {
-            // The stop request ends its wait and its request.
-            steps.next("embedding");
-            if embedding.join().is_err() {
-                failure.get_or_insert_with(|| std::io::Error::other("embedding panicked"));
+        // The closed reader pool ends the first one's reads, and the stop
+        // request the second one's wait and request.
+        for (worker, name) in [
+            (self.warm.take(), "read preparation"),
+            (self.embedding.take(), "embedding"),
+        ] {
+            if let Some(worker) = worker {
+                steps.next(name);
+                ended(join_worker(worker, name));
             }
         }
         self.failure_wakes.clear();

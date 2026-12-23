@@ -151,7 +151,7 @@ fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
     let port = listener.local_addr().unwrap().port();
     write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(port)).unwrap();
     assert_eq!(
-        reader_url_in(dir.path()).unwrap(),
+        reader_url_in(dir.path(), None).unwrap(),
         format!("http://127.0.0.1:{port}/auth#synthetic-reader-token")
     );
     // A listener without a token (a loopback bind) is opened directly, and
@@ -159,16 +159,16 @@ fn reader_location_uses_the_written_origin_and_requires_a_live_own_listener() {
     write_access_files(dir.path(), None, &loopback(port)).unwrap();
     assert!(!dir.path().join("token").exists());
     assert_eq!(
-        reader_url_in(dir.path()).unwrap(),
+        reader_url_in(dir.path(), None).unwrap(),
         format!("http://127.0.0.1:{port}/")
     );
     std::fs::remove_file(dir.path().join("origin")).unwrap();
     assert_eq!(
-        reader_url_in(dir.path()).unwrap_err().kind(),
+        reader_url_in(dir.path(), None).unwrap_err().kind(),
         io::ErrorKind::NotFound
     );
     write_access_files(dir.path(), Some("synthetic-reader-token"), &loopback(0)).unwrap();
-    let error = reader_url_in(dir.path()).unwrap_err();
+    let error = reader_url_in(dir.path(), None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     assert_eq!(error.to_string(), "no reader listens on the recorded port");
 }

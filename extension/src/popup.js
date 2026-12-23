@@ -5,7 +5,48 @@
   const words = globalThis.polylogueWording;
   const $ = (id) => document.getElementById(id);
   const PROBLEMS_SHOWN = 5;
+  const REFRESH_MS = 5000;
   let tabId = null;
+  let page = null;
+  // The newest request for the page's state; an older answer is not shown.
+  let asked = 0;
+  let capturing = false;
+
+  /** The background's answer; one that failed is thrown with its reason. */
+  async function ask(message) {
+    const answer = await chrome.runtime.sendMessage(message);
+    if (!answer || answer.error) throw new Error(answer?.message || answer?.error || "no answer");
+    return answer;
+  }
+
+  // Lists with buttons are drawn again only when their rows change, so a
+  // refresh takes neither the focus nor an answer's error away.
+  const drawn = {};
+  function draw(id, rows, error, nodes) {
+    const key = JSON.stringify([rows, error]);
+    if (drawn[id] === key) return;
+    drawn[id] = key;
+    $(`${id}-section`).hidden = rows.length === 0 && !error;
+    $(id).replaceChildren(...(error ? [item("Could not be listed", error)] : []), ...nodes());
+  }
+
+  /** Runs a button's work once at a time and says under it why it failed. */
+  function onClick(button, status, work) {
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      status.textContent = "";
+      try { await work(); }
+      catch (error) { status.textContent = String(error?.message || error); }
+      finally { button.disabled = false; }
+    });
+  }
+
+  function statusLine() {
+    const p = document.createElement("p");
+    p.className = "meta";
+    p.setAttribute("role", "status");
+    return p;
+  }
 
   function setDot(id, tone) {
     $(id).className = `dot ${tone}`;
@@ -48,19 +89,20 @@
     $("waiting").textContent = `${state.waiting} capture${state.waiting === 1 ? "" : "s"} waiting to be stored.`;
   }
 
-  function showPage(page) {
+  function showPage(answer) {
+    page = answer;
     const said = words.conversation(page);
     setDot("page-dot", said.tone);
     $("page-state").textContent = said.label;
     $("page-detail").textContent = said.detail;
     // A failed request leaves Capture available, so the operator can retry.
-    $("capture").disabled = !page?.conversation && !page?.error;
+    $("capture").disabled = page?.capturing || (!page?.conversation && !page?.error);
     $("reader").disabled = !globalThis.polylogueCaptureState.inArchive(said.state);
+    $("show-site").hidden = !page?.hidden_site;
   }
 
-  function showApprovals(actions) {
-    $("approvals-section").hidden = actions.length === 0;
-    $("approvals").replaceChildren(...actions.map((action) => {
+  function showApprovals(actions, error) {
+    draw("approvals", actions, error, () => actions.map((action) => {
       // The turn is shown whole: it is posted under the operator's account.
       const what = action.conversation ? `send into conversation ${action.conversation}` : "submit a new conversation";
       const blocked = action.state === "blocked";
@@ -82,6 +124,7 @@
         heading.textContent = `${files.length} file${files.length === 1 ? "" : "s"} sent first:`;
         li.append(heading, list);
       }
+      const status = statusLine();
       const buttons = document.createElement("div");
       buttons.className = "buttons";
       // The operator's answer, as `polylogue SESSION answer allow|deny` gives it.
@@ -90,21 +133,19 @@
         const button = document.createElement("button");
         button.textContent = label;
         if (value === "allow") button.className = "primary";
-        button.addEventListener("click", async () => {
-          button.disabled = true;
-          await chrome.runtime.sendMessage({ type: "polylogue.answer", id: action.id, value });
+        onClick(button, status, async () => {
+          await ask({ type: "polylogue.answer", id: action.id, value });
           await refresh();
         });
         buttons.append(button);
       }
-      li.append(buttons);
+      li.append(buttons, status);
       return li;
     }));
   }
 
-  function showImportJobs(jobs) {
-    $("import_job-section").hidden = jobs.length === 0;
-    $("import_job").replaceChildren(...jobs.map((job) => item(
+  function showImportJobs(jobs, error) {
+    draw("import_job", jobs, error, () => jobs.map((job) => item(
       `${words.providerName(job.provider)}: ${job.state}`,
       `${job.listed} listed, ${job.captured} captured, ${job.unchanged} already in the archive, ${job.failed} failed`
         + (job.detail ? `. ${job.detail}` : ""),
@@ -114,44 +155,51 @@
   function showProblems(problems) {
     $("problems-section").hidden = problems.length === 0;
     const shown = problems.slice(0, PROBLEMS_SHOWN).map((problem) => item(problem.text, words.ago(problem.at)));
-    if (problems.length > PROBLEMS_SHOWN) shown.push(item(`${problems.length - PROBLEMS_SHOWN} older not shown`));
+    const older = problems.slice(PROBLEMS_SHOWN);
     $("problems").replaceChildren(...shown);
+    $("problems-older").hidden = older.length === 0;
+    $("problems-older-count").textContent = `${older.length} older`;
+    $("problems-older-list").replaceChildren(...older.map((problem) => item(problem.text, words.ago(problem.at))));
   }
 
   /** Each refused capture with its refusal and a button that saves its JSON. */
   function showRefused(refused) {
-    $("refused-section").hidden = refused.length === 0;
-    $("refused").replaceChildren(...refused.map((capture) => {
+    draw("refused", refused, null, () => refused.map((capture) => {
       const li = item(
         `${words.providerName(capture.provider)} conversation ${capture.conversation || "unknown"}`,
         `${capture.error} (${words.ago(capture.refused_at)})`,
       );
       const save = document.createElement("button");
       save.textContent = "Export";
-      save.addEventListener("click", async () => {
-        const { text } = await chrome.runtime.sendMessage({ type: "polylogue.export-refused", key: capture.key });
-        if (typeof text !== "string") return;
+      const status = statusLine();
+      onClick(save, status, async () => {
+        const { text } = await ask({ type: "polylogue.export-refused", key: capture.key });
+        if (typeof text !== "string") throw new Error("This capture is no longer kept.");
         const link = document.createElement("a");
         link.href = URL.createObjectURL(new Blob([text], { type: "application/json" }));
         link.download = `polylogue-refused-${capture.provider}-${capture.key}.json`;
         link.click();
         URL.revokeObjectURL(link.href);
       });
-      li.append(save);
+      li.append(save, status);
       return li;
     }));
   }
 
   async function refresh() {
-    const state = await chrome.runtime.sendMessage({ type: "polylogue.popup", tabId });
-    if (!state || state.error) {
-      $("polylogue-state").textContent = `The extension could not answer: ${state?.error || "no answer"}`;
+    const turn = asked += 1;
+    let state;
+    try { state = await ask({ type: "polylogue.popup", tabId }); }
+    catch (error) {
+      setDot("polylogue-dot", "bad");
+      $("polylogue-state").textContent = `The extension could not answer: ${error.message}`;
       return;
     }
     showPolylogue(state);
-    showPage(state.page);
-    showApprovals(state.approvals);
-    showImportJobs(state.importJob);
+    // A capture asked for meanwhile has the newer word about the page.
+    if (turn === asked && !capturing) showPage(state.page);
+    showApprovals(state.approvals, state.approvalsError);
+    showImportJobs(state.importJob, state.importError);
     showRefused(state.refused || []);
     showProblems(state.problems);
     $("automatic").checked = state.settings.automatic;
@@ -160,30 +208,49 @@
   }
 
   $("capture").addEventListener("click", async () => {
-    $("capture").disabled = true;
-    $("page-state").textContent = "Capturing…";
+    capturing = true;
+    asked += 1;
+    $("page-error").textContent = "";
+    showPage({ ...page, error: undefined, capturing: true });
     let answer;
     try {
       answer = await chrome.runtime.sendMessage({ type: "polylogue.capture", tabId });
     } catch (error) {
       answer = { error: String(error?.message || error) };
     }
+    capturing = false;
     showPage(answer);
     // A refresh would replace the failure with the page's state.
     if (!answer?.error) await refresh();
   });
   $("reader").addEventListener("click", async () => {
-    const answer = await chrome.runtime.sendMessage({ type: "polylogue.reader" });
-    if (answer?.error) $("page-detail").textContent = answer.message;
+    $("page-error").textContent = "";
+    await ask({ type: "polylogue.reader", session: page?.session })
+      .catch((error) => { $("page-error").textContent = error.message; });
+  });
+  onClick($("show-site"), $("page-error"), async () => {
+    await ask({ type: "polylogue.settings", show_site: page.hidden_site });
+    await refresh();
   });
   for (const id of ["automatic", "panel"]) {
     $(id).addEventListener("change", async () => {
-      await chrome.runtime.sendMessage({ type: "polylogue.settings", [id]: $(id).checked });
+      $("settings-error").textContent = "";
+      try {
+        await ask({ type: "polylogue.settings", [id]: $(id).checked });
+      } catch (error) {
+        $(id).checked = !$(id).checked;
+        $("settings-error").textContent = `Not changed: ${error.message}`;
+      }
     });
   }
 
+  // One refresh at a time, for as long as the popup is open.
+  async function keepFresh() {
+    await refresh();
+    setTimeout(keepFresh, REFRESH_MS);
+  }
   chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
     tabId = tab?.id ?? null;
-    return refresh();
+    return keepFresh();
   });
 })();

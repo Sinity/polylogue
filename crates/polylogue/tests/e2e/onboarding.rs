@@ -146,12 +146,12 @@ fn demo_steps_run_through_rows() {
         .as_str()
         .unwrap();
     let pointer = format!(
-        "Annotations by other authors, not yet accepted: 1; list them with `polylogue 'annotations where NOT author:operator judged:unknown about:\"{session}\"'`."
+        "- 1 annotations by other authors, not yet accepted: `polylogue 'annotations where NOT author:operator judged:unknown about:\"{session}\"'`"
     );
     assert_eq!(
         takeover
             .lines()
-            .filter(|line| line.starts_with("Annotations by other authors"))
+            .filter(|line| line.contains("annotations by other authors, not yet accepted"))
             .collect::<Vec<_>>(),
         [pointer.as_str()],
         "{takeover}"

@@ -44,7 +44,7 @@ rand = { version = "0.10" }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 regex-automata = { version = "0.4", default-features = false, features = ["hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-rustix = { version = "1", features = ["event", "net", "process", "pty"] }
+rustix = { version = "1", features = ["event", "net", "process", "pty", "termios"] }
 schemars = { version = "1", features = ["chrono04", "uuid1"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -84,6 +84,6 @@ futures-channel = { version = "0.3" }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
-rustix = { version = "1", default-features = false, features = ["stdio", "termios"] }
+rustix = { version = "1", default-features = false, features = ["stdio"] }
 
 ### END HAKARI SECTION

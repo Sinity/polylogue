@@ -370,7 +370,7 @@ fn three_named_sessions_brief_as_one_index() {
     );
     for session in ["s1", "s2", "s3"] {
         assert_eq!(
-            text.matches(&format!("\"session:claude-code:{session}\""))
+            text.matches(&format!("  session:claude-code:{session}  "))
                 .count(),
             1,
             "{session}: {text}"

@@ -1424,6 +1424,18 @@ fn reader_address_operation_requires_a_running_web_listener() {
             "url": format!("http://127.0.0.1:{}/", server.origin.port)
         })
     );
+    let page = serde_json::to_value(
+        crate::test_daemon::Call::new(
+            "internal reader-url",
+            serde_json::json!({"session": "claude-code:s1"}),
+        )
+        .answer(&daemon.daemon),
+    )
+    .unwrap();
+    assert_eq!(
+        page["value"]["url"],
+        format!("http://127.0.0.1:{}/s/claude-code:s1", server.origin.port)
+    );
     server.shutdown().unwrap();
     assert_eq!(ask()["error"]["reason"], refused);
 }

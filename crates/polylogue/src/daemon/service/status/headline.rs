@@ -77,7 +77,7 @@ pub(crate) fn of(
         .into_iter()
         .filter(|problem| !said.contains(problem) && Some(problem.as_str()) != figures)
         .collect();
-    let (state, words) = state(status, &problems, now_ms);
+    let (state, words) = state(status, &problems);
     let mut headline = Headline {
         state,
         words,
@@ -88,13 +88,13 @@ pub(crate) fn of(
     headline
 }
 
-fn state(status: &Answer, problems: &[String], now_ms: i64) -> (HeadlineState, String) {
+fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
     if let Some(words) = status.figures_from.words() {
         return (HeadlineState::NotReadYet, words.to_owned());
     }
     // A rebuild leads, then the first problem; a problem that stands
     // until someone changes the machine or the stored data leads both.
-    if let Some(rebuilding) = rebuilding_words(status, now_ms) {
+    if let Some(rebuilding) = rebuilding_words(status) {
         let hands = needs_hands(status);
         return match (
             problems.iter().find(|problem| hands.contains(problem)),
@@ -178,13 +178,7 @@ fn needs_hands(status: &Answer) -> Vec<String> {
 /// indexed plus that estimate, so it never falls below what is indexed;
 /// before that in files, once this run has counted them; before that in
 /// messages indexed so far.
-///
-/// The time left spans two rates: status's own estimate per kind of
-/// parsing, from the last five minutes ([`super::super::time_left`]), and
-/// the messages indexed over the time the walk has run, which follows a
-/// rate that falls as the walk reaches older, slower files. The soonest
-/// bound is the sooner of the two and the latest the later.
-fn rebuilding_words(status: &Answer, now_ms: i64) -> Option<String> {
+fn rebuilding_words(status: &Answer) -> Option<String> {
     use crate::daemon::service::time_left::WorkKind;
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
@@ -239,49 +233,24 @@ fn rebuilding_words(status: &Answer, now_ms: i64) -> Option<String> {
         }
         _ => format!("{} messages so far", thousands(store.messages)),
     };
-    let recent = kinds
-        .iter()
-        .filter(|kind| matches!(kind.kind, WorkKind::Parsing | WorkKind::ParsingHooks))
-        .try_fold(None, |longest: Option<[u64; 2]>, kind| {
-            let [soonest, latest] = kind.left_seconds?;
-            Some(Some(longest.map_or([soonest, latest], |[s, l]| {
-                [s.max(soonest), l.max(latest)]
-            })))
-        })
-        .flatten();
-    let whole = kinds
-        .iter()
-        .find(|kind| kind.kind == WorkKind::Parsing && !kind.at_least)
-        .zip(walk_started(&status.work))
-        .and_then(|(parsing, started)| {
-            let seconds = (now_ms - started.unix_ms()) as f64 / 1000.0;
-            (seconds >= WHOLE_RATE_AFTER && store.messages > 0)
-                .then(|| (parsing.pending as f64 / (store.messages as f64 / seconds)).ceil() as u64)
-        });
-    let left = match (recent, whole) {
-        (Some([soonest, latest]), Some(whole)) => Some([soonest.min(whole), latest.max(whole)]),
-        (Some(recent), None) => Some(recent),
-        (None, Some(whole)) => Some([whole, whole]),
-        (None, None) => None,
+    let left = |kind| {
+        kinds
+            .iter()
+            .find(|k| k.kind == kind)
+            .map(|k| k.left_seconds)
+    };
+    // A hook queue without an estimate does not hide the conversations'.
+    let hooks = left(WorkKind::ParsingHooks).flatten();
+    let left = match left(WorkKind::Parsing) {
+        Some(parsing) => parsing.map(|[soonest, latest]| {
+            hooks.map_or([soonest, latest], |[s, l]| [soonest.max(s), latest.max(l)])
+        }),
+        None => hooks,
     };
     Some(format!(
         "{doing}: {progress} · {}",
         left.map_or_else(|| "not enough yet to say how long".to_owned(), time_left)
     ))
-}
-
-/// Less time than this since the walk began gives no rate over it.
-const WHOLE_RATE_AFTER: f64 = 60.0;
-
-/// When the running newest-first parse walk began.
-fn walk_started(stages: &[polylogue_store::activity::Stage]) -> Option<polylogue_model::Timestamp> {
-    stages.iter().find_map(|stage| {
-        if stage.name == stages::PARSING && stage.ended.is_none() && stage.unit.is_some() {
-            stage.started
-        } else {
-            walk_started(&stage.children)
-        }
-    })
 }
 
 /// A large count rounded up for "about", so it is never below the count

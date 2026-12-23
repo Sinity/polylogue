@@ -141,7 +141,7 @@ fn parser_versions_are_declared_names_and_numbers() {
 #[test]
 fn extension_origin_table_is_current() {
     assert_eq!(
-        include_str!("../../../../extension/src/background/providers.js"),
+        include_str!("../../../../extension/src/providers.js"),
         extension_providers_module(),
         "run `cargo xtask gen`"
     );

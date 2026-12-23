@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import "../src/providers.js";
 import "../src/capture_state.js";
 import "../src/wording.js";
 
@@ -67,6 +68,15 @@ describe("what the page's conversation is called", () => {
     });
   });
 
+  it("counts the attempts that failed in a row", () => {
+    expect(words.conversation({ ...page, state: "missing", last: { ...failure, attempts: 3 } }).detail)
+      .toBe("Last capture just now: No answer. (3 attempts in a row)");
+  });
+
+  it("says that the provider does not keep a temporary chat", () => {
+    expect(words.conversation({ ...page, state: "missing", temporary: true }).detail).toBe("ChatGPT does not keep a temporary chat.");
+  });
+
   it("says the last capture failed when nothing holds the conversation", () => {
     expect(words.conversation({ ...page, state: "missing", last: failure })).toEqual({
       state: "last_capture_failed", tone: "bad", label: "The last capture failed", detail: "Last capture just now: No answer.",
@@ -84,9 +94,11 @@ describe("a conversation's capture state", () => {
       [null, "not_a_chat_page"],
       [{ provider: null }, "not_a_chat_page"],
       [{ provider: "grok", conversation: null }, "no_conversation_open"],
+      [{ ...page, capturing: true, state: "archived", messages: 3 }, "capturing"],
       [{ ...page, host: "missing", state: "unknown" }, "host_not_installed"],
       [{ ...page, host: "failed", state: "unknown", last: failed }, "host_did_not_answer"],
       [{ ...page, state: "archived" }, "in_archive"],
+      [{ ...page, state: "archived", messages: 0 }, "in_archive_empty"],
       [{ ...page, state: "archived", last: failed }, "in_archive"],
       [{ ...page, state: "archived", downloading: true }, "in_archive_files_downloading"],
       [{ ...page, state: "archived", files_missing: true }, "in_archive_files_missing"],
@@ -94,6 +106,7 @@ describe("a conversation's capture state", () => {
       [{ ...page, state: "spooled", last: failed }, "stored_being_read"],
       [{ ...page, state: "spooled", daemon: "no_answer" }, "stored_daemon_not_answering"],
       [{ ...page, state: "missing", last: failed }, "last_capture_failed"],
+      [{ ...page, state: "missing", last: { outcome: "refused" } }, "last_capture_refused"],
       [{ ...page, state: "unknown", daemon: "no_answer", last: failed }, "last_capture_failed"],
       [{ ...page, state: "missing" }, "not_captured"],
       [{ ...page, state: "unknown", daemon: "no_answer" }, "daemon_did_not_answer"],

@@ -485,7 +485,8 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
                         "send_running":route(send,LiveState::Working),"send_ended":route(send,LiveState::Ended),
                         "notice":route(SessionAct::Notice,LiveState::Working),"answer":route(SessionAct::Answer,LiveState::Waiting),
                         "interrupt":route(SessionAct::Interrupt,LiveState::Working),"resume":route(SessionAct::Resume,LiveState::Ended),
-                        "context_events":harness.mail_events,"permission_hook":harness.permission_hook}));
+                        "context_events":harness.hook_events.iter().filter(|event|event.takes_mail()).map(|event|event.name).collect::<Vec<_>>(),
+                        "permission_hook":harness.permission_hook().map(|event|event.name)}));
                 }
             }
             rows

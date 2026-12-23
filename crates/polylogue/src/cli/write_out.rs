@@ -65,7 +65,7 @@ fn page_of(answer: &command_surface::Answer<serde_json::Value>) -> Result<ReadPa
     }
 }
 /// Writes one page of a line; `last_step` is whether it is the line's final step,
-/// which sends terminal output through the pager.
+/// which shows the whole reading on a terminal.
 pub(crate) fn line_page(
     client: &crate::config::Client,
     page: &ReadPage,
@@ -91,9 +91,9 @@ pub(crate) fn line_page(
                 "file destination requires a streamed reading",
             ));
         }
-        Some(Destination::Pager) => through_pager(&daemon, client, page, format, display, state),
+        Some(Destination::Pager) => paged(&daemon, client, page, format, display, state, true),
         None if last_step && client.output.stdout_terminal => {
-            through_pager(&daemon, client, page, format, display, state)
+            paged(&daemon, client, page, format, display, state, false)
         }
         _ => {
             let terminal = client.output.stdout_terminal
@@ -336,17 +336,22 @@ fn one_page(
 }
 
 /// On a terminal: every page of the reading, following each page's `next`,
-/// encoded as one document into the pager as the pages arrive, so the
-/// whole read is shown once, under one header.
-fn through_pager(
+/// encoded as one document as the pages arrive, so the whole read is shown
+/// once, under one header, through the pager when it does not fit the
+/// screen or `always`.
+fn paged(
     daemon: &crate::client::Address,
     client: &crate::config::Client,
     first: &ReadPage,
     format: polylogue_render::Format,
     (mut connection, mut index): (Arc<Connection>, usize),
     state: &mut super::run_line::OutputState,
+    always: bool,
 ) -> Result<(), OutputError> {
-    let (mut pager, out) = start_pager(client).map_err(|e| e.to_string())?;
+    let out = super::paged::Paged::new(client, always).map_err(|e| e.to_string())?;
+    let streaming = out.streaming();
+    // Pages written but still held back from the screen.
+    let mut held = Vec::new();
     let mut input = BoldFirstLine {
         out,
         state: if format == polylogue_render::Format::Terminal && client.output.stdout_color() {
@@ -388,9 +393,12 @@ fn through_pager(
                     Err(error) => Err(error.to_string().into()),
                 };
             };
+            held.push((Arc::clone(&connection), index));
             // The encoder writes directly to the unbuffered pager pipe. The
             // page is complete even if a later continuation hits EPIPE.
-            connection.displayed(Displayed::Step(index));
+            if streaming.get() {
+                acknowledge(&mut held);
+            }
             index = 0;
             connection = Arc::default();
             let answer = connection
@@ -402,42 +410,22 @@ fn through_pager(
             page = &continued;
         }
     })();
-    drop(input);
-    let status = pager.wait().map_err(|e| e.to_string())?;
+    // What was held is shown even when a later page failed.
+    let ended = input.out.finish().map_err(|e| e.to_string());
     let finished = shown?;
-    if !status.success() {
-        return Err(format!("pager exited with {status}").into());
-    }
+    ended?;
     if finished {
-        connection.displayed(Displayed::Step(index));
+        held.push((connection, index));
+        acknowledge(&mut held);
     }
     Ok(())
 }
 
-/// Starts the configured pager (`$PAGER`, default `less -FRX`) with its
-/// standard input piped.
-pub(crate) fn start_pager(
-    client: &crate::config::Client,
-) -> io::Result<(std::process::Child, std::process::ChildStdin)> {
-    let mut command = std::process::Command::new("sh");
-    if !client.output.stdout_terminal && std::io::IsTerminal::is_terminal(&io::stderr()) {
-        // An interactive picker's standard output may be a shell capture.
-        use std::os::fd::AsFd as _;
-        command.stdout(io::stderr().as_fd().try_clone_to_owned()?);
+/// Tells the daemon which pages of steps their reader has been shown.
+fn acknowledge(held: &mut Vec<(Arc<Connection>, usize)>) {
+    for (connection, index) in held.drain(..) {
+        connection.displayed(Displayed::Step(index));
     }
-    let mut pager = command
-        .arg("-c")
-        .arg(&client.pager)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("starting the pager `{}`: {e}", client.pager),
-            )
-        })?;
-    let input = pager.stdin.take().expect("piped pager input");
-    Ok((pager, input))
 }
 
 /// Where a stream is in bolding its first line.

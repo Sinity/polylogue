@@ -37,9 +37,13 @@ polylogue_read {"arguments": {"selection": "page:release-context", "steps": [{"v
 
 A brief for continuing work lets its recipient recover the goal, the constraints, the approaches already rejected, the current candidate, the limits of what is known and the next useful check.
 
-**Fitting.**
+**An entry is one plain line**: its time, its title and its reference, as in `- 2026-10-01 12:00 +02:00  parser work  session:claude-code:s1`. A title is never cut and is not marked as a quotation. What holds for a whole section (where its entries come from, that nothing outside the archive was checked) is said once in its heading. Facts follow an entry on indented lines, and passages as written follow those, every line marked with `┃ ` ([trust rendering](agents.md#trust-rendering)); a passage shown in part says how many of its bytes are shown and names the line that reads all of it.
+
+**Fitting.** One fitter fits every form.
 - Figures (counts, totals) are computed over every candidate before fitting, so they do not depend on the budget.
-- Candidate entries are fitted across all sections before any passage is expanded. Each entry carries its references and source outside a JSON-quoted source prefix, on a datamarked `┃` line. Useful first-line prefixes share the remaining space before further expansion in stable order; a last expansion is shortened on a UTF-8 boundary, with its quote closed. The left-out list counts whole, shortened and omitted candidates and names the lines that read them.
+- Every entry has forms from its shortest (its line, with a short start of what it quotes) to its whole. Entries are taken on their shortest form, in order, into half the room, so a long first passage cannot crowd out the rest. Then all of them grow, one form at a time, each quoting twice as much as the last; what growth leaves takes further entries. An entry that does not fit is left out whole, the last of its section first.
+- What an entry's longer forms need is read only when the entry grows to show it.
+- The entry map counts whole, shortened and omitted entries of each section and names the line that reads them.
 - A section whose read failed or ran past its deadline renders "not available (reason)", never "none".
 - **Stable prefixes:** section order is fixed, items within a section are ordered by a stable key, and the skill file comes first, so a later delivery to the same session adds a difference and earlier text keeps its prompt-cache reuse.
 - Large relevant documents are legitimate context; a table of contents is never mandatory.
@@ -53,7 +57,7 @@ A brief for continuing work lets its recipient recover the goal, the constraints
 |---|---|
 | `startup`, `clear` | the brief for the payload's `cwd` |
 | `resume` | what changed since the last session-start, resume or compaction delivery this session received with outcome `delivered` |
-| `compact` | the session's own brief: every prompt its operator typed, verbatim while the budget holds them; otherwise the newest whole and the others shortened, each with the command that reads it; the latest todo list and plan; annotations on the session; failures not later fixed; what the compaction dropped ([sessions.md](sessions.md#compaction-boundaries)) |
+| `compact` | the session's own brief: every prompt its operator typed, verbatim while the budget holds them; otherwise the newest whole and the others shortened or left out, with the lines that read them; the latest todo list and plan; annotations on the session; failures not later fixed; what the compaction dropped ([sessions.md](sessions.md#compaction-boundaries)) |
 | `fork` | nothing |
 
 A directory with no recorded sessions says `No session is recorded for this directory: DIR.` This check uses the last recorded working directory before excluding the recipient and applying the delivery cutoff. Incomplete reads cannot establish absence.
@@ -67,12 +71,12 @@ An unanswered prompt is the last active message written by a human, excluding co
 1. Header ([trust rendering](agents.md#trust-rendering)).
 2. The skill file ([agents.md](agents.md)), on `startup`, `clear` and `compact` only.
 3. **Annotations:** the operator's annotations and operator-accepted agent annotations (corrections, decisions, lessons, handoffs, problems, goals, questions, findings) scoped to the repository, the directory and the listed sessions. Unjudged agent, script and unattributed annotations are counted, with the query that lists them, and not inlined; judgment is what inlines them ([judging.md](judging.md)).
-4. **Pages in full:** the text of pages here whose `brief` is `full` ([below](#pages-here)).
-5. **Other agents working in this repository now** ([live sessions](live-sessions.md#live-state)): directory, live state and wait, task, uncommitted-edit count, last event; the caller left out; "⚠ 2 agents in this worktree" when a peer shares the worktree.
-6. **Observed task claims here:** last-observed claims with no observed close or release, without an age cutoff. Their observation time and the unknown state of the outside tracker are labelled; Polylogue does not infer that the work is still active.
-7. **Recent sessions**, newest first, until the budget is full: title; time; commits, pull requests and files changed; the task it still holds open; the latest observed prose request with its recorded authorship and message reference, before the stored model reply; the first lines of the last model message, datamarked. After them, the recorded command durations of those sessions per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart.
-8. **Methods that apply here:** method annotations whose conditions all hold in this repository (`applies:here` is `applicable`), each with its name and the line that reads it; unassessed ones are counted with the query that lists them ([annotations.md](annotations.md#memory)).
-9. **Pages here:** the listing of pages here whose `brief` is `contents` ([below](#pages-here)).
+4. **Pages here** ([below](#pages-here)).
+5. **Methods that apply here:** method annotations whose conditions all hold in this repository (`applies:here` is `applicable`), each with its name and reference; unassessed ones are counted with the query that lists them ([annotations.md](annotations.md#memory)).
+6. **Other agents working in this repository now** ([live sessions](live-sessions.md#live-state)): last event, live state and wait, directory, task, uncommitted-edit count; the caller left out.
+7. **Observed task claims here:** last-observed claims with no observed close or release, without an age cutoff. The heading says that the tracker was not checked; Polylogue does not infer that the work is still active.
+8. **Recent sessions**, latest first: each one's line, then commits, pull requests and files changed, the task it still holds open, the notes on it, its latest observed prose request with its message reference, then its last model message.
+9. The recorded command durations of those sessions per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart. Then the checks that failed here with no later pass.
 10. **Pending notices** addressed to this session or in its directory scope, without an age cutoff; any recorded outcome removes a notice, including an uncertain or failed send. Records with unknown scope or an older signal state are counted with the line that reads them; no global target or unsent state is inferred ([notices to sessions](session-control.md#notices-to-sessions)).
 11. **Left out:** each group with the line that lists it.
 
@@ -84,8 +88,8 @@ An unanswered prompt is the last active message written by a human, excluding co
 
 The pages that bear on a directory are those whose `scope` links name this repository or directory ([pages.md](pages.md)). Each page's `brief` setting (`note --as page --brief full` when the page is made) decides how it enters the brief for a directory:
 
-- **`full`**: the page's text goes in as section 4, after the operator's annotations and before the other agents working here, with the [trust rendering](agents.md#trust-rendering) of authored text. A page that does not fit the budget is given in part, with the line that reads it whole (`polylogue page:polylogue/how-we-land read`).
-- **`contents`** (the default): one line in the Pages here section with the title, how many items are open, how many slots changed since the reader last looked, how many cited sources changed ([page-text.md](page-text.md#when-a-source-changes)), how many proposals wait, and the line that reads the page.
+- **`full`**: the page's text goes in under its line, with the [trust rendering](agents.md#trust-rendering) of authored text. A page that does not fit the budget is given in part, with the line that reads it whole (`polylogue page:polylogue/how-we-land read`).
+- **`contents`** (the default): its line alone, with the title, how many items are open, how many slots changed since the reader last looked, how many cited sources changed ([page-text.md](page-text.md#when-a-source-changes)), how many proposals wait, and the line that reads the page.
 - **`off`**: the page is left out of the brief for a directory; `page:NAME brief` still gives its own brief.
 
 When no page matches, the block is absent.
@@ -125,7 +129,7 @@ A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that 
 
 A part with nothing recorded says so. Other tool calls are left out.
 
-**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (title, harness, directory, last activity, open state, reference) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted. This also bounds prompts that harnesses write themselves, without detecting them.
+**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (last activity, title, reference, harness, directory, live state) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted. This also bounds prompts that harnesses write themselves, without detecting them.
 
 ### The brief of a search
 
@@ -135,7 +139,7 @@ A part with nothing recorded says so. Other tool calls are left out.
 - **The prompt before a hit.** An agent restating what a person said outranks the person's own shorter message, and the lists of what people wrote need three words ([search.md](search.md#recall)). So for each hit an agent wrote, the brief reads back along its session to the last prompt a person submitted. When that prompt holds query words (two of them when the query has three or more) it is an entry of its own among what people wrote, found in "the prompt before a hit"; in any case it is shown as the turn before the agent's message.
 - **Repeated quotations collapse to the earliest.** An agent's message that holds an earlier entry's matching passage word for word (the stretch with the query words, and six words in a row or more in common around it) is not shown: the earlier entry says in how many later messages its passage is repeated and names them. A person's message is always shown, whatever it quotes, since their own words may follow the quotation.
 - **Each entry is a passage an agent can answer from,** in the [trust rendering](agents.md#trust-rendering): a source line with the message reference, its time, who wrote it, its session and title, the query words it holds and the lists that found it; then the part of the message that holds the most distinct query words (the whole message when it is short, else about 1,600 bytes around that part, and for what a person wrote up to 8,000 once every entry has its passage, with the byte range named), every line datamarked with `┃ `; and the turn before and the turn after it in its session (the nearest prose on each side, tool results and notices passed over), each with its own reference and writer. A hit found only in tool output shows the search's snippet of that output. There are no JSON lines.
-- **Fitting.** Entries are taken on a short passage, in order, into half the room, so a long first message cannot crowd out the rest; then each grows to its passage, then to its neighbouring turns, then what people wrote to its longer passage, then each to its whole text, in order; what that leaves takes further entries on their short passage. Neighbouring turns are read only for entries the budget can show. The entry map counts whole, shortened and omitted messages and names the line that prints the brief without a budget.
+- **Fitting** is that of [every brief](#what-every-brief-holds): an entry's forms are a short passage, its passage, its neighbouring turns, for what a person wrote a longer passage, and the whole message. Neighbouring turns are read only for entries that grow to show them. The entry map names the line that prints the brief without a budget.
 - The reply states how it searched (indexes, hits, sessions, more) and counts unjudged agent annotations. Recall omits the recipient’s recorded continuation chain and harness-injected context. With vectors off and no exact hit it says so, in the words of [search.md](search.md#recall).
 - It pages by cursor with no fixed cap. The next command retains the resolved directory, recipient and budget.
 - The brief of a search is not injected at the first prompt; it is added there only when its precision on real first prompts is shown to help.
@@ -143,7 +147,7 @@ A part with nothing recorded says so. Other tool calls are left out.
 
 ## Budgets
 
-A budget is a request field (`budget_tokens` on the socket, HTTP and MCP, `--budget N` on the CLI), with a default per form; the defaults are in [reading.md](reading.md#paging-and-budgets). They are product values, not settings, adjusted by measured exploration saved. The startup manual counts toward the budget and stays whole. The operator's prompts at compaction count too: when they do not fit, the newest stay whole, longer or older ones are shortened with the command that reads each, and the other sections keep a quarter of the room. If the required header cannot fit, the brief asks for a larger budget. The hook's brief of several sessions named in one prompt shares 10,000 tokens among them.
+A budget is a request field (`budget_tokens` on the socket, HTTP and MCP, `--budget N` on the CLI), with a default per form; the defaults are in [reading.md](reading.md#paging-and-budgets). They are product values, not settings, adjusted by measured exploration saved. The startup manual counts toward the budget and stays whole. The operator's prompts at compaction count too: when they do not fit, the newest stay whole, longer or older ones are shortened, each with the line that reads it, or left out, and the other sections keep a quarter of the room. If the required header cannot fit, the brief asks for a larger budget. The hook's brief of several sessions named in one prompt shares 10,000 tokens among them.
 
 A missing budget uses the form's default. JSON `budget_tokens: null` or CLI `--budget none` lifts the token limit; a number, zero included, stays explicit. A budget too small for the required header, left-out list and one candidate entry is refused.
 

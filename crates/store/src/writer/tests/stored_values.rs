@@ -113,7 +113,7 @@ fn encrypted_reasoning_and_restated_history_are_read_from_the_record_when_shown(
     reader
         .select_messages(&sid("s"), false)
         .unwrap()
-        .for_text()
+        .for_blocks(&[polylogue_model::BlockKind::Thinking], false)
         .visit(
             crate::read::MessagePosition {
                 message: 0,

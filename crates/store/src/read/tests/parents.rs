@@ -399,7 +399,7 @@ fn source_checkpoint_skips_prefix_hydration_in_physical_and_logical_order() {
 }
 
 #[test]
-fn previous_indices_include_hidden_messages_in_own_and_parent_selections() {
+fn hidden_messages_keep_their_place_with_their_blocks_unread() {
     // The middle message is a system message, hidden from reading.
     let mut f = WriterArchive::new();
     let mut written = messages("a", &["first", "hidden", "last"]);
@@ -418,19 +418,10 @@ fn previous_indices_include_hidden_messages_in_own_and_parent_selections() {
         let selected = r
             .select_messages(&SessionId::parse(id).unwrap(), parents)
             .unwrap();
-        let at = selected
-            .locate(Some(&MessageId::parse("claude-code:a-2").unwrap()))
-            .unwrap()
-            .unwrap();
-        let previous = selected
-            .previous(at, &[polylogue_model::BlockKind::Text], true)
-            .unwrap()
-            .unwrap();
-        assert_eq!(previous.message, 0);
         let mut found = Vec::new();
         selected
             .for_blocks(&[polylogue_model::BlockKind::Text], true)
-            .visit(previous, |m| {
+            .visit(MessagePosition::default(), |m| {
                 found.push(m.text());
                 ControlFlow::Continue(())
             })

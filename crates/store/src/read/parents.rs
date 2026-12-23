@@ -82,8 +82,8 @@ pub struct MessageSelection<'r, 'a> {
     with_parents: Option<Vec<Key>>,
     parents: Parents,
     copied_path: CopiedPath,
-    /// Whether tool results carry their structured data; a text read leaves
-    /// it unread ([`Self::for_text`]).
+    /// Whether tool results carry their structured data; a read of chosen
+    /// blocks leaves it unread ([`Self::for_blocks`]).
     structured: bool,
     visibility: Option<Visibility>,
 }
@@ -586,15 +586,6 @@ fn export_orders(conn: &Connection, keys: &[Key]) -> Result<HashMap<MessagePk, i
 }
 
 impl MessageSelection<'_, '_> {
-    /// The same selection read for a text view, which never shows a tool
-    /// result's structured data: it is left unread, so a large value costs
-    /// nothing to page past.
-    pub fn for_text(mut self) -> Self {
-        self.structured = false;
-        self.visibility = None;
-        self
-    }
-
     /// Keep hidden messages' metadata positions while leaving their bodies unread.
     pub fn for_blocks(mut self, kinds: &[polylogue_model::BlockKind], prompts: bool) -> Self {
         self.structured = false;
@@ -742,27 +733,6 @@ impl MessageSelection<'_, '_> {
             )?;
         }
         Ok(last)
-    }
-
-    /// The sessions of the selection in order, each with the messages it
-    /// contributes when that is not all of its own.
-    fn sessions(&self) -> Vec<(SessionPk, Option<Vec<MessagePk>>)> {
-        match (&self.with_parents, &self.own) {
-            (Some(keys), _) => {
-                let mut sessions: Vec<(SessionPk, Option<Vec<MessagePk>>)> = Vec::new();
-                for key in keys {
-                    match sessions.last_mut() {
-                        Some((pk, Some(members))) if *pk == key.session_pk => {
-                            members.push(key.message_pk);
-                        }
-                        _ => sessions.push((key.session_pk, Some(vec![key.message_pk]))),
-                    }
-                }
-                sessions
-            }
-            (None, Some((pk, _))) => vec![(*pk, None)],
-            (None, None) => Vec::new(),
-        }
     }
 
     pub(super) fn keys(&self) -> Result<Vec<MessagePk>> {

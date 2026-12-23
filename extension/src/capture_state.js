@@ -12,8 +12,12 @@
   const HOST_NOT_INSTALLED = "host_not_installed";
   // The messaging host is installed and failed to answer.
   const HOST_DID_NOT_ANSWER = "host_did_not_answer";
+  // The extension is capturing the conversation now.
+  const CAPTURING = "capturing";
   // The daemon has read a capture of the conversation.
   const IN_ARCHIVE = "in_archive";
+  // As above, and it found no message in it.
+  const IN_ARCHIVE_EMPTY = "in_archive_empty";
   // As above, and that capture names files whose bytes are not in yet.
   const IN_ARCHIVE_FILES_DOWNLOADING = "in_archive_files_downloading";
   const IN_ARCHIVE_FILES_MISSING = "in_archive_files_missing";
@@ -21,22 +25,24 @@
   const STORED_BEING_READ = "stored_being_read";
   // A capture is in the spool and the daemon does not answer.
   const STORED_DAEMON_NOT_ANSWERING = "stored_daemon_not_answering";
-  // Nothing is held, or nothing is known to be, and the last capture failed.
+  // Nothing is held, or nothing is known to be, and the last capture failed
+  // or Polylogue refused it.
   const LAST_CAPTURE_FAILED = "last_capture_failed";
+  const LAST_CAPTURE_REFUSED = "last_capture_refused";
   // The daemon answers and nothing holds the conversation.
   const NOT_CAPTURED = "not_captured";
   // Nothing is in the spool and the daemon does not answer.
   const DAEMON_DID_NOT_ANSWER = "daemon_did_not_answer";
 
   const STATES = Object.freeze([
-    COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
-    IN_ARCHIVE, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ, STORED_DAEMON_NOT_ANSWERING,
-    LAST_CAPTURE_FAILED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
+    COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, CAPTURING, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
+    IN_ARCHIVE, IN_ARCHIVE_EMPTY, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ,
+    STORED_DAEMON_NOT_ANSWERING, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
   ]);
 
   /**
    * The capture state of a page. `page` is the background's answer about a
-   * tab: `{provider, conversation, host, daemon, state, downloading, last}`,
+   * tab: `{provider, conversation, capturing, host, daemon, state, messages, downloading, last}`,
    * or `{error}` when it could not answer, or null for no page. `host` is
    * `ok`, `missing` or `failed`; `daemon`, `state` and `downloading` are the
    * host's answer about the conversation; `last` is the extension's last
@@ -46,14 +52,17 @@
     if (page?.error) return COULD_NOT_CHECK;
     if (!page?.provider) return NOT_A_CHAT_PAGE;
     if (!page.conversation) return NO_CONVERSATION_OPEN;
+    if (page.capturing) return CAPTURING;
     if (page.host === "missing") return HOST_NOT_INSTALLED;
     if (page.host !== "ok") return HOST_DID_NOT_ANSWER;
     if (page.state === "archived") {
+      if (page.messages === 0) return IN_ARCHIVE_EMPTY;
       if (page.downloading) return IN_ARCHIVE_FILES_DOWNLOADING;
       return page.files_missing ? IN_ARCHIVE_FILES_MISSING : IN_ARCHIVE;
     }
     if (page.state === "spooled") return page.daemon === "running" ? STORED_BEING_READ : STORED_DAEMON_NOT_ANSWERING;
     if (page.last?.outcome === "failed") return LAST_CAPTURE_FAILED;
+    if (page.last?.outcome === "refused") return LAST_CAPTURE_REFUSED;
     if (page.state === "missing") return NOT_CAPTURED;
     return DAEMON_DID_NOT_ANSWER;
   }
@@ -61,7 +70,7 @@
   /** The capture state of each conversation in the host's answer about some conversations of `provider`. */
   function ofArchiveAnswer(provider, answer) {
     return answer.conversations.map((row) => of({
-      provider, conversation: row.id, host: "ok", daemon: answer.daemon, state: row.state,
+      provider, conversation: row.id, host: "ok", daemon: answer.daemon, state: row.state, messages: row.messages,
       downloading: row.downloading, files_missing: row.files_missing,
     }));
   }
@@ -102,7 +111,7 @@
 
   /** Whether the daemon has read a capture of the conversation. */
   function inArchive(state) {
-    return state === IN_ARCHIVE || state === IN_ARCHIVE_FILES_DOWNLOADING || state === IN_ARCHIVE_FILES_MISSING;
+    return state === IN_ARCHIVE || state === IN_ARCHIVE_EMPTY || state === IN_ARCHIVE_FILES_DOWNLOADING || state === IN_ARCHIVE_FILES_MISSING;
   }
 
   /** Whether a capture of the conversation is in the archive or the spool. */
@@ -111,9 +120,9 @@
   }
 
   root.polylogueCaptureState = Object.freeze({
-    COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
-    IN_ARCHIVE, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ, STORED_DAEMON_NOT_ANSWERING,
-    LAST_CAPTURE_FAILED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
+    COULD_NOT_CHECK, NOT_A_CHAT_PAGE, NO_CONVERSATION_OPEN, CAPTURING, HOST_NOT_INSTALLED, HOST_DID_NOT_ANSWER,
+    IN_ARCHIVE, IN_ARCHIVE_EMPTY, IN_ARCHIVE_FILES_DOWNLOADING, IN_ARCHIVE_FILES_MISSING, STORED_BEING_READ,
+    STORED_DAEMON_NOT_ANSWERING, LAST_CAPTURE_FAILED, LAST_CAPTURE_REFUSED, NOT_CAPTURED, DAEMON_DID_NOT_ANSWER,
     STATES, of, ofArchiveAnswer, inArchive, holdsCapture, conversations, status,
   });
 })(globalThis);

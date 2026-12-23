@@ -16,17 +16,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserVersion } from "./package.mjs";
+import "../src/providers.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const EXT_ROOT = resolve(__dirname, "..");
 
-const ALLOWED_PERMISSIONS = new Set(["alarms", "nativeMessaging", "scripting", "storage", "tabs"]);
-const ALLOWED_HOST_GLOBS = [
-  /^https:\/\/chatgpt\.com\/\*$/,
-  /^https:\/\/claude\.ai\/\*$/,
-  /^https:\/\/grok\.com\/\*$/,
-  /^https:\/\/gemini\.google\.com\/\*$/,
-];
+const ALLOWED_PERMISSIONS = new Set(["alarms", "nativeMessaging", "scripting", "storage"]);
+const ALLOWED_HOSTS = new Set(Object.values(globalThis.polylogueProviders)
+  .flatMap((site) => site.hosts.map((host) => `https://${host}/*`)));
 
 const ALLOWED_OPTIONAL_HOST_GLOBS = [];
 
@@ -74,8 +71,7 @@ function validate(manifestPath) {
     if (host === "http://127.0.0.1/*") {
       errors.push('host_permission "http://127.0.0.1/*" must be optional, not granted at install');
     }
-    const ok = ALLOWED_HOST_GLOBS.some((re) => re.test(host));
-    if (!ok) errors.push(`host_permission "${host}" not in declared allowlist`);
+    if (!ALLOWED_HOSTS.has(host)) errors.push(`host_permission "${host}" not in declared allowlist`);
   }
   for (const host of manifest.optional_host_permissions ?? []) {
     if (host === "<all_urls>" || host === "*://*/*") {

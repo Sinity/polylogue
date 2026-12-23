@@ -10,6 +10,7 @@ pub(crate) mod follow;
 pub(crate) mod invocation;
 pub(crate) mod line;
 pub mod local;
+mod paged;
 pub mod picker;
 pub mod print;
 pub(crate) mod run_line;

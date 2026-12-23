@@ -165,7 +165,7 @@ pub(crate) fn line_for(
     use protocol::line::{LineAnswer, StepOutcome};
     let steps = match answer {
         LineAnswer::Listing(found) => return query_for(found, style, via),
-        LineAnswer::Explained(explanation) => return json(explanation, style),
+        LineAnswer::Explained(explanation) => return explained(explanation, style),
         LineAnswer::Steps(steps) => &steps.steps,
     };
     let mut out = String::new();
@@ -182,22 +182,8 @@ pub(crate) fn line_for(
                 out.push_str(&step_reply(reply, &step.verb, style, via));
                 undo.extend(lines);
             }
-            StepOutcome::Failed { .. } => {
-                writeln!(
-                    out,
-                    "{} failed",
-                    polylogue_render::terminal::escape(&step.verb)
-                )
-                .expect("writing to a String");
-            }
-            StepOutcome::NotRun => {
-                writeln!(
-                    out,
-                    "{} not run",
-                    polylogue_render::terminal::escape(&step.verb)
-                )
-                .expect("writing to a String");
-            }
+            StepOutcome::Failed { .. } => out.push_str(&step_ended(&step.verb, "failed")),
+            StepOutcome::NotRun => out.push_str(&step_ended(&step.verb, "not run")),
             StepOutcome::WouldDo { would, refusal } => {
                 writeln!(out, "{}", polylogue_render::terminal::escape(would))
                     .expect("writing to a String");
@@ -215,6 +201,38 @@ pub(crate) fn line_for(
             .expect("writing to a String");
     }
     out
+}
+
+/// The daemon's reading of a line: what each step would do, and the
+/// selection's plan.
+pub(crate) fn explained(
+    explained: &crate::protocol::line::LineExplanation,
+    style: TextStyle,
+) -> String {
+    let mut text = String::new();
+    if let Some(name) = &explained.saved_query {
+        text.push_str(&format!(
+            "read as:    saved query {}, rule 5\n",
+            polylogue_render::terminal::escape(name)
+        ));
+    }
+    for (index, step) in explained.steps.iter().enumerate() {
+        text.push_str(&format!(
+            "step {}:     would {} ({})\n",
+            index + 1,
+            polylogue_render::terminal::escape(&step.would),
+            step.access.as_str()
+        ));
+    }
+    if let Some(plan) = &explained.plan {
+        text.push_str(&format!("plan:\n{}\n", json(plan, style)));
+    }
+    text
+}
+
+/// The line for a step that gave no reply.
+pub(crate) fn step_ended(verb: &str, how: &str) -> String {
+    format!("{} {how}\n", polylogue_render::terminal::escape(verb))
 }
 
 /// One finished step's reply as text; the MCP text of a step is this too.

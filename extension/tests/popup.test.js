@@ -25,6 +25,7 @@ async function open(answer) {
     runtime: { id: "x", sendMessage: async (message) => { sent.push(message); return answer(message); } },
     tabs: { query: async () => [{ id: 7 }] },
   };
+  window.eval(source("providers.js"));
   window.eval(source("capture_state.js"));
   window.eval(source("wording.js"));
   window.eval(source("popup.js"));
@@ -53,11 +54,13 @@ describe("the popup", () => {
     expect(missing.text("polylogue-detail")).toBe("Run: polylogue install chrome");
   });
 
-  it("lists five problems and counts the rest", async () => {
+  it("lists five problems and keeps the rest one click away", async () => {
     const problems = Array.from({ length: 8 }, (_, i) => ({ at: new Date().toISOString(), text: `problem ${i}` }));
     const { window } = await open(() => state({ problems }));
-    const rows = [...window.document.querySelectorAll("#problems li")].map((li) => li.firstChild.textContent);
-    expect(rows).toEqual(["problem 0", "problem 1", "problem 2", "problem 3", "problem 4", "3 older not shown"]);
+    const rows = [...window.document.querySelectorAll("#problems > li")].map((li) => li.firstChild.textContent);
+    expect(rows).toEqual(["problem 0", "problem 1", "problem 2", "problem 3", "problem 4"]);
+    expect(window.document.getElementById("problems-older-count").textContent).toBe("3 older");
+    expect(window.document.querySelectorAll("#problems-older-list li")).toHaveLength(3);
   });
 
   it("extension_popup_decision_uses_answer: shows a held turn in full and sends the operator's answer", async () => {
@@ -119,11 +122,43 @@ describe("the popup", () => {
   });
 });
 
+it("shows why an answer failed and leaves its buttons usable", async () => {
+  const approvals = [{ id: "a1", provider: "chatgpt", conversation: "c1", text: "hello" }];
+  const { window } = await open((message) => (message.type === "polylogue.popup" ? state({ approvals }) : { error: "another answer won" }));
+  const card = window.document.querySelector("#approvals li");
+  const [allow] = card.querySelectorAll("button");
+  allow.click();
+  await until(() => card.querySelector('[role="status"]').textContent === "another answer won", "the reason");
+  expect(allow.disabled).toBe(false);
+});
+
+it("undoes a settings change that failed, and says so", async () => {
+  const { window, text } = await open((message) => (message.type === "polylogue.popup" ? state() : { error: "storage is full" }));
+  window.document.getElementById("automatic").click();
+  await until(() => text("settings-error") === "Not changed: storage is full", "the reason");
+  expect(window.document.getElementById("automatic").checked).toBe(true);
+});
+
+it("says that approvals could not be listed", async () => {
+  const { window, text } = await open(() => state({ approvalsError: "the index is being built" }));
+  expect(window.document.getElementById("approvals-section").hidden).toBe(false);
+  expect(text("approvals")).toContain("the index is being built");
+});
+
+it("shows the button again on a site where it was hidden", async () => {
+  const hidden = { ...state().page, hidden_site: "chatgpt.com" };
+  const { window, sent } = await open((message) => (message.type === "polylogue.popup" ? state({ page: hidden }) : { ok: true }));
+  const show = window.document.getElementById("show-site");
+  expect(show.hidden).toBe(false);
+  show.click();
+  await until(() => sent.some((m) => m.show_site === "chatgpt.com"), "the setting");
+});
+
 it("shows the daemon's reader refusal sentence", async () => {
   const message = "the reader is not running; start it with `polylogue web`";
   const { window, text } = await open((request) => request.type === "polylogue.reader"
     ? { error: "reader_unavailable", message } : state());
   window.document.getElementById("reader").click();
-  await until(() => text("page-detail") === message, "the reader refusal");
-  expect(text("page-detail")).toBe(message);
+  await until(() => text("page-error") === message, "the reader refusal");
+  expect(text("page-error")).toBe(message);
 });

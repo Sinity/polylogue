@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 /// Samples every `every` seconds through `seconds`, with `done(at)` work
 /// done by each and `pending(at)` left, ending at `start + seconds`.
@@ -55,15 +56,6 @@ fn a_known_rate_gives_the_expected_range() {
         "about 10 min left for titles and counts (6,000 sessions, 10/s)"
     );
     assert_eq!(left.words, "about 10 min left for queued work");
-}
-
-#[test]
-fn frequent_commits_still_give_a_rate() {
-    let start = Instant::now();
-    let samples = sampled(start, 300, 1, |at| at as f64 * 10., |_| 6_000.);
-    let left = samples.time_left(start + Duration::from_secs(300));
-    assert_eq!(only(&left).per_second, Some(10.));
-    assert_eq!(left.left_seconds, Some([600, 600]));
 }
 
 #[test]
@@ -139,33 +131,6 @@ fn a_refilled_summary_queue_shows_the_summaries_applied() {
     assert_eq!(summaries.left_seconds, Some([300, 300]));
 }
 
-/// The rate halving in the last third of the window widens the range: the
-/// soonest at the faster parts' rate, the latest at the halved one.
-#[test]
-fn a_rate_that_halves_widens_the_range() {
-    let start = Instant::now();
-    let done = |at: u64| {
-        let at = at as f64;
-        if at <= 200. {
-            at * 10.
-        } else {
-            2_000. + (at - 200.) * 5.
-        }
-    };
-    let samples = sampled(start, 300, 10, done, |at| 6_000. - done(at) + 2_500.);
-    let left = samples.time_left(start + Duration::from_secs(300));
-    let kind = only(&left);
-    let [soonest, latest] = kind.left_seconds.expect("a range");
-    // 6,000 left: 600 s at 10 a second, 1,200 s at 5.
-    assert_eq!((soonest, latest), (600, 1_200));
-    assert!(
-        kind.words
-            .starts_with("about 10 to 20 min left for titles and counts"),
-        "{}",
-        kind.words
-    );
-}
-
 /// Under a minute of samples, or too few, gives words and no number.
 #[test]
 fn no_history_gives_no_number() {
@@ -238,7 +203,7 @@ fn the_whole_is_the_longest_kind() {
         kind(WorkKind::Search, Some([720, 800])),
     ]);
     assert_eq!(both.left_seconds, Some([720, 900]));
-    assert_eq!(both.words, "about 12 to 15 min left for queued work");
+    assert_eq!(both.words, "12 to 15 min left for queued work");
     let unknown = TimeLeft::of(vec![
         kind(WorkKind::Parsing, Some([600, 900])),
         kind(WorkKind::Search, None),
@@ -374,50 +339,41 @@ fn hook_files_make_progress_without_messages() {
     );
 }
 
-#[test]
-fn throughput_does_not_extrapolate_a_growing_queue_or_a_burst() {
+/// Conversation files read at `messages(at)` written by each time, 300,000
+/// more estimated, while the file queue goes from `files` on.
+fn parsing(files: impl Fn(u64) -> u64, messages: impl Fn(u64) -> u64, through: u64) -> KindLeft {
     let start = Instant::now();
     let mut samples = Samples::default();
-    for at in (0..=300).step_by(5) {
-        let messages = if at < 195 {
-            0.
-        } else {
-            2_000. + (at - 195) as f64 * 10.
+    for at in (0..=through).step_by(5) {
+        let measured = Measured {
+            estimated: true,
+            pending_files: Some(files(at)),
+            ..Measured::counted(WorkKind::Parsing, messages(at) as f64, 300_000)
         };
-        samples.record(
-            start + Duration::from_secs(at),
-            vec![
-                Measured {
-                    kind: WorkKind::Parsing,
-                    done: messages,
-                    pending: 30_000.,
-                    estimated: true,
-                    at_least: false,
-                    pending_files: Some(100 - at / 5),
-                    read_bytes: 0,
-                },
-                Measured {
-                    kind: WorkKind::ParsingHooks,
-                    done: (10 * at) as f64,
-                    pending: (12_000 + 4 * at) as f64,
-                    estimated: false,
-                    at_least: false,
-                    pending_files: Some(12_000 + 4 * at),
-                    read_bytes: 0,
-                },
-            ],
-        );
+        samples.record(start + Duration::from_secs(at), vec![measured]);
     }
-    let left = samples.time_left(start + Duration::from_secs(300));
-    let [conversations, hooks] = left.kinds.as_slice() else {
-        panic!("{left:?}");
-    };
-    assert_eq!(conversations.per_second, Some(3_050. / 300.));
-    assert_eq!(hooks.per_second, Some(10.));
-    for kind in [conversations, hooks] {
-        assert_eq!(kind.rate_seconds, Some(300.));
-        assert_eq!(kind.left_seconds, None);
-        assert!(kind.words.contains("/s observed"), "{}", kind.words);
-    }
-    assert_eq!(left.left_seconds, None);
+    only(&samples.time_left(start + Duration::from_secs(through))).clone()
+}
+
+#[test]
+fn messages_written_give_no_time_while_the_file_queue_grows() {
+    let kind = parsing(|at| 1_000 + at, |at| at * 10, 600);
+    assert_eq!((kind.per_second, kind.left_seconds), (Some(10.), None));
+    assert!(kind.words.contains("10/s observed"), "{}", kind.words);
+}
+
+/// Parsing gets slower as it reaches older files: once it has run longer
+/// than the measured window, its rate since it began bounds the time too.
+#[test]
+fn parsing_is_also_judged_by_its_whole_run() {
+    let files = |at| 10_000 - at;
+    // 100 a second for ten minutes, then 200 for five.
+    let messages = |at: u64| at * 100 + at.saturating_sub(600) * 100;
+    let kind = parsing(files, messages, 900);
+    assert_eq!(kind.per_second, Some(200.));
+    // 300,000 left: 1,500 s at 200 a second, 2,250 s at 120,000 in 900 s.
+    assert_eq!(kind.left_seconds, Some([1_500, 2_250]));
+    // Within the window the run and the window are the same history.
+    let kind = parsing(files, |at| at * 100, 300);
+    assert_eq!(kind.left_seconds, Some([3_000, 3_000]));
 }

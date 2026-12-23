@@ -129,33 +129,6 @@ pub(crate) fn explain(parsed: &ParsedLine) -> String {
     text
 }
 
-/// The daemon's reading of a line: what each step would do, and the
-/// selection's plan.
-fn explained(
-    explained: &crate::protocol::line::LineExplanation,
-    style: command_surface::TextStyle,
-) -> String {
-    let mut text = String::new();
-    if let Some(name) = &explained.saved_query {
-        text.push_str(&format!(
-            "read as:    saved query {}, rule 5\n",
-            polylogue_render::terminal::escape(name)
-        ));
-    }
-    for (index, step) in explained.steps.iter().enumerate() {
-        text.push_str(&format!(
-            "step {}:     would {} ({})\n",
-            index + 1,
-            polylogue_render::terminal::escape(&step.would),
-            step.access.as_str()
-        ));
-    }
-    if let Some(plan) = &explained.plan {
-        text.push_str(&format!("plan:\n{}\n", super::print::json(plan, style)));
-    }
-    text
-}
-
 pub(crate) fn terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
@@ -900,15 +873,7 @@ pub(crate) fn output(
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
             }
             let text = super::print::query(found, super::style(client.output));
-            let displayed = if eligible
-                && (matches!(delivery.listing, Some(Destination::Pager))
-                    || (delivery.listing.is_none() && longer_than_screen(&text)))
-            {
-                through_pager(&text, client).map_err(client_failure)
-            } else {
-                text_output(&text, delivery.listing, client).map(|()| true)
-            };
-            let displayed = match displayed {
+            let displayed = match text_output(&text, delivery.listing, client) {
                 Ok(displayed) => displayed,
                 Err(error) => {
                     super::fail_with(client.output, false, &error, &[]);
@@ -933,21 +898,22 @@ pub(crate) fn output(
             }
         }
         LineAnswer::Explained(explanation) => {
-            print!("{}", explained(explanation, super::style(client.output)));
+            print!(
+                "{}",
+                super::print::explained(explanation, super::style(client.output))
+            );
         }
         LineAnswer::Steps(steps) => {
             let mut resume_plans = Vec::new();
             for (relative, report) in steps.steps.iter().enumerate() {
                 let index = offset + relative;
                 match &report.outcome {
-                    StepOutcome::Failed { .. } => eprintln!(
-                        "{} failed",
-                        polylogue_render::terminal::escape(&report.verb)
-                    ),
-                    StepOutcome::NotRun => eprintln!(
-                        "{} not run",
-                        polylogue_render::terminal::escape(&report.verb)
-                    ),
+                    StepOutcome::Failed { .. } => {
+                        eprint!("{}", super::print::step_ended(&report.verb, "failed"));
+                    }
+                    StepOutcome::NotRun => {
+                        eprint!("{}", super::print::step_ended(&report.verb, "not run"));
+                    }
                     StepOutcome::WouldDo { would, refusal } => {
                         println!("{}", polylogue_render::terminal::escape(would));
                         if let Some(error) = refusal {
@@ -978,12 +944,14 @@ pub(crate) fn output(
                                 &super::print::json(page, super::style(client.output)),
                                 to,
                                 client,
-                            ),
+                            )
+                            .map(drop),
                             StepAnswer::Brief(brief) => text_output(
                                 &super::print::brief(brief, super::style(client.output)),
                                 to,
                                 client,
-                            ),
+                            )
+                            .map(drop),
                             StepAnswer::Resume(resume) => {
                                 if terminal()
                                     && delivery.request.arguments["dry_run"] != true
@@ -1050,17 +1018,18 @@ pub(crate) fn output(
     );
     state.exit_code()
 }
+/// Delivers a whole text; answers whether its reader got to the end of it.
 fn text_output(
     text: &str,
     to: Option<&Destination>,
     client: &crate::config::Client,
-) -> Result<(), command_surface::Failure> {
+) -> Result<bool, command_surface::Failure> {
     match to {
         Some(Destination::File(path)) => {
             let mut file = super::staged_file::StagedFile::new(path)
                 .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))?;
             file.write_all(text.as_bytes())
-                .and_then(|()| file.commit().map(|_| ()))
+                .and_then(|()| file.commit().map(|_| true))
         }
         Some(Destination::Dir(_)) => {
             return Err(crate::protocol::failure(
@@ -1068,42 +1037,20 @@ fn text_output(
                 "a text reply needs a file destination",
             ));
         }
-        Some(Destination::Pager) => through_pager(text, client).map(drop),
+        Some(Destination::Pager) => super::paged::show(text, client, true),
         // On a terminal, output longer than the screen goes to the pager.
-        None if client.output.stdout_terminal && longer_than_screen(text) => {
-            through_pager(text, client).map(drop)
-        }
+        None if client.output.stdout_terminal => super::paged::show(text, client, false),
         _ => {
             let mut output = io::stdout().lock();
             output
                 .write_all(text.as_bytes())
                 .and_then(|()| output.flush())
+                .map(|()| true)
         }
     }
     .map_err(|error| crate::protocol::failure(Code::Io, error.to_string()))
 }
 
-/// Writes `text` into the pager and waits for the reader to leave it.
-fn through_pager(text: &str, client: &crate::config::Client) -> io::Result<bool> {
-    let (mut pager, mut input) = super::write_out::start_pager(client)?;
-    let written = input.write_all(text.as_bytes());
-    drop(input);
-    let status = pager.wait()?;
-    if !status.success() {
-        return Err(io::Error::other(format!("pager exited with {status}")));
-    }
-    match written {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Whether `text` has more lines than the terminal shows at once.
-fn longer_than_screen(text: &str) -> bool {
-    let rows = crossterm::terminal::size().map_or(24, |(_, rows)| usize::from(rows.max(1)));
-    text.lines().count() >= rows
-}
 fn remember(client: &crate::config::Client, selection: &str, rows: &crate::protocol::query::Rows) {
     let shown = crate::row_numbers::ShownRows {
         selection: selection.into(),

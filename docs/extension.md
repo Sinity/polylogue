@@ -28,7 +28,7 @@ The extension captures the provider's data, not its rendered page; a DOM route e
 - **Politeness:** a conversation is fetched again only when it changed: for an import, its update time in the provider's list is newer than the archive's capture; for an open tab, its page shows a change; a 429 or 5xx stops all fetching from that provider for `Retry-After` or a jittered backoff.
 - One request queue per provider is shared by automatic and explicit capture, file retrieval, provider import and chat actions. Retry-After accepts seconds or an HTTP date; retryable responses end the current provider operation before another fetch. Cooldown and background budget counters survive service-worker and browser restarts in browser-local storage; neither holds captures for the archive.
 - **Several browser instances** each carry an instance identity and never overwrite each other's captures.
-- **Trust:** the extension trusts only responses it intercepted itself, never messages posted by the page, and acts only on the operator's real input and its own code.
+- **Trust:** the extension trusts only responses it intercepted itself, never messages posted by the page, and acts only on the operator's real input and its own code. Its scripts in a chat page can ask only about their own tab; answers to held turns, settings and exports are taken only from the popup.
 
 ## Importing a provider
 
@@ -54,7 +54,7 @@ The extension's main surface is inside the provider's page, blended with the pro
   - **related conversations:** sessions and notes related to this conversation through references, shared pastes and the same subject query (and `related:` when that product is available);
   - **inspection:** the stored records of this conversation and their source;
   - **chat actions** in flight for this conversation: request, send and observed reply, kept apart.
-- **Selection capture:** selecting text within one identified message offers **Note on selection** (a note on the exact span) and **Add to bundle**. A note being written stays on its passage when another passage is selected; the panel says so, and takes the new selection once the note is saved or its text cleared. ChatGPT selections keep the provider's message ID across its older message layout and its current prompt and answer wrappers.
+- **Selection capture:** selecting text within one identified message offers **Note on selection** (a note on the exact span) and **Add to bundle**. A note being written stays on its passage when another passage is selected; the panel says so, and takes the new selection once the note is saved or its text cleared. A page that does not say which message a passage belongs to (claude.ai and Grok) offers no note. ChatGPT selections keep the provider's message ID across its older message layout and its current prompt and answer wrappers.
 - **Mounting:** everything mounts in an isolated Shadow DOM, and nothing shifts the page's layout. One capture-state signal feeds every element. When the provider's page or Polylogue changes shape, the extension fails open: the provider's page keeps working and the extension says it is degraded.
 
 ## Popup
@@ -69,16 +69,21 @@ At least 640 × 600 px, laid out from the [popup board](web/boards/extension-pop
 
 ## States
 
-Each conversation is in one of six plain states, shown in the in-page indicator, the badge and the popup:
+The panel, the popup and the toolbar badge show one state, computed in one place (`extension/src/capture_state.js`) and worded in one place (`extension/src/wording.js`):
 
-| State | Meaning |
-|---|---|
-| *Safe* | captured and stored |
-| *Catching up* | captures pending |
-| *Needs attention* | a problem the operator can fix, named |
-| *Failed* | will be retried |
-| *Not saved* | the provider does not keep it (a temporary chat) |
-| *Partial fidelity* | stored from a weaker route and missing structure |
+| Shown as | Meaning | Badge |
+|---|---|---|
+| *In the archive: N messages* | captured and read | none |
+| *Rendered turns archived* | stored from the page's own text, which lacks structure | `…` |
+| *In the archive, but without any message* | read, and no message found in it | `…` |
+| *Conversation archived; attachment downloads pending*, *attachment bytes missing* | some named files are not in yet | `…` |
+| *Stored; Polylogue is reading it* | in the spool; the daemon reads it next | none |
+| *Stored; Polylogue reads it when its daemon answers* | in the spool, and the daemon does not answer | `…` |
+| *Capturing…* | a capture is running, and Capture now waits for it | none |
+| *Not captured yet* | nothing holds it; for a temporary chat, that the provider will not keep it either | `…` |
+| *The last capture failed*, *Polylogue refused the last capture* | nothing holds it, with the reason and how many attempts in a row | `!` |
+| *The daemon did not answer* | nothing is in the spool, and the archive could not be asked | `…` |
+| *Polylogue did not answer*, *Polylogue is not installed for this browser* | the messaging host failed, or is missing | `!` |
 
 A view of a conversation that has not been captured says "Not captured yet". A conversation the archive or the spool holds is shown as held; a later capture of it that failed is reported on a line under that state, never in its place. A messaging host that is installed and fails to answer is reported as Polylogue not answering, in the panel and the popup alike.
 

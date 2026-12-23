@@ -1,5 +1,8 @@
 // One request lane per provider. Stored bytes stay only in the outbox.
-import { PROVIDERS } from "./providers.js";
+import "../providers.js";
+
+const PROVIDERS = globalThis.polylogueProviders;
+
 export class ProviderDeferred extends Error {
   constructor(until, reason = "the daily provider import budget is spent; continuing tomorrow") {
     super(reason);

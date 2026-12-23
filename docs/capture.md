@@ -189,7 +189,7 @@ Chrome starts `polylogue internal browser-host` for the extension IDs in its nat
 
 Provider imports need the daemon. An internal claim returns the accepted job, a new generation and the first listing's scope if known. Before fetching conversations the browser verifies the scope through an accepted `verified` report. Reports name the generation and carry counts and coverage. Earlier records keep any list positions they recorded. [Provider import](extension.md#importing-a-provider) describes checkpoint loss and unavailable identity.
 
-The host can store and inspect captures and receive files while the daemon is offline. A setting read supplies the extension's daemon and chat-action state. `internal reader-url` supplies the running reader's authenticated address for Open in Polylogue. When no reader is served, it refuses with `reader_unavailable` and the typed reason `reader_not_running`; the extension shows the refusal's sentence.
+The host can store and inspect captures and receive files while the daemon is offline. A setting read supplies the extension's daemon and chat-action state. `internal reader-url` supplies the running reader's authenticated address for Open in Polylogue, at the conversation's page where the reader needs no sign-in. When no reader is served, it refuses with `reader_unavailable` and the typed reason `reader_not_running`; the extension shows the refusal's sentence.
 
 ## Import
 

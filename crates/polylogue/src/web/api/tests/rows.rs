@@ -273,7 +273,7 @@ fn reader_route_renders_listing_brief_and_a_failed_read() {
             (
                 "/rows?selection=session%3Aclaude-code%3As1&steps=brief",
                 StatusCode::OK,
-                vec![r"Synthetic brief \u003cscript\u003eλ🙂\u003c/script\u003e"],
+                vec!["Synthetic brief &lt;script&gt;λ🙂&lt;/script&gt;"],
             ),
             (
                 "/rows?selection=session%3Aclaude-code%3As1&steps=read&show=not-a-show-kind",
