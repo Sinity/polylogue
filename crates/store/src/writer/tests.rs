@@ -21,6 +21,8 @@ mod hook_catch_up;
 mod index_writer;
 mod input_events;
 mod items;
+mod line_cases;
+mod message_cases;
 mod message_statements;
 mod one_fact_cuts;
 mod parallel_summaries;
