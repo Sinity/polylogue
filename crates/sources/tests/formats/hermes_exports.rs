@@ -44,15 +44,13 @@ fn hermes_atof_reports_are_observations_on_the_session_they_name() {
     assert_eq!(approval[0]["data"]["timestamp"], "not-a-time");
     assert!(!events(&parsed, "hermes_import_diagnostic").is_empty());
     // The version is written as a string; reading it is not format drift.
-    let version = &parsed["counts"]["wire_shapes"]
-        [serde_json::to_string(&("atof", "/atof_version")).unwrap()];
-    let expected = version["expected"].as_array().unwrap();
-    for kind in version["types"].as_object().unwrap().keys() {
-        assert!(
-            expected.contains(&json!(kind)),
-            "atof_version written as {kind}"
-        );
-    }
+    let unexpected = parsed["counts"]["unexpected_fields"].as_array().unwrap();
+    assert!(
+        !unexpected
+            .iter()
+            .any(|field| field["record_kind"] == "atof" && field["path"] == "/atof_version"),
+        "{unexpected:?}"
+    );
 }
 
 #[test]

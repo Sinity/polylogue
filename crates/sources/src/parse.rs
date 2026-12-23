@@ -132,6 +132,7 @@ pub(crate) fn run_to<P: Parser>(
         match serde_json::from_slice::<Json>(record.bytes) {
             Ok(value) => {
                 let kind = parser.kind(&value);
+                sink.read_to(record.range().1);
                 let field_checks = sink.field_checks();
                 let event_start = output.events.len();
                 let outcome =

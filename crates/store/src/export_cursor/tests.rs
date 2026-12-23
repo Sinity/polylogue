@@ -1,6 +1,8 @@
 use super::*;
-use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
+use crate::ParsePart;
 use polylogue_model::{BlobHash, Output, RecordCounts, RecordOutcome};
+
+const VERSION: &str = "crate::export::VERSION=2";
 
 fn database() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
@@ -9,19 +11,6 @@ fn database() -> Connection {
         .unwrap();
     conn
 }
-fn source(length: u64) -> Source<'static> {
-    Source {
-        input_pk: 1,
-        input: "input",
-        format: "fixture",
-        chain: 1,
-        length,
-        commit_sequence: 7,
-        commit_id: Some("occurrence"),
-        observation: Some("observation"),
-        observed_at_ms: Some(100),
-    }
-}
 fn callback(ordinal: u64, delivery_source: ExportDeliverySource, previous: BlobHash) -> ParsePart {
     let complete = matches!(delivery_source, ExportDeliverySource::Complete { .. });
     let end = match delivery_source {
@@ -29,41 +18,45 @@ fn callback(ordinal: u64, delivery_source: ExportDeliverySource, previous: BlobH
         _ => 0,
     };
     let mut step = ParsePart::new(Output::default(), RecordCounts::default(), 0..end, complete);
-    step.parse_version = "crate::export::VERSION=2".into();
+    step.parse_version = VERSION.into();
     step.reset = ordinal == 0;
     if matches!(delivery_source, ExportDeliverySource::Item { .. }) {
         step.counts.records = 1;
         step.counts.add("item", &RecordOutcome::Used);
-        step.counts.wire_shapes.insert(
-            "item".into(),
-            WireShape {
-                record_kind: "item".into(),
-                path: "/value".into(),
-                types: BTreeMap::from([("string".into(), 1)]),
-                expected: vec!["string".into()],
-                ..Default::default()
-            },
-        );
     }
     step.seal_export(ordinal, delivery_source, previous)
         .unwrap();
     step
 }
-fn apply_step(conn: &mut Connection, length: u64, step: &ParsePart) -> Result<()> {
+/// What the writer does with a step's cursor beside its rows: whether it was
+/// written.
+fn apply_step(conn: &mut Connection, length: u64, step: &ParsePart) -> Result<bool> {
+    let step = step.clone().prepare(|_| Ok(None))?;
     let tx = conn.transaction()?;
-    apply(&tx, source(length), step)?;
+    if !accept(&tx, "input", 1, length, &step)? {
+        return Ok(false);
+    }
+    if step.reset {
+        tx.execute("DELETE FROM export_cursor", [])?;
+    }
+    write(&tx, 1, 1, length, &step)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting)
+         VALUES (1,1,?1,'parsed',0,0)",
+        [&step.parse_version],
+    )?;
     tx.commit()?;
-    Ok(())
+    Ok(true)
 }
-fn assert_rejected(result: Result<()>, reason: &str) {
+fn assert_rejected(result: Result<bool>, reason: &str) {
     match result {
         Err(StoreError::Internal(message)) => assert_eq!(message, reason),
         other => panic!("expected the rejection {reason:?}, got {other:?}"),
     }
 }
-fn state(conn: &Connection) -> String {
-    conn.query_row("SELECT state FROM field_shape_parse", [], |row| row.get(0))
-        .unwrap()
+fn cursor(conn: &Connection) -> (u64, bool, bool, ExportDelivery) {
+    let old = stored(conn, "input", 1, VERSION).unwrap().unwrap();
+    (old.length, old.has_header, old.refused, old.last)
 }
 
 #[test]
@@ -81,14 +74,11 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         header.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &item).unwrap();
-    let saved = state(&conn);
-    assert_eq!(
-        serde_json::from_str::<ChainParse>(&saved).unwrap().status(),
-        ParseStatus::Partial
-    );
-    apply_step(&mut conn, 2, &header).unwrap();
-    apply_step(&mut conn, 2, &item).unwrap();
-    assert_eq!(state(&conn), saved);
+    let saved = cursor(&conn);
+    assert_eq!(saved, (2, true, false, item.delivery.unwrap()));
+    assert!(!apply_step(&mut conn, 2, &header).unwrap());
+    assert!(!apply_step(&mut conn, 2, &item).unwrap());
+    assert_eq!(cursor(&conn), saved);
     let gap = callback(
         3,
         ExportDeliverySource::Item { start: 1, end: 2 },
@@ -98,7 +88,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         apply_step(&mut conn, 2, &gap),
         "export delivery ordinal is not the expected callback position",
     );
-    assert_eq!(state(&conn), saved);
+    assert_eq!(cursor(&conn), saved);
     let mut conflict = item.clone();
     conflict.counts.used.clear();
     conflict.counts.skipped.insert("item".into(), 1);
@@ -126,7 +116,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         apply_step(&mut conn, 2, &wrong),
         "export completion does not account for its committed callbacks",
     );
-    assert_eq!(state(&conn), saved);
+    assert_eq!(cursor(&conn), saved);
     let complete = callback(
         2,
         ExportDeliverySource::Complete {
@@ -137,27 +127,16 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         item.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let chain_parse: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(chain_parse.status(), ParseStatus::Complete);
-    assert_eq!(chain_parse.parsed_to, 2);
-    assert!(matches!(
-        chain_parse.last.covered,
-        ReadRange::Export {
-            source: ExportDeliverySource::Complete { item_count: 1, .. }
-        }
-    ));
-    let shape = stored_rows(&conn);
-    assert_eq!(shape.1, vec![("string".to_owned(), 1, 1, 1)]);
-    let done = state(&conn);
-    apply_step(&mut conn, 2, &complete).unwrap();
-    assert_eq!(state(&conn), done);
+    let done = cursor(&conn);
+    assert_eq!(done.3, complete.delivery.unwrap());
+    assert!(!apply_step(&mut conn, 2, &complete).unwrap());
     // A single kept latest callback cannot check each older callback. Older
     // callbacks are read-only; the new prefix must reach the saved latest one
     // before it can extend or acknowledge completion.
-    apply_step(&mut conn, 2, &header).unwrap();
-    apply_step(&mut conn, 2, &item).unwrap();
-    apply_step(&mut conn, 2, &conflict).unwrap();
-    assert_eq!(state(&conn), done);
+    for step in [&header, &item, &conflict] {
+        assert!(!apply_step(&mut conn, 2, step).unwrap());
+    }
+    assert_eq!(cursor(&conn), done);
     let forked_completion = callback(
         2,
         ExportDeliverySource::Complete {
@@ -180,8 +159,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
         apply_step(&mut conn, 2, &after_complete),
         "a completed immutable export cannot acquire another callback",
     );
-    assert_eq!(state(&conn), done);
-    assert_eq!(stored_rows(&conn), shape);
+    assert_eq!(cursor(&conn), done);
     item.delivery = None;
     assert_rejected(
         apply_step(&mut conn, 2, &item),
@@ -190,7 +168,7 @@ fn callback_prefix_retries_are_read_only_and_completion_waits_for_every_prior_ca
 }
 
 #[test]
-fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_restart() {
+fn a_refusal_stands_until_the_source_grows() {
     let mut conn = database();
     let mut refused = callback(
         0,
@@ -210,28 +188,10 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         )
         .unwrap();
     apply_step(&mut conn, 1, &refused).unwrap();
-    let original = state(&conn);
-    let chain_parse: ChainParse = serde_json::from_str(&original).unwrap();
-    assert!(
-        chain_parse.refused_export
-            && chain_parse.export_cursor.is_none()
-            && !chain_parse.reached_end
-    );
-    assert_eq!(chain_parse.status(), ParseStatus::Unreadable);
-    assert_eq!(chain_parse.parsed_to, 0);
-    conn.execute_batch("INSERT INTO parse_state(input_pk,chain,parser_version,state,parsed_length,waiting) VALUES(1,1,'crate::export::VERSION=2','parsed',0,0);").unwrap();
-    let report = read(&conn, Scope::current(Some("fixture"))).unwrap();
-    assert_eq!(report.coverage.len(), 1);
-    assert_eq!(report.coverage[0].status(), ParseStatus::Unreadable);
-    assert_eq!(
-        report.coverage[0].states,
-        BTreeMap::from([(ParseStatus::Unreadable, 1)])
-    );
-    assert_eq!(report.coverage[0].parsed_bytes, 0);
-    assert_eq!(report.coverage[0].known_source_bytes, 1);
-    assert_eq!(state(&conn), original);
-    apply_step(&mut conn, 1, &refused).unwrap();
-    assert_eq!(state(&conn), original);
+    let original = cursor(&conn);
+    assert_eq!(original, (1, true, true, refused.delivery.unwrap()));
+    assert!(!apply_step(&mut conn, 1, &refused).unwrap());
+    assert_eq!(cursor(&conn), original);
     let header = callback(
         0,
         ExportDeliverySource::ContainerHeader,
@@ -252,8 +212,8 @@ fn unreadable_header_keeps_diagnostics_without_a_cursor_and_new_length_can_resta
         header.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let chain_parse: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
-    assert_eq!(chain_parse.status(), ParseStatus::Complete);
+    let finished = cursor(&conn);
+    assert_eq!(finished, (2, true, false, complete.delivery.unwrap()));
 }
 
 #[test]
@@ -283,7 +243,6 @@ fn seals_bind_original_event_identities_and_counts() {
 }
 
 #[test]
-
 fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
     let mut conn = database();
     let mut header = callback(
@@ -304,9 +263,7 @@ fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
         .unwrap();
     assert!(!is_refusal(&header.clone().prepare(|_| Ok(None)).unwrap()));
     apply_step(&mut conn, 2, &header).unwrap();
-    let started: ChainParse = serde_json::from_str(&state(&conn)).unwrap();
-    assert!(!started.refused_export);
-    assert_eq!(started.export_cursor.unwrap().last_ordinal, 0);
+    assert_eq!(cursor(&conn), (2, true, false, header.delivery.unwrap()));
     let item = callback(
         1,
         ExportDeliverySource::Item { start: 0, end: 2 },
@@ -323,54 +280,30 @@ fn header_line_failures_preserve_counts_and_allow_valid_items_and_complete() {
         item.delivery.unwrap().prefix_hash,
     );
     apply_step(&mut conn, 2, &complete).unwrap();
-    let saved = state(&conn);
-    let finished: ChainParse = serde_json::from_str(&saved).unwrap();
-    assert!(!finished.refused_export);
-    assert!(finished.reached_end);
-    assert_eq!(finished.parsed_to, 2);
-    assert_eq!(finished.export_cursor.unwrap().last_ordinal, 2);
-    assert_eq!(finished.unreadable, 1);
-    assert_eq!(finished.status(), ParseStatus::Unreadable);
+    let saved = cursor(&conn);
+    assert_eq!(saved, (2, true, false, complete.delivery.unwrap()));
     for step in [&header, &item, &complete] {
-        apply_step(&mut conn, 2, step).unwrap();
+        assert!(!apply_step(&mut conn, 2, step).unwrap());
     }
-    assert_eq!(state(&conn), saved);
-    let count: i64 = conn
-        .query_row(
-            "SELECT count FROM field_shape_type WHERE json_type='string'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(cursor(&conn), saved);
 }
 
-/// The stored shape rows: (path, unknown kinds, unknown tables, unused,
-/// first, last) and (type, count, first, last).
-#[allow(clippy::type_complexity)]
-fn stored_rows(
-    conn: &Connection,
-) -> (
-    Vec<(String, i64, i64, i64, i64, i64)>,
-    Vec<(String, i64, i64, i64)>,
-) {
-    let shapes = conn
-        .prepare("SELECT path,unknown_kinds,unknown_tables,unused,first_position,last_position FROM field_shape ORDER BY path")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
+/// A cursor counts for the parser version its chain's parse continues with:
+/// a chain to be read again begins its export again.
+#[test]
+fn a_parse_that_starts_again_starts_its_deliveries_again() {
+    let mut conn = database();
+    let header = callback(
+        0,
+        ExportDeliverySource::ContainerHeader,
+        ExportDelivery::seed(),
+    );
+    assert!(apply_step(&mut conn, 2, &header).unwrap());
+    assert!(!apply_step(&mut conn, 2, &header).unwrap());
+    conn.execute("UPDATE parse_state SET force_reparse = 1", [])
         .unwrap();
-    let types = conn
-        .prepare("SELECT json_type,count,first_position,last_position FROM field_shape_type ORDER BY path,json_type")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    (shapes, types)
+    assert!(apply_step(&mut conn, 2, &header).unwrap());
+    let mut later = header.clone();
+    later.parse_version = "later".into();
+    assert!(apply_step(&mut conn, 2, &later).unwrap());
 }
