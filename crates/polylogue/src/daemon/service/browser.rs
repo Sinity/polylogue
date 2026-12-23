@@ -3,7 +3,7 @@
 //! claims and reports), import jobs (`import PROVIDER` starts and stops
 //! them, the extension claims and reports), and what the archive holds of
 //! captured conversations. Every change goes through the one writer
-//! ([`polylogue_store::chat_actions`], [`polylogue_store::import_jobs`]).
+//! ([`polylogue_store::chat_turns`], [`polylogue_store::import_jobs`]).
 
 use super::{Daemon, browser_refusal, store_error};
 use crate::browser::{actions, import_job};
@@ -14,9 +14,8 @@ use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};
 use polylogue_model::authored::RunsHere;
-use polylogue_model::user::{
-    ChatClaim as Claim, ChatUpdate, ImportJobStatus, UserOutcome, UserWrite,
-};
+use polylogue_model::chat::{self, ChatClaim as Claim, ChatUpdate};
+use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
 use polylogue_model::{MessageId, Reference};
 use polylogue_reading::operation::Invocation;
 use polylogue_store::{Reader, StoreError, user_writes};
@@ -81,18 +80,19 @@ fn apply(
     }
 }
 
-/// Writes `write`, then answers with the chat action it names.
+/// Writes `write` as the request `request_id`, then answers with the
+/// web-chat turn it names.
 pub(super) fn chat_then_view(
     d: &Daemon,
     invocation: &Invocation,
     write: UserWrite,
-    request_id: Option<&str>,
+    request_id: &str,
 ) -> Answer<protocol::ChatAnswer> {
     let grant = match &write {
-        UserWrite::ChatClaim { by } => request_id.map(|generation| protocol::ChatGrant::Prepare {
+        UserWrite::ChatClaim { by } => Some(protocol::ChatGrant::Prepare {
             claim: Claim {
                 by: by.clone(),
-                generation: generation.into(),
+                generation: request_id.into(),
             },
         }),
         UserWrite::ChatUpdate { claim, update, .. } => match update.as_ref() {
@@ -104,7 +104,7 @@ pub(super) fn chat_then_view(
         },
         _ => None,
     };
-    let outcome = match apply(d, invocation, write, request_id) {
+    let outcome = match apply(d, invocation, write, Some(request_id)) {
         Ok(Some(outcome)) => outcome,
         Ok(None) => {
             return Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
@@ -119,26 +119,24 @@ pub(super) fn chat_then_view(
         Ok(reader) => reader,
         Err(e) => return store_error(&e),
     };
-    match reader.chat_action(&outcome.id) {
-        Ok(Some(action)) => match actions::view(&action, invocation.at.unix_ms()) {
-            Ok(action) => {
-                let answer = Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
-                    enabled: None,
-                    grant: if outcome.repeat { None } else { grant },
-                    action: Some(Box::new(action)),
-                }));
-                if outcome.repeat && request_id.is_some() {
-                    answer.with_note("repeats the decision this request ID already recorded")
-                } else {
-                    answer
-                }
-            }
-            Err(error) => unreadable_request(&error).answer(),
-        },
-        Ok(None) => browser_refusal(actions::ChatActionRefusal(
+    let turn = match reader.chat_turn(&outcome.id) {
+        Ok(turn) => turn.and_then(|turn| actions::view(&turn, invocation.at.unix_ms())),
+        Err(e) => return store_error(&e),
+    };
+    let Some(turn) = turn else {
+        return browser_refusal(actions::ChatActionRefusal(
             polylogue_model::Code::UnknownChatAction,
-        )),
-        Err(e) => store_error(&e),
+        ));
+    };
+    let answer = Answer::ok(protocol::ChatAnswer::Current(protocol::ChatCurrent {
+        enabled: None,
+        grant: if outcome.repeat { None } else { grant },
+        action: Some(Box::new(turn)),
+    }));
+    if outcome.repeat {
+        answer.with_note("repeats what this request ID already recorded")
+    } else {
+        answer
     }
 }
 
@@ -387,19 +385,11 @@ fn import_job_answer(
     })
 }
 
-/// A stored chat action whose request is not a [`actions::ChatRequest`].
-pub(super) fn unreadable_request(error: &serde_json::Error) -> Failure {
-    Failure::new(
-        polylogue_model::Code::Internal,
-        format!("a stored chat action request is unreadable: {error}"),
-    )
-}
-
-/// Stores each file's bytes as a blob and makes its attachment row.
+/// Stores each file's bytes as a blob and names them for the turn.
 pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
-) -> Result<Vec<polylogue_model::user::ChatAttachment>, Failure> {
+) -> Result<Vec<chat::ChatAttachment>, Failure> {
     let mut attachments = Vec::with_capacity(files.len());
     let mut bodies = Vec::with_capacity(files.len());
     for file in files {
@@ -407,7 +397,12 @@ pub(super) fn store_files(
             .archive
             .prepare_bytes(file.bytes.as_slice())
             .map_err(Failure::from)?;
-        attachments.push(actions::attachment(file, body.hash()));
+        attachments.push(chat::ChatAttachment {
+            blob: body.hash(),
+            name: file.name.clone(),
+            media_type: file.media_type.clone(),
+            size: file.bytes.len() as u64,
+        });
         bodies.push(body);
     }
     d.writer()
@@ -454,7 +449,7 @@ browser!(
             call.daemon,
             call.invocation,
             UserWrite::ChatClaim { by: a.by },
-            Some(call.request_id),
+            call.request_id,
         )
     }
 );
@@ -470,11 +465,11 @@ browser!(
             call.daemon,
             call.invocation,
             UserWrite::ChatUpdate {
-                action: a.id,
+                delivery: a.id,
                 claim: a.claim,
                 update: Box::new(a.update),
             },
-            Some(call.request_id),
+            call.request_id,
         )
     }
 );
@@ -498,9 +493,14 @@ browser!(
     Policy::READ,
     |a, call| {
         let reader = call.reader()?;
+        let Ok(position) = a.attachment.parse() else {
+            return Ok(browser_refusal(actions::ChatActionRefusal(
+                polylogue_model::Code::UnknownChatActionAttachment,
+            )));
+        };
         match reader.chat_attachment(
             &a.id,
-            &a.attachment,
+            position,
             &a.claim,
             &call.invocation.authorship,
             &call.invocation.machine,

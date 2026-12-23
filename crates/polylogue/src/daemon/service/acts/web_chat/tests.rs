@@ -57,12 +57,12 @@ fn send(d: &TestDaemon, selection: &str, text: &str) -> Value {
     sent["reached"][0]["action"].clone()
 }
 
-fn action(d: &TestDaemon, id: &str) -> polylogue_model::user::ChatAction {
+fn action(d: &TestDaemon, id: &str) -> polylogue_model::authored::DeliveryRecord {
     d.daemon
         .reads
         .reader()
         .unwrap()
-        .chat_action(id)
+        .chat_turn(id)
         .unwrap()
         .unwrap()
 }
@@ -130,12 +130,9 @@ fn answer_allow_releases_held_turn() {
     assert_eq!(allowed[0]["action"]["id"], id.as_str(), "{allowed}");
     assert_eq!(allowed[0]["action"]["status"], "queued");
     let decided = action(&d, &id);
-    let event = decided
-        .events
-        .iter()
-        .find(|e| e.kind == "approved")
-        .unwrap();
-    assert_eq!(event.by.as_deref(), Some("operator"));
+    let (_, first) = decided.chat_steps().next().unwrap();
+    assert_eq!(first.step, polylogue_model::chat::ChatStepKind::Approved);
+    assert_eq!(first.by, "operator");
     // Released: the extension takes it.
     assert_eq!(claim(&d, "ext-1")["id"], id.as_str());
 
@@ -164,8 +161,12 @@ fn answer_allow_releases_held_turn() {
     .unwrap();
     let declined = action(&d, other["id"].as_str().unwrap());
     assert_eq!(
-        declined.status(i64::MAX).0,
-        polylogue_model::user::ChatStatus::Cancelled
+        declined.chat_status(i64::MAX).0,
+        polylogue_model::chat::ChatStatus::Cancelled
+    );
+    assert_eq!(
+        declined.outcome(),
+        Some(polylogue_model::DeliveryOutcome::NotSent)
     );
 }
 
@@ -187,8 +188,8 @@ fn mcp_answer_on_held_turn_refused() {
     );
     let still = action(&d, held["id"].as_str().unwrap());
     assert_eq!(
-        still.status(0).0,
-        polylogue_model::user::ChatStatus::AwaitingApproval
+        still.chat_status(0).0,
+        polylogue_model::chat::ChatStatus::AwaitingApproval
     );
 }
 
@@ -222,8 +223,8 @@ fn web_chat_answer_retry_keeps_the_original_turn() {
     assert_eq!(conflict.code.as_deref(), Some("conflict"));
     let next = action(&d, second["id"].as_str().unwrap());
     assert_eq!(
-        next.status(0).0,
-        polylogue_model::user::ChatStatus::AwaitingApproval
+        next.chat_status(0).0,
+        polylogue_model::chat::ChatStatus::AwaitingApproval
     );
     assert_eq!(decided(answer("fresh-answer", "deny"))["id"], second["id"]);
 }
@@ -269,8 +270,10 @@ fn restored_web_chat_answer_cannot_decide_a_local_held_turn() {
     assert_eq!(refusal.code.as_deref(), Some("conflict"));
     assert_eq!(refusal.message, "this archive did not accept the live line");
     assert_eq!(
-        action(&target, held["id"].as_str().unwrap()).status(0).0,
-        polylogue_model::user::ChatStatus::AwaitingApproval
+        action(&target, held["id"].as_str().unwrap())
+            .chat_status(0)
+            .0,
+        polylogue_model::chat::ChatStatus::AwaitingApproval
     );
 }
 
@@ -305,7 +308,7 @@ fn web_chat_previews_check_eligibility_without_writing() {
             .reads
             .reader()
             .unwrap()
-            .chat_actions()
+            .chat_turns()
             .unwrap()
             .is_empty()
     );
@@ -314,8 +317,8 @@ fn web_chat_previews_check_eligibility_without_writing() {
     assert!(preview(answer_step, Via::Cli).ends_with("its held web chat turn"));
     let still = action(&d, held["id"].as_str().unwrap());
     assert_eq!(
-        still.status(0).0,
-        polylogue_model::user::ChatStatus::AwaitingApproval
+        still.chat_status(0).0,
+        polylogue_model::chat::ChatStatus::AwaitingApproval
     );
 }
 

@@ -211,7 +211,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     // Without the daemon nothing can be listed, which the status already says.
     const list = status.daemon === "running" ? listed : async () => ({ rows: [], error: null });
     const { rows: jobs, error: importError } = await list("import_jobs");
-    const { rows: actions, error: approvalsError } = await list("chat_actions where state:(awaiting_approval|blocked)");
+    // Held turns, and turns a provider refused before submission: neither is
+    // sent until the operator answers.
+    const { rows: waiting, error: approvalsError } = await list("deliveries where chat_state:(awaiting_approval|blocked)");
     const { problems } = await local.get({ problems: [] });
     return {
       status,
@@ -223,9 +225,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         ...jobs.filter((job) => !JOB_ENDED.includes(job.state)),
         ...jobs.filter((job) => JOB_ENDED.includes(job.state)).slice(0, JOBS_ENDED_SHOWN),
       ],
-      // Held turns, and actions a provider refused before submission: neither
-      // is sent until the operator answers.
-      approvals: actions.filter((action) => ["awaiting_approval", "blocked"].includes(action.state)),
+      approvals: waiting.map((delivery) => ({ id: delivery.id, ...delivery.chat })),
       importError,
       approvalsError,
       problems,

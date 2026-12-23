@@ -138,6 +138,7 @@ pub(crate) fn answer(
                 tool,
                 input,
             }),
+            chat: None,
         }),
     )?;
     let accepted = act_record(d, request_id)?;
@@ -279,6 +280,7 @@ pub(super) fn interrupt_turn(
             read_position: None,
             channel: chosen.as_ref().ok().copied(),
             control: Some(Control::Interrupt),
+            chat: None,
         }),
     )?;
     let facts = match chosen {

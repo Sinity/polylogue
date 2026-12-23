@@ -24,7 +24,7 @@ pub(crate) mod bytes;
 pub(crate) mod calendar;
 pub mod cancellation;
 mod change_summary;
-pub(crate) mod chat_actions;
+pub(crate) mod chat_turns;
 mod commit_positions;
 pub mod completion;
 mod container_members;

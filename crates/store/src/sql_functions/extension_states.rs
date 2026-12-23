@@ -1,15 +1,19 @@
-//! Where a chat action or an import job stands at the query's instant, from
+//! Where a web-chat turn or an import job stands at the query's instant, from
 //! its events in order, by the model's one rule ([`ChatState`],
 //! [`import_job_status`]):
 //!
-//! - `pl_chat_action(part, now, needs_approval, kind, phase, by, at ORDER BY n)`
+//! - `pl_chat_turn(now, turn, step, detail, at ORDER BY n)`: the turn as a
+//!   JSON object with its `state` and the last step's `detail`; `step` is NULL
+//!   for a turn nothing happened to
 //! - `pl_import_job(part, now, kind, by, at ORDER BY n)`
 //!
 //! `part` is `state` (the status name) or `claimed_by` (the extension
 //! instance holding an unexpired claim, NULL when none).
 use super::{Connection, Context, FLAGS};
-use polylogue_model::user::{ChatState, ImportJobCounts, ImportJobEvent, import_job_status};
+use polylogue_model::chat::{ChatState, ChatStep, ChatTurn};
+use polylogue_model::user::{ImportJobCounts, ImportJobEvent, import_job_status};
 use rusqlite::functions::Aggregate;
+use serde_json::json;
 
 fn function_error(message: String) -> rusqlite::Error {
     rusqlite::Error::UserFunctionError(message.into())
@@ -44,38 +48,76 @@ impl OrderedSummaryQuery {
     }
 }
 
-struct ChatAction;
-type ChatFold = (OrderedSummaryQuery, Option<ChatState<String>>);
-impl Aggregate<ChatFold, Option<String>> for ChatAction {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<ChatFold> {
-        Ok((OrderedSummaryQuery::default(), None))
+/// The turn as its delivery stores it, its steps folded so far, and the
+/// detail of the last one.
+struct TurnFold {
+    now: i64,
+    turn: ChatTurn,
+    state: ChatState<String>,
+    detail: Option<String>,
+}
+
+struct Turn;
+impl Aggregate<Option<TurnFold>, Option<String>> for Turn {
+    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Option<TurnFold>> {
+        Ok(None)
     }
 
-    fn step(&self, ctx: &mut Context<'_>, (asked, state): &mut ChatFold) -> rusqlite::Result<()> {
-        asked.read(ctx)?;
-        let needs_approval = ctx.get(2)?;
-        state
-            .get_or_insert_with(|| ChatState::new(needs_approval))
-            .observe(
-                &ctx.get::<String>(3)?,
-                &ctx.get::<String>(4)?,
-                ctx.get(5)?,
-                ctx.get(6)?,
-            );
+    fn step(&self, ctx: &mut Context<'_>, fold: &mut Option<TurnFold>) -> rusqlite::Result<()> {
+        if fold.is_none() {
+            let turn: ChatTurn = json(&ctx.get::<String>(1)?)?;
+            *fold = Some(TurnFold {
+                now: ctx.get(0)?,
+                state: ChatState::new(turn.needs_approval),
+                turn,
+                detail: None,
+            });
+        }
+        let (Some(fold), Some(step)) = (fold.as_mut(), ctx.get::<Option<String>>(2)?) else {
+            return Ok(());
+        };
+        let step: ChatStep = json(&step)?;
+        fold.state
+            .observe(step.step, step.failure, step.by, ctx.get(4)?);
+        fold.detail = ctx.get(3)?;
         Ok(())
     }
 
     fn finalize(
         &self,
         _: &mut Context<'_>,
-        folded: Option<ChatFold>,
+        fold: Option<Option<TurnFold>>,
     ) -> rusqlite::Result<Option<String>> {
-        let Some((asked, Some(state))) = folded else {
+        let Some(fold) = fold.flatten() else {
             return Ok(None);
         };
-        let (status, holder) = state.status(asked.now);
-        asked.answer(status.as_str(), holder.as_deref())
+        let (status, holder) = fold.state.status(fold.now);
+        let turn = &fold.turn;
+        let files: Vec<_> = turn
+            .attachments
+            .iter()
+            .map(
+                |file| json!({"name": file.name, "media_type": file.media_type, "size": file.size}),
+            )
+            .collect();
+        Ok(Some(
+            json!({
+                "provider": turn.provider,
+                "conversation": turn.conversation,
+                "model": turn.model,
+                "submit": turn.submit,
+                "state": status.as_str(),
+                "claimed_by": holder,
+                "detail": fold.detail,
+                "attachments": files,
+            })
+            .to_string(),
+        ))
     }
+}
+
+fn json<T: serde::de::DeserializeOwned>(text: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(text).map_err(|error| function_error(error.to_string()))
 }
 
 struct ImportJob;
@@ -119,6 +161,6 @@ impl Aggregate<(OrderedSummaryQuery, Vec<ImportJobEvent>), Option<String>> for I
 }
 
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_aggregate_function("pl_chat_action", 7, FLAGS, ChatAction)?;
+    conn.create_aggregate_function("pl_chat_turn", 5, FLAGS, Turn)?;
     conn.create_aggregate_function("pl_import_job", 5, FLAGS, ImportJob)
 }

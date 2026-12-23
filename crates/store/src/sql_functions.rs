@@ -42,7 +42,7 @@
 //! - `pl_similarity(text_hash)`: the text's similarity to the query text of
 //!   a `near:` ranking ([`with_similarity`]), NULL for a text with no
 //!   vector or outside such a query;
-//! - `pl_chat_action(…)`, `pl_import_job(…)`: where a chat action or an
+//! - `pl_chat_turn(…)`, `pl_import_job(…)`: where a web-chat turn or an
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
 //! Calendar labels and similarities depend on the explicit operation scope.

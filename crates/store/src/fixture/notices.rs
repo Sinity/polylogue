@@ -87,6 +87,7 @@ pub fn pending_delivery(
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         },
         metadata: Metadata {
             delivery: Delivery {

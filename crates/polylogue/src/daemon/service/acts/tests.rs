@@ -63,6 +63,7 @@ fn prepared_on(d: &test_daemon::TestDaemon, id: &str, text: &str, channel: Chann
             read_position: None,
             channel: Some(channel),
             control: None,
+            chat: None,
         }),
     )
     .unwrap();
@@ -987,6 +988,7 @@ fn standing_answer(d: &test_daemon::TestDaemon, id: &str, tool: &str, input: Val
                 tool: Some(tool.into()),
                 input,
             }),
+            chat: None,
         }),
     )
     .unwrap();
@@ -2318,6 +2320,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         }),
     )
     .unwrap();
@@ -2843,6 +2846,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         }),
     )
     .unwrap();
@@ -3051,6 +3055,7 @@ fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
             read_position: None,
             channel: None,
             control,
+            chat: None,
         },
         at,
         events: vec![polylogue_model::authored::DeliveryEvent {
@@ -3061,6 +3066,7 @@ fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
                 channel: None,
                 reason: None,
                 detail: Some("something no reason names".into()),
+                chat: None,
             },
         }],
     };
@@ -3177,6 +3183,7 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
                 read_position: None,
                 channel: Some(Channel::Inbox),
                 control: None,
+                chat: None,
             }),
         )
         .unwrap();
@@ -3332,6 +3339,7 @@ fn a_hosted_message_waiting_at_restart_is_never_sent_twice() {
                 read_position: None,
                 channel: Some(Channel::Protocol),
                 control: None,
+                chat: None,
             }),
         )
         .unwrap();
@@ -3430,6 +3438,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
             read_position: None,
             channel: Some(Channel::Protocol),
             control: None,
+            chat: None,
         }),
     )
     .unwrap();
@@ -3497,6 +3506,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
                 tool: None,
                 input: Value::Null,
             }),
+            chat: None,
         }),
     )
     .unwrap();

@@ -1,8 +1,6 @@
 //! Immutable authored effects prepared against one confirmed view. Resolution
 //! belongs to the store; transport, replay and bundles carry these same values.
-use crate::user::{
-    ChatAction, ChatEvent, Delivery, ImportJob, ImportJobEvent, UserOutcome, UserRequest,
-};
+use crate::user::{Delivery, ImportJob, ImportJobEvent, UserOutcome, UserRequest};
 use crate::{Author, BlobHash, DeliveryOutcome, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -49,7 +47,10 @@ pub struct AuthoredEffect {
     pub alternates: crate::AlternateEffect,
     pub saved_rows: Vec<SavedResult>,
     pub deliveries: Vec<DeliveryChange>,
-    pub chats: Vec<ChatChange>,
+    /// Always empty. Stored receipts are digests of this encoding, from when
+    /// web-chat turns had a record of their own.
+    #[serde(default)]
+    pub chats: [(); 0],
     pub import_jobs: Vec<ImportJobChange>,
     /// The line owner's exact accepted child receipts. Only a ResolveLine
     /// carries these portable associations.
@@ -122,6 +123,9 @@ pub struct DeliveryFacts {
     pub reason: Option<crate::delivery::NotSentReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// The step of a web-chat turn it records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Box<crate::chat::ChatStep>>,
 }
 impl DeliveryFacts {
     /// An outcome handed over (or seen) through `channel`, with a note.
@@ -135,6 +139,7 @@ impl DeliveryFacts {
             channel,
             reason: None,
             detail: Some(detail.into()),
+            chat: None,
         }
     }
     /// `not_sent`, for `reason`, on `channel` when one took it.
@@ -147,6 +152,7 @@ impl DeliveryFacts {
             channel,
             reason: Some(reason),
             detail: None,
+            chat: None,
         }
     }
 }
@@ -178,11 +184,6 @@ impl DeliveryRecord {
 pub struct DeliveryChange {
     pub delivery: DeliveryRecord,
     pub added_events: Vec<DeliveryEvent>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ChatChange {
-    pub action: ChatAction,
-    pub added_events: Vec<ChatEvent>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ImportJobChange {

@@ -118,7 +118,7 @@ impl WriteResult {
 #[derive(Debug, Clone)]
 pub struct PreparationContext {
     bindings: polylogue_query::Bindings,
-    pub(crate) submission: Option<crate::chat_actions::VerifiedSubmission>,
+    pub(crate) submission: Option<crate::chat_turns::VerifiedSubmission>,
 }
 impl PreparationContext {
     pub fn new(origins: Vec<String>) -> Self {
@@ -137,7 +137,7 @@ impl PreparationContext {
 
 pub(crate) struct Preparation<'a> {
     pub reused_page: Option<&'a str>,
-    pub submission: Option<&'a crate::chat_actions::VerifiedSubmission>,
+    pub submission: Option<&'a crate::chat_turns::VerifiedSubmission>,
     pub saved: Option<crate::annotations::SavedPreparation<'a>>,
 }
 impl<'a> Preparation<'a> {
@@ -676,6 +676,7 @@ pub(crate) fn apply_resolving(
                         channel: *channel,
                         reason: reason.clone(),
                         detail: detail.clone(),
+                        chat: None,
                     },
                 },
                 seq,
@@ -685,50 +686,39 @@ pub(crate) fn apply_resolving(
                 repeat: false,
             })
         }
-        UserWrite::ChatEnqueue(new) => {
-            let id = crate::chat_actions::enqueue(tx, original, new, at, seq, &r.id)?;
-            Ok(UserOutcome {
-                repeat: id != new.id,
-                id,
-            })
-        }
         UserWrite::ChatClaim { by } => Ok(UserOutcome {
-            id: crate::chat_actions::claim(tx, by, seq, r)?,
+            id: crate::chat_turns::claim(tx, by, seq, r)?,
             repeat: false,
         }),
-        UserWrite::HistoricalChatReport { .. } => {
-            return Err(StoreError::ChatAction("unknown_report"));
-        }
-        UserWrite::ChatUpdate { action, .. } => {
-            crate::chat_actions::report(tx, r, seq, preparation.submission)?;
+        UserWrite::ChatUpdate { delivery, .. } => {
+            crate::chat_turns::report(tx, r, seq, preparation.submission)?;
             Ok(UserOutcome {
-                id: action.clone(),
+                id: delivery.clone(),
                 repeat: false,
             })
         }
         UserWrite::ChatDecide {
-            action,
+            delivery,
             approve,
             by,
             detail,
         } => {
-            crate::chat_actions::decide(tx, action, *approve, by, detail.as_deref(), seq, r)?;
+            crate::chat_turns::decide(tx, delivery, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
-                id: action.clone(),
+                id: delivery.clone(),
                 repeat: false,
             })
         }
         UserWrite::ChatDecideConversation {
             session,
-            provider,
             approve,
             by,
             detail,
         } => {
-            let action = crate::chat_actions::held_turn(tx, session, provider, at)?;
-            crate::chat_actions::decide(tx, &action.id, *approve, by, detail.as_deref(), seq, r)?;
+            let held = crate::chat_turns::held_turn(tx, session, at)?;
+            crate::chat_turns::decide(tx, &held.id, *approve, by, detail.as_deref(), seq, r)?;
             Ok(UserOutcome {
-                id: action.id,
+                id: held.id,
                 repeat: false,
             })
         }

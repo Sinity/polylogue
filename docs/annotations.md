@@ -395,7 +395,7 @@ A bracketed address at the start of a line of text written through Polylogue's o
 
 ## Authorship
 
-Every authored record in Polylogue (annotations, alternates, withdrawals, judgments, settings, saved results, deliveries, chat actions, provider import jobs) stores who wrote it and how it arrived. The records themselves are [annotations.md](annotations.md); how captured messages record who wrote them is [sessions.md](sessions.md#message-authorship). Agents are primary users with no fewer powers than the operator; what distinguishes the operator is authorship, which the daemon computes and no caller supplies.
+Every authored record in Polylogue (annotations, alternates, withdrawals, judgments, settings, saved results, deliveries, provider import jobs) stores who wrote it and how it arrived. The records themselves are [annotations.md](annotations.md); how captured messages record who wrote them is [sessions.md](sessions.md#message-authorship). Agents are primary users with no fewer powers than the operator; what distinguishes the operator is authorship, which the daemon computes and no caller supplies.
 
 ### What is recorded
 

@@ -578,7 +578,7 @@ pub(crate) fn import_job_part(a: &Aliases, now: i64, part: &str) -> String {
     let fold = a.expand(&format!(
         "(SELECT pl_import_job('{part}',{now},{{r}}_ev.kind,{{r}}_ev.by,{{r}}_ev.at ORDER BY {order}) \
          FROM authored.import_job_event {{r}}_ev WHERE {{r}}_ev.job={{r}}.id)",
-        order = crate::chat_actions::event_order!("{r}.execution", "{r}_ev", ""),
+        order = crate::authored_records::event_order!("{r}.execution", "{r}_ev", ""),
     ));
     if part == "state" {
         format!("coalesce({fold},'waiting')")
@@ -592,46 +592,20 @@ pub(crate) fn import_job_state(a: &Aliases, now: i64) -> String {
 pub(crate) fn import_job_holder(a: &Aliases, now: i64) -> String {
     import_job_part(a, now, "claimed_by")
 }
-/// Where a chat action stands at `now`, or its holder, by the model's rule.
-pub(crate) fn chat_action_part(a: &Aliases, now: i64, part: &str) -> String {
-    let fold = a.expand(&format!(
-        concat!(
-            "(SELECT pl_chat_action('{part}',{now},{{r}}.needs_approval,{{r}}_ev.kind,{{r}}_ev.phase,{{r}}_ev.by,{{r}}_ev.at ORDER BY {order}) ",
-            "FROM authored.chat_action_event {{r}}_ev WHERE {{r}}_ev.action={{r}}.id)",
-        ),
-        order = crate::chat_actions::event_order!("{r}.execution", "{r}_ev", ""),
-        part = part,
-        now = now,
-    ));
-    if part == "state" {
-        a.expand(&format!(
-            "coalesce({fold},CASE WHEN {{r}}.needs_approval THEN 'awaiting_approval' ELSE 'queued' END)"
-        ))
-    } else {
-        fold
-    }
+/// The web-chat turn a delivery carries and where it stands at `now`, by the
+/// model's rule over its events in order; NULL for another delivery.
+pub(crate) fn chat_turn(a: &Aliases, now: i64) -> String {
+    a.expand(&format!(
+        "(CASE WHEN {{r}}.chat IS NOT NULL THEN json_set((SELECT \
+         pl_chat_turn({now},{{r}}.chat,{{r}}_ev.chat,{{r}}_ev.detail,{{r}}_ev.at ORDER BY {order}) \
+         FROM (SELECT 1) LEFT JOIN authored.delivery_event {{r}}_ev ON {{r}}_ev.delivery={{r}}.id),\
+         '$.text',pl_text({{r}}.body)) END)",
+        order = crate::authored_records::event_order!("{r}.execution", "{r}_ev", ""),
+    ))
 }
-pub(crate) fn chat_action_state(a: &Aliases, now: i64) -> String {
-    chat_action_part(a, now, "state")
+pub(crate) fn chat_turn_state(a: &Aliases, now: i64) -> String {
+    format!("json_extract({},'$.state')", chat_turn(a, now))
 }
-pub(crate) fn chat_action_holder(a: &Aliases, now: i64) -> String {
-    chat_action_part(a, now, "claimed_by")
-}
-
-/// The files a chat action sends, in the order the extension sends them.
-pub(crate) const CHAT_ACTION_ATTACHMENTS: &str = "(SELECT json_group_array(json_object('name',{r}_at.name,'media_type',{r}_at.media_type,'size',{r}_at.size)) FROM (SELECT name,media_type,size FROM authored.chat_action_attachment WHERE action={r}.id ORDER BY id) {r}_at)";
-pub(crate) const CHAT_ACTION_UPDATED: &str = "coalesce((SELECT max({r}_ev.at) FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id),{r}.created_at)";
-pub(crate) const CHAT_ACTION_PHASE: &str = concat!(
-    "coalesce((SELECT {r}_ev.phase FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY ",
-    crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
-    " LIMIT 1),'queued')"
-);
-pub(crate) const CHAT_ACTION_DETAIL: &str = concat!(
-    "(SELECT {r}_ev.detail FROM authored.chat_action_event {r}_ev WHERE {r}_ev.action={r}.id ORDER BY ",
-    crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
-    " LIMIT 1)"
-);
-pub(crate) const CHAT_ACTION_KIND: &str = "CASE WHEN {r}.stage_only THEN 'draft' ELSE 'submit' END";
 
 /// One of a job's counts as its latest event reports it.
 macro_rules! import_job_count {
@@ -640,7 +614,7 @@ macro_rules! import_job_count {
             "(SELECT {r}_ev.",
             $column,
             " FROM authored.import_job_event {r}_ev WHERE {r}_ev.job={r}.id ORDER BY ",
-            crate::chat_actions::event_order!("{r}.execution", "{r}_ev", " DESC"),
+            crate::authored_records::event_order!("{r}.execution", "{r}_ev", " DESC"),
             " LIMIT 1)"
         )
     };
