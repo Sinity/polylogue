@@ -184,6 +184,9 @@ export class ChatActions {
       const initial = await this.inPage({ tabId: tab.id }, attachmentInPage, [action.id, runId, "begin"]);
       if (!initial.result?.ok) throw new Error("protocol_attachment_run_mismatch");
       target = { tabId: tab.id, documentIds: [initial.documentId] };
+      // The functions run in the page use the provider script. Asking the page
+      // adds the scripts when Chrome has not.
+      await askPage(this.chrome, tab.id, { type: "page" });
       const scope = action.submit ? await this.scope(tab.id, action.id, runId, false) : null;
       await this.passFiles(action, claim, target);
       await renew();

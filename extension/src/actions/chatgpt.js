@@ -1,6 +1,8 @@
 // Turns the extension drafts or sends in ChatGPT for Polylogue's chat
-// actions. The functions below run in the extension’s isolated world, so
-// each one is self-contained.
+// actions. Chrome serializes each function below into the extension's
+// isolated world of the page, so it can use nothing else from this module.
+// The provider script runs in the same world and is what reads the page's
+// conversation and messages.
 
 /** The outcome a failed chat action reports, from its error text. */
 export function failureOutcome(value, retryAfterSeconds = null) {
@@ -104,8 +106,6 @@ export function observeInPage(actionId, runId) {
 
 /** Perform all slow, reversible page work before asking for a grant. */
 export async function chatActionInPage(action, runId, hosts) {
-  // chrome.scripting serializes this function into the page, so every
-  // helper lives inside it.
   const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
   const textOf = (node) => String(node?.innerText || node?.textContent || "").trim();
   const normalizedText = (value) => String(value || "").replace(/\s+/g, " ").trim();
@@ -230,24 +230,8 @@ export async function chatActionInPage(action, runId, hosts) {
     }
     return null;
   };
-  const conversationIdFromLocation = () => {
-    const parts = location.pathname.split("/").filter(Boolean);
-    const marker = parts.indexOf("c");
-    return marker >= 0 ? parts[marker + 1] || null : null;
-  };
-  // This function runs in the provider's page world, away from the capture
-  // adapter. A current prompt has a bubble and one ID in its search wrapper.
-  const domUserMessages = () => [...document.querySelectorAll(
-    '[data-message-author-role="user"][data-message-id], main [data-chatgpt-search-message-ids]',
-  )].flatMap((node) => {
-    const directId = node.getAttribute("data-message-id");
-    if (directId && node.getAttribute("data-message-author-role") === "user") {
-      return [{ id: directId, text: normalizedText(textOf(node)) }];
-    }
-    const bubble = node.querySelector("[data-user-message-bubble]");
-    const id = node.getAttribute("data-chatgpt-search-message-ids");
-    return bubble && id && /^[\w-]+$/.test(id) ? [{ id, text: normalizedText(textOf(bubble)) }] : [];
-  });
+  const provider = globalThis.polylogueProvider;
+  const shownConversation = () => provider.conversationId(location.href);
 
   // Upload evidence is read from the composer alone, never the whole page,
   // where an earlier message or an error can mention the same file name.
@@ -275,7 +259,7 @@ export async function chatActionInPage(action, runId, hosts) {
     if (action.provider !== "chatgpt") throw new Error("unsupported provider target mismatch");
     const preparedUrl = location.href;
     const reply = Boolean(action.conversation);
-    const locationConversationId = conversationIdFromLocation();
+    const locationConversationId = shownConversation();
     if (!reply && locationConversationId) throw new Error("protocol_new_conversation_target_required");
     if (reply && locationConversationId !== action.conversation) throw new Error("protocol_reply_target_mismatch");
     if (action.project && (!expectedProject || location.pathname.match(/^\/g\/(g-p-[A-Za-z0-9]+)(?:[-/]|$)/)?.[1] !== expectedProject)) {
@@ -449,17 +433,17 @@ export async function chatActionInPage(action, runId, hosts) {
     };
     attachmentState.submit = (baseline) => {
       attachmentState.verify();
-      const previous = new Set([...(baseline?.ids || []), ...domUserMessages().map((message) => message.id)]);
+      const previous = new Set([...(baseline?.ids || []), ...provider.userMessages().map((message) => message.id)]);
       const clickedAt = Math.floor(Date.now() / 1000) * 1000;
       pointerClick(send);
       let conversation = action.conversation;
       return waitFor(() => {
-        const current = conversationIdFromLocation();
+        const current = shownConversation();
         if (!current && !conversation && location.href === preparedUrl) return null;
         if (!current || (conversation && conversation !== current)) throw new Error("chat_document_changed");
         conversation = current;
-        const fresh = new Set(domUserMessages().filter((message) => !previous.has(message.id)
-          && message.text === expectedText).map((message) => message.id));
+        const fresh = new Set(provider.userMessages().filter((message) => !previous.has(message.id)
+          && normalizedText(message.text) === expectedText).map((message) => message.id));
         if (fresh.size > 1) throw new Error("ambiguous_provider_turn");
         if (fresh.size === 1) return { conversation, turn: [...fresh][0], url: location.href, clickedAt };
         return null;

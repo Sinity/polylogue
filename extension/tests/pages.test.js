@@ -769,7 +769,7 @@ it("checks fresh scope inside the one-shot document dispatch after a grant", asy
 });
 
 it("refuses a requested effort on an account whose model switcher has no effort menu", async () => {
-  const { window } = page("https://chatgpt.com/", [], {
+  const { window } = page("https://chatgpt.com/", ["content/chatgpt.js"], {
     html: "<body><div id='prompt-textarea'></div><button data-testid='model-switcher-dropdown-button'>Model</button></body>",
   });
   const execute = window.eval(`(${chatActionInPage.toString()})`);
