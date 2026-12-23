@@ -187,37 +187,29 @@ including execution counts, VM and full-scan steps, busy waits, log frames
 and query plans. The `sqlite.*` figures cover the entire writer connection, with rates per visible message on a completed rebuild. The `writer.*` figures still cover the work of the writer per message it processed. Earlier builds lack the SQLite profile. A complete profiled
 run with an expected count requires writer measurements.
 
-### Convergence release acceptance
+### Release measurement
 
-Before queueing a release, note what it makes Polylogue compute again: for a
-parser change, the origins and stored chains the new version reaches; for an
-index rule or schema change, the groups that are emptied and the groups that
-depend on them. When that reaches a large part of the archive or noticeably
-changes how long catch-up takes, measure it before release on a bounded,
-representative sample on the reference host, and hold the pull request
-while the result is pending. A measurement of the same code, the same work
-and the same sample can be reused.
+Before a release, note what it makes Polylogue compute again: for a parser
+change, the origins and stored chains the new version reaches; for an index
+rule or schema change, the groups that are emptied and the groups that
+depend on them. When that is a large part of the archive, or noticeably
+changes how long catch-up takes, measure a representative sample for a few
+minutes on the reference host. A measurement of the same code, the same
+work and the same sample can be reused.
 
-Run `bench cold` (sources read into an empty archive), `bench reindex` (the
-same sample's stored originals into an empty index, discovery off) and, for
-an upgrade, `bench reparse --upgrade` from the previous release's finished
-index. Compare the results with the ordinary reader against what the change
-should produce.
+Choose the bench that does the work in question: `bench cold` (sources read
+into an empty archive), `bench reindex` (the same sample's stored originals
+into an empty index, discovery off) or `bench reparse --upgrade` (from the
+previous release's finished index). Include the main affected origins and a
+long or overlapping chain, and search and read while it runs.
 
-Report the time until messages are visible, search is complete and
-summaries are computed; the logical bytes affected; disk reads and writes;
-CPU; peak memory; and the stage that limits the rate. Cover the main
-affected origins and long or overlapping chains. Check source ranges, which
-statement supplies each field, foreground latency and reads of recent
-sessions. Add files during the run and check that they are kept once and
-caught up. Where the change can affect them, check a read pinned to an
-older position and a restart at the changed boundary. Report the fixed
-sample and files added during the run separately.
-
-Link the private measurement from the release evidence and apply the
-[targets](architecture.md#targets). A run stopped early shows only the work
-done by then. Scaling claims need several sample sizes; keep a full run for
-a structural change that needs it.
+Report the rate, the stage that limits it, peak memory, how searches
+answered meanwhile, and what the sample leaves out. A sample shows a slow
+stage; it does not establish the time of a full run. The
+[targets](architecture.md#targets) are goals: a release that misses them can
+go out, and the live catch-up then gives the full time. What a release must
+not do is lose or alter an original input, an authored record or a paid
+vector.
 
 ## Row dictionary
 

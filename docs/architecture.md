@@ -728,8 +728,9 @@ measurements keep their original workloads and timing boundaries.)
 Compare matched representative inputs before a costly full run. Report
 absolute times and coverage for each sample. A sample or a rate projection
 cannot establish a full-population time. Use throughput, including the
-40 MB/s fresh-file benchmark, to diagnose stages. Release decisions use the
-end-to-end measurements above alongside correctness, keeping every original, and latency.
+40 MB/s fresh-file benchmark, to diagnose stages. The targets are goals, not
+release conditions; [release measurement](testing.md#release-measurement)
+says what is measured before a release.
 
 For parser changes that invalidate a substantial population, compare ordinary
 replacement from a complete predecessor index against fresh construction
