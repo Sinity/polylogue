@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 8);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -665,6 +665,10 @@ impl ClaudeCode {
         let Some(session) = self.session(parser_state, v, record_session, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
+        for text in delivered_texts(v.get("attachment").unwrap_or(&Json::Null)) {
+            out.links
+                .extend(crate::session_references::injected(&session, text));
+        }
         let at = v.get("timestamp").and_then(time::rfc3339);
         let mut invalid = None;
         if let Some(failed) = v.get("attachment").and_then(|a| a.get("failedMcpServers")) {
@@ -1149,6 +1153,26 @@ fn link_at(
         call_id,
         ..Link::new(kind, parent, child, evidence.to_owned())
     });
+}
+
+/// The texts an attachment put in front of the model from outside the
+/// session: a hook's context, or another process's message that a running
+/// turn took.
+fn delivered_texts(attachment: &Json) -> Vec<&str> {
+    match attachment.str("type") {
+        Some("hook_additional_context") => match attachment.get("content") {
+            Some(Json::Array(texts)) => texts.iter().filter_map(Json::as_str).collect(),
+            Some(Json::String(text)) => vec![text],
+            _ => Vec::new(),
+        },
+        Some("queued_command") => attachment
+            .get("origin")
+            .filter(|origin| origin.str("kind") == Some("peer"))
+            .and_then(|origin| origin.str("body"))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The record's parent as the source names it.
