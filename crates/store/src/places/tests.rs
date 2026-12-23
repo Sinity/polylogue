@@ -405,6 +405,39 @@ fn a_repository_without_remote_or_commits_and_an_unrecorded_one_are_unknown() {
     assert!(ids(&w, "repo:empty").is_empty());
 }
 
+/// A checkout without a remote in a directory called `repo` is named after
+/// the directory above, where its notes are filed; a remote names it first.
+#[test]
+fn a_checkout_in_a_directory_called_repo_is_named_after_the_one_above() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/home/op/morrow/repo", None, &["abc"]),
+            checkout("/home/op/kestrel", None, &["def"]),
+            checkout(
+                "/home/op/shelf/repo",
+                Some("https://example.org/op/lantern"),
+                &[],
+            ),
+        ],
+    );
+    w.write_session(session("s", "/home/op/morrow/repo/src", 1), vec![]);
+    assert_eq!(ids(&w, "repo:morrow"), ["s"]);
+    assert!(ids(&w, "repo:repo").is_empty());
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let names = |directory: &str| reader.names_at(&[directory.into()]).unwrap();
+    assert_eq!(names("/home/op/morrow/repo/src"), ["morrow"]);
+    assert_eq!(names("/home/op/kestrel"), ["kestrel"]);
+    // The same before any lookup has recorded the checkout.
+    assert_eq!(names("/home/op/heron/repo"), ["heron"]);
+    assert_eq!(
+        names("/home/op/shelf/repo"),
+        ["lantern", "op/lantern", "example.org/op/lantern"]
+    );
+}
+
 /// One turn's responses take the turn's own evidence, the next turn's first
 /// response what was carried, and one with two repositories is shared.
 #[test]

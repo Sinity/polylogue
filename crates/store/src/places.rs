@@ -414,6 +414,16 @@ fn composed(path: &str, mut statements: Vec<Statement>) -> Vec<Stretch> {
     stretches
 }
 
+/// What a directory is called where no remote names it: its own name, or for
+/// `PROJECT/repo` that of the directory above, which says what it is.
+fn directory_name(directory: &str) -> Option<&str> {
+    let mut parts = directory.rsplit('/').filter(|part| !part.is_empty());
+    match parts.next()? {
+        "repo" => parts.next().or(Some("repo")),
+        name => Some(name),
+    }
+}
+
 /// What statements that agree say together, over all time.
 fn stretch(path: &str, run: &[Statement]) -> Stretch {
     let latest = |pick: fn(&Stated) -> Option<&String>| {
@@ -428,11 +438,6 @@ fn stretch(path: &str, run: &[Statement]) -> Stretch {
         .find(|s| s.said.remote.is_some())
         .or(run.last())
         .and_then(|s| s.said.repository.clone());
-    let base = |path: &str| {
-        path.rsplit('/')
-            .find(|part| !part.is_empty())
-            .map(str::to_owned)
-    };
     let name = remote
         .as_deref()
         .and_then(|remote| {
@@ -444,7 +449,7 @@ fn stretch(path: &str, run: &[Statement]) -> Stretch {
         .map(str::to_owned)
         .or_else(|| {
             let home = main.as_deref().or(holds_git.then_some(path))?;
-            base(home)
+            directory_name(home).map(str::to_owned)
         });
     let from = run.iter().filter_map(|s| s.from).min();
     let until = run.iter().filter_map(|s| s.until.or(s.from)).max();

@@ -81,13 +81,7 @@ impl Project<'_> {
         self.repository
             .as_ref()
             .and_then(|r| r.name)
-            .unwrap_or_else(|| {
-                self.home
-                    .rsplit('/')
-                    .next()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or(&self.home)
-            })
+            .unwrap_or_else(|| super::directory_name(&self.home).unwrap_or(&self.home))
     }
 
     /// Whether `value` names the project of `directory`: its repository, an
