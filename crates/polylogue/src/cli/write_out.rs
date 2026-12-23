@@ -292,9 +292,9 @@ fn page_notes(client: &crate::config::Client, answer: &command_surface::Answer<s
 
 /// Not a terminal: the page on standard output, then its notes and the
 /// command that continues it on standard error. The continuation is printed
-/// with the caller's own format: a read that named none is rendered here from
-/// the daemon's JSON, so its next page names none either (the daemon reads
-/// JSON for an absent format, the format its cursor was sealed with).
+/// with the caller's own format: a read that named none was sent as the
+/// terminal format its cursor was sealed with, and so is its next page, which
+/// names none either.
 fn one_page(
     client: &crate::config::Client,
     page: &ReadPage,

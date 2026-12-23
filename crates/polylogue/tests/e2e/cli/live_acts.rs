@@ -74,8 +74,7 @@ fn fixture(root: &Path, harness: &str, script: &str) -> (crate::Fixture, super::
     let bin = fake_harness(root, harness, script);
     // A runtime directory too long for a socket address, shared by the
     // daemon and its clients.
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
-        .with_runtime(root.join("runtime").join("r".repeat(108)));
+    let env = crate::Fixture::under(root).with_runtime(root.join("runtime").join("r".repeat(108)));
     let mut command = env.command();
     command.env("PATH", env.path_with(&bin));
     let daemon = start_daemon_with(&env, command);
@@ -154,7 +153,7 @@ fn hosted_start_reports_the_harness_exit_and_records_why_it_ended() {
 fn a_host_started_without_capture_leaves_the_spool_untouched() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
-    let env = crate::Fixture::new(&dir.join("archive"), &dir.join("home"), &dir.join("config"));
+    let env = crate::Fixture::under(dir);
     let bin = fake_harness(
         dir,
         "claude",

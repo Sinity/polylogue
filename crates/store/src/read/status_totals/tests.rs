@@ -1,10 +1,8 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, bash, prose, sid};
 use polylogue_model::{IdKind, MessageRow, Output, Session, SessionKind};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn exercise(sessions: u32) -> usize {
+fn exercise(sessions: u32) -> u64 {
     let mut archive = WriterArchive::new();
     let now = 24 * 60 * 60_000;
     let mut output = Output::default();
@@ -54,30 +52,21 @@ fn exercise(sessions: u32) -> usize {
             |row| <(u64, u64, u64)>::try_from(row),
         )
         .unwrap();
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&ticks);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    // The live worker can observe a commit before the next status request.
-    let observed = new.running_candidates(now).unwrap();
-    assert!(observed.roots().is_empty());
-    assert!(observed.edited_files(now).is_empty());
-    assert_eq!(observed.untils(now).len(), 1);
-    let totals = new.visible_activity_counts().unwrap();
-    let origins = new.origin_sessions().unwrap();
-    let running = new.running_candidates(now).unwrap().at(now);
-    // Status restarts after quota. A commit during that read makes the
-    // origin counts the first consumer of a newer snapshot.
-    archive.write("fresh", prose("fresh", 0, now + 10, "newest"));
-    new.restart().unwrap();
-    let latest = new.origin_sessions().unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let ((totals, origins, running, latest), steps) = crate::fixture::steps(conn, |_| {
+        // The live worker can observe a commit before the next status request.
+        let observed = new.running_candidates(now).unwrap();
+        assert!(observed.roots().is_empty());
+        assert!(observed.edited_files(now).is_empty());
+        assert_eq!(observed.untils(now).len(), 1);
+        let totals = new.visible_activity_counts().unwrap();
+        let origins = new.origin_sessions().unwrap();
+        let running = new.running_candidates(now).unwrap().at(now);
+        // Status restarts after quota. A commit during that read makes the
+        // origin counts the first consumer of a newer snapshot.
+        archive.write("fresh", prose("fresh", 0, now + 10, "newest"));
+        new.restart().unwrap();
+        (totals, origins, running, new.origin_sessions().unwrap())
+    });
     assert_eq!(old.origin_sessions().unwrap(), old_origins);
     assert_eq!(old.running_candidates(now).unwrap().at(now), cold);
     assert_eq!(origins.len(), 1);
@@ -92,7 +81,7 @@ fn exercise(sessions: u32) -> usize {
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].sessions, u64::from(sessions) + 1);
     assert_eq!(latest[0].newest_active.unwrap().unix_ms(), now + 10);
-    ticks.load(Ordering::Relaxed)
+    steps
 }
 
 #[test]
@@ -267,26 +256,12 @@ fn side_file_status_follows_classification_and_reuses_unchanged_totals() {
     );
     archive.write("unrelated", prose("unrelated", 0, 1000, "hello"));
     let same = pool.reader().unwrap();
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let noted = Arc::clone(&ticks);
-    let conn = same.conn().unwrap();
-    conn.progress_handler(
-        1000,
-        Some(move || {
-            noted.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    assert_eq!(
-        same.side_files().unwrap().as_slice(),
-        std::slice::from_ref(&seeded)
-    );
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    assert_eq!(
-        ticks.load(Ordering::Relaxed),
-        0,
-        "read the unchanged side-file population"
+    let (unchanged, steps) =
+        crate::fixture::steps(same.conn().unwrap(), |_| same.side_files().unwrap());
+    assert_eq!(unchanged.as_slice(), std::slice::from_ref(&seeded));
+    assert!(
+        steps < 1_000,
+        "read the 1,000 unchanged side files: {steps} steps"
     );
     drop(same);
 
