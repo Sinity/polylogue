@@ -131,7 +131,7 @@ fn visible(reader: &Reader<'_>, source: &Source, options: &ReadOptions) -> Resul
     let selected = reader
         .select_messages(session, false)?
         .for_blocks(&[], false);
-    let Some(from) = selected.locate(Some(message))? else {
+    let Some(from) = selected.locate(message)? else {
         return Ok(false);
     };
     let mut shown = false;

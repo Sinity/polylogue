@@ -357,13 +357,10 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("17.ndjson");
     let registry = OpenCalls::new(directory.path().into());
-    for (provider, parent) in [
-        ("hermes", "hermes:default:p1"),
-        ("gemini-cli", "gemini-cli:p1"),
-    ] {
+    for (provider, parent, event) in [("gemini-cli", "gemini-cli:p1", "BeforeTool")] {
         append(
             &path,
-            json!({"harness_pid":17,"at_ns":now_ns(),"provider":provider,"event":"PreToolUse","session_id":"p1",
+            json!({"harness_pid":17,"at_ns":now_ns(),"provider":provider,"event":event,"session_id":"p1",
                 "payload":{"tool_use_id":"t9","agent_id":"sub1"}}),
         );
         for (via, terminal) in [(Via::Mcp, false), (Via::Cli, true), (Via::Web, false)] {

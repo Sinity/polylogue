@@ -27,19 +27,15 @@ fn help_pages_declarations_and_lines_explain_queries() {
     .unwrap();
     assert_eq!(second["subject"], "fields");
     assert_ne!(page["entries"], second["entries"]);
-    let query: serde_json::Value = serde_json::from_str(
-        &call(
-            &archive,
-            "rows",
-            args(json!({"selection": "tool_calls where outcome:error", "explain":true})),
-        )
-        .unwrap(),
+    let query = call(
+        &archive,
+        "rows",
+        args(json!({"selection": "tool_calls where outcome:error", "explain":true})),
     )
     .unwrap();
-    assert_eq!(
-        query["plan"]["explanation"]["program"]["unit"],
-        "tool_calls"
-    );
+    let (_, plan) = query.split_once("plan:\n").unwrap();
+    let plan: serde_json::Value = serde_json::from_str(plan).unwrap();
+    assert_eq!(plan["explanation"]["program"]["unit"], "tool_calls");
     let error = call(
         &archive,
         "rows",

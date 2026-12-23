@@ -24,16 +24,25 @@
   }
 
   // A temporary chat never shows its ID in the address; the page fetched
-  // its conversation by ID, and the browser's resource list names it. The
+  // its conversation by ID, and the browser's resource entries name it. The
   // page reads either the whole conversation or, in its paged layout,
-  // `/backend-api/conversations/<id>?num_turns=…`.
+  // `/backend-api/conversations/<id>?num_turns=…`. The entries are observed
+  // as they come: the browser's own list of them stops when it is full.
+  let lastFetched = null;
+  function noteFetched(entries) {
+    for (const entry of entries) {
+      const url = new URL(entry.name, location.href);
+      const id = url.origin === location.origin
+        && url.pathname.match(/^\/backend-api\/conversations?\/([A-Za-z0-9-]+)\/?$/)?.[1];
+      if (id) lastFetched = id;
+    }
+  }
+  const fetches = new PerformanceObserver((list) => noteFetched(list.getEntries()));
+  fetches.observe({ type: "resource", buffered: true });
+
   function temporaryId() {
-    const ids = performance.getEntriesByType("resource")
-      .map((entry) => new URL(entry.name, location.href))
-      .filter((url) => url.origin === location.origin)
-      .map((url) => url.pathname.match(/^\/backend-api\/conversations?\/([A-Za-z0-9-]+)\/?$/)?.[1])
-      .filter(Boolean);
-    return ids.at(-1) || null;
+    noteFetched(fetches.takeRecords());
+    return lastFetched;
   }
 
   // The conversation's own page: this one, or where it would open.

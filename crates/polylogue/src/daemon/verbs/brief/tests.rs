@@ -349,12 +349,12 @@ fn brief_full_page_cited_within_budget() {
     );
     let overflow = scoped_page("full", None, &"excess ".repeat(2000), 1000);
     assert!(
-        overflow.contains("polylogue page:team read")
-            && !overflow.contains("excess")
+        overflow.contains("(its first ")
+            && overflow.contains("all of it: `polylogue page:")
             && overflow.len() <= 4000,
         "{overflow}"
     );
-    assert!(!scoped_page("off", None, "Held evidence", 2000).contains("page:team"));
+    assert!(!scoped_page("off", None, "Held evidence", 2000).contains("Team work"));
 }
 
 #[test]

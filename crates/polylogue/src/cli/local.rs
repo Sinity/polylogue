@@ -249,40 +249,24 @@ fn install_with_output(
     json: bool,
     output: &mut dyn std::io::Write,
 ) -> ExitCode {
-    let target = arguments.target.as_str();
-    if arguments.instructions {
-        return installed(
-            client,
-            json,
-            instructions::install(client, arguments, json, output),
-            polylogue_model::Code::BadRequest,
-        );
-    }
-    if matches!(target, "zsh" | "bash" | "fish") {
-        return installed(
-            client,
-            json,
-            shell::install(client, arguments, json, output),
-            polylogue_model::Code::BadRequest,
-        );
-    }
-    if target == "chrome" {
-        return install_chrome(client, arguments, json, output);
-    }
-    let Some(harness) = crate::hook::Harness::parse(target) else {
-        return fail(
-            client.output,
-            json,
-            polylogue_model::Code::BadRequest,
-            &format!(
-                "`{target}` is not an install target; targets are claude-code, codex, gemini-cli, hermes, chrome, zsh, bash, fish and drive"
-            ),
-        );
+    let result = match arguments.target.as_str() {
+        _ if arguments.instructions => instructions::install(client, arguments, json, output),
+        "zsh" | "bash" | "fish" => shell::install(client, arguments, json, output),
+        "chrome" => install_chrome(client, arguments, json, output),
+        target => match crate::hook::Harness::parse(target) {
+            Some(harness) => harness::install(client, arguments, harness, json, output),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "`{target}` is not an install target; targets are claude-code, codex, gemini-cli, hermes, chrome, zsh, bash, fish and drive"
+                ),
+            )),
+        },
     };
-    installed(
-        client,
+    installed_by(
+        client.output,
         json,
-        harness::install(client, arguments, harness, json, output),
+        result,
         polylogue_model::Code::BadRequest,
     )
 }
@@ -465,132 +449,44 @@ fn install_chrome(
     arguments: &arguments::Install,
     json: bool,
     output: &mut dyn std::io::Write,
-) -> ExitCode {
-    let remove = arguments.remove;
-    let dry_run = arguments.dry_run;
-    let manifest = if remove {
-        None
+) -> std::io::Result<()> {
+    use crate::installation::{Part, Request, Whole};
+    let manifest = if arguments.remove {
+        Vec::new()
     } else {
         let id = arguments
             .extension_id
             .as_deref()
             .unwrap_or(crate::browser::native::CHROME_EXTENSION_ID);
         if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
-            return fail(
-                client.output,
-                json,
-                polylogue_model::Code::BadRequest,
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
                 "`--extension-id` uses the 32 letters a through p shown in chrome://extensions",
-            );
+            ));
         }
         let program = arguments.program.as_deref().unwrap_or("polylogue");
-        let binary = match browser_program(program, &client.programs) {
-            Ok(binary) => binary,
-            Err(error) => {
-                return fail(
-                    client.output,
-                    json,
-                    polylogue_model::Code::Io,
-                    &error.to_string(),
-                );
-            }
-        };
-        match serde_json::to_vec_pretty(&crate::browser::native::manifest(&binary, id)) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                return fail(
-                    client.output,
-                    json,
-                    polylogue_model::Code::Io,
-                    &error.to_string(),
-                );
-            }
-        }
+        let binary = browser_program(program, &client.programs)?;
+        serde_json::to_vec_pretty(&crate::browser::native::manifest(&binary, id))?
     };
-    let result = (|| -> std::io::Result<()> {
-        if dry_run && !remove {
-            let manifest = manifest.as_deref().expect("an install has a manifest");
-            if json {
-                let files: Vec<_> = host_manifest_dirs(&client.paths.config)
-                    .into_iter()
-                    .map(|directory| directory.join(format!("{}.json", crate::browser::HOST_NAME)))
-                    .collect();
-                let content: serde_json::Value =
-                    serde_json::from_slice(manifest).map_err(std::io::Error::other)?;
-                return writeln!(
-                    output,
-                    "{}",
-                    serde_json::json!({"dry_run": true, "files": files, "content": content})
-                );
-            }
-            return output.write_all(manifest);
-        }
-        let mut changed = Vec::new();
-        let name = format!("{}.json", crate::browser::HOST_NAME);
-        for directory in host_manifest_dirs(&client.paths.config) {
-            let path = directory.join(&name);
-            let file = crate::installation::File::read(&path).map_err(|error| {
-                if path.is_symlink() {
-                    std::io::Error::other(format!(
-                        "{error}; print the managed manifest with `polylogue install chrome --dry-run`"
-                    ))
-                } else {
-                    error
-                }
-            })?;
-            if remove {
-                let installed = file.current().is_some_and(installed_chrome_manifest);
-                if !installed && file.backup().is_none() {
-                    continue;
-                }
-                let restored = file.current().is_some() && file.current() == file.backup();
-                if file.current().is_some() && !installed && !restored {
-                    return Err(std::io::Error::other(format!(
-                        "{} changed after installation; its original bytes remain in {}",
-                        path.display(),
-                        crate::installation::backup_path(&path).display()
-                    )));
-                }
-                if !dry_run {
-                    eprintln!("uninstalling {}", path.display());
-                    file.restore()?;
-                }
-            } else {
-                eprintln!("installing {}", path.display());
-                file.write(manifest.as_deref().expect("an install has a manifest"))?;
-            }
-            changed.push(path);
-        }
-        if json {
-            let mut report = serde_json::json!({"removed":remove,"files":changed});
-            if dry_run {
-                report["dry_run"] = true.into();
-            }
-            writeln!(output, "{report}")?;
-        } else {
-            let action = match (remove, dry_run) {
-                (true, true) => "would uninstall",
-                (true, false) => "uninstalled",
-                (false, _) => "installed",
-            };
-            for path in &changed {
-                writeln!(output, "{action} {}", path.display())?;
-            }
-            if changed.is_empty() {
-                writeln!(output, "nothing to remove")?;
-            }
-        }
-        Ok(())
-    })();
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => fail(
-            client.output,
-            json,
-            polylogue_model::Code::Io,
-            &error.to_string(),
-        ),
-    }
+    let parts: Vec<Part<'_>> = host_manifest_dirs(&client.paths.config)
+        .into_iter()
+        .map(|directory| Part {
+            path: directory.join(format!("{}.json", crate::browser::HOST_NAME)),
+            role: "browser host manifest",
+            content: Box::new(Whole {
+                bytes: manifest.clone(),
+                ours: Box::new(installed_chrome_manifest),
+            }),
+        })
+        .collect();
+    let request = Request {
+        remove: arguments.remove,
+        dry_run: arguments.dry_run,
+        json,
+        parts_alone: true,
+        preview: "polylogue install chrome --dry-run".into(),
+    };
+    crate::installation::run(&parts, &request, output).map(|_| ())
 }
 
 fn browser_program(

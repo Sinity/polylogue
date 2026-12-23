@@ -104,22 +104,35 @@ pub fn duration(ms: u64, finest: DurationUnit) -> String {
     }
 }
 
-/// `text` cut to `cells` display cells. Colour sequences are kept and take
-/// no cells. With `ellipsis`, a cut text ends in `…` inside the width; a
-/// cut text that held colours ends by resetting them.
-pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
+/// The display cells of `text`; colour sequences take none.
+fn width(text: &str) -> usize {
     use unicode_width::UnicodeWidthChar;
-    let mut visible = 0;
+    let mut cells = 0;
     let mut in_sequence = false;
     for c in text.chars() {
         match (in_sequence, c) {
             (false, '\x1b') => in_sequence = true,
             (true, 'm') => in_sequence = false,
             (true, _) => {}
-            (false, c) => visible += c.width().unwrap_or(0),
+            (false, c) => cells += c.width().unwrap_or(0),
         }
     }
-    if visible <= cells {
+    cells
+}
+
+/// How many rows `text` takes on a screen of `columns`, long lines wrapped.
+pub fn screen_rows(text: &str, columns: usize) -> usize {
+    text.lines()
+        .map(|line| width(line).div_ceil(columns.max(1)).max(1))
+        .sum()
+}
+
+/// `text` cut to `cells` display cells. Colour sequences are kept and take
+/// no cells. With `ellipsis`, a cut text ends in `…` inside the width; a
+/// cut text that held colours ends by resetting them.
+pub fn cut(text: &str, cells: usize, ellipsis: bool) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if width(text) <= cells {
         return text.to_owned();
     }
     let room = cells.saturating_sub(usize::from(ellipsis));

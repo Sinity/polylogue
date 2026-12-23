@@ -634,6 +634,8 @@ pub struct AssetTarget {
 /// A web chat: the page that shows one conversation is
 /// `https://<host>/<path>/<conversation id>`, with an optional declared prefix.
 pub struct WebChat {
+    /// What people call the provider.
+    pub label: &'static str,
     /// The names the browser extension gives this provider.
     pub extension_names: &'static [&'static str],
     /// The hosts that serve conversation pages, the current one first.
@@ -1294,6 +1296,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::chatgpt::recognize,
         open: crate::chatgpt::open,
         web: Some(WebChat {
+            label: "ChatGPT",
             extension_names: &["chatgpt"],
             hosts: &["chatgpt.com", "chat.openai.com"],
             home: "https://chatgpt.com/",
@@ -1339,6 +1342,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::claude_ai::recognize,
         open: crate::claude_ai::open,
         web: Some(WebChat {
+            label: "Claude",
             extension_names: &["claude-ai", "claude"],
             hosts: &["claude.ai"],
             home: "https://claude.ai/recents",
@@ -1382,6 +1386,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::ai_studio::recognize,
         open: crate::ai_studio::open,
         web: Some(WebChat {
+            label: "AI Studio",
             extension_names: &[],
             hosts: &["aistudio.google.com"],
             home: "https://aistudio.google.com/",
@@ -1437,6 +1442,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::gemini_app::recognize,
         open: crate::gemini_app::open,
         web: Some(WebChat {
+            label: "Gemini",
             extension_names: &["gemini"],
             hosts: &["gemini.google.com"],
             home: "https://gemini.google.com/app",
@@ -1461,6 +1467,7 @@ pub static ORIGINS: &[OriginSpec] = &[
         recognize: crate::grok::recognize,
         open: crate::grok::open,
         web: Some(WebChat {
+            label: "Grok",
             extension_names: &["grok"],
             hosts: &["grok.com"],
             home: "https://grok.com/",
@@ -1540,20 +1547,21 @@ pub fn web_chat_name(name: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// The browser extension's provider table (`extension/src/background/providers.js`),
+/// The browser extension's provider table (`extension/src/providers.js`),
 /// written from this registry by `cargo xtask gen`. Each
-/// provider the extension names gets its current host, the page it opens and
-/// the path segment before a conversation's ID; the extension's permissions
-/// and content scripts cover the current hosts only.
+/// provider the extension names gets its label, its current host, the page it
+/// opens and the path segment before a conversation's ID; the extension's
+/// permissions and content scripts cover the current hosts only.
 pub fn extension_providers_module() -> String {
     let mut out = String::from(
         "// Written by `cargo xtask gen` from Polylogue's origin\n\
          // registry (crates/sources/src/origin.rs); edit the registry, not this file.\n\
          //\n\
          // Each provider the extension captures, by the name the extension gives it:\n\
-         // the hosts that serve its conversation pages, the page opened to work in\n\
-         // when none is open, and the path segment before a conversation's ID.\n\
-         export const PROVIDERS = {\n",
+         // what people call it, the hosts that serve its conversation pages, the\n\
+         // page opened to work in when none is open, and the path segment before a\n\
+         // conversation's ID. A classic script, so pages and the worker read one table.\n\
+         globalThis.polylogueProviders = Object.freeze({\n",
     );
     for origin in ORIGINS {
         let Some(web) = &origin.web else { continue };
@@ -1562,14 +1570,15 @@ pub fn extension_providers_module() -> String {
         };
         let json = |value: &str| serde_json::to_string(value).expect("a string serializes");
         out.push_str(&format!(
-            "  {}: {{ hosts: [{}], home: {}, path: {} }},\n",
+            "  {}: {{ label: {}, hosts: [{}], home: {}, path: {} }},\n",
             json(name),
+            json(web.label),
             json(web.hosts[0]),
             json(web.home),
             json(web.path),
         ));
     }
-    out.push_str("};\n");
+    out.push_str("});\n");
     out
 }
 

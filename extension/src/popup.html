@@ -8,11 +8,11 @@
       :root {
         color-scheme: light dark;
         --ink: #172026; --muted: #5f6b76; --line: #d7dde2; --surface: #fff; --panel: #f4f7f9;
-        --ok: #17805a; --warn: #9a5b00; --bad: #ad2f2f; --neutral: #59636e; --accent: #325d8f;
+        --ok: #17805a; --warn: #9a5b00; --bad: #ad2f2f; --neutral: #59636e; --accent: #325d8f; --on-accent: #fff;
       }
       @media (prefers-color-scheme: dark) {
         :root { --ink: #eef1f6; --muted: #9aa4b2; --line: #2b3240; --surface: #0f1217; --panel: #161b22;
-          --ok: #4ec98f; --warn: #e6b552; --bad: #f06a6a; --neutral: #8b95a3; --accent: #78a6d8; }
+          --ok: #4ec98f; --warn: #e6b552; --bad: #f06a6a; --neutral: #8b95a3; --accent: #78a6d8; --on-accent: #0f1217; }
       }
       * { box-sizing: border-box; }
       body { width: 640px; min-height: 600px; margin: 0; color: var(--ink); background: var(--surface); font: 14px/1.45 system-ui, sans-serif; }
@@ -30,7 +30,7 @@
       .buttons { display: flex; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
       button { font: inherit; min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 8px;
         color: var(--ink); background: var(--surface); cursor: pointer; }
-      button.primary { color: #fff; background: var(--accent); border-color: var(--accent); }
+      button.primary { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
       button:disabled { opacity: .5; cursor: not-allowed; }
       ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
       li { display: grid; gap: 2px; }
@@ -56,7 +56,9 @@
         <div class="buttons">
           <button id="capture" class="primary">Capture now</button>
           <button id="reader">Open in Polylogue</button>
+          <button id="show-site" hidden>Show the Polylogue button on this site</button>
         </div>
+        <p id="page-error" class="meta" role="status"></p>
       </section>
 
       <section id="approvals-section" hidden aria-labelledby="approvals-heading">
@@ -77,16 +79,22 @@
       <section id="problems-section" hidden aria-labelledby="problems-heading">
         <h2 id="problems-heading">Recent problems</h2>
         <ul id="problems"></ul>
+        <details id="problems-older" hidden>
+          <summary id="problems-older-count" class="meta"></summary>
+          <ul id="problems-older-list"></ul>
+        </details>
       </section>
 
       <section aria-labelledby="settings-heading">
         <h2 id="settings-heading">Settings</h2>
         <label>Capture conversations as they change <input id="automatic" type="checkbox"></label>
         <label>Show the Polylogue button on chat pages <input id="panel" type="checkbox"></label>
+        <p id="settings-error" class="meta" role="status"></p>
         <p class="meta">Import a provider's older conversations with <code>polylogue import chatgpt</code>.</p>
         <p id="version" class="meta"></p>
       </section>
     </main>
+    <script src="providers.js"></script>
     <script src="capture_state.js"></script>
     <script src="wording.js"></script>
     <script src="popup.js"></script>

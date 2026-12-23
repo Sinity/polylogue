@@ -402,7 +402,7 @@ describe("a capture", () => {
     });
     expect((await extension.captureTab(1, "changed")).outcome).toBe("waiting");
     expect(await extension.outbox.count()).toBe(1);
-    const { problems } = await chrome.storage.session.get({ problems: [] });
+    const { problems } = await chrome.storage.local.get({ problems: [] });
     expect(problems[0].text).toContain("host_missing");
   });
 
@@ -632,15 +632,14 @@ describe("the background worker's own messages", () => {
   });
 
   it("stops automatic captures when they are switched off, and hides and shows the panel per site", async () => {
-    const { host, extension } = worker();
-    const { handlers } = extension;
+    const { chrome, host, extension } = worker();
     const tab = { id: 1, url: "https://chatgpt.com/c/c1" };
-    expect(await handlers["polylogue.settings"]({ automatic: false })).toMatchObject({ automatic: false, panel: true });
+    expect(await chrome.runtime.sendMessage({ type: "polylogue.settings", automatic: false })).toMatchObject({ automatic: false, panel: true });
     await extension.changed(1, "changed");
     expect(host.stored).toHaveLength(0);
-    await handlers["polylogue.hide-panel"]({ site: "chatgpt.com" });
-    expect((await extension.pageState(tab)).panel).toBe(false);
-    await handlers["polylogue.settings"]({ show_site: "chatgpt.com" });
+    await chrome.runtime.sendMessage({ type: "polylogue.hide-panel" }, { tab, frameId: 0 });
+    expect(await extension.pageState(tab)).toMatchObject({ panel: false, hidden_site: "chatgpt.com" });
+    await chrome.runtime.sendMessage({ type: "polylogue.settings", show_site: "chatgpt.com" });
     expect((await extension.pageState(tab)).panel).toBe(true);
   });
 
@@ -657,6 +656,39 @@ describe("the background worker's own messages", () => {
     expect(shown.importJob.map((job) => job.id)).toEqual(["r1", "e4", "e3", "e2"]);
     expect(shown.approvals.map((action) => action.id)).toEqual(["a1", "a3"]);
     expect(shown.version).toBe("9.9.9");
+  });
+
+  it("says that imports and approvals could not be listed instead of showing none", async () => {
+    const { extension } = worker({
+      "rows": ({ selection }) => (selection === "import_jobs" ? { status: 503, json: { error: "busy", message: "the index is being built" } }
+        : { json: { reply: { rows: [] } } }),
+    });
+    expect(await extension.popup(null)).toMatchObject({ importJob: [], importError: "the index is being built", approvals: [], approvalsError: null });
+  });
+
+  it("shows on each tab's badge what is wrong with its conversation, and nothing while all is well", async () => {
+    let messages = 2;
+    const { chrome, extension } = worker({
+      "internal conversations": () => ({ json: { conversations: [{ id: "c1", messages, session: "chatgpt:c1" }] } }),
+    });
+    await extension.pageState({ id: 1, url: "https://chatgpt.com/c/c1" });
+    expect(chrome.badges[1]).toMatchObject({ text: "", title: "Polylogue: In the archive: 2 messages" });
+    messages = 0;
+    await extension.pageState({ id: 1, url: "https://chatgpt.com/c/c1" });
+    expect(chrome.badges[1]).toMatchObject({ text: "…", title: "Polylogue: In the archive, but without any message" });
+  });
+
+  it("takes the popup's requests only from the popup, and a page's only for its own tab", async () => {
+    const { chrome, host } = worker();
+    const tab = { id: 1, url: "https://chatgpt.com/c/c1" };
+    for (const type of ["polylogue.answer", "polylogue.settings", "polylogue.popup", "polylogue.reader", "polylogue.export-refused"]) {
+      expect(await chrome.runtime.sendMessage({ type, id: "a1", value: "allow" }, { tab, frameId: 0 })).toEqual({ error: "not_allowed" });
+    }
+    for (const sender of [{ tab, frameId: 3 }, { tab: { id: 2, url: "https://example.test/" }, frameId: 0 }, { tab, frameId: 0, id: "another" }, {}]) {
+      expect(await chrome.runtime.sendMessage({ type: "polylogue.capture", tabId: 1 }, sender)).toEqual({ error: "not_allowed" });
+    }
+    expect(chrome.calls).toEqual([]);
+    expect(host.stored).toHaveLength(0);
   });
 });
 
