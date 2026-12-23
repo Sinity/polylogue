@@ -228,7 +228,7 @@ fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
     let named = next.replacen("polylogue ", "polylogue --json ", 1) + " --format terminal";
     let named = printed_cli(&env, &named);
     assert!(named.status.success(), "{named:?}");
-    let page = read_page(serde_json::from_slice(&named.stdout).unwrap());
+    let page = read_page(json(&named));
     let mut shown = Vec::new();
     polylogue_render::encode_document(
         &page.document,

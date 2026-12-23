@@ -330,7 +330,7 @@ fn a_long_page_slot_is_read_whole_in_text() {
         .collect();
     for step in [
         json!({"verb": "note", "text": "Triage", "as": "page"}),
-        json!({"verb": "note", "text": note}),
+        json!({"verb": "note", "text": note, "section": "Evidence"}),
     ] {
         let write =
             test_daemon::Call::new("rows", json!({"selection":"page:triage", "steps":[step]}));

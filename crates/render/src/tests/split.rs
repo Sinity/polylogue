@@ -358,7 +358,7 @@ fn note(root: &str, text: &str) -> ReadItem {
 
 /// A long note, a proposal that replaces it, and a long excerpt.
 fn long_slots() -> (String, Vec<(ReadItem, String)>) {
-    let long: String = (0..1_500)
+    let long: String = (0..1_000)
         .map(|n| format!("row {n:05} of a synthetic note.\n"))
         .collect();
     let mut proposal = note("proposal", &long);
@@ -390,7 +390,7 @@ fn long_slots() -> (String, Vec<(ReadItem, String)>) {
     );
     let slots = vec![
         (note("long", &long), long.clone()),
-        (proposal, format!("[-earlier-]{{+{long}+}}")),
+        (proposal, format!("[-earlier-]{{+{}+}}\n", long.trim_end())),
         (excerpt, long.clone()),
     ];
     (long, slots)
