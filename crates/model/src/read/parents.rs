@@ -60,7 +60,7 @@ pub enum ParentIssue {
 
 /// What a read could not reach of a session's parents; no issue means every
 /// parent and copied message was available.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parents {
     pub issues: Vec<ParentIssue>,
 }

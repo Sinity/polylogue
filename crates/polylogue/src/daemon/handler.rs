@@ -13,6 +13,7 @@ use super::output::{CollectedReply, Output};
 use super::service::Daemon;
 use crate::commands::Command;
 use crate::operation::Caller;
+use crate::protocol::ProductCode as _;
 use command_surface::{
     Answer, Deadline, DeclarationsBuilder, JsonSchema, Outcome, RunnableRequest, TextStyle,
     TokenBudget,
@@ -35,7 +36,7 @@ pub(crate) trait Operation: 'static {
     type Arguments: Serialize + DeserializeOwned + JsonSchema;
     type Reply: Serialize + DeserializeOwned + JsonSchema;
     /// The reply as text for a person or a model.
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::json::<Self::Reply>;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::json::<Self::Reply>;
     /// How this request is treated, decided from its typed arguments and the
     /// channel that carried it. A refusal here runs nothing.
     fn policy(arguments: &Self::Arguments, channel: Channel) -> Result<Policy, Failure>;
@@ -675,9 +676,7 @@ fn respond<O: Operation>(
     {
         // A cursor that no longer names its place suggests the same request
         // from the start, unless the operation named a better one.
-        if failure.code.as_deref() == Some(polylogue_model::Code::StaleCursor.as_str())
-            && failure.suggestion().is_none()
-        {
+        if failure.is(polylogue_model::Code::StaleCursor) && failure.suggestion().is_none() {
             let mut start_over = request.clone();
             start_over.request_id = polylogue_store::user_writes::new_request_id();
             start_over.cursor = None;
@@ -687,7 +686,7 @@ fn respond<O: Operation>(
         }
         // A read stopped by its deadline offers the same request without
         // one, unless the request runs a query that ranks its rows or may.
-        if failure.code.as_deref() == Some(polylogue_model::Code::DeadlineExceeded.as_str())
+        if failure.is(polylogue_model::Code::DeadlineExceeded)
             && request.deadline != Deadline::None
             && policy.late == DeadlineAnswer::Refuse
             && may_lift_deadline(&limit, query.borrow().is_some())

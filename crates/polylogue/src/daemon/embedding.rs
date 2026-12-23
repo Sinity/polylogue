@@ -10,8 +10,8 @@
 use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
 use crate::embeddings::fill::{Chunks, Found, PAGE_MESSAGES, Pending, Sender, Sent, pending};
-use crate::embeddings::spending::Account;
 use crate::embeddings::{EmbedError, Provider};
+use crate::protocol::status::EmbeddingFill;
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::vectors::{ProseCursor, ProseText, Vectors};
 use std::time::{Duration, Instant};
@@ -34,26 +34,6 @@ const FIRST_RETRY: Duration = Duration::from_secs(15);
 const FAILURES_BEFORE_STOP: u32 = 6;
 /// Pages of the vector file's cache.
 const CACHE_KIB: i64 = 1_024;
-
-/// What the fill is doing, for `status`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Status {
-    pub provider: String,
-    pub model: String,
-    /// `off`, `embedding`, `current`, `paused`, `failed` or `stopped`.
-    pub state: String,
-    /// Why it is off, paused, failed or stopped.
-    pub reason: Option<String>,
-    /// The free allowances and the month's spending; absent for a provider
-    /// that costs nothing.
-    pub spending: Option<Account>,
-    /// Since the daemon started.
-    pub vectors_stored: u64,
-    pub texts_refused: u64,
-    pub tokens_sent: u64,
-    pub requests: u64,
-}
 
 /// How one turn ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,7 +268,12 @@ impl Stage {
         Ok((page, pending))
     }
 
-    fn status(&self, daemon: &Daemon, provider: Option<&Provider>, turn: &Turn) -> Option<Status> {
+    fn status(
+        &self,
+        daemon: &Daemon,
+        provider: Option<&Provider>,
+        turn: &Turn,
+    ) -> Option<EmbeddingFill> {
         let provider = provider?;
         let spending = provider.is_paid().then(|| {
             Vectors::snapshot(&daemon.archive, CACHE_KIB).and_then(|store| {
@@ -315,7 +300,7 @@ impl Stage {
             .as_ref()
             .and_then(|spending| spending.as_ref().err())
             .map(|error| format!("the spending record cannot be read: {error}"));
-        Some(Status {
+        Some(EmbeddingFill {
             provider: provider.name().into(),
             model: provider.model.clone(),
             state: state.into(),

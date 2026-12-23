@@ -9,7 +9,7 @@ mod input;
 
 /// How the bytes were read: by capture from where the tool writes them, or by
 /// an explicit `import`. Set by the capture code, never by the bytes' content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadRoute {
     NativeCapture,
@@ -19,7 +19,7 @@ pub enum ReadRoute {
 /// One read of a source as the capture code made it, before bytes already
 /// stored are trimmed and before its chain is chosen. A parsed payload cannot
 /// create one; a step without one says nothing about how it was read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceRead {
     pub version: u32,
@@ -77,9 +77,7 @@ impl SourceRead {
 
 /// The declared input format and exact native location. Display paths and
 /// host labels cannot identify a filesystem observation.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSelector {
     pub origin: String,
@@ -88,7 +86,7 @@ pub struct SourceSelector {
 }
 
 /// Original decoded source interval physically acquired, before overlap trim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawRange {
     pub start: u64,
@@ -102,12 +100,11 @@ impl RawRange {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RawStream {
     pub source: SourceSelector,
     #[serde(with = "input")]
-    #[schemars(with = "input::Identity")]
     pub input: InputKey,
     pub role: RawStreamRole,
 }
@@ -122,7 +119,7 @@ impl PartialEq for RawStream {
 }
 impl Eq for RawStream {}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum RawStreamRole {
     ProviderBytes,
@@ -134,7 +131,7 @@ pub enum RawStreamRole {
     DatabaseDump,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileTime {
     pub seconds: i64,
     pub nanos: u32,
@@ -143,7 +140,7 @@ pub struct FileTime {
 /// Read from the opened provider FD before I/O, then checked against that FD
 /// and its current path after capture. Encoded scratch-file metadata is not
 /// provider identity. Missing or changed evidence yields no generation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSnapshot {
     pub device: u64,
     pub inode: u64,
@@ -156,12 +153,12 @@ pub struct FileSnapshot {
 /// that transaction is open. It only tells reads apart: it is not the
 /// database's revision or order. Every transaction, after a restart too, gets
 /// a new one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseSnapshotToken {
     pub nonce: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceFileState {
     File {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// A field this shape does not name is refused, so rows written in an
 /// earlier shape never read as rows missing that field.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputRows {
     /// Receiver-owned evidence for the acquired body, independent of overlap trimming.
@@ -49,7 +49,7 @@ pub struct Revision {
     pub ctime_ns: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extent {
     pub chain: i64,
     pub offset: i64,
@@ -60,7 +60,7 @@ pub struct Extent {
 }
 
 /// One look at a location that found something.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservationRow {
     pub id: String,
     pub machine: String,
@@ -81,7 +81,6 @@ pub struct ObservationRow {
     /// The container the member was read from, written with the
     /// observation and not part of what is read back.
     #[serde(skip)]
-    #[schemars(skip)]
     pub container: Option<crate::InContainer>,
 }
 
@@ -126,7 +125,7 @@ pub type ObservationColumns = (ObservationClass, Option<i64>, Option<i64>, Optio
 /// the revision or prefix it names, which for a file stored in several
 /// steps of one read is the revision's length after the step that made the
 /// observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "class", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObservationEffect {
     /// A revision this observation stored: a location's first, an import, a

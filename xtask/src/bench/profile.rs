@@ -53,8 +53,8 @@ pub fn run(
         return Err(format!("cannot profile: {reason}"));
     }
     let wrapper = match tool {
-        ProfileTool::Samply => daemon::Wrapper::Samply,
-        ProfileTool::Perf => daemon::Wrapper::PerfRecord,
+        ProfileTool::Samply => unit::Wrapper::Samply,
+        ProfileTool::Perf => unit::Wrapper::PerfRecord,
     };
     let results = workload.run(None, Some(wrapper), None)?;
     report(&results)?;

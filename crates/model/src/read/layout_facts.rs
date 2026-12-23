@@ -28,7 +28,7 @@ impl Default for BranchState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreparedIndicator {
     pub source: Source,
@@ -38,7 +38,7 @@ pub struct PreparedIndicator {
     pub expand: Option<ReadyCall>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolPair {
     /// Emit once at this selected position; the service resolves a call's row
@@ -95,7 +95,7 @@ impl ToolPair {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextState {
     pub selected: bool,
@@ -110,7 +110,7 @@ pub struct ContextState {
 /// Selection expansion over an indivisible frozen authored request. The
 /// service establishes current grants over every fact, effect and native parent
 /// before supplying these facts; this value is not a grant or admission proof.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthoredSelection {
     pub selected: crate::Reference,
@@ -118,7 +118,7 @@ pub struct AuthoredSelection {
 
 /// Evidence is per record/page, never an entire session required to produce
 /// the next item. Alternates change layout, not the canonical source record.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LayoutFacts {
     #[serde(default)]
@@ -166,7 +166,7 @@ pub struct LayoutFacts {
     pub expand_inherited: Option<ReadyCall>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentFacts {
     #[serde(default)]
@@ -186,7 +186,7 @@ pub struct AttachmentFacts {
     pub inline_bytes: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaimCheck {
     Unchecked,
@@ -200,7 +200,7 @@ pub enum ClaimCheck {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RubricProgress {
     pub rows: u64,
     pub answered: u64,
@@ -209,7 +209,7 @@ pub struct RubricProgress {
 
 /// Calibration excludes unknown clocks, competing outcomes and observations
 /// made at or before the forecast. A partial outcome stays partial.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ForecastResolution {
     Unresolved,
@@ -223,7 +223,7 @@ pub enum ForecastResolution {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Applicability {
     Applicable,
@@ -231,7 +231,7 @@ pub enum Applicability {
     Unassessed,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MethodAssessment {
     pub state: Applicability,
     pub conditions: BTreeMap<String, ClaimCheck>,

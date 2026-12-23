@@ -345,7 +345,7 @@ fn help_all_json_lists_every_operation_and_step_schema() {
         assert!(row["arguments"].is_object(), "{}", op.spec.name);
         assert_eq!(row["answer"], op.output_schema, "{}", op.spec.name);
     }
-    for verb in crate::daemon::verbs::declarations().verbs() {
+    for verb in crate::protocol::verbs::declarations().verbs() {
         assert!(
             entries.iter().any(|row| row["kind"] == "verb"
                 && row["name"] == verb.verb()

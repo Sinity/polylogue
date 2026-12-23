@@ -1,5 +1,6 @@
 //! MCP completion is an adapter over the same typed operation as HTTP and the shell.
 use super::*;
+use crate::protocol::ProductCode as _;
 
 /// The query text and the cursor: the full text is the argument's value, the
 /// cursor a UTF-8 byte offset in `_meta["polylogue/position"]`.
@@ -63,8 +64,7 @@ pub(super) async fn answer(
             )
         })?;
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
-        let mismatch =
-            failure.code.as_deref() == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str());
+        let mismatch = failure.is(polylogue_model::Code::DaemonProtocolMismatch);
         if mismatch && relaunched {
             // The installed program was refused too: the daemon is not
             // the installed build, as a tool call says.

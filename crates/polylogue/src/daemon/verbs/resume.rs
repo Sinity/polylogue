@@ -2,7 +2,6 @@
 //! sessions here when there is no selection, or with `--in` its work
 //! continued in a new session of another harness.
 use super::{LineSubject, RowRule, Selection, StepDone, Verb, sessions};
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
@@ -22,14 +21,7 @@ const RESUMABLE: usize = 10;
 pub(crate) struct Resume;
 impl Verb for Resume {
     type Step = ResumeStep;
-    const NAME: &'static str = "resume";
-    const EXAMPLES: &'static [&'static str] = &[
-        "polylogue resume",
-        "polylogue self resume --in codex",
-        "polylogue self resume --fork",
-    ];
     const ROWS: RowRule = RowRule::One;
-    const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: ResumeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let session = session(&step, selection, call)?;
         match (&step.harness, session) {
@@ -72,17 +64,17 @@ impl Verb for Resume {
                         })?;
                         if command.cwd.is_none() {
                             return Err(Reason::ResumeDirectoryUnknown {
-                                line: crate::cli::print::command_line(&plan.context_assisted),
+                                line: crate::print::command_line(&plan.context_assisted),
                             }
                             .into());
                         }
                         Ok(format!(
                             "would resume {} with {}",
                             plan.session,
-                            crate::cli::print::command_line(&command)
+                            crate::print::command_line(&command)
                         ))
                     }
-                    found @ resume::Answer::Sessions(_) => Ok(crate::cli::print::resume(
+                    found @ resume::Answer::Sessions(_) => Ok(crate::print::resume(
                         &found,
                         command_surface::TextStyle::Plain,
                     )),
@@ -138,7 +130,7 @@ fn resume(
                     return Err(Failure::refused(format!(
                         "{}; continue with context instead: {}",
                         missing_directory(cwd).message,
-                        crate::cli::print::command_line(&plan.context_assisted),
+                        crate::print::command_line(&plan.context_assisted),
                     )));
                 }
                 Answer::ok(resume::Answer::Plan(plan))

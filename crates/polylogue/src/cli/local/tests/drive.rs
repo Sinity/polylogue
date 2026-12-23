@@ -175,7 +175,7 @@ impl Provider {
         }
     }
     fn stop(&mut self) {
-        if let Err(error) = ureq::get(&format!("{}/stop", self.base)).call()
+        if let Err(error) = reqwest::blocking::get(format!("{}/stop", self.base))
             && !std::thread::panicking()
         {
             panic!("could not stop the Drive test server: {error}");
@@ -199,12 +199,7 @@ impl Drop for Provider {
     }
 }
 fn browser(url: &str) -> std::io::Result<()> {
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .build(),
-    );
-    agent.get(url).call().map_err(std::io::Error::other)?;
+    reqwest::blocking::get(url).map_err(std::io::Error::other)?;
     Ok(())
 }
 fn setup(

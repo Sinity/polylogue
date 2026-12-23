@@ -529,7 +529,6 @@ fn bundle_code(issue: &polylogue_model::bundle::BundleError) -> polylogue_model:
         | BundleError::InvalidFixedSelection
         | BundleError::SelectionIdentityMismatch
         | BundleError::SelectionEncoding(_)
-        | BundleError::InvalidPosition
         | BundleError::BlobFlagMismatch
         | BundleError::ReadOptions(_)
         | BundleError::InvalidPath

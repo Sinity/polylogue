@@ -466,6 +466,10 @@ fn paths_outside_the_declarations_are_no_side_files() {
         ("tool-context", "/home/op/.codex/config.d/a.toml"),
         ("tool-context", "codex-local-references/x.jsonl"),
         ("tool-context", "/home/op/w/readme.md"),
+        (
+            "tool-context",
+            "/home/op/.gemini/antigravity/conversations/export.json",
+        ),
         ("claude-code-side", "/home/op/.claude/todos/a.txt"),
         (
             "claude-code-side",

@@ -1,4 +1,7 @@
 use super::*;
+use crate::protocol::status::{Headline, RunningSessions, Store};
+use polylogue_store::read::OriginSessions;
+
 /// The sessions Home lists, and the page size its continuation keeps.
 pub const RECENT_SESSIONS: u64 = 30;
 /// The built-in saved queries Home shows, as bare `polylogue` does.
@@ -13,21 +16,17 @@ pub struct Listed<'a> {
     pub command: &'a str,
 }
 
-/// A status figure as a card shows it: an unknown value says so, and zero
-/// is zero.
-fn figure(value: &Value) -> String {
-    match value {
-        Value::Null => "unknown".to_owned(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
+/// One section of the status reply as its declared type; absent when the
+/// reply has none.
+pub(super) fn status_part<T: serde::de::DeserializeOwned>(status: &Value, name: &str) -> Option<T> {
+    serde_json::from_value(status.get(name)?.clone()).ok()
 }
 
-fn card(label: &str, figure: &str, detail: &str) -> String {
+fn card(label: &str, figure: impl ToString, detail: &str) -> String {
     format!(
         "<div class=\"card\"><div class=\"label\">{}</div><div class=\"figure\">{}</div><div class=\"detail\">{}</div></div>",
         esc(label),
-        esc(figure),
+        esc(&figure.to_string()),
         esc(detail)
     )
 }
@@ -97,89 +96,88 @@ pub fn home(
     // The status line is the reply's headline; the view adds only when the
     // sources were last checked. The status answer's own details, above
     // the view, list everything that needs attention.
-    let headline = &status["headline"];
-    if let (Some(words), Some(state)) = (headline["words"].as_str(), headline["state"].as_str()) {
-        let checked =
-            serde_json::from_value::<polylogue_model::Timestamp>(status["last_report_at"].clone())
-                .ok()
-                .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
-                .unwrap_or_default();
+    if let Some(headline) = status_part::<Headline>(status, "headline") {
+        let checked = status_part::<polylogue_model::Timestamp>(status, "last_report_at")
+            .map(|at| format!(" · checked {}", polylogue_model::local_clock(at, &zone)))
+            .unwrap_or_default();
         write!(
             body,
             "<p class=\"status-line\" data-headline=\"{}\">{}{}</p>",
-            esc(state),
-            esc(words),
+            headline.state.as_str(),
+            esc(&headline.words),
             esc(&checked)
         )
         .expect("writing to a String");
     }
-    let store = &status["store"];
-    if store.is_object() {
+    if let Some(Store { figures, .. }) = status_part::<Option<Store>>(status, "store").flatten() {
         body.push_str("<section class=\"cards\" aria-label=\"Archive\">");
         body.push_str(&card(
             "Sessions",
-            &figure(&store["sessions"]),
+            figures.sessions,
             &format!(
                 "{} counting subagents and resumes on their own",
-                figure(&store["sessions_physical"])
+                figures.sessions_physical
             ),
         ));
         body.push_str(&card(
             "Messages",
-            &figure(&store["messages"]),
-            &format!("{} tool calls", figure(&store["tool_calls"])),
+            figures.messages,
+            &format!("{} tool calls", figures.tool_calls),
         ));
         body.push_str(&card(
             "Documents",
-            &figure(&store["documents"]),
-            &format!("{} stored files", figure(&store["inputs"])),
+            figures.documents,
+            &format!("{} stored files", figures.inputs),
         ));
-        let live = &status["running"];
-        body.push_str(&match live["sessions"].as_array() {
-            Some(sessions) => card(
+        body.push_str(&match status_part::<RunningSessions>(status, "running") {
+            Some(RunningSessions::Measured {
+                sessions, waiting, ..
+            }) => card(
                 "Waiting on you · running",
-                &format!("{} · {}", figure(&live["waiting"]), sessions.len()),
+                format!("{waiting} · {}", sessions.len()),
                 "live sessions",
             ),
-            None => card(
+            _ => card(
                 "Waiting on you · running",
                 "unknown",
                 "live sessions not read",
             ),
         });
         body.push_str("</section>");
-    } else if let Some(error) = status["totals_error"].as_str() {
+    } else if let Some(error) = status_part::<String>(status, "totals_error") {
         // Why there are no figures is the headline's to say; an unreadable
         // total says its own reason.
         write!(
             body,
             "<p class=\"view-state\">Totals could not be read: {}</p>",
-            esc(error)
+            esc(&error)
         )
         .expect("writing to a String");
     }
     body.push_str(&section("Waiting on you", waiting, false));
     body.push_str(&section("Running", running, false));
     body.push_str(&section("Recent sessions", recent, true));
-    if let Some(origins) = status["origins"].as_array().filter(|rows| !rows.is_empty()) {
+    let origins = status_part::<Vec<OriginSessions>>(status, "origins").unwrap_or_default();
+    if !origins.is_empty() {
         body.push_str("<section class=\"home-section\"><h2>Sources</h2><div class=\"table-scroll\"><table class=\"results\"><thead><tr><th>origin</th><th>sessions</th><th>latest activity</th></tr></thead><tbody>");
-        for origin in origins {
-            let name = origin["origin"].as_str().unwrap_or_default();
-            let latest = serde_json::from_value::<polylogue_model::Timestamp>(
-                origin["newest_active"].clone(),
-            )
-            .map_or_else(
-                |_| "unknown".to_owned(),
+        for OriginSessions {
+            origin,
+            sessions,
+            newest_active,
+        } in origins
+        {
+            let latest = newest_active.map_or_else(
+                || "unknown".to_owned(),
                 |at| polylogue_model::local_minute(at, &zone),
             );
             write!(
                 body,
-                "<tr><td><a href=\"/search?q={}\">{}</a></td><td>{}</td><td class=\"time\">{}</td></tr>",
-                encode_id(&format!("origin:{name}")),
-                esc(name),
-                figure(&origin["sessions"]),
+                "<tr><td><a href=\"/search?q={}\">{}</a></td><td>{sessions}</td><td class=\"time\">{}</td></tr>",
+                encode_id(&format!("origin:{origin}")),
+                esc(&origin),
                 esc(&latest)
-            ).expect("writing to a String");
+            )
+            .expect("writing to a String");
         }
         body.push_str("</tbody></table></div><p class=\"meta\"><a href=\"/search?q=documents\">Browse documents</a></p></section>");
     }

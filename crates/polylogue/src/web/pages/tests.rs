@@ -117,17 +117,27 @@ fn the_overview_leads_with_the_status_replys_headline() {
 }
 
 #[test]
-fn the_overview_shows_an_unknown_status_value_as_unknown_and_zero_as_zero() {
-    let status = json!({"store": {"sessions": null, "sessions_physical": 3, "messages": 0, "tool_calls": null}});
+fn the_overview_shows_zero_as_zero_and_what_was_not_read_as_unknown() {
+    let status = json!({"store": crate::protocol::status::Store {
+        figures: polylogue_store::Status {
+            sessions: 2,
+            sessions_physical: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    }});
     let page = home_over(&status);
-    assert!(page.contains(concat!(
-        "<div class=\"card\"><div class=\"label\">Sessions</div><div class=\"figure\">unknown</div>",
-        "<div class=\"detail\">3 counting subagents and resumes on their own</div></div>"
-    )), "{page}");
+    assert!(
+        page.contains(concat!(
+            "<div class=\"card\"><div class=\"label\">Sessions</div><div class=\"figure\">2</div>",
+            "<div class=\"detail\">3 counting subagents and resumes on their own</div></div>"
+        )),
+        "{page}"
+    );
     assert!(
         page.contains(concat!(
             "<div class=\"card\"><div class=\"label\">Messages</div><div class=\"figure\">0</div>",
-            "<div class=\"detail\">unknown tool calls</div></div>"
+            "<div class=\"detail\">0 tool calls</div></div>"
         )),
         "{page}"
     );

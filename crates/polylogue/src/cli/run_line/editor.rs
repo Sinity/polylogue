@@ -1,6 +1,7 @@
 //! The terminal owns the file. Only explicitly changed bodies go back to
 //! the daemon, with the exact revisions the operator saw.
 use super::*;
+use crate::protocol::ProductCode as _;
 use polylogue_model::{
     Reference,
     annotation::AnnotationFact,
@@ -181,10 +182,7 @@ fn edit(
         ..
     } = outcome(&line)?
     else {
-        return Err(crate::cli::print::line(
-            &line,
-            command_surface::TextStyle::Plain,
-        ));
+        return Err(crate::print::line(&line, command_surface::TextStyle::Plain));
     };
     if page.document.footer.next.is_some() {
         return Err("incomplete working copy; select a narrower set of notes".into());
@@ -199,7 +197,7 @@ fn edit(
         return Err("edit of several query rows needs --all".into());
     }
     let mut before = if is_page {
-        crate::cli::print::read(page, command_surface::Via::Cli)
+        crate::print::read(page, command_surface::Via::Cli)
     } else {
         print_notes(&notes)
     };
@@ -243,7 +241,7 @@ fn edit(
             let reply = exchange(&daemon, &req)?;
             print!(
                 "{}",
-                crate::cli::print::line(&reply, command_surface::TextStyle::Plain)
+                crate::print::line(&reply, command_surface::TextStyle::Plain)
             );
             match outcome(&reply)? {
                 StepOutcome::Done {
@@ -264,16 +262,20 @@ fn edit(
                 }
                 StepOutcome::Failed { error, .. }
                     if matches!(
-                        error.code.as_deref(),
-                        Some("conflict" | "bad_value" | "bad_request")
+                        error.product_code(),
+                        Some(
+                            polylogue_model::Code::Conflict
+                                | polylogue_model::Code::BadValue
+                                | polylogue_model::Code::BadRequest
+                        )
                     ) =>
                 {
                     eprintln!("{}", polylogue_render::terminal::escape(&error.message));
                     if let Some(page) = original.as_mut()
-                        && error.code.as_deref() == Some("conflict")
+                        && error.is(polylogue_model::Code::Conflict)
                     {
                         before = page::reopen(&daemon, &read, page, &edited, None)?;
-                    } else if !changed.is_empty() && error.code.as_deref() == Some("conflict") {
+                    } else if !changed.is_empty() && error.is(polylogue_model::Code::Conflict) {
                         // A wholly stale write commits no receipt. Read the roots
                         // again, preserving each proposed body until the editor
                         // explicitly changes it against the new revision.

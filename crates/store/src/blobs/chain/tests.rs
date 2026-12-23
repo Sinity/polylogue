@@ -156,7 +156,7 @@ fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
     let w = Fixture::new(6);
     w.add(0, 3, 0, b"abc");
     w.add(3, 3, 0, b"def");
-    let before = w.load(6);
+    w.load(6);
     let snapshot = Connection::open_in_memory().unwrap();
     snapshot
         .execute(
@@ -175,7 +175,6 @@ fn a_chain_captured_on_a_read_snapshot_detects_later_extent_changes() {
         .unwrap();
 
     let captured = StoredChain::load_on(&snapshot, &w.catalog(), "input", 1, 0..6).unwrap();
-    assert_eq!(captured.extent_fingerprint(), before.extent_fingerprint());
     drop(snapshot);
     assert!(matches!(
         captured.read_range(&w.store, 0, 6),

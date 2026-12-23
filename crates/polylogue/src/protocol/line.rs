@@ -107,7 +107,7 @@ impl Candidate {
     }
 }
 
-pub use crate::daemon::verbs::Step;
+pub use super::verbs::Step;
 
 impl Rows {
     /// Candidate discovery does not resume a session. Keep it out of
@@ -172,7 +172,7 @@ pub type StepOutcome = command_surface::StepOutcome<StepAnswer>;
 pub enum StepAnswer {
     Read(Box<polylogue_model::read::ReadPage>),
     /// One checked range of an attachment's bytes.
-    Attachment(Box<crate::daemon::attachment::BytePage>),
+    Attachment(Box<BytePage>),
     /// The read's records were delivered before the next step began.
     Streamed(Box<polylogue_model::read::ReadFooter>),
     /// The follow's events were delivered through these final marks.
@@ -202,9 +202,24 @@ pub struct LineRefusal {
 
 pub use polylogue_model::user::SaveReport;
 
+/// A range of an attachment's bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct BytePage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<polylogue_store::assets::AttachmentResolution>,
+    /// Receiving member input; inline bytes belong to the selected source slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    pub blob: polylogue_model::BlobHash,
+    pub size: u64,
+    pub offset: u64,
+    pub content_base64: String,
+    pub next: Option<String>,
+}
+
 /// The attachment range a line's first step answered with.
 #[cfg(test)]
-pub(crate) fn attachment_page(answer: &Value) -> crate::daemon::attachment::BytePage {
+pub(crate) fn attachment_page(answer: &Value) -> BytePage {
     let line: LineAnswer = serde_json::from_value(answer.clone()).expect("a line answer");
     let LineAnswer::Steps(steps) = line else {
         panic!("not a step answer: {answer}");

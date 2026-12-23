@@ -2,7 +2,7 @@
 //! What it shows), over a real daemon's status with the fill's facts set
 //! by hand.
 use super::*;
-use crate::daemon::service::time_left::{KindLeft, TimeLeft, WorkKind};
+use crate::protocol::status::time_left::{KindLeft, TimeLeft, WorkKind};
 use polylogue_store::index::file::IndexStart;
 
 /// A caught-up daemon's status, owned, to set a fill's facts on.

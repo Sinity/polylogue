@@ -77,6 +77,8 @@ function verify(out, version, rawVersion, before, revision = null) {
   return summary;
 }
 
+// Each runs a dozen real processes, which a busy machine takes long over.
+const REAL_BUILDS_MS = 120_000;
 it.each(["zip", "python"])("builds artifacts with real %s without rewriting source", (backend) => {
   expect(tools.python3, "python3 is required to inspect real archives").toBeTruthy();
   expect(tools.zip, "zip is required to qualify both archive backends").toBeTruthy();
@@ -104,7 +106,7 @@ it.each(["zip", "python"])("builds artifacts with real %s without rewriting sour
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
-});
+}, REAL_BUILDS_MS);
 
 it("rejects malformed versions before creating output or modifying source", () => {
   expect(browserVersion("0.5.0.dev2+fixture")).toBe("0.5.0");

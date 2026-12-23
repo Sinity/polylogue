@@ -613,8 +613,8 @@ fn fork_with_parents_shows_inherited_count() {
     assert!(selection.parents().complete(), "{:?}", selection.parents());
     // The parent's prompt up to the branch point comes before the fork's
     // own message.
-    let keys = reader.message_keys_with_parents(&child).unwrap();
-    assert_eq!(keys.len(), 2, "{keys:?}");
+    let shown = reader.messages(&child, true).unwrap();
+    assert_eq!(shown.len(), 2, "{shown:?}");
 }
 
 /// SQLite steps of a summary pass after one of `sessions` summarized

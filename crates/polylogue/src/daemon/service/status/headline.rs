@@ -179,7 +179,7 @@ fn needs_hands(status: &Answer) -> Vec<String> {
 /// before that in files, once this run has counted them; before that in
 /// messages indexed so far.
 fn rebuilding_words(status: &Answer) -> Option<String> {
-    use crate::daemon::service::time_left::WorkKind;
+    use crate::protocol::status::time_left::WorkKind;
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
     if !filling(status) {

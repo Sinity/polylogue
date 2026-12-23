@@ -352,9 +352,7 @@ pub(crate) struct ParserState {
     copied_from: Option<String>,
     copied_until: Option<u64>,
     /// The relation that the copied history or a first compaction can locate.
-    #[serde(default)]
     branch_relation: Option<Link>,
-    #[serde(default)]
     copied_history_complete: bool,
     /// Codex before 0.149 states the copied-history ordinal as the fork's
     /// whole record count. The copy then ends at the first prompt equal to
@@ -372,9 +370,7 @@ pub(crate) struct ParserState {
     /// started it supplied its prompts, so who wrote them is unknown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     supplied_prompts: bool,
-    #[serde(default)]
     usage: usage::Observer,
-    #[serde(default)]
     scope_recorded: bool,
     /// The file's first record has been read. Its byte offset cannot say
     /// so: a byte order mark or blank lines may come before it.
@@ -400,7 +396,6 @@ pub(crate) struct ParserState {
     effort: Option<String>,
     /// The service tier the thread runs at (`default`, `flex`, `priority`),
     /// from its settings; prices follow it.
-    #[serde(default)]
     tier: Option<String>,
     /// The byte range of the record being read, for events.
     #[serde(skip)]
@@ -414,7 +409,6 @@ pub(crate) struct ParserState {
     /// The previous record, when it was a stored user prompt: an item or a
     /// `user_message` event. Codex can write one prompt both ways in
     /// adjacent records; the second of the pair is the same prompt.
-    #[serde(default)]
     prompt: Option<Prompt>,
 }
 

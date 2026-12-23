@@ -22,9 +22,9 @@
 //! traced files cut again before each run) and its archive is cloned by
 //! reflink for each run; the sample still gives the appended bytes.
 use super::cold::{self, Run};
-use super::daemon::{Accounting, Limits, Wrapper};
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
+use super::unit::{Accounting, Limits, Wrapper};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -77,7 +77,7 @@ pub struct AppendsArgs {
     #[arg(long)]
     pub cpus: Option<String>,
     #[command(flatten)]
-    pub priority: super::daemon::Priority,
+    pub priority: super::unit::Priority,
     /// How long the daemon may take to converge before the replay.
     #[arg(long, default_value_t = 86_400)]
     pub timeout_seconds: u64,

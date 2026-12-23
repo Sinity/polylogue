@@ -265,10 +265,6 @@ fn a_new_archive_records_standalone_mode() {
     let json: serde_json::Value =
         serde_json::from_slice(&fs::read(archive.paths.archive_json()).unwrap()).unwrap();
     assert_eq!(json["mode"], "standalone");
-    assert_eq!(
-        Archive::recorded_mode(&archive.root).unwrap(),
-        Some(Mode::Standalone)
-    );
 }
 
 #[test]

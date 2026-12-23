@@ -24,6 +24,14 @@ pub(crate) fn sample_object(text: &str) -> QueryObject {
         .unwrap()
 }
 
+/// The binding of a run that names its own execution.
+pub(crate) fn original_mut(binding: &mut RunBinding) -> &mut ExecutionBinding {
+    let RunBinding::Original { execution } = binding else {
+        panic!("the run names no execution of its own");
+    };
+    execution
+}
+
 fn run_id(label: &str) -> polylogue_model::RunId {
     let hash = polylogue_model::BlobHash::of(label.as_bytes()).to_string();
     polylogue_model::RunId::parse(&format!(
@@ -244,10 +252,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     drop(reader);
     let mut contradictory = expected.clone();
     contradictory.id = run_id("contradictory-context");
-    contradictory
-        .binding
-        .original_mut()
-        .unwrap()
+    original_mut(&mut contradictory.binding)
         .replay
         .context
         .read_positions
@@ -260,10 +265,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
             .is_err()
     );
     let mut conflicting = expected.clone();
-    conflicting
-        .binding
-        .original_mut()
-        .unwrap()
+    original_mut(&mut conflicting.binding)
         .query_options
         .fields
         .push("changed".into());
@@ -322,21 +324,18 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
             42,
             pool.reader().unwrap().read_position().unwrap(),
         );
-        binding.binding.original_mut().unwrap().replay.original_text = text.clone();
-        binding
-            .binding
-            .original_mut()
-            .unwrap()
+        original_mut(&mut binding.binding).replay.original_text = text.clone();
+        original_mut(&mut binding.binding)
             .query_options
             .self_session =
             Some(SessionId::parse(&format!("codex:{}", "synthetic-session".repeat(3000))).unwrap());
-        binding.binding.original_mut().unwrap().presentation = ExecutionPresentation::Read {
+        original_mut(&mut binding.binding).presentation = ExecutionPresentation::Read {
             options: Default::default(),
             delivery: polylogue_model::read::ReadDelivery::Page,
             format: polylogue_model::read::Format::Json,
             page_budget: Some(Default::default()),
         };
-        binding.binding.original_mut().unwrap().accepted_request = Some(
+        original_mut(&mut binding.binding).accepted_request = Some(
             serde_json::json!({"id":"caller".repeat(10000),"operation":"read","arguments":{"target":text}}),
         );
         writer
@@ -602,7 +601,7 @@ fn recorded_span_read_keeps_the_canonical_run_and_binding_hashes() {
         1,
         pool.reader().unwrap().read_position().unwrap(),
     );
-    let inputs = execution.binding.original_mut().unwrap();
+    let inputs = original_mut(&mut execution.binding);
     inputs.query_options.references = Some(vec![
         polylogue_model::Reference::parse("span:message:codex:synthetic#c=1-3").unwrap(),
     ]);

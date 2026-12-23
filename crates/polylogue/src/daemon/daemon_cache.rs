@@ -131,7 +131,7 @@ pub struct DaemonCache {
     /// Embedding requests admitted and not yet recorded.
     spending: crate::embeddings::Spending,
     /// What the background fill last reported, for `status`.
-    embedding: Mutex<Option<crate::daemon::embedding::Status>>,
+    embedding: Mutex<Option<crate::protocol::status::EmbeddingFill>>,
 }
 
 /// The cache lock guards only pointer swaps, never SQL or quantization, so
@@ -513,19 +513,7 @@ impl DaemonCache {
             vectors,
             vector_loads: self.counts.vector_loads.load(Ordering::Relaxed),
             query_vectors_reused: self.counts.query_vectors_reused.load(Ordering::Relaxed),
-            resident: resident
-                .summary()
-                .map(|summary| crate::protocol::status::Resident {
-                    budget_bytes: summary.budget_bytes,
-                    sessions: summary.sessions,
-                    session_bytes: summary.session_bytes,
-                    session_hits: summary.session_hits,
-                    session_misses: summary.session_misses,
-                    groups: summary.groups,
-                    group_bytes: summary.group_bytes,
-                    group_hits: summary.group_hits,
-                    group_misses: summary.group_misses,
-                }),
+            resident: resident.summary(),
         }
     }
 
@@ -535,7 +523,10 @@ impl DaemonCache {
     }
 
     /// Keeps what the fill reports; true when it differs from before.
-    pub(crate) fn set_embedding(&self, status: Option<crate::daemon::embedding::Status>) -> bool {
+    pub(crate) fn set_embedding(
+        &self,
+        status: Option<crate::protocol::status::EmbeddingFill>,
+    ) -> bool {
         let mut held = self.embedding.locked();
         let changed = *held != status;
         *held = status;
@@ -543,7 +534,7 @@ impl DaemonCache {
     }
 
     /// What the background embedding fill last reported.
-    pub(crate) fn embedding(&self) -> Option<crate::daemon::embedding::Status> {
+    pub(crate) fn embedding(&self) -> Option<crate::protocol::status::EmbeddingFill> {
         self.embedding.locked().clone()
     }
 

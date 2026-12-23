@@ -151,7 +151,6 @@ pub(crate) struct ParserState {
     /// it, since the event depends on the bytes up to there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_boundary: Option<Event>,
-    #[serde(default)]
     compaction_ownership_reported: bool,
     /// The session-wide names (plan `slug`, `teamName`) last recorded, by
     /// kind and session, so each event is sent once per name, not with

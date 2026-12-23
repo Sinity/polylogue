@@ -292,7 +292,10 @@ fn walked(reader: &Reader<'_>, contracts: &[ParserContract]) -> Walked {
     let mut statement = conn
         .prepare(
             "WITH chains AS (
-                SELECT input, chain, max(length) AS length FROM inputs.revision GROUP BY input, chain
+                SELECT input, chain, length FROM (
+                    SELECT input, chain, length, row_number() OVER (
+                        PARTITION BY input, chain ORDER BY number DESC) AS latest
+                    FROM inputs.revision) WHERE latest = 1
             ), formats AS (
                 SELECT o.input, json_extract(o.details_json, '$.import_format') AS format,
                     row_number() OVER (PARTITION BY o.input

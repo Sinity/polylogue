@@ -882,7 +882,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             assert_eq!(ready.request.arguments["steps"][0]["view"], "context");
             let rows: crate::protocol::line::Rows =
                 serde_json::from_value(ready.request.arguments.clone()).unwrap();
-            let [crate::protocol::line::Step::Read(step)] = rows.steps.as_slice() else {
+            let [crate::protocol::verbs::Step::Read(step)] = rows.steps.as_slice() else {
                 panic!("one bound read")
             };
             assert_eq!(step.options.physical, physical);

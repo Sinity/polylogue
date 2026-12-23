@@ -208,7 +208,7 @@ impl clap_complete::engine::ValueCompleter for Steps {
 /// What may follow `before` (the words typed after the program name) at a
 /// verb position, for the word `current` typed so far.
 pub(crate) fn step_words(before: &[String], current: &str) -> Vec<(String, String)> {
-    let declarations = crate::daemon::verbs::declarations();
+    let declarations = crate::protocol::verbs::declarations();
     let closed: &[(&str, &str)] = match before.last().map(String::as_str) {
         Some("judge") => &[
             ("accept", "the annotation holds"),

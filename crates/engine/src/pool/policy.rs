@@ -8,9 +8,6 @@
 //! out, so every rule here is checked over schedules against this type
 //! alone (`policy_tests.rs`).
 
-// The shell uses the events and decisions; the figures are read by tests.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::VecDeque;
 
 /// Tasks waiting for a worker, per worker: enough that a worker ending a
@@ -131,7 +128,8 @@ pub(crate) struct Held<T> {
 #[derive(Debug)]
 pub(crate) enum Ask<T> {
     Run(Held<T>),
-    Wait(Wait),
+    /// The worker sleeps whatever the reason; tests check it.
+    Wait(#[cfg_attr(not(test), expect(dead_code))] Wait),
 }
 
 /// Why no task is given to a worker that asks.
@@ -183,7 +181,8 @@ struct Entry<T> {
     aside: u64,
 }
 
-/// What a test checks the rules by, and status the bytes counted.
+/// What a test checks the rules by.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Figures {
     /// Bytes of running parts and of parts a writer holds.
@@ -267,6 +266,13 @@ impl<T> Policy<T> {
         }
     }
 
+    /// The bytes counted against the limit: running parts, parts a writer
+    /// holds and what tasks keep until it is committed.
+    pub(crate) fn bytes_counted(&self) -> u64 {
+        self.in_flight + self.kept
+    }
+
+    #[cfg(test)]
     pub(crate) fn figures(&self) -> Figures {
         Figures {
             in_flight: self.in_flight,

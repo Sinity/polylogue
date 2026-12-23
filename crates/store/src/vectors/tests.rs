@@ -182,11 +182,11 @@ fn logical_members_use_known_roots_before_and_after_lineage_derivation() {
 }
 
 fn missing(vectors: &Vectors, key: &str, hash: &[u8], chunks: usize) -> HashSet<u32> {
-    vectors
-        .missing_chunks(key, &[(hash.to_vec(), chunks)])
-        .unwrap()
-        .remove(hash)
-        .unwrap()
+    let stored = vectors.stored_chunks(key, &[hash]).unwrap();
+    let held = stored.get(hash);
+    (0..u32::try_from(chunks).unwrap())
+        .filter(|chunk| !held.is_some_and(|held| held.contains(chunk)))
+        .collect()
 }
 
 /// Index text rows for `hashes`.
@@ -556,11 +556,6 @@ fn missing_chunks_keep_holes_and_dimension_keys_separate() {
         missing(&vectors, key, &[2; 32], 3),
         HashSet::from([0, 1, 2])
     );
-    let page = vectors
-        .missing_chunks(key, &[(vec![1; 32], 3), (vec![2; 32], 3)])
-        .unwrap();
-    assert_eq!(page[&vec![1; 32]], HashSet::from([1]));
-    assert_eq!(page[&vec![2; 32]], HashSet::from([0, 1, 2]));
     vectors
         .fail(
             key,

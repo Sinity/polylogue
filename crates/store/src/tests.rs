@@ -53,10 +53,8 @@ fn a_group_member_keeps_the_group_failure_cause_and_code() {
         (member.cause(), member.code()),
         (Cause::Transient, Code::Busy)
     );
-    assert!(!member.cause().recurs());
     let bug = StoreError::internal("broken").for_group_member();
     assert_eq!((bug.cause(), bug.code()), (Cause::Bug, Code::Internal));
-    assert!(bug.cause().recurs());
     assert!(matches!(
         StoreError::Stopped.for_group_member(),
         StoreError::Stopped

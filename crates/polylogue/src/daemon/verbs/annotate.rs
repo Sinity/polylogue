@@ -2,9 +2,9 @@
 //! `judge`. Notes and tags over the rows are one query annotation, which the
 //! writer checks and expands into one annotation per distinct target.
 use super::{RowRule, Selection, StepDone, Verb, committed_step};
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::not_built;
 use crate::protocol::steps::{EditStep, JudgeStep, NoteStep, TagStep, WithdrawStep};
@@ -23,13 +23,7 @@ pub(crate) use lines::ImportLines;
 pub(crate) struct Note;
 impl Verb for Note {
     type Step = NoteStep;
-    const NAME: &'static str = "note";
-    const EXAMPLES: &'static [&'static str] = &[
-        "polylogue self note 'Catalog stays SQLite' --as decision",
-        "polylogue session:codex:019d0f2a note 'flaky because the clock is real' --as finding --evidence tool:codex:019d0f2a#call_7",
-    ];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if step.kind.as_deref() == Some("rubric_run") {
             return rubric::start(&step, selection, call);
@@ -255,11 +249,7 @@ fn note_kind(name: &str) -> Result<AnnotationKind, Failure> {
 pub(crate) struct Tag;
 impl Verb for Tag {
     type Step = TagStep;
-    const NAME: &'static str = "tag";
-    const EXAMPLES: &'static [&'static str] =
-        &["polylogue 'sessions where repo:morrow since:7d' tag reviewed --all"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: TagStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         each(tag(&step)?, selection, call)
     }
@@ -374,11 +364,7 @@ fn empty_without_targets(mut done: StepDone, targets: usize) -> StepDone {
 pub(crate) struct Edit;
 impl Verb for Edit {
     type Step = EditStep;
-    const NAME: &'static str = "edit";
-    const EXAMPLES: &'static [&'static str] =
-        &["polylogue annotation:ID edit 'the corrected text'"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: EditStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         validate_replacements(&step, selection)?;
         let missing = std::cell::Cell::new(0);
@@ -498,7 +484,7 @@ pub(super) fn write_once<W: Into<StepWrite>>(
     let write = prepare(&reader)?;
     drop(reader);
     match wrote(write.into(), call, Some(scope)) {
-        Err(failure) if failure.error.code.as_deref() == Some("conflict") => {
+        Err(failure) if failure.is(polylogue_model::Code::Conflict) => {
             // Equal lines can prepare in parallel; whichever commits first owns the result.
             match accepted_line.receipt(&call.reader()?, call)? {
                 Some(receipt) => reply(receipt),
@@ -655,11 +641,7 @@ fn written_step(
 pub(crate) struct Withdraw;
 impl Verb for Withdraw {
     type Step = WithdrawStep;
-    const NAME: &'static str = "withdraw";
-    const EXAMPLES: &'static [&'static str] =
-        &["polylogue annotation:ID withdraw --reason superseded"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(
         step: WithdrawStep,
         selection: &Selection,
@@ -699,7 +681,7 @@ fn withdrawn(step: &WithdrawStep, selection: &Selection) -> Result<Vec<Reference
         let request = command_surface::RunnableRequest::new(
             "rows",
             serde_json::json!({"selection":query, "all":true,
-                "steps":[crate::protocol::line::Step::Withdraw(step.clone())]}),
+                "steps":[crate::protocol::verbs::Step::Withdraw(step.clone())]}),
             polylogue_reading::operation::new_run_id().to_string(),
         );
         let line = crate::commands::declarations()
@@ -717,10 +699,7 @@ fn withdrawn(step: &WithdrawStep, selection: &Selection) -> Result<Vec<Reference
 pub(crate) struct Judge;
 impl Verb for Judge {
     type Step = JudgeStep;
-    const NAME: &'static str = "judge";
-    const EXAMPLES: &'static [&'static str] = &["polylogue annotation:ID judge accept"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Write;
     fn run(step: JudgeStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if step.on.is_some() || step.seed.is_some() {
             let comparison = super::compare::judgment(&step, selection)?;

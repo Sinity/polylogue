@@ -280,8 +280,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// The bytes counted against the pool's limit: running parts, parts a
     /// writer holds and what tasks keep until it is committed.
     pub(crate) fn bytes_counted(&self) -> u64 {
-        let figures = self.state().policy.figures();
-        figures.in_flight + figures.kept
+        self.state().policy.bytes_counted()
     }
 
     /// What a test checks the pool's rules by: the policy's figures, the

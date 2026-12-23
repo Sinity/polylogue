@@ -867,13 +867,7 @@ fn alternate_true_admits_alternate_text() {
                 .id,
             id
         );
-        let mut hits = Vec::new();
-        reader
-            .visit_alternate_search("trzeci", Some("pl"), |hit| {
-                hits.push(hit.alternate.id);
-                Ok(())
-            })
-            .unwrap();
+        let hits = crate::fixture::options::alternates_holding(&reader, "trzeci", "pl");
         let expected = usize::from(id == "translated-last");
         assert_eq!(hits.len(), expected);
         assert_eq!(read("messages where lang:pl trzeci").len(), expected);

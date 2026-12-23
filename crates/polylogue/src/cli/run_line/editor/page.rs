@@ -36,7 +36,7 @@ pub(super) fn reopen(
     if page.document.footer.next.is_some() {
         return Err("cannot retry from an incomplete page".into());
     }
-    let mut fresh = parse_working_copy(&crate::cli::print::read(page, command_surface::Via::Cli))
+    let mut fresh = parse_working_copy(&crate::print::read(page, command_surface::Via::Cli))
         .map_err(|e| e.to_string())?;
     let base = fresh.clone();
     let retry = |name: &str| {

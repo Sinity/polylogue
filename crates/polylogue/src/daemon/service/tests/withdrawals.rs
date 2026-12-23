@@ -370,7 +370,7 @@ fn the_withdrawal_correction_quotes_opaque_addresses_and_keeps_other_notes() {
         )
         .answer(&d.daemon),
     );
-    let printed = crate::cli::print::line(
+    let printed = crate::print::line(
         &LineAnswer::Steps(refused.clone()),
         command_surface::TextStyle::Plain,
     );

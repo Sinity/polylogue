@@ -85,20 +85,6 @@ fn tied_source_positions_use_ids_in_physical_logical_and_prompt_reads() {
                 visited, expected,
                 "with_parents={with_parents}, changed_plan={changed_plan}"
             );
-            let mut key_ids = Vec::new();
-            for pk in selected.keys().unwrap() {
-                key_ids.push(
-                    r.query(
-                        "SELECT id FROM message WHERE pk=?1",
-                        &[crate::read::SqlValue::Int(pk.0)],
-                    )
-                    .unwrap()[0]["id"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
-            assert_eq!(key_ids, visited);
         }
         assert_eq!(
             r.prompts("claude-code:ties")

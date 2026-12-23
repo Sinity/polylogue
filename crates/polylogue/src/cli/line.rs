@@ -132,7 +132,7 @@ impl Refusal {
     }
     fn at(mut self, position: usize, words: &[String]) -> Self {
         self.position = Some(position);
-        self.try_line = Some(shell_line(words));
+        self.try_line = Some(crate::print::shell_line(words));
         self
     }
 }
@@ -140,12 +140,6 @@ impl Refusal {
 /// verbs, units, row numbers, reference shapes and query text. A saved name
 /// is the daemon's to read, on every surface, so none is known here.
 struct FirstWords;
-pub(crate) fn shell_line(words: &[String]) -> String {
-    std::iter::once("polylogue".to_owned())
-        .chain(words.iter().map(|word| polylogue_render::shell_quote(word)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 impl SelectionRules for FirstWords {
     type Additional = std::convert::Infallible;
     fn is_command(&self, word: &str) -> bool {
@@ -518,7 +512,7 @@ pub(crate) fn names_command(args: &[String]) -> bool {
     command_surface::line::classify_first(
         args.get(index).map(String::as_str),
         &FirstWords,
-        &crate::daemon::verbs::declarations(),
+        &crate::protocol::verbs::declarations(),
     ) == FirstWord::Command
 }
 impl ParsedLine {
@@ -536,7 +530,7 @@ impl ParsedLine {
 /// Parses without reading stdin or contacting the daemon.
 pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refusal> {
     let rules = &FirstWords;
-    let declarations = crate::daemon::verbs::declarations();
+    let declarations = crate::protocol::verbs::declarations();
     let mut parsed = ParsedLine {
         first: FirstWord::Nothing,
         selection: None,
@@ -735,10 +729,10 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         let step = split.step;
         let typed: crate::protocol::line::Step = serde_json::from_value(step.clone())
             .map_err(|error| Refusal::new(Code::BadRequest, error.to_string()))?;
-        let follow = matches!(&typed, crate::protocol::line::Step::Read(read) if read.follow);
+        let follow = matches!(&typed, crate::protocol::verbs::Step::Read(read) if read.follow);
         parsed.steps.push(ParsedStep {
             verb: typed.verb(),
-            opens_editor:matches!(&typed,crate::protocol::line::Step::Edit(edit) if edit == &Default::default()),
+            opens_editor:matches!(&typed,crate::protocol::verbs::Step::Edit(edit) if edit == &Default::default()),
             follow,
             step,
             to,
@@ -765,7 +759,9 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
             .at(selection_index, &corrected);
         corrected[selection_index] = "QUERY".into();
         corrected.insert(selection_index + 1, "pick".into());
-        refusal.candidates.push(shell_line(&corrected));
+        refusal
+            .candidates
+            .push(crate::print::shell_line(&corrected));
         return Err(refusal);
     }
     for (index, step) in parsed.steps.iter().enumerate() {

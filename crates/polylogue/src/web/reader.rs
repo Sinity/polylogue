@@ -88,14 +88,14 @@ pub(super) async fn render(
         if let (Some(LineAnswer::Listing(listing)), Some(value)) = (&line, answer.value()) {
             let report = match listing.as_ref() {
                 crate::protocol::query::Answer::Rows(_) => String::new(),
-                measure => crate::cli::print::query(measure, command_surface::TextStyle::Plain),
+                measure => crate::print::query(measure, command_surface::TextStyle::Plain),
             };
             return pages::search(asked, &value["reply"], &answer.envelope.next, &report, &cli)
                 .with_tool_call(polylogue_render::web::tool_call(declarations, &request));
         }
         let text = line
             .as_ref()
-            .map(|line| crate::cli::print::line(line, command_surface::TextStyle::Plain))
+            .map(|line| crate::print::line(line, command_surface::TextStyle::Plain))
             .unwrap_or_default();
         pages::layout(
             "Polylogue",

@@ -67,7 +67,7 @@ impl ReadRange {
 /// One immutable callback body and its position in the delivery prefix.
 /// `ordinal` counts actual callbacks, independently of message display order or
 /// raw item position. The caller computes body_hash from the delivered semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportDelivery {
     pub version: u32,
@@ -172,7 +172,7 @@ impl ExportDelivery {
 }
 
 /// One retained cursor; absence is represented by Option<ExportCursor>, not zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportCursor {
     pub version: u32,
@@ -220,17 +220,7 @@ impl ExportCursor {
     }
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    schemars::JsonSchema,
-    thiserror::Error,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[serde(tag = "error", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExportDeliveryError {
     #[error("unsupported export delivery protocol version {version}")]

@@ -872,8 +872,11 @@ fn same_as_earlier_chain(
     // no edge for them. Length alone establishes equality in this case.
     if b.length == 0 {
         return tx.scalar_optional(
-            "SELECT chain FROM inputs.revision WHERE input=?1
-             GROUP BY chain HAVING max(length)=0 ORDER BY chain DESC LIMIT 1",
+            &format!(
+                "SELECT number FROM inputs.chain c WHERE input=?1 AND {}=0
+                 ORDER BY number DESC LIMIT 1",
+                crate::source::chain_length_sql("c.input", "c.number")
+            ),
             [&b.input.id],
         );
     }
@@ -887,12 +890,8 @@ fn same_as_earlier_chain(
     if agrees_to < b.length {
         return Ok(None);
     }
-    let length: Option<i64> = tx.scalar_optional(
-        "SELECT length FROM inputs.revision WHERE input = ?1 AND chain = ?2
-         ORDER BY number DESC LIMIT 1",
-        params![b.input.id, chain],
-    )?;
-    Ok((length == Some(b.length as i64)).then_some(chain))
+    let length = crate::source::chain_length(tx, &b.input.id, chain)?;
+    Ok((length == Some(b.length)).then_some(chain))
 }
 
 /// A chain only grows: a step that continues or appends to it reaches at
@@ -1125,12 +1124,11 @@ impl WriterThread {
             }
             let store = store.as_ref().expect("opened blobs");
             let lengths: BTreeMap<i64, u64> = conn
-                .prepare_cached(
-                    "SELECT chain, max(length) FROM inputs.revision WHERE input = ?1 GROUP BY chain",
-                )?
-                .query_map([input], |row| {
-                    Ok((row.get(0)?, row.get::<_, i64>(1)?))
-                })?
+                .prepare_cached(&format!(
+                    "SELECT number, {} FROM inputs.chain c WHERE input = ?1",
+                    crate::source::chain_length_sql("c.input", "c.number")
+                ))?
+                .query_map([input], |row| Ok((row.get(0)?, row.get::<_, i64>(1)?)))?
                 .map(|row| row.map(|(chain, length)| (chain, length.max(0) as u64)))
                 .collect::<rusqlite::Result<_>>()?;
             let catalog = self.shared.location.paths.inputs_db();

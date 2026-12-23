@@ -383,7 +383,7 @@ impl RecordOutcome {
 
 /// Derived wire observations contain shape and declared discriminator sets,
 /// never scalar bodies from the input. The writer gives these their receipt time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireShape {
     pub record_kind: String,
     pub path: String,
@@ -421,7 +421,7 @@ impl WireShape {
 
 /// Outcomes and derived wire observations of one parse step. Outcome counts
 /// sum to its records; the writer refuses a step whose counts do not.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCounts {
     /// Derived observations travel with scratch steps through the writer boundary.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -61,7 +61,7 @@ fn mcp_reads_input_events_through_the_same_typed_reader_and_budget_cursor() {
         .expect("structured event is paged");
     let rows: crate::protocol::line::Rows =
         serde_json::from_value(next.request.arguments.clone()).unwrap();
-    let [crate::protocol::line::Step::Read(read)] = rows.steps.as_slice() else {
+    let [crate::protocol::verbs::Step::Read(read)] = rows.steps.as_slice() else {
         panic!("one continued event read")
     };
     let token = read.cursor.as_deref().unwrap();

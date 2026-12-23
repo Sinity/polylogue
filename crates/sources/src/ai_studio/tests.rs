@@ -565,6 +565,22 @@ fn two_untitled_prompts_give_two_sessions() {
     assert_eq!(session(&renamed), session(&first));
 }
 
+/// BLAKE3 of "polylogue-ai-studio-first-chunk", a zero byte and
+/// `{"id":"ask","role":"user","text":"question"}`: notes refer to the ID, so
+/// it stays.
+#[test]
+fn an_imported_prompt_is_named_by_its_first_chunk() {
+    let bytes = prompt(vec![
+        json!({"role": "user", "id": "ask", "text": "question"}),
+    ]);
+    assert_eq!(
+        parse_at("Chat.json", &bytes).output.sessions[0]
+            .id
+            .to_string(),
+        "ai-studio:content-c58928695e9edda481843ae08d4ef183"
+    );
+}
+
 #[test]
 fn the_drive_collector_names_a_prompt_by_its_file_id() {
     let step = parse_at(

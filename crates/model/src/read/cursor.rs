@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// One place in a session's transcript lines: a message header (no block), one of
 /// its blocks by original ordinal, or an in-place event.
-#[derive(
-    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EntryKey {
     Message {
@@ -305,7 +303,7 @@ pub struct ItemPlace {
 }
 
 /// Fragments cite the reading that produced them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReadFraming {
     Query { query_id: QueryId },

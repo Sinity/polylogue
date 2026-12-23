@@ -94,11 +94,12 @@ impl Answer {
     }
 
     /// The rows, for callers that only ask row queries.
-    pub fn into_rows(self) -> Result<Rows, crate::daemon::Failure> {
+    pub fn into_rows(self) -> Result<Rows, command_surface::Failure> {
         match self {
             Self::Rows(rows) => Ok(*rows),
             Self::PagedMeasure(PagedMeasure { measure, .. })
-            | Self::Measure(Measure { measure, .. }) => Err(crate::daemon::Failure::bad_request(
+            | Self::Measure(Measure { measure, .. }) => Err(crate::protocol::failure(
+                polylogue_model::Code::BadRequest,
                 format!("the query measures {measure}, where rows were expected"),
             )),
         }

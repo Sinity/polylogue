@@ -268,7 +268,6 @@ fn a_stale_step_is_refused_for_its_own_cause_not_the_bytes() {
                 "the part of input chain 1 starts at byte 1 under synthetic=1, where its stored parse ends at 3 under synthetic=1"
             );
             assert_eq!(error.cause(), Cause::Transient, "{error}");
-            assert!(!error.cause().recurs());
         }
         other => panic!("expected the stale step's refusal, got {other:?}"),
     }

@@ -180,7 +180,6 @@ fn markdown(text: &str) -> Markup {
 /// What a fragment is rendered for.
 #[derive(Clone, Copy)]
 pub(crate) struct Rendering<'a> {
-    pub inline_limit: usize,
     pub zone: &'a jiff::tz::TimeZone,
     pub commands: Option<&'a OperationDeclarations>,
     /// The fragment is a page of the web reader: references link to its
@@ -385,12 +384,10 @@ fn card(card: &Card, rendering: &Rendering<'_>) -> Result<Markup, Failure> {
 /// the web reader and no controls that need its script.
 pub fn item(
     item: &ReadItem,
-    inline_limit: usize,
     zone: &jiff::tz::TimeZone,
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
     let rendering = Rendering {
-        inline_limit,
         zone,
         commands,
         reader: false,
@@ -445,8 +442,7 @@ fn item_markup(
     rendering: &Rendering<'_>,
     controls: Option<Markup>,
 ) -> Result<Markup, Failure> {
-    let (inline_limit, zone, commands) =
-        (rendering.inline_limit, rendering.zone, rendering.commands);
+    let (zone, commands) = (rendering.zone, rendering.commands);
     // Where the web reader shows what a collapsed item holds.
     let expanded = |option: &str| {
         item.source
@@ -473,7 +469,7 @@ fn item_markup(
             // disclosure there would open onto nothing.
             ItemKind::Call { call } if call.input.is_none() && call.output.is_none() && call.output_excerpt.is_none() && call.error_line.is_none() && call.edit.is_none() && call.child.is_none() => { p class="tool-call" { (call_line(call)) @if let Some(url) = expanded("show=tools%3Afull") { "  " a href=(url) { "input and output" } } } },
             ItemKind::Call { call } => { details class="tool-call" open[call.input.is_some() || call.output.is_some()] { summary { (call_line(call)) } @if let Some(error)=&call.error_line { p class="error" { (error) } } @if let Some(input)=&call.input { pre class="input" { (serde_json::to_string_pretty(input).expect("JSON serializes")) } } @if let Some(file)=&call.output_file { p class="output-file" { (crate::encode::output_file_line(file)) } } @if let Some(output)=&call.output { pre class="output" { (output) } } @if let Some(excerpt)=&call.output_excerpt { @for part in &excerpt.parts { @match part { OutputPart::Text {text,..}=>{ pre { (text) } }, OutputPart::Omission {lines,characters,..}=>{ p class="omission" { (crate::encode::skipped_text(*lines, *characters)) } } } } @if let Some(open)=&excerpt.open { (ready(open, commands)?) } } @if let Some(e)=&call.edit { (edit(e)) } @if let Some(child)=&call.child { (card(&Card::Delegation { card:child.clone() }, rendering)?) } } },
-            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref(),inline_limit) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
+            ItemKind::Attachment { attachment,supplied_by,availability,link,inline_bytes,verified_hash,open } => { @if let Some(src)=inline_image(attachment,inline_bytes.as_deref(),verified_hash.as_ref()) { img src=(src) alt=(attachment.name.as_deref().unwrap_or("attachment")); } p class="attachment" { "▣ " @if let Some(url)=link.as_deref().filter(|url|safe_url(url)) { a href=(url) { (attachment.name.as_deref().unwrap_or("attachment")) } } @else { (attachment.name.as_deref().unwrap_or("attachment")) } " (" (crate::encode::attachment_details(attachment)) ")" @for note in attachment_notes(supplied_by, availability) { " · " (note) } @if let Some(open)=open { " " (ready(open, commands)?) } } },
             ItemKind::LinkIssue { issue } => { aside class="indicator link-issue" { "Parents incomplete: " (issue) } },
             ItemKind::Comparison{prompt,columns} => {
                 table { @if let Some(prompt)=prompt { caption { (prompt) } }
@@ -543,7 +539,6 @@ pub fn reader_items(
 ) -> Result<Vec<Markup>, Failure> {
     let zone = crate::encode::header_zone(&document.header);
     let rendering = Rendering {
-        inline_limit: DEFAULT_INLINE_IMAGE_BYTES,
         zone: &zone,
         commands,
         reader: true,
@@ -631,7 +626,7 @@ pub(crate) fn export_css() -> String {
 }
 
 /// The largest single image inlined as a data URI in HTML, per attachment.
-pub const DEFAULT_INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const INLINE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Raster types permitted in an archive HTML image data URL.
 pub(crate) fn inline_media_type(mime: &str) -> bool {
@@ -645,12 +640,10 @@ fn inline_image(
     attachment: &polylogue_model::Attachment,
     bytes: Option<&[u8]>,
     verified_hash: Option<&polylogue_model::BlobHash>,
-    limit: usize,
 ) -> Option<String> {
     let bytes = bytes?;
     let mime = attachment.media_type.as_deref()?;
-    if bytes.len() > limit
-        || limit == 0
+    if bytes.len() > INLINE_IMAGE_BYTES
         || !inline_media_type(mime)
         || attachment
             .blob

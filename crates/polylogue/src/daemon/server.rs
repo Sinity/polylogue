@@ -314,11 +314,9 @@ fn verified_directory(physical: PathBuf, logical: Option<PathBuf>) -> PathBuf {
 /// command line's own scan reads it.
 #[cfg(any(target_os = "linux", test))]
 fn via_of_command_line(arguments: &[std::ffi::OsString]) -> command_surface::Via {
-    use crate::cli::invocation::Shape;
+    use crate::invocation::Shape;
     use command_surface::Via;
-    match crate::cli::invocation::scan(arguments, &crate::config::EnvSnapshot::from_values([]))
-        .shape
-    {
+    match crate::invocation::scan(arguments, &crate::config::EnvSnapshot::from_values([])).shape {
         Shape::Hook => Via::Hook,
         Shape::NativeHost => Via::Extension,
         Shape::Command(Some(command)) if command.name == "mcp" => Via::Mcp,

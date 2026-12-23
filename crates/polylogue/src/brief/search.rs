@@ -8,6 +8,7 @@ use super::{
     first_line, recall,
 };
 use crate::daemon::query::annotations;
+use crate::protocol::ProductCode as _;
 use polylogue_model::{DeliveryEvent, Reference, SessionId};
 use polylogue_store::{StoreError, search};
 use serde_json::Value;
@@ -203,7 +204,7 @@ pub(super) fn recall_brief(
                 break Some((rows, indexes));
             }
             // The provider could not embed the text: the words still search.
-            Err(f) if similarity && f.code() == "embed" => {
+            Err(f) if similarity && f.is(polylogue_model::Code::Embed) => {
                 similarity = false;
                 similarity_failed = Some(f.error.message);
             }
@@ -494,9 +495,7 @@ pub(super) fn recall_brief(
 fn search_failure(query: &str, failure: &command_surface::Failure) -> StoreError {
     StoreError::Selection {
         code: failure
-            .code
-            .as_deref()
-            .and_then(polylogue_model::Code::from_name)
+            .product_code()
             .unwrap_or(polylogue_model::Code::Internal),
         message: format!("search brief query {query:?}: {}", failure.message),
     }

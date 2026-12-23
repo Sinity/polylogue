@@ -3,7 +3,6 @@
 //! its own request: the step's own ID alone, `<step>-<n>` when the step has
 //! several.
 use super::{RowRule, Selection, StepDone, Verb, sessions};
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::acts;
@@ -12,6 +11,7 @@ use crate::protocol::acts::{
 };
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::{AnswerStep, InterruptStep, SendStep};
+use crate::protocol::verbs::LineVerb as _;
 use command_surface::{Answer as Answered, Envelope, Outcome};
 use polylogue_model::live::channel::{Channel, SessionAct, channel};
 use polylogue_model::{Reason, Reference, SessionId};
@@ -22,11 +22,7 @@ mod tests;
 pub(crate) struct Send;
 impl Verb for Send {
     type Step = SendStep;
-    const NAME: &'static str = "send";
-    const EXAMPLES: &'static [&'static str] =
-        &["polylogue session:codex:019d0f2a send 'rebase on master first'"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: SendStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let targets = recipients(selection)?;
         send(&step, &targets, call, false).map(|answer| answer.map(StepAnswer::Sent).into())
@@ -306,13 +302,10 @@ fn recipients(selection: &Selection) -> Result<Vec<String>, Failure> {
 pub(crate) struct Answer;
 impl Verb for Answer {
     type Step = AnswerStep;
-    const NAME: &'static str = "answer";
-    const EXAMPLES: &'static [&'static str] = &["polylogue session:codex:019d0f2a answer allow"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(step: AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let approve = approves(&step)?;
-        each_session(Self::NAME, selection, call, |session, call| {
+        each_session(Self::Step::NAME, selection, call, |session, call| {
             if acts::web_chat::conversation(&session).is_some() {
                 return Ok(acts::web_chat::answer(
                     call,
@@ -381,12 +374,9 @@ fn approves(step: &AnswerStep) -> Result<bool, Failure> {
 pub(crate) struct Interrupt;
 impl Verb for Interrupt {
     type Step = InterruptStep;
-    const NAME: &'static str = "interrupt";
-    const EXAMPLES: &'static [&'static str] = &["polylogue session:codex:019d0f2a interrupt"];
     const ROWS: RowRule = RowRule::Things;
-    const ACCESS: ToolAccess = ToolAccess::Act;
     fn run(_: InterruptStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        each_session(Self::NAME, selection, call, |session, call| {
+        each_session(Self::Step::NAME, selection, call, |session, call| {
             Ok(
                 acts::interrupt(call.daemon, call.invocation, call.request_id, &session)?
                     .map(ActReply::Interrupted),

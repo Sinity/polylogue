@@ -310,8 +310,13 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
     let pool = ReadPool::with_budget(&fixture.archive, 2, 8 << 20).unwrap();
     let unbounded = &limit::ReadLimit::without_deadline(Default::default());
     let pool = &pool;
-    let expired =
-        || limit::ReadLimit::new(std::time::Duration::from_millis(20), Default::default());
+    let limited = |millis| {
+        limit::ReadLimit::new(std::time::Duration::from_millis(millis), Default::default())
+    };
+    // A refusal is the deadline's; a connection that is free is had long
+    // before the other, however busy the machine.
+    let expired = || limited(20);
+    let ample = || limited(30_000);
     std::thread::scope(|scope| {
         // Both ordinary connections taken on another thread.
         let (held, taken) = std::sync::mpsc::channel();
@@ -334,7 +339,7 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         assert!(matches!(ordinary, Err(StoreError::ReadDeadlineExceeded)));
         let interactive = scope
             .spawn(|| {
-                pool.checkout(ConnectionClass::Interactive, &expired())
+                pool.checkout(ConnectionClass::Interactive, &ample())
                     .map(drop)
             })
             .join()
@@ -369,10 +374,7 @@ fn lanes_decide_the_reserved_connection_and_one_background_holder() {
         assert!(matches!(other, Err(StoreError::ReadDeadlineExceeded)));
         release.send(()).unwrap();
         holder.join().unwrap();
-        assert!(
-            pool.checkout(ConnectionClass::Background, &expired())
-                .is_ok()
-        );
+        assert!(pool.checkout(ConnectionClass::Background, &ample()).is_ok());
     });
 }
 

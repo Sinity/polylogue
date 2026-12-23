@@ -449,11 +449,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: "rows",
-        argument_access: &[(
-            "steps",
-            ToolAccess::Act,
-            crate::daemon::service::line::sends::needs_act,
-        )],
+        argument_access: &[("steps", ToolAccess::Act, crate::protocol::verbs::needs_act)],
         reason: "Acts on selected rows with verbs, in order, on every surface",
         // The class of a given line follows its steps (`line::latency`).
         latency: command_surface::LatencyClass::Search,
@@ -907,7 +903,7 @@ pub(crate) fn specification<A: command_surface::JsonSchema>(
 pub fn declarations() -> &'static std::sync::Arc<command_surface::OperationDeclarations> {
     static DECLARATIONS: LazyLock<std::sync::Arc<command_surface::OperationDeclarations>> =
         LazyLock::new(|| {
-            let steps = crate::daemon::verbs::declarations();
+            let steps = crate::protocol::verbs::declarations();
             let mut declarations =
                 command_surface::OperationDeclarations::builder(PRODUCT, deadlines());
             declarations.accept(command_surface::RequestOption::Cursor);

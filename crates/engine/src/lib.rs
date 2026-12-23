@@ -521,7 +521,7 @@ pub enum Lifetime {
 }
 
 /// What a loop did from its start to its end, for `daemon --until-idle`.
-#[derive(Debug, Default, Clone, Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, Serialize, serde::Deserialize)]
 pub struct RunSummary {
     /// Times the loop went from working to idle.
     pub times_idle: u64,

@@ -71,3 +71,30 @@ pub fn saved_bindings(
     }
     bindings.saved
 }
+
+/// The current alternates into `language` whose text holds `words`, found by
+/// the product's own query.
+pub fn alternates_holding(
+    reader: &crate::Reader<'_>,
+    words: &str,
+    language: &str,
+) -> Vec<polylogue_model::Alternate> {
+    let mut options = query_options("2026-01-01T00:00:00Z", "UTC", 0, &[]);
+    options.fields = vec!["id".into()];
+    let program = crate::query::compile(
+        &format!("alternates where \"{words}\" to_lang:{language}"),
+        &options,
+    )
+    .expect("a valid query");
+    reader
+        .query_rows(&program)
+        .expect("the alternates")
+        .iter()
+        .map(|row| {
+            let id = row["id"].as_str().expect("an alternate's ID");
+            crate::alternates::get_record(reader.conn().expect("a connection"), id)
+                .expect("a readable alternate")
+                .expect("a stored alternate")
+        })
+        .collect()
+}

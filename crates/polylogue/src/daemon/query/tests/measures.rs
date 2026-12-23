@@ -420,7 +420,7 @@ fn clustered_fields_print_the_parameter_in_query_output() {
             .iter()
             .any(|n| n.as_str().is_some_and(|n| n.contains("5-minute gap")))
     );
-    let printed = crate::cli::print::query(
+    let printed = crate::print::query(
         &serde_json::from_value(super::document(
             &archive,
             "sessions | agg p50(clustered_time)",
@@ -629,7 +629,7 @@ fn failing_measure_keeps_array_data_and_prints_in_the_resolved_day_zone() {
     assert!(measure.data.is_array());
     assert!(!measure.data.as_array().unwrap().is_empty());
     assert_eq!(measure.resolved.context.clock.day.zone, "Europe/Warsaw");
-    let text = crate::cli::print::query(&answer.value, command_surface::TextStyle::Plain);
+    let text = crate::print::query(&answer.value, command_surface::TextStyle::Plain);
     assert!(text.contains("+02:00"), "{text}");
 }
 

@@ -23,12 +23,14 @@ mod hook;
 mod hosting;
 mod inbox;
 mod installation;
+mod invocation;
 mod live_acts;
 mod live_events;
 mod mailbox;
 mod mcp;
 mod notices;
 mod operation;
+mod print;
 mod protocol;
 mod resume;
 mod row_numbers;
@@ -41,7 +43,7 @@ mod test_daemon;
 mod wake;
 mod web;
 
-use cli::invocation::Shape;
+use invocation::Shape;
 use std::process::ExitCode;
 
 /// The unit tests run under the binary's allocator (`main.rs`).
@@ -126,7 +128,7 @@ fn run() -> ExitCode {
         protocol::wire::cache_identity_in(paths.runtime);
     }
     let arguments = std::env::args_os().collect::<Vec<_>>();
-    let invocation = cli::invocation::scan(&arguments, &process.environment);
+    let invocation = invocation::scan(&arguments, &process.environment);
     let start = Start {
         // A harness treats a non-zero hook exit as a refusal of its tool
         // call, so a hook that cannot start says why on stderr and exits 0.
@@ -228,7 +230,7 @@ impl Start {
 /// The client's configuration: paths, the archive and output settings.
 fn load_client(
     process: &config::ProcessInputs,
-    invocation: &cli::invocation::Invocation,
+    invocation: &invocation::Invocation,
     start: &Start,
 ) -> Result<config::Client, ExitCode> {
     let client = config::Client::load(process, invocation.overrides.clone())
@@ -241,7 +243,7 @@ fn load_client(
 /// engine in this process.
 fn load_startup(
     process: &config::ProcessInputs,
-    invocation: &cli::invocation::Invocation,
+    invocation: &invocation::Invocation,
     start: &Start,
 ) -> Result<config::Startup, ExitCode> {
     let startup = config::Client::load(process, invocation.overrides.clone())
@@ -254,8 +256,8 @@ fn load_startup(
 /// Answers a shell's completion callback.
 fn complete(
     process: &config::ProcessInputs,
-    invocation: &cli::invocation::Invocation,
-    completion: &cli::invocation::Completion,
+    invocation: &invocation::Invocation,
+    completion: &invocation::Completion,
     arguments: &[std::ffi::OsString],
 ) -> ExitCode {
     client_pipe_signal();

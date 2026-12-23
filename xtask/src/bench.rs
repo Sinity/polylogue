@@ -28,6 +28,7 @@ mod results;
 mod sample;
 mod start;
 mod synth;
+mod unit;
 
 use polylogue_testkit::daemon;
 use serde_json::{Value, json};
@@ -98,7 +99,7 @@ impl Workload {
     fn run(
         &self,
         binary: Option<&Path>,
-        wrapper: Option<daemon::Wrapper>,
+        wrapper: Option<unit::Wrapper>,
         out: Option<&Path>,
     ) -> Result<PathBuf, String> {
         if matches!(self, Workload::Hook(_)) && wrapper.is_some() {
@@ -107,7 +108,7 @@ impl Workload {
         let binary = binary
             .or(self.binary())
             .ok_or("--binary names the executable to measure")?;
-        let measuring = daemon::Wrapper::default_for_measuring;
+        let measuring = unit::Wrapper::default_for_measuring;
         match self {
             Workload::Hook(args) => hook::run(
                 args,
@@ -131,7 +132,7 @@ impl Workload {
                 out,
             ),
             Workload::Appends(a) => {
-                appends::run(a, binary, wrapper.unwrap_or(daemon::Wrapper::Plain), out)
+                appends::run(a, binary, wrapper.unwrap_or(unit::Wrapper::Plain), out)
             }
             Workload::Start(a) => start::run(a, binary, wrapper.unwrap_or_else(measuring), out),
             Workload::Reindex(a) => cold::run(

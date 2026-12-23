@@ -359,11 +359,10 @@ fn resumed_provider_dimensions_cannot_relabel_purchased_chunks() {
     assert_eq!(vectors.status().unwrap().keys.len(), 1);
     assert_eq!(vectors.revision(&key).unwrap(), revision);
     assert_eq!(
-        vectors
-            .missing_chunks(&key, &[(input.hash.clone(), 2)])
-            .unwrap()
-            .remove(&input.hash)
-            .unwrap(),
-        std::collections::HashSet::from([1])
+        vectors.stored_chunks(&key, &[&input.hash]).unwrap(),
+        std::collections::HashMap::from([(
+            input.hash.clone(),
+            std::collections::HashSet::from([0])
+        )])
     );
 }

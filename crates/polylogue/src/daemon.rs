@@ -1,5 +1,5 @@
 //! The daemon: the only path to the archive. It holds the archive lock,
-//! runs the loop, keeps a pool of read connections and its the daemon's cache
+//! runs the loop, keeps a pool of read connections and the daemon's cache
 //! ([`warm`]: embedding vectors, query vectors, completion
 //! data), and serves every client over one request format: an operation, its typed
 //! arguments and the request's identity and deadline.

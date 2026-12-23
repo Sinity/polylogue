@@ -70,6 +70,58 @@ fn prompts_group_into_their_conversation_oldest_first() {
     assert_eq!(step.counts.records, 3);
 }
 
+/// Entries of two conversations alternate in one page: each keeps its own
+/// parents, an activity follows its conversation's latest message, and every
+/// row cites its whole entry.
+#[test]
+fn interleaved_conversations_keep_their_own_order_and_entries() {
+    let cells = [
+        cell(
+            "Prompted&nbsp;a later<br>Jan 1, 2026, 10:03:00 AM UTC<br>a reply2",
+            Some("a"),
+        ),
+        cell(
+            "Used&nbsp;a Gem<br>Jan 1, 2026, 10:01:30 AM UTC<br>",
+            Some("a"),
+        ),
+        cell(
+            "Prompted&nbsp;b first<br>Jan 1, 2026, 10:01:00 AM UTC<br>b reply1",
+            Some("b"),
+        ),
+        cell(
+            "Prompted&nbsp;a first<br>Jan 1, 2026, 10:00:00 AM UTC<br>a reply1",
+            Some("a"),
+        ),
+    ];
+    let html = cells.concat();
+    let output = crate::export::fixture::parse(
+        &mut open(Path::new("MyActivity.html")).unwrap(),
+        html.as_bytes(),
+    )
+    .unwrap()
+    .output;
+    let rows: Vec<_> = output
+        .messages
+        .iter()
+        .filter(|row| row.message.session.native().as_str() == "a")
+        .collect();
+    let texts: Vec<_> = rows.iter().map(|row| row.message.text()).collect();
+    assert_eq!(texts, ["a first", "a reply1", "a later", "a reply2"]);
+    assert_eq!(rows[2].message.parent, Some(rows[1].message.id.clone()));
+    for (row, entry) in rows.iter().zip([3, 3, 0, 0]) {
+        assert_eq!(html[row.offset as usize..row.end as usize], cells[entry]);
+    }
+    let activity = &output
+        .events
+        .iter()
+        .find(|row| row.event.kind == "activity")
+        .unwrap()
+        .event;
+    assert_eq!(activity.after, Some(rows[1].message.id.clone()));
+    let (start, end) = activity.range.unwrap();
+    assert_eq!(html[start as usize..end as usize], cells[1]);
+}
+
 #[test]
 fn a_nested_reply_and_links_outside_the_caption_keep_an_unlinked_turn_separate() {
     let html = cell(

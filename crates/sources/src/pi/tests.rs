@@ -202,6 +202,20 @@ fn pi_tool_images_and_structured_data_survive_even_without_status() {
         attachments[1].failure,
         Some(polylogue_model::AttachmentFailure::InvalidBase64)
     );
+    for (is_error, expected) in [
+        (false, ToolOutcome::Ok),
+        (true, ToolOutcome::Error { reason: None }),
+    ] {
+        let stated = input.replace(
+            r#""durationMs":4"#,
+            &format!(r#""durationMs":4,"isError":{is_error}"#),
+        );
+        let step = run(&Pi, &mut State::default(), stated.as_bytes(), 0).unwrap();
+        assert!(matches!(
+            &step.output.messages[2].message.blocks[0],
+            Block::ToolResult { outcome, .. } if *outcome == expected
+        ));
+    }
 }
 
 #[test]

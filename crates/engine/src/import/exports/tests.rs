@@ -792,8 +792,6 @@ mod openai_chat;
 
 mod polylogue_bundle;
 
-mod openrouter;
-
 mod input_events;
 
 mod delivery;

@@ -842,7 +842,7 @@ fn a_denied_revision_is_saved_before_a_later_pending_revision_can_be_acknowledge
     let stop = AtomicBool::new(false);
     let api = Api {
         stop: &stop,
-        agent: ureq::Agent::new_with_defaults(),
+        client: Client::new(),
         token: "synthetic".into(),
         base: provider.endpoints().api,
     };

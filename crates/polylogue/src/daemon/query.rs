@@ -2,6 +2,7 @@
 //! then count its population within the same read transaction. A slow optional
 //! count leaves the completed rows available.
 
+use crate::protocol::ProductCode as _;
 use polylogue_model::user::{LineMatches, LineRelation};
 use polylogue_store::Reader;
 use polylogue_store::measure::Page as MeasurePage;
@@ -1113,9 +1114,7 @@ pub(crate) fn preview(
 /// The handler builds the restart from the entire admitted operation.
 fn cursor_failure(mut failure: Failure) -> Failure {
     const AGAIN: &str = "; run the query again without its cursor";
-    if failure.code() == polylogue_model::Code::StaleCursor.as_str()
-        && !failure.message.ends_with(AGAIN)
-    {
+    if failure.is(polylogue_model::Code::StaleCursor) && !failure.message.ends_with(AGAIN) {
         failure.error.message.push_str(AGAIN);
     }
     failure

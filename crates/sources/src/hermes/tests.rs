@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::{Block, ErrorReason, Role, ToolOutcome, UnknownReason};
+use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome, UnknownReason};
 use serde_json::json;
 use std::ops::Range;
 
@@ -320,6 +320,42 @@ fn empty_reasoning_content_does_not_hide_reasoning() {
                 Block::Thinking { text: Some(text), .. } if text == "worked through the plan"
             ))
     );
+}
+
+#[test]
+fn a_subagents_rows_keep_its_facts_reasoning_and_tool_outcomes() {
+    let mut facts = session("s", None, None);
+    facts["r"]["source"] = json!("subagent");
+    facts["r"]["cwd"] = json!("/synthetic/work");
+    let mut answer = message(2, "s", "assistant", "answer");
+    answer["r"]["reasoning_content"] = json!("native reasoning");
+    let mut result = message(3, "s", "tool", r#"{"output":"done","exit_code":0}"#);
+    result["r"]["tool_call_id"] = json!("call");
+    let parsed = parse(vec![
+        header("a"),
+        facts,
+        message(1, "s", "user", "question"),
+        answer,
+        result,
+    ]);
+    let session = &parsed.output.sessions[0];
+    assert_eq!(session.kind, SessionKind::Subagent);
+    assert_eq!(session.title.as_ref().unwrap().text, "Native title");
+    assert_eq!(session.cwd, ["/synthetic/work"]);
+    let [prompt, answer, result] = &parsed.output.messages[..] else {
+        panic!("{:?}", parsed.output.messages);
+    };
+    assert_eq!(prompt.message.prompt_kind, Some(PromptKind::Prose));
+    assert!(answer.message.blocks.iter().any(
+        |block| matches!(block, Block::Thinking { text: Some(text), .. } if text == "native reasoning")
+    ));
+    assert_eq!(result.message.role, Role::System);
+    assert_eq!(result.message.prompt_kind, Some(PromptKind::Harness));
+    assert!(matches!(
+        &result.message.blocks[0],
+        Block::ToolResult { call_id: Some(call), outcome: ToolOutcome::Ok, output: Some(output), .. }
+            if call == "call" && output == "done"
+    ));
 }
 
 #[test]

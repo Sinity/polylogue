@@ -4,11 +4,11 @@
 //! words are what is already known about them.
 use super::{LineSubject, RowRule, Selection, StepDone, Verb};
 use crate::brief::BriefRequest;
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::handlers::{prepare_context, selected_context};
 use crate::daemon::service::line;
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::BriefStep;
 use command_surface::TokenBudget;
@@ -21,14 +21,7 @@ mod tests;
 pub(crate) struct Brief;
 impl Verb for Brief {
     type Step = BriefStep;
-    const NAME: &'static str = "brief";
-    const EXAMPLES: &'static [&'static str] = &[
-        "polylogue brief",
-        "polylogue session:codex:019d0f2a brief",
-        "polylogue 'rate limit' brief",
-    ];
     const ROWS: RowRule = RowRule::Any;
-    const ACCESS: ToolAccess = ToolAccess::Read;
     fn run(step: BriefStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         let asked = step.clone();
         let for_session = step
@@ -224,7 +217,7 @@ fn continuation(
     };
     let mut rows: crate::protocol::line::Rows =
         serde_json::from_value(accepted.arguments.clone()).map_err(Failure::internal)?;
-    rows.steps = vec![crate::protocol::line::Step::Brief(BriefStep {
+    rows.steps = vec![crate::protocol::verbs::Step::Brief(BriefStep {
         cursor: Some(cursor),
         ..step
     })];
@@ -264,8 +257,8 @@ fn mentioned_sessions(
             _ if polylogue_query::defaults::id_shaped(&mention) => {
                 match session_words(reader, &mention, context) {
                     Ok(sessions) => sessions,
-                    Err(failure) if failure.code() == "not_found" => Vec::new(),
-                    Err(failure) if failure.code() == "ambiguous" => {
+                    Err(failure) if failure.is(polylogue_model::Code::NotFound) => Vec::new(),
+                    Err(failure) if failure.is(polylogue_model::Code::Ambiguous) => {
                         unresolved.push(LeftOut {
                             item: mention,
                             reason: if failure.candidates().is_empty() {
@@ -358,7 +351,7 @@ fn query_brief(
             crate::daemon::query::page(reader, ask)
         },
     )?;
-    listing.value.into_rows()
+    Ok(listing.value.into_rows()?)
 }
 
 fn rows_brief(

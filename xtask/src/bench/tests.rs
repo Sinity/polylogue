@@ -323,10 +323,10 @@ fn a_reparse_takes_a_kept_archive_with_the_cold_options() {
 #[test]
 fn memory_limit_events_are_read_from_the_cgroup_counts() {
     let events =
-        daemon::MemoryEvents::parse("low 0\nhigh 12\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n");
+        unit::MemoryEvents::parse("low 0\nhigh 12\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n");
     assert_eq!(
         events,
-        daemon::MemoryEvents {
+        unit::MemoryEvents {
             high: 12,
             max: 3,
             oom_kill: 1
@@ -334,7 +334,7 @@ fn memory_limit_events_are_read_from_the_cgroup_counts() {
     );
     assert_eq!(
         events + events,
-        daemon::MemoryEvents {
+        unit::MemoryEvents {
             high: 24,
             max: 6,
             oom_kill: 2
@@ -355,7 +355,7 @@ fn status_counters_give_stage_seconds_and_cpu_by_kind_of_thread() {
         "cpu_seconds": 41.0,
         "append_cost": {"buckets": [], "several_sessions": 0, "new_sessions": 0}
     }});
-    let (stages, threads) = daemon::process_timings(&status);
+    let (stages, threads) = unit::process_timings(&status);
     assert_eq!(
         stages,
         BTreeMap::from([("parse".to_owned(), 22.5), ("writer".to_owned(), 26.25)])
@@ -368,7 +368,7 @@ fn status_counters_give_stage_seconds_and_cpu_by_kind_of_thread() {
             ("writer".to_owned(), 23.5),
         ])
     );
-    assert_eq!(daemon::process_timings(&json!({})), Default::default());
+    assert_eq!(unit::process_timings(&json!({})), Default::default());
     let mut figures = results::Figures::default();
     cold::counter_figures(&mut figures, &status);
     assert_eq!(figures.get("process.cpu_seconds"), Some(41.0));
@@ -1141,33 +1141,33 @@ fn grouped_origin_activity_preserves_counts_and_known_dates() {
 fn the_product_s_own_records_are_read_from_its_output() {
     let log = "<6>polylogue: opening: locking the archive took 0.013 s\n<6>polylogue: serving x\n<6>polylogue: opening: binding the socket took 1.5 s\n";
     assert_eq!(
-        daemon::opening_stages(log),
+        unit::opening_stages(log),
         [
             ("locking the archive".to_owned(), 0.013),
             ("binding the socket".to_owned(), 1.5)
         ]
     );
     let perf = "# started on Sun\n\n123456789,,instructions:u,1000,100.00,,\n";
-    assert_eq!(daemon::perf_instructions(perf), Some(123_456_789.0));
+    assert_eq!(unit::perf_instructions(perf), Some(123_456_789.0));
     let hybrid = "1270538326560,,cpu_atom/instructions/u,49524610099,16,00,,\n3217773565856,,cpu_core/instructions/u,252518267508,84,00,,\n";
-    assert_eq!(daemon::perf_instructions(hybrid), Some(4_488_311_892_416.0));
+    assert_eq!(unit::perf_instructions(hybrid), Some(4_488_311_892_416.0));
     assert_eq!(
-        daemon::perf_instructions("<not counted>,,instructions:u,0,0,,"),
+        unit::perf_instructions("<not counted>,,instructions:u,0,0,,"),
         None
     );
-    let shown = daemon::properties("MemoryPeak=10\nIOReadBytes=18446744073709551615\n");
+    let shown = unit::properties("MemoryPeak=10\nIOReadBytes=18446744073709551615\n");
     assert_eq!(shown["MemoryPeak"], "10");
 }
 
 #[test]
 fn accounting_adds_costs_and_keeps_the_highest_peak() {
-    let a = daemon::Accounting {
+    let a = unit::Accounting {
         cpu_seconds: Some(1.0),
         memory_peak: Some(5),
         read_bytes: Some(10),
         written_bytes: None,
     };
-    let b = daemon::Accounting {
+    let b = unit::Accounting {
         cpu_seconds: Some(2.0),
         memory_peak: Some(3),
         read_bytes: Some(1),
@@ -1175,7 +1175,7 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
     };
     assert_eq!(
         a + b,
-        daemon::Accounting {
+        unit::Accounting {
             cpu_seconds: Some(3.0),
             memory_peak: Some(5),
             read_bytes: Some(11),
@@ -1608,10 +1608,10 @@ fn the_measured_unit_takes_its_priority_from_arguments() {
     );
     assert_eq!(args.priority.to_json()["io_class"], "best-effort");
     assert_eq!(
-        daemon::Priority::default(),
-        daemon::Priority {
+        unit::Priority::default(),
+        unit::Priority {
             io_weight: 100,
-            io_class: daemon::IoClass::BestEffort,
+            io_class: unit::IoClass::BestEffort,
             io_level: 4,
             cpu_weight: 100,
             nice: 0
@@ -1708,29 +1708,26 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
         report["figures"][1]["verdict"],
         "time under load: not compared"
     );
-    assert_eq!(
-        daemon::busy_seconds("cpu  100 0 50 800 50 0 0 0 0 0\n"),
-        1.5
-    );
+    assert_eq!(unit::busy_seconds("cpu  100 0 50 800 50 0 0 0 0 0\n"), 1.5);
     let disks = "259 0 nvme0n1 1 0 10 0 1 0 20 0\n259 1 nvme0n1p1 1 0 999 0 1 0 999 0\n8 0 sda 1 0 2 0 1 0 4 0\n";
-    assert_eq!(daemon::disk_bytes(disks), (12 * 512, 24 * 512));
+    assert_eq!(unit::disk_bytes(disks), (12 * 512, 24 * 512));
     assert_eq!(
-        daemon::pressure_totals(
+        unit::pressure_totals(
             "some avg10=1.0 avg60=0 avg300=0 total=500\nfull avg10=0 avg60=0 avg300=0 total=7\n"
         ),
         (500, 7)
     );
-    let before = daemon::Host {
+    let before = unit::Host {
         busy_seconds: 10.0,
         disk_read: 0,
         disk_written: 0,
     };
-    let after = daemon::Host {
+    let after = unit::Host {
         busy_seconds: 40.0,
         disk_read: 30_000_000,
         disk_written: 0,
     };
-    let unit = daemon::Accounting {
+    let unit = unit::Accounting {
         cpu_seconds: Some(25.0),
         read_bytes: Some(10_000_000),
         ..Default::default()
@@ -1738,8 +1735,8 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
     let others = after.others(before, unit, 10.0);
     assert_eq!(others["cpu_cores"], 0.5);
     assert_eq!(others["disk_read_mb_per_s"], 2.0);
-    assert!(!daemon::quiet(&others));
-    assert!(daemon::quiet(
+    assert!(!unit::quiet(&others));
+    assert!(unit::quiet(
         &json!({"cpu_cores": 0.1, "disk_read_mb_per_s": 2.0, "disk_written_mb_per_s": 3.0})
     ));
 }
@@ -2031,7 +2028,7 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
 #[test]
 fn the_writer_s_record_becomes_named_figures() {
     let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (28263 new, 363204 reconsidered), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
-    let record = daemon::writer_record(log);
+    let record = unit::writer_record(log);
     assert_eq!(record["transactions"], 810.0);
     assert_eq!(record["messages"], 391_467.0);
     assert_eq!(record["new_messages"], 28_263.0);
@@ -2047,8 +2044,8 @@ fn the_writer_s_record_becomes_named_figures() {
     assert_eq!(record["checkpoint_pages"], 1_804_410.0);
     assert_eq!(record["time.checkpoint"], 371.702);
     assert!(!record.contains_key("per_message"));
-    assert!(daemon::writer_record("no record").is_empty());
-    let newer = daemon::writer_record(
+    assert!(unit::writer_record("no record").is_empty());
+    let newer = unit::writer_record(
         "<6>polylogue: writer: 3953 transactions, 5 batches (1 lost to a unit's failure), 7 groups of parsed rows (2 refused), 383377 messages (30278 new, 353099 reconsidered), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
     );
     assert_eq!(newer["batches"], 5.0);
@@ -2064,7 +2061,7 @@ fn the_writer_s_record_becomes_named_figures() {
     assert!(!newer.contains_key("writing_parse_rows"));
     assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
     assert_eq!(newer["on_the_summary_thread"], 898_200.0);
-    let borrowed = daemon::writer_record(
+    let borrowed = unit::writer_record(
         "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; message headers 256 decoded, 31 reused; 37 full message values read, 260 prepared projections reused, peak charge 9861 bytes; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
     );
     assert_eq!(borrowed["on_the_summary_thread"], 898_200.0);
@@ -2172,7 +2169,7 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
 #[test]
 fn the_writer_s_record_separates_new_from_reconsidered_messages() {
     // The shutdown record of a full reindex run, as the writer prints it.
-    let record = daemon::writer_record(
+    let record = unit::writer_record(
         "<6>polylogue: writer: 789 transactions, 283 batches (0 lost to a unit's failure), 7829 groups of parsed rows (0 refused), 5158030 messages (4207644 new, 950386 reconsidered), 78207020 rows, 139781798 statements (27.1 per message, 4.8 writing parse rows), 19989211367 VM steps (3875 per message, 789 writing parse rows), 20065544 pages written (3.89 per message), 2 sessions composed whole; parse rows 345.413 s, compose 871.680 s, commit 114.310 s; content groups decoded on the writer 5470369 (1.06 per message), for summaries 80241; message headers 1342729 decoded, 5101847 reused; 1223537 full message values read, 3936426 prepared projections reused, peak charge 203062221 bytes; 18845 folds read 5706813 session rows; 107 borrowed folds read 3466 rows; 289 checkpoints copied 40671983 pages in 401.229 s, 156 stopped short by a reader, 8 truncations refused by a reader, largest log 1338249216 bytes, work held 1.319 s for the log; pages by transaction: 19660982 in 283 batches, 2617 in 7 of summaries alone, 1159 in 84 of search settles alone, 183716 in 132 following the archive, 217070 in 283 others; batches ended by: 0 a reader, 10 a request, 0 a sender, 0 nothing coming, 0 no catch-up in them, 271 their size or age, 2 no group arriving\n",
     );
     assert_eq!(record["new_messages"], 4_207_644.0);
@@ -2190,18 +2187,18 @@ fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
     let log = dir.path().join("daemon.log");
     let mut file = std::fs::File::create(&log).unwrap();
     writeln!(file, "first → polylogue: writer: 4 transactions").unwrap();
-    let launch = daemon::log_length(&log);
+    let launch = unit::log_length(&log);
     writeln!(file, "second opening").unwrap();
-    assert!(daemon::writer_record(&daemon::log_after(&log, launch)).is_empty());
+    assert!(unit::writer_record(&unit::log_after(&log, launch)).is_empty());
     writeln!(file, "polylogue: writer: 7 transactions").unwrap();
-    let stop = daemon::log_length(&log);
+    let stop = unit::log_length(&log);
     assert_eq!(
-        daemon::writer_record(&daemon::log_after(&log, launch))["transactions"],
+        unit::writer_record(&unit::log_after(&log, launch))["transactions"],
         7.0
     );
-    assert_eq!(daemon::log_after(&log, stop), "");
+    assert_eq!(unit::log_after(&log, stop), "");
     file.set_len(0).unwrap();
-    assert_eq!(daemon::log_after(&log, launch), "");
+    assert_eq!(unit::log_after(&log, launch), "");
 }
 
 // Profiles.

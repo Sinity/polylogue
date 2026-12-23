@@ -25,9 +25,10 @@
 //! with its index, every chain marked as parsed by another parser (the state
 //! a parser version change leaves), and times the daemon's catch-up to
 //! converged.
-use super::daemon::{self, Accounting, Client, Limits, MemoryEvents, Unit, Wrapper};
+use super::daemon::{self, Client};
 use super::results::{self, Figures, Results};
 use super::sample::Sample;
+use super::unit::{self, Accounting, Limits, MemoryEvents, Unit, Wrapper};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -89,7 +90,7 @@ pub struct ColdArgs {
     #[arg(long)]
     pub cpus: Option<String>,
     #[command(flatten)]
-    pub priority: super::daemon::Priority,
+    pub priority: super::unit::Priority,
     #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
     pub poll_seconds: u64,
     /// Reads (a listing, a session read and a search, in turn) per minute
@@ -1301,7 +1302,7 @@ pub fn memory_figures(figures: &mut Figures, events: MemoryEvents) {
 /// thread (the index writer is `writer`, the parse workers `parse`), and
 /// the process's CPU and memory.
 pub fn counter_figures(figures: &mut Figures, status: &Value) {
-    let (stages, threads) = daemon::process_timings(status);
+    let (stages, threads) = unit::process_timings(status);
     for (stage, seconds) in stages {
         figures.time(format!("stage.{stage}_seconds"), Some(seconds));
     }
@@ -1538,8 +1539,8 @@ pub fn run(
     };
     let binary_json = results::binary(&run.client.binary, true)?;
     let load = devkit::bench::LoadMonitor::start()?;
-    let (host_before, host_pressure_before) = (daemon::Host::now(), daemon::Pressure::host());
-    let mut unit_pressure = daemon::Pressure::default();
+    let (host_before, host_pressure_before) = (unit::Host::now(), unit::Pressure::host());
+    let mut unit_pressure = unit::Pressure::default();
     let started = Instant::now();
     if args.writer_profile {
         run.client.environment.push((
@@ -1743,7 +1744,7 @@ pub fn run(
     drop(finish_reads);
     let timings = reader.map(thread::JoinHandle::join).transpose();
     let last_launch = unit.log_start;
-    let log_mark = daemon::log_length(&run.log);
+    let log_mark = unit::log_length(&run.log);
     unit_pressure = unit_pressure + unit.pressure().unwrap_or_default();
     memory_now = unit.memory_events().unwrap_or(memory_now);
     accounting = accounting
@@ -1753,13 +1754,13 @@ pub fn run(
         );
     let memory_events = memory_ended + memory_now;
     // What else ran over the run, from the host's totals less the unit's.
-    let (host_after, host_pressure_after) = (daemon::Host::now(), daemon::Pressure::host());
+    let (host_after, host_pressure_after) = (unit::Host::now(), unit::Pressure::host());
     let accounted_seconds = started.elapsed().as_secs_f64();
     // An inherited unit includes the driver and clients. Their share
     // cannot be subtracted using the child process's counters alone.
     let others =
         (!args.within_unit).then(|| host_after.others(host_before, accounting, accounted_seconds));
-    let quiet = others.as_ref().map(daemon::quiet);
+    let quiet = others.as_ref().map(unit::quiet);
     if let Some(worker) = importer {
         worker
             .join()
@@ -1822,7 +1823,7 @@ pub fn run(
     let since = |mark: u64| String::from_utf8_lossy(log.get(mark as usize..).unwrap_or_default());
     let last_process = since(last_launch);
     counter_figures(&mut figures, &last_status);
-    let writer = daemon::writer_record(&last_process);
+    let writer = unit::writer_record(&last_process);
     for (name, value) in &writer {
         if name.starts_with("time.") {
             figures.time(format!("writer.{name}_seconds"), Some(*value));
@@ -2019,16 +2020,16 @@ pub fn run(
             "probes": probes,
             "sessions_by_origin": observations.last().map(|o| o.origins.clone()),
             "final_status": last_status,
-            "opening_steps": daemon::opening_stages(&since(0)),
+            "opening_steps": unit::opening_stages(&since(0)),
             "log_after_stop": since(log_mark).lines().collect::<Vec<_>>(),
             "time_left": time_left,
             "host_load": load.to_json(),
             "beside": {
                 "others": others,
                 "quiet": quiet,
-                "rule": format!("others below {} cores and {} MB/s of disk", daemon::QUIET_CPU_CORES, daemon::QUIET_DISK_MB_PER_S),
+                "rule": format!("others below {} cores and {} MB/s of disk", unit::QUIET_CPU_CORES, unit::QUIET_DISK_MB_PER_S),
                 "host_pressure": host_pressure_after.shares(host_pressure_before, accounted_seconds),
-                "unit_pressure": unit_pressure.shares(daemon::Pressure::default(), end_seconds),
+                "unit_pressure": unit_pressure.shares(unit::Pressure::default(), end_seconds),
             },
         }),
     };

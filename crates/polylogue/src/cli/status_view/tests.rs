@@ -249,7 +249,7 @@ fn the_embedding_fill_shows_its_spending_and_what_it_assumes() {
         free_tokens_left: left,
         price_per_mtok: None,
     };
-    status.embedding = Some(crate::daemon::embedding::Status {
+    status.embedding = Some(crate::protocol::status::EmbeddingFill {
         provider: "voyage".into(),
         model: "voyage-4-large".into(),
         state: "paused".into(),
@@ -720,7 +720,7 @@ fn threads_are_listed_when_worth_a_look() {
 /// headline carries the whole.
 #[test]
 fn catching_up_with_status_estimating_the_time_left() {
-    use crate::daemon::service::time_left::{KindLeft, TimeLeft, WorkKind};
+    use crate::protocol::status::time_left::{KindLeft, TimeLeft, WorkKind};
     let kind = |kind, pending, unit: &str, left, words: &str| KindLeft {
         kind,
         pending,

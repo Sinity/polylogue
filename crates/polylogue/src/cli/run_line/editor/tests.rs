@@ -185,7 +185,7 @@ fn edit_opens_editor_and_reopens_only_the_refused_page_note() {
         let StepAnswer::Read(result) = apply(json!({"verb":"read"})) else {
             panic!("expected a page")
         };
-        let current = crate::cli::print::read(&result, command_surface::Via::Cli);
+        let current = crate::print::read(&result, command_surface::Via::Cli);
         assert!(current.contains("resolved"), "{current}");
         assert_eq!(
             current.matches("Inserted once").count(),
@@ -256,7 +256,7 @@ fn editor_reopens_a_refused_move_without_reinserting_the_new_note() {
     let StepAnswer::Read(result) = apply(json!({"verb":"read"})) else {
         panic!("expected a page")
     };
-    let current = crate::cli::print::read(&result, command_surface::Via::Cli);
+    let current = crate::print::read(&result, command_surface::Via::Cli);
     assert_eq!(current.matches("Inserted once").count(), 1);
     assert!(
         current.find("Second").unwrap() < current.find("First").unwrap()
