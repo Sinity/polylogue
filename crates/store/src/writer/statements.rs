@@ -201,20 +201,28 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "field_shape_parse",
-        // The wire shapes a chain's records had, kept by parser version.
+        "export_cursor",
+        // The last delivery of the chain's export.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
     ),
     statements(
-        "field_shape_occurrence",
-        // One parsed part's wire shapes.
+        "unexpected_field",
+        // What the chain's records held that their parser does not declare.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
+    ),
+    statements(
+        "held_field",
+        // Which declared fields the chain's records held.
+        ReadAsStated,
+        &[],
+        None,
+        true,
     ),
     projection("session_link"),
     projection("document"),
