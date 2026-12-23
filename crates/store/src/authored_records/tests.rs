@@ -175,6 +175,40 @@ fn authored_state_is_independent_of_arrival_order() {
     }
 }
 
+/// A report stores what it added, so a long import costs one event a report.
+/// Changes stored when each repeated the job's history restore the same rows.
+#[test]
+fn a_report_stores_its_own_event_and_a_repeated_history_still_restores() {
+    let mut records = accepted();
+    let mut history = Vec::new();
+    for prepared in &mut records {
+        for change in &mut prepared.effect.import_jobs {
+            assert_eq!(change.job.events, []);
+            assert_eq!(change.added_events.len(), 1, "{}", prepared.request.id);
+            history.extend(change.added_events.iter().cloned());
+        }
+    }
+    let expected = authored_rows(&restored(&records.iter().collect::<Vec<_>>()));
+    let mut stored = 0;
+    for prepared in &mut records {
+        for change in &mut prepared.effect.import_jobs {
+            stored += 1;
+            change.job.events = history[..stored].to_vec();
+        }
+    }
+    let rows = |conn: &Connection| {
+        let mut rows = authored_rows(conn);
+        rows.retain(|(table, _)| table != "request");
+        rows
+    };
+    let conn = restored(&records.iter().rev().collect::<Vec<_>>());
+    let expected: Vec<_> = expected
+        .into_iter()
+        .filter(|(table, _)| table != "request")
+        .collect();
+    assert_eq!(rows(&conn), expected);
+}
+
 #[test]
 fn same_id_with_other_content_is_a_reported_conflict() {
     let records = accepted();
@@ -242,8 +276,9 @@ fn historical_import_receipt_preserves_the_original_request_and_cursor() {
     report["position"] = "0:28".into();
     old.request = serde_json::from_value(json.clone()).unwrap();
     let change = &mut old.effect.import_jobs[0];
-    change.job.events.last_mut().unwrap().position = Some("0:28".into());
     change.added_events[0].position = Some("0:28".into());
+    // As stored when each report repeated its job's history.
+    change.job.events = change.added_events.clone();
     let conn = restored(&[old]);
     let receipt = stored_request(&conn, &old.request.id).unwrap().unwrap();
     assert_eq!(serde_json::to_value(receipt.request).unwrap(), json);

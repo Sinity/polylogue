@@ -35,7 +35,8 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
         assert_eq!(
             channel(SessionAct::Interrupt, state, &observed)
                 .unwrap_err()
-                .reason,
+                .reason
+                .as_str(),
             "unsupported"
         );
         assert_eq!(
@@ -45,7 +46,8 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
         assert_eq!(
             channel(SessionAct::Resume, state, &observed)
                 .unwrap_err()
-                .reason,
+                .reason
+                .as_str(),
             "session_running"
         );
     }
@@ -56,17 +58,21 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
             Ok(Channel::Resume)
         );
         assert_eq!(
-            channel(live_message, state, &observed).unwrap_err().reason,
+            channel(live_message, state, &observed)
+                .unwrap_err()
+                .reason
+                .as_str(),
             "session_not_live"
         );
         let refused = channel(send, state, &bare).unwrap_err();
-        assert_eq!(refused.reason, "unsupported");
+        assert_eq!(refused.reason.as_str(), "unsupported");
         assert!(refused.detail.contains("claude-code"));
     }
     assert_eq!(
         channel(SessionAct::Answer, Working, &bare)
             .unwrap_err()
-            .reason,
+            .reason
+            .as_str(),
         "unsupported"
     );
 }
@@ -91,7 +97,7 @@ fn every_act_on_a_subagent_is_refused() {
     ] {
         for state in [LiveState::Working, LiveState::Idle, LiveState::Ended] {
             let refused = channel(act, state, &subagent).unwrap_err();
-            assert_eq!(refused.reason, "unsupported");
+            assert_eq!(refused.reason.as_str(), "unsupported");
             assert_eq!(
                 refused.detail,
                 "the session is a subagent, which Polylogue cannot address on its own yet; act on its parent session"
@@ -170,7 +176,7 @@ fn a_message_takes_the_inbox_that_reaches_the_session() {
             &with("claude-code", true, false, Some(true))
         ),
         Err(Refusal {
-            reason: "session_running",
+            reason: RefusalReason::SessionRunning,
             ..
         })
     ));
@@ -185,7 +191,7 @@ fn a_notice_never_starts_or_resumes_a_session() {
     let observed = probe(false, true, true, true);
     for state in [Ended, Stale] {
         let refused = channel(SessionAct::Notice, state, &observed).unwrap_err();
-        assert_eq!(refused.reason, "session_not_live");
+        assert_eq!(refused.reason.as_str(), "session_not_live");
         assert_eq!(
             channel(SessionAct::Notice, state, &everything),
             Ok(Channel::Protocol)
@@ -215,7 +221,7 @@ fn new_sessions_start_on_the_declared_control_protocol() {
     assert_eq!(host_protocol("gemini-cli"), Ok(HostProtocol::Acp));
     assert_eq!(host_protocol("hermes"), Ok(HostProtocol::Acp));
     let refused = host_protocol("chatgpt").unwrap_err();
-    assert_eq!(refused.reason, "unsupported");
+    assert_eq!(refused.reason.as_str(), "unsupported");
     assert!(refused.detail.contains("chatgpt"));
 }
 
@@ -239,14 +245,15 @@ fn an_unsettled_session_is_never_resumed() {
             assert_eq!(channel(send, state, &observed), Ok(Channel::Hook));
             assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
             assert_eq!(
-                channel(send, state, &no_hooks).unwrap_err().reason,
+                channel(send, state, &no_hooks).unwrap_err().reason.as_str(),
                 "session_unsettled"
             );
         }
         assert_eq!(
             channel(SessionAct::Resume, state, &observed)
                 .unwrap_err()
-                .reason,
+                .reason
+                .as_str(),
             "session_unsettled"
         );
         assert!(!resumable(state, false));
@@ -278,7 +285,8 @@ fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
                 harness.name
             );
             assert_eq!(
-                channel(SessionAct::Resume, state, &probe).map_err(|refusal| refusal.reason),
+                channel(SessionAct::Resume, state, &probe)
+                    .map_err(|refusal| refusal.reason.as_str()),
                 Err("session_running"),
                 "{} {state:?}",
                 harness.name

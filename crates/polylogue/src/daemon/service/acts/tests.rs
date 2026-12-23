@@ -1,5 +1,28 @@
+use super::codex_queue::codex_queue_send;
+use super::control::{answer_reply, interrupt_reply, may_allow};
+use super::hosted::protocol_send;
+use super::observer::CLOSE_HANDED_OVER_MS;
+use super::record::{
+    Waiting, accepted_act, act_record, consume, delivered_session, now, outcome_request,
+    record_outcome,
+};
+use super::resume::{QueuedRun, queued_run, resume_once};
+use super::running::{Running, running};
+use super::send::{message_text, new_instance_message_text, previous_send, reply_line};
 use super::*;
+use crate::hosting::SendFailure;
+use crate::live_acts::ResumeRun;
+use crate::protocol::acts::{ActOutcome, DeliveredSession, NotSentReason};
 use crate::test_daemon;
+use polylogue_model::authored::DeliveryRecord;
+use polylogue_model::delivery::Control;
+use polylogue_model::live::channel::Channel;
+use polylogue_model::user::{Delivery, UserWrite};
+use polylogue_model::{DeliveryEvent, DeliverySender, SessionId};
+use polylogue_reading::operation::{Invocation, Wake};
+use polylogue_store::user_writes::Mailbox;
+use serde_json::{Value, json};
+use std::sync::mpsc;
 
 fn at(text: &str) -> polylogue_model::WallClock {
     polylogue_model::WallClock::fixed(text.parse().unwrap())
@@ -45,14 +68,14 @@ fn prepared_on(d: &test_daemon::TestDaemon, id: &str, text: &str, channel: Chann
     .unwrap();
 }
 
-/// [`super::queued_run`] with a reader of its own, taken after `state` was read.
+/// [`queued_run`] with a reader of its own, taken after `state` was read.
 fn queued(
     d: &Daemon,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
     ended_at: i64,
 ) -> QueuedRun {
-    super::queued_run(d, &d.reads.reader().unwrap(), session, state, ended_at)
+    queued_run(d, &d.reads.reader().unwrap(), session, state, ended_at)
 }
 
 fn claim_ids(d: &test_daemon::TestDaemon) -> Vec<String> {
@@ -411,17 +434,6 @@ fn resume_in_starts_a_new_session_briefed_from_the_source() {
             .map(Result::unwrap)
             .any(|(_, r)| r.session == "codex:t1")
     );
-    // A repeat asking to continue from another message is another request.
-    let other_at = Continuation {
-        at: Some("message:claude-code:u2"),
-        ..continuation("codex")
-    };
-    let refused = serde_json::to_value(
-        super::resume_in(&d.daemon, &invocation(&d), &other_at)
-            .unwrap_or_else(|failure| failure.answer()),
-    )
-    .unwrap();
-    assert!(refused.get("error").is_some(), "{refused}");
     // A repeat that asks to stop the source, when the first call never got
     // to its interrupt, interrupts nothing now and says so.
     let stop = Continuation {
@@ -436,9 +448,14 @@ fn resume_in_starts_a_new_session_briefed_from_the_source() {
         "{repeated}"
     );
     assert!(
-        super::accepted_act(&d.daemon, &invocation(&d), &format!("{request_id}-stop"))
-            .unwrap()
-            .is_none()
+        accepted_act(
+            &d.daemon,
+            &invocation(&d),
+            &format!("{request_id}-stop"),
+            DeliveryEvent::Control
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(turns(fixture.path()).len(), 1);
 }
@@ -704,7 +721,7 @@ fn a_message_names_who_a_reply_reaches() {
             "d1",
             "p1",
             author,
-            &super::reply_line(&invocation),
+            &reply_line(&invocation),
             "rebase please",
             None,
         )
@@ -804,7 +821,7 @@ fn a_delivery_reads_as_the_request_that_created_it() {
     let d = test_daemon::start_with_clock("delivery read", at("2026-03-02T10:00:00Z"));
     prepared(&d, "m1", "rebase please");
     for outcome in [DeliveryOutcome::Unknown, DeliveryOutcome::InConversation] {
-        super::record_outcome(
+        record_outcome(
             &d.daemon,
             &invocation(&d),
             "m1",
@@ -931,14 +948,14 @@ fn only_the_operator_or_the_starter_allows_a_request() {
     use polylogue_model::{Author, SessionId};
     let agent = |id: &str| Author::Agent(Some(SessionId::parse(id).unwrap()));
     let starter = agent("claude-code:starter");
-    assert!(super::may_allow(&Author::Operator, None));
-    assert!(super::may_allow(&Author::Operator, Some(&starter)));
-    assert!(super::may_allow(&starter, Some(&starter)));
-    assert!(!super::may_allow(&agent("codex:other"), Some(&starter)));
-    assert!(!super::may_allow(&starter, None));
-    assert!(!super::may_allow(&Author::Unattributed, None));
+    assert!(may_allow(&Author::Operator, None));
+    assert!(may_allow(&Author::Operator, Some(&starter)));
+    assert!(may_allow(&starter, Some(&starter)));
+    assert!(!may_allow(&agent("codex:other"), Some(&starter)));
+    assert!(!may_allow(&starter, None));
+    assert!(!may_allow(&Author::Unattributed, None));
     // An unknown starter matches no one, unknown callers included.
-    assert!(!super::may_allow(
+    assert!(!may_allow(
         &Author::Unattributed,
         Some(&Author::Unattributed)
     ));
@@ -995,9 +1012,9 @@ fn standing_permissions_are_exact_one_shot_and_compete_at_admission() {
     standing_answer(&d, "duplicate", "Edit", input);
     assert_eq!(outcome(&d, "duplicate"), "not_sent");
     // The later answer is refused naming the one that won.
-    let late = super::answer_reply(
-        &super::act_record(&d.daemon, "duplicate").unwrap(),
-        super::Waiting::Nowhere,
+    let late = answer_reply(
+        &act_record(&d.daemon, "duplicate").unwrap(),
+        Waiting::Nowhere,
         false,
     )
     .unwrap();
@@ -1188,9 +1205,8 @@ fn a_send_to_a_subagent_is_refused_as_such() {
 
 /// One accepted send per request ID: a recipient missing from the archive
 /// is recorded `not_sent:session_missing`, and the repeat repeats that
-/// record rather than sending once the session appears; the same ID with
-/// another text is a conflict; a message waiting in the mailbox repeats as
-/// `prepared`, never `unknown`.
+/// record rather than sending once the session appears; a message waiting
+/// in the mailbox repeats as `prepared`, never `unknown`.
 #[test]
 fn a_send_request_id_names_one_accepted_act() {
     let d = test_daemon::start_with_clock("send replay", at("2026-03-01T10:05:00Z"));
@@ -1216,15 +1232,59 @@ fn a_send_request_id_names_one_accepted_act() {
             .contains("repeats the act"),
         "{again}"
     );
-    let conflict = send_as(&d, "to-ghost", "claude-code:ghost", "goodbye").unwrap_err();
-    assert_eq!(conflict["error"]["kind"], "conflict", "{conflict}");
     // A message waiting in the mailbox.
     prepared(&d, "waiting-0", "unused");
-    let waiting = super::previous_send(&d.daemon, &invocation(&d), "waiting-0", &s1())
+    let waiting = previous_send(&d.daemon, &invocation(&d), "waiting-0", &s1())
         .unwrap()
         .unwrap();
     assert_eq!(waiting.outcome, ActOutcome::Prepared);
     assert_eq!(waiting.channel, Some(Channel::Hook));
+}
+
+/// The line compares the whole request before any act runs, so a request ID
+/// used again for a changed act is a conflict and reaches no one, whichever
+/// act it is.
+#[test]
+fn a_request_id_used_for_a_changed_act_is_a_conflict() {
+    let d = test_daemon::start_with_clock("changed acts", at("2026-03-01T10:05:00Z"));
+    let act = |id: &str, target: &str, step: &Value| {
+        serde_json::to_value(
+            crate::test_daemon::Call::new("rows", json!({"references": [target], "steps": [step]}))
+                .id(id)
+                .authorship(invocation(&d).authorship)
+                .wake(polylogue_reading::operation::Wake::Operator)
+                .answer(&d.daemon),
+        )
+        .unwrap()
+    };
+    let (s1, other) = ("session:claude-code:s1", "session:claude-code:ghost");
+    let cases = [
+        (
+            (s1, json!({"verb": "send", "text": "hello"})),
+            (s1, json!({"verb": "send", "text": "goodbye"})),
+        ),
+        (
+            (s1, json!({"verb": "answer", "value": "allow"})),
+            (s1, json!({"verb": "answer", "value": "deny"})),
+        ),
+        (
+            (s1, json!({"verb": "interrupt"})),
+            (other, json!({"verb": "interrupt"})),
+        ),
+        (
+            (s1, json!({"verb": "resume", "in": "codex"})),
+            (
+                s1,
+                json!({"verb": "resume", "in": "codex", "at": "message:claude-code:u1"}),
+            ),
+        ),
+    ];
+    for (n, ((target, first), (changed_target, changed))) in cases.iter().enumerate() {
+        let id = format!("changed-{n}");
+        act(&id, target, first);
+        let refused = act(&id, changed_target, changed);
+        assert_eq!(refused["error"]["kind"], "conflict", "{changed}: {refused}");
+    }
 }
 
 /// The sender is never its own recipient.
@@ -2232,7 +2292,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
     let s2 = SessionId::parse("claude-code:s2").unwrap();
     assert!(matches!(
-        super::running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None),
+        running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None),
         Running::Unsettled
     ));
     assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);
@@ -2786,7 +2846,7 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         }),
     )
     .unwrap();
-    super::record_outcome(
+    record_outcome(
         &d.daemon,
         &invocation(&d),
         &first_turn,
@@ -3120,8 +3180,8 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
             }),
         )
         .unwrap();
-        super::codex_queue_send(&d.daemon, &invocation(&d), &session, &delivery, &pack).unwrap();
-        let row = super::previous_send(&d.daemon, &invocation(&d), &delivery, &session)
+        codex_queue_send(&d.daemon, &invocation(&d), &session, &delivery, &pack).unwrap();
+        let row = previous_send(&d.daemon, &invocation(&d), &delivery, &session)
             .unwrap()
             .unwrap();
         (row, outcomes(&d, &delivery))
@@ -3275,7 +3335,7 @@ fn a_hosted_message_waiting_at_restart_is_never_sent_twice() {
             }),
         )
         .unwrap();
-        super::protocol_send(
+        protocol_send(
             &d.daemon,
             &invocation(d),
             &host.session,
@@ -3289,7 +3349,7 @@ fn a_hosted_message_waiting_at_restart_is_never_sent_twice() {
     assert_eq!(outcome(&d, "running"), "delivered");
     assert_eq!(send(&d, "waiting", "second"), Waiting::HostQueue);
     let replay = |d: &test_daemon::TestDaemon, delivery: &str| {
-        super::previous_send(&d.daemon, &invocation(d), delivery, &host.session)
+        previous_send(&d.daemon, &invocation(d), delivery, &host.session)
             .unwrap()
             .unwrap()
     };
@@ -3374,7 +3434,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
     )
     .unwrap();
     assert_eq!(
-        super::protocol_send(
+        protocol_send(
             &d.daemon,
             &invocation(&d),
             &host.session,
@@ -3539,7 +3599,7 @@ fn a_listing_and_a_retry_agree_once_a_receipt_is_queued() {
     crate::mailbox::raise(d.daemon.acts.mail(), &s1()).unwrap();
     assert_eq!(claim_ids(&d), ["message-a"]);
     let retry = |d: &test_daemon::TestDaemon| {
-        let row = super::previous_send(&d.daemon, &invocation(d), "message-a", &s1())
+        let row = previous_send(&d.daemon, &invocation(d), "message-a", &s1())
             .unwrap()
             .unwrap();
         serde_json::to_value(row.outcome).unwrap()

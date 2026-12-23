@@ -584,7 +584,7 @@ fn stop_host(pid: u32) {
 /// Checks an immediate send at the transport's write boundary.
 pub(crate) type BeforeSend<'a> = dyn Fn() -> std::io::Result<()> + 'a;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub(crate) enum SendFailure {
     #[error("{0}")]
     NotSent(String),

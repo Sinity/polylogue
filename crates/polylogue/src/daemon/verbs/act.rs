@@ -142,7 +142,9 @@ fn would_reach(
             } else {
                 match channel(act, reach.state, &probe) {
                     Ok(way) => describe(&reach.facts, way)?,
-                    Err(reason) => format!("refused: {}: {}", reason.reason, reason.detail),
+                    Err(reason) => {
+                        format!("refused: {}: {}", reason.reason.as_str(), reason.detail)
+                    }
                 }
             }
         }
