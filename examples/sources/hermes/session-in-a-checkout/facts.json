@@ -1,0 +1,39 @@
+{
+  "sessions": [
+    {
+      "id": "hermes:s@profile-test",
+      "kind": "main",
+      "title": "Native title",
+      "messages": [
+        {
+          "id": "hermes:s@profile-test:1",
+          "role": "user",
+          "at": "2026-03-01T10:00:01Z",
+          "parent": null,
+          "text": "Why does the build fail?"
+        }
+      ]
+    }
+  ],
+  "directories": [
+    {
+      "path": "/work/morrow/code",
+      "at": "2026-03-01T10:00:00Z",
+      "was": {
+        "inside": {
+          "remote": "https://example.invalid/op/morrow"
+        }
+      }
+    }
+  ],
+  "counts": {
+    "records": 3,
+    "used": {
+      "messages": 1,
+      "schema": 1,
+      "sessions": 1
+    },
+    "skipped": {},
+    "unreadable": {}
+  }
+}

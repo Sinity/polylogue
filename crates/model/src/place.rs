@@ -40,15 +40,33 @@ pub enum DirectoryWas {
     Inside {
         #[serde(flatten)]
         repository: RepositoryIdentity,
+        /// The repository's main checkout, when the source names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        main: Option<String>,
     },
     /// Neither the directory nor any above it holds a `.git`.
     Outside,
 }
 
+impl DirectoryStatement {
+    /// A source's record that it ran in a checkout of `repository`.
+    pub fn inside(path: &str, at: Option<Timestamp>, repository: RepositoryIdentity) -> Self {
+        Self {
+            path: path.to_owned(),
+            at,
+            until: None,
+            was: DirectoryWas::Inside {
+                repository,
+                main: None,
+            },
+        }
+    }
+}
+
 /// What names a repository: its remote, or its root commits without one.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RepositoryIdentity {
-    /// The remote's URL as recorded, with any credentials removed.
+    /// The remote's URL as recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -56,6 +74,13 @@ pub struct RepositoryIdentity {
 }
 
 impl RepositoryIdentity {
+    pub fn of_remote(remote: &str) -> Self {
+        Self {
+            remote: Some(remote.to_owned()),
+            root_commits: Vec::new(),
+        }
+    }
+
     /// The first root commit in sorted order: a stable member of the set.
     pub fn root(&self) -> Option<&str> {
         self.root_commits.iter().map(String::as_str).min()

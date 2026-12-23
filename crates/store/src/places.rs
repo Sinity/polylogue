@@ -120,10 +120,8 @@ pub(crate) fn state_session(
     if let Some((path, repo, at)) = now {
         touched.insert(path.to_owned());
         let row = Stated::of(&DirectoryWas::Inside {
-            repository: RepositoryIdentity {
-                remote: Some(repo.to_owned()),
-                root_commits: Vec::new(),
-            },
+            repository: RepositoryIdentity::of_remote(repo),
+            main: None,
         });
         insert(tx, (input_pk, chain), &id, 0, path, (at, None), &row)?;
     }
@@ -177,7 +175,9 @@ impl Stated {
             DirectoryWas::Checkout { repository, main } => {
                 ("checkout", Some(repository), main.as_deref())
             }
-            DirectoryWas::Inside { repository } => ("inside", Some(repository), None),
+            DirectoryWas::Inside { repository, main } => {
+                ("inside", Some(repository), main.as_deref())
+            }
             DirectoryWas::Outside => ("outside", None, None),
         };
         Self {

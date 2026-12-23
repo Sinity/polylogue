@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 6);
+    crate::origin::ParserPart::new("codex-rollout", 7);
 
 mod fields;
 mod header;
@@ -41,10 +41,10 @@ use crate::time;
 use crate::{RecordOutcome, Records};
 use items::ItemCompletion;
 use polylogue_model::{
-    Block, CopyMode, CopyObservation, CopyRun, Event, IdKind, Json, Link, LinkKind, Message,
-    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
-    ReferenceReason, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
-    Usage,
+    Block, CopyMode, CopyObservation, CopyRun, DirectoryStatement, Event, IdKind, Json, Link,
+    LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit,
+    QuotaSample, QuotaWindow, ReferenceReason, RepositoryIdentity, Role, Session, SessionId,
+    SessionKind, TitleSource, ToolAction, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -525,8 +525,18 @@ impl Rollout {
         if let Some(branch) = p.get("git").and_then(|g| g.text("branch")) {
             s.git_branch = Some(branch.to_owned());
         }
-        if let Some(url) = p.get("git").and_then(|g| g.text("repository_url")) {
-            s.repo = Some(url.to_owned());
+        if let (Some(cwd), Some(url)) = (
+            p.text("cwd"),
+            p.get("git").and_then(|g| g.text("repository_url")),
+        ) {
+            out.directories.push(DirectoryStatement::inside(
+                cwd,
+                p.get("timestamp")
+                    .and_then(rollout_time)
+                    .or(at)
+                    .map(|at| at.timestamp()),
+                RepositoryIdentity::of_remote(url),
+            ));
         }
         s.instructions = p
             .text("instructions")
