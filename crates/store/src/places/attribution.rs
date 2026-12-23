@@ -6,7 +6,11 @@
 //! only places inside one. A place's project is its repository; without
 //! one it is the directory that directly holds main checkouts, else the
 //! session's starting directory, else the directory itself, whichever of
-//! them is deepest.
+//! them is deepest. `tag project:NAME` about a directory (`cwd:PATH`) or a
+//! repository (`repo:NAME`) states another: the nearest stated place at or
+//! above decides, so one project can have many places, inside a repository
+//! or across several. Statements are read with the query and stored nowhere
+//! in the index.
 
 use super::{COLUMNS, Stretch};
 use crate::session_sql::{directories_above, directory_key, path_under};
@@ -31,6 +35,9 @@ struct InRepository<'c> {
     key: &'c str,
     name: Option<&'c str>,
     root: Option<&'c str>,
+    /// The directory whose statement answered: the checkout, or the nearest
+    /// one known to be inside it.
+    at: &'c str,
     /// The main checkout, or the nearest directory known to be inside it.
     home: &'c str,
     /// Whether the time asked about lies between the first and last
@@ -74,10 +81,20 @@ impl InRepository<'_> {
 struct Project<'c> {
     repository: Option<InRepository<'c>>,
     home: String,
+    /// The projects its nearest stated place is in. Several share its work.
+    stated: BTreeSet<String>,
 }
 
 impl Project<'_> {
-    fn shown(&self) -> &str {
+    fn names(&self) -> Vec<String> {
+        if self.stated.is_empty() {
+            vec![self.derived_name().to_owned()]
+        } else {
+            self.stated.iter().cloned().collect()
+        }
+    }
+
+    fn derived_name(&self) -> &str {
         self.repository
             .as_ref()
             .and_then(|r| r.name)
@@ -86,17 +103,94 @@ impl Project<'_> {
 
     /// Whether `value` names the project of `directory`: its repository, an
     /// absolute path at or above it, or the name of a directory at or above
-    /// its home.
+    /// its home. A stated project answers to its own name alone.
     fn named(&self, directory: &str, value: &str) -> bool {
         if value.starts_with('/') {
             return path_under(&self.home, value) || path_under(directory, value);
         }
         let value = value.to_lowercase();
+        if !self.stated.is_empty() {
+            return self.stated.iter().any(|name| name.to_lowercase() == value);
+        }
         self.repository.as_ref().is_some_and(|r| r.named(&value))
             || self
                 .home
                 .split('/')
                 .any(|part| part.to_lowercase() == value)
+    }
+}
+
+/// The projects stated for places: tags, as `[["cwd:PATH", NAME], …]`.
+#[derive(Debug, Default)]
+struct StatedProjects {
+    directories: BTreeMap<String, BTreeSet<String>>,
+    /// Each with the repository name as written, in lower case.
+    repositories: Vec<(String, String)>,
+}
+
+impl StatedProjects {
+    fn parse(tags: &str) -> std::result::Result<Self, serde_json::Error> {
+        let mut stated = Self::default();
+        for (about, project) in serde_json::from_str::<Vec<(String, String)>>(tags)? {
+            if let Some(path) = about.strip_prefix("cwd:") {
+                stated
+                    .directories
+                    .entry(directory_key(path).to_owned())
+                    .or_default()
+                    .insert(project);
+            } else if let Some(repository) = about.strip_prefix("repo:") {
+                stated
+                    .repositories
+                    .push((repository.to_lowercase(), project));
+            }
+        }
+        Ok(stated)
+    }
+
+    /// What the nearest stated place at or above `directory` says: the
+    /// directories within its checkout, then the repository, then the
+    /// directories above. A linked worktree holds the main checkout's
+    /// files, so a place stated in one is that place in the other.
+    fn of(&self, directory: &str, repository: Option<&InRepository<'_>>) -> BTreeSet<String> {
+        let nearest = |from: &str, within: Option<&str>| {
+            directories_above(from)
+                .into_iter()
+                .take_while(|path| within.is_none_or(|root| path_under(path, root)))
+                .find_map(|path| self.directories.get(path))
+                .cloned()
+        };
+        let Some(repository) = repository else {
+            return nearest(directory, None).unwrap_or_default();
+        };
+        let below = directory.strip_prefix(repository.at).unwrap_or("");
+        let in_main = format!("{}{below}", repository.home.trim_end_matches('/'));
+        nearest(directory, Some(repository.at))
+            .or_else(|| nearest(&in_main, Some(repository.home)))
+            .or_else(|| {
+                let named: BTreeSet<String> = self
+                    .repositories
+                    .iter()
+                    .filter(|(name, _)| repository.named(name))
+                    .map(|(_, project)| project.clone())
+                    .collect();
+                (!named.is_empty()).then_some(named)
+            })
+            .or_else(|| nearest(repository.home, None))
+            .or_else(|| nearest(repository.at, None))
+            .unwrap_or_default()
+    }
+}
+
+/// What a statement reads places from.
+#[derive(Debug, Default)]
+struct Places {
+    checkouts: Arc<Checkouts>,
+    stated: Arc<StatedProjects>,
+}
+
+impl Places {
+    fn project(&self, directory: &str, start: Option<&str>, at: Option<i64>) -> Project<'_> {
+        self.checkouts.project(directory, start, at, &self.stated)
     }
 }
 
@@ -148,14 +242,22 @@ impl Checkouts {
             key: stretch.repository.as_deref()?,
             name: stretch.name.as_deref(),
             root: stretch.root.as_deref(),
+            at: path,
             home: stretch.main.as_deref().unwrap_or(path),
             recorded: covers(stretch),
         })
     }
 
-    fn project(&self, directory: &str, start: Option<&str>, at: Option<i64>) -> Project<'_> {
+    fn project(
+        &self,
+        directory: &str,
+        start: Option<&str>,
+        at: Option<i64>,
+        stated: &StatedProjects,
+    ) -> Project<'_> {
         if let Some(repository) = self.repository(directory, at) {
             return Project {
+                stated: stated.of(directory, Some(&repository)),
                 home: repository.home.to_owned(),
                 repository: Some(repository),
             };
@@ -171,6 +273,7 @@ impl Checkouts {
             .max_by_key(|d| d.len())
             .unwrap_or(directory);
         Project {
+            stated: stated.of(directory, None),
             repository: None,
             home: home.to_owned(),
         }
@@ -196,37 +299,40 @@ impl Of {
         }
     }
 
+    /// Nothing for an unknown repository; several projects when several are
+    /// stated for one place.
     fn shown(
         self,
-        checkouts: &Checkouts,
+        places: &Places,
         directory: &str,
         start: Option<&str>,
         at: Option<i64>,
-    ) -> Option<String> {
+    ) -> Vec<String> {
+        let repository = || places.checkouts.repository(directory, at);
         match self {
-            Self::Repository => Some(checkouts.repository(directory, at)?.shown().to_owned()),
-            Self::Key => Some(checkouts.repository(directory, at)?.key.to_owned()),
-            Self::Project => Some(checkouts.project(directory, start, at).shown().to_owned()),
+            Self::Repository => repository()
+                .map(|r| r.shown().to_owned())
+                .into_iter()
+                .collect(),
+            Self::Key => repository().map(|r| r.key.to_owned()).into_iter().collect(),
+            Self::Project => places.project(directory, start, at).names(),
         }
     }
 
     /// `None` when nothing says.
     fn named(
         self,
-        checkouts: &Checkouts,
+        places: &Places,
         directory: &str,
         start: Option<&str>,
         at: Option<i64>,
         value: &str,
     ) -> Option<bool> {
+        let repository = || places.checkouts.repository(directory, at);
         match self {
-            Self::Repository => Some(checkouts.repository(directory, at)?.named(value)),
-            Self::Key => Some(checkouts.repository(directory, at)?.key == value),
-            Self::Project => Some(
-                checkouts
-                    .project(directory, start, at)
-                    .named(directory, value),
-            ),
+            Self::Repository => Some(repository()?.named(value)),
+            Self::Key => Some(repository()?.key == value),
+            Self::Project => Some(places.project(directory, start, at).named(directory, value)),
         }
     }
 }
@@ -247,14 +353,14 @@ fn answer(span: Option<&str>, start: Option<&str>) -> Option<(String, Vec<String
 /// on several is shared between them.
 fn shared(
     of: Of,
-    checkouts: &Checkouts,
+    places: &Places,
     directories: &[String],
     start: Option<&str>,
     at: Option<i64>,
 ) -> Option<String> {
     let names: BTreeSet<String> = directories
         .iter()
-        .filter_map(|directory| of.shown(checkouts, directory, start, at))
+        .flat_map(|directory| of.shown(places, directory, start, at))
         .collect();
     (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(" + "))
 }
@@ -316,7 +422,7 @@ impl Population {
 /// stretches the value names cannot match at any time.
 fn sessions(
     conn: &Connection,
-    checkouts: &Checkouts,
+    places: &Places,
     of: Of,
     population: Population,
     value: Option<&str>,
@@ -342,7 +448,7 @@ fn sessions(
             if !states_place(directory_key(directory)) {
                 continue;
             }
-            if of != Of::Project && !checkouts.can_match(directory, of, value) {
+            if of != Of::Project && !places.checkouts.can_match(directory, of, value) {
                 continue;
             }
             let mut rows = statement.query([directory])?;
@@ -352,11 +458,11 @@ fn sessions(
                 let start: Option<String> = row.get(3)?;
                 let start = start.as_deref();
                 if value.is_some_and(|value| {
-                    of.named(checkouts, directory, start, at, value) != Some(true)
+                    of.named(places, directory, start, at, value) != Some(true)
                 }) {
                     continue;
                 }
-                if let Some(shown) = of.shown(checkouts, directory, start, at) {
+                for shown in of.shown(places, directory, start, at) {
                     found.insert((pk, shown));
                 }
             }
@@ -377,6 +483,7 @@ impl Checkouts {
                             key,
                             name: stretch.name.as_deref(),
                             root: stretch.root.as_deref(),
+                            at: path,
                             home: path,
                             recorded: false,
                         };
@@ -395,7 +502,7 @@ impl Checkouts {
 /// `[[directory, calls, at], …]`; else what its first directory does.
 fn primary(
     of: Of,
-    checkouts: &Checkouts,
+    places: &Places,
     worked: &str,
     start: Option<&str>,
     started: Option<i64>,
@@ -403,7 +510,7 @@ fn primary(
     let worked: Vec<(String, i64, Option<i64>)> = serde_json::from_str(worked)?;
     let mut calls = BTreeMap::<String, i64>::new();
     for (directory, n, at) in worked {
-        if let Some(shown) = of.shown(checkouts, &directory, start, at.or(started)) {
+        for shown in of.shown(places, &directory, start, at.or(started)) {
             *calls.entry(shown).or_default() += n;
         }
     }
@@ -415,21 +522,24 @@ fn primary(
         .map(|(shown, _)| shown);
     Ok(most.or_else(|| {
         let start = directory_key(start?);
-        states_place(start)
-            .then(|| of.shown(checkouts, start, Some(start), started))
-            .flatten()
+        if !states_place(start) {
+            return None;
+        }
+        of.shown(places, start, Some(start), started)
+            .into_iter()
+            .next()
     }))
 }
 
 /// How the repository [`primary`] shows is known: `record` when a
 /// statement's time covers some of the work there, else `nearest`.
 fn repository_basis(
-    checkouts: &Checkouts,
+    places: &Places,
     worked: &str,
     start: Option<&str>,
     started: Option<i64>,
 ) -> std::result::Result<&'static str, serde_json::Error> {
-    let Some(shown) = primary(Of::Repository, checkouts, worked, start, started)? else {
+    let Some(shown) = primary(Of::Repository, places, worked, start, started)? else {
         return Ok("unknown");
     };
     let worked: Vec<(String, i64, Option<i64>)> = serde_json::from_str(worked)?;
@@ -437,41 +547,75 @@ fn repository_basis(
         .iter()
         .map(|(directory, _, at)| (directory.as_str(), at.or(started)))
         .chain(start.map(|start| (directory_key(start), started)))
-        .filter_map(|(directory, at)| checkouts.repository(directory, at))
+        .filter_map(|(directory, at)| places.checkouts.repository(directory, at))
         .any(|repository| repository.recorded && repository.shown() == shown);
     Ok(if recorded { "record" } else { "nearest" })
 }
 
-type Held = Arc<Mutex<Option<(Option<String>, Arc<Checkouts>)>>>;
+/// The rows a connection read last, with the revision they are of, and the
+/// statements with the text they were given in.
+#[derive(Debug, Default)]
+struct Last {
+    checkouts: Option<(Option<String>, Arc<Checkouts>)>,
+    stated: Option<(String, Arc<StatedProjects>)>,
+}
 
-/// The rows of `revision`, which a statement reads once and passes with
-/// every call, so a query over many rows loads them once.
+type Held = Arc<Mutex<Last>>;
+
+/// The rows of the revision in argument `at` and the statements in the one
+/// after it. A query passes both with every call and reads each once, so a
+/// query over many rows loads them once.
 #[allow(unsafe_code)]
-fn held(
-    ctx: &Context<'_>,
-    held: &Held,
-    revision: Option<String>,
-) -> rusqlite::Result<Arc<Checkouts>> {
+fn held(ctx: &Context<'_>, held: &Held, at: usize) -> rusqlite::Result<Places> {
+    let revision: Option<String> = ctx.get(at)?;
+    let tags: Option<String> = ctx.get(at + 1)?;
     let mut held = polylogue_model::LockExt::locked(&**held);
-    if let Some((of, checkouts)) = &*held
-        && *of == revision
-    {
-        return Ok(Arc::clone(checkouts));
-    }
-    // SAFETY: only synchronous reads on the calling thread, confined to
-    // this callback. They must see the statement's pinned transaction.
-    let conn = unsafe { ctx.get_connection()? };
-    let checkouts = Arc::new(Checkouts::read(&conn).map_err(crate::cancellation::function_error)?);
-    *held = Some((revision, Arc::clone(&checkouts)));
-    Ok(checkouts)
+    let current = held
+        .checkouts
+        .as_ref()
+        .filter(|(of, _)| *of == revision)
+        .map(|(_, checkouts)| Arc::clone(checkouts));
+    let checkouts = match current {
+        Some(checkouts) => checkouts,
+        None => {
+            // SAFETY: only synchronous reads on the calling thread, confined
+            // to this callback. They must see the statement's pinned
+            // transaction.
+            let conn = unsafe { ctx.get_connection()? };
+            let read =
+                Arc::new(Checkouts::read(&conn).map_err(crate::cancellation::function_error)?);
+            held.checkouts = Some((revision, Arc::clone(&read)));
+            read
+        }
+    };
+    let Some(tags) = tags else {
+        return Ok(Places {
+            checkouts,
+            stated: Arc::default(),
+        });
+    };
+    let current = held
+        .stated
+        .as_ref()
+        .filter(|(of, _)| *of == tags)
+        .map(|(_, stated)| Arc::clone(stated));
+    let stated = match current {
+        Some(stated) => stated,
+        None => {
+            let read = Arc::new(StatedProjects::parse(&tags).map_err(refused)?);
+            held.stated = Some((tags, Arc::clone(&read)));
+            read
+        }
+    };
+    Ok(Places { checkouts, stated })
 }
 
 fn refused(error: impl std::fmt::Display) -> rusqlite::Error {
     rusqlite::Error::UserFunctionError(error.to_string().into())
 }
 
-/// The functions the fields below are made of; the last argument of each
-/// is the revision ([`CURRENT`]).
+/// The functions the fields below are made of; the last two arguments of
+/// those that read places are [`read_from`]'s.
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8;
     let rows = Held::default();
@@ -499,24 +643,18 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
             .map_or_else(|| "unknown".to_owned(), |(basis, _)| basis))
     })?;
     let own = Held::clone(&rows);
-    conn.create_scalar_function("pl_worked_in", 5, FLAGS, move |ctx| {
+    conn.create_scalar_function("pl_worked_in", 6, FLAGS, move |ctx| {
         let of = Of::parse(&ctx.get::<String>(0)?).map_err(refused)?;
         let span: Option<String> = ctx.get(1)?;
         let start: Option<String> = ctx.get(2)?;
         let Some((_, places)) = answer(span.as_deref(), start.as_deref()) else {
             return Ok(None);
         };
-        let checkouts = held(ctx, &own, ctx.get(4)?)?;
-        Ok(shared(
-            of,
-            &checkouts,
-            &places,
-            start.as_deref(),
-            ctx.get(3)?,
-        ))
+        let read = held(ctx, &own, 4)?;
+        Ok(shared(of, &read, &places, start.as_deref(), ctx.get(3)?))
     })?;
     let own = Held::clone(&rows);
-    conn.create_scalar_function("pl_works_in", 6, FLAGS, move |ctx| {
+    conn.create_scalar_function("pl_works_in", 7, FLAGS, move |ctx| {
         let of = Of::parse(&ctx.get::<String>(0)?).map_err(refused)?;
         let span: Option<String> = ctx.get(1)?;
         let start: Option<String> = ctx.get(2)?;
@@ -526,17 +664,17 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let Some((_, places)) = answer(span.as_deref(), start) else {
             return Ok(None);
         };
-        let checkouts = held(ctx, &own, ctx.get(5)?)?;
+        let read = held(ctx, &own, 5)?;
         let mut unknown = false;
         for place in &places {
-            match of.named(&checkouts, place, start, at, &value) {
+            match of.named(&read, place, start, at, &value) {
                 Some(true) => return Ok(Some(true)),
                 Some(false) => {}
                 None => unknown = true,
             }
         }
         // A value a listing showed for work shared between several.
-        if shared(of, &checkouts, &places, start, at)
+        if shared(of, &read, &places, start, at)
             .is_some_and(|shown| shown.to_lowercase() == value.to_lowercase())
         {
             return Ok(Some(true));
@@ -544,46 +682,66 @@ pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
         Ok((!unknown).then_some(false))
     })?;
     let own = Held::clone(&rows);
-    conn.create_scalar_function("pl_primary_place", 5, FLAGS, move |ctx| {
+    conn.create_scalar_function("pl_primary_place", 6, FLAGS, move |ctx| {
         let of = Of::parse(&ctx.get::<String>(0)?).map_err(refused)?;
         let worked: String = ctx.get(1)?;
         let start: Option<String> = ctx.get(2)?;
-        let checkouts = held(ctx, &own, ctx.get(4)?)?;
-        primary(of, &checkouts, &worked, start.as_deref(), ctx.get(3)?).map_err(refused)
+        let places = held(ctx, &own, 4)?;
+        primary(of, &places, &worked, start.as_deref(), ctx.get(3)?).map_err(refused)
     })?;
     let own = Held::clone(&rows);
-    conn.create_scalar_function("pl_repository_basis", 4, FLAGS, move |ctx| {
+    conn.create_scalar_function("pl_repository_basis", 5, FLAGS, move |ctx| {
         let worked: String = ctx.get(0)?;
         let start: Option<String> = ctx.get(1)?;
-        let checkouts = held(ctx, &own, ctx.get(3)?)?;
-        repository_basis(&checkouts, &worked, start.as_deref(), ctx.get(2)?).map_err(refused)
+        let places = held(ctx, &own, 3)?;
+        repository_basis(&places, &worked, start.as_deref(), ctx.get(2)?).map_err(refused)
     })?;
-    conn.create_scalar_function("pl_session_places", 4, FLAGS, move |ctx| {
+    conn.create_scalar_function("pl_session_places", 5, FLAGS, move |ctx| {
         let of = Of::parse(&ctx.get::<String>(0)?).map_err(refused)?;
         let population = Population::parse(&ctx.get::<String>(1)?).map_err(refused)?;
         let value: Option<String> = ctx.get(2)?;
-        let checkouts = held(ctx, &rows, ctx.get(3)?)?;
-        session_places(ctx, &checkouts, of, population, value.as_deref())
+        let places = held(ctx, &rows, 3)?;
+        session_places(ctx, &places, of, population, value.as_deref())
     })
 }
 
 #[allow(unsafe_code)]
 fn session_places(
     ctx: &Context<'_>,
-    checkouts: &Checkouts,
+    places: &Places,
     of: Of,
     population: Population,
     value: Option<&str>,
 ) -> rusqlite::Result<String> {
     // SAFETY: as in [`held`].
     let conn = unsafe { ctx.get_connection()? };
-    let found = sessions(&conn, checkouts, of, population, value)
+    let found = sessions(&conn, places, of, population, value)
         .map_err(crate::cancellation::function_error)?;
     serde_json::to_string(&found).map_err(refused)
 }
 
-/// The revision the functions take, read once per statement.
-const CURRENT: &str = "(SELECT value FROM main.meta WHERE key='places_revision')";
+/// The last two arguments of a function that reads places for `of`, each
+/// read once per statement: the revision of the `checkout` rows, and the
+/// projects stated for places, which only `project` asks for.
+fn read_from(of: &str) -> String {
+    const REVISION: &str = "(SELECT value FROM main.meta WHERE key='places_revision')";
+    if of != "project" {
+        return format!("{REVISION}, NULL");
+    }
+    format!(
+        "{REVISION}, (SELECT json_group_array(json_array(place, project)) FROM ( \
+           SELECT DISTINCT pl.ref AS place, substr(pt.tag, 9) AS project FROM ( \
+             SELECT tn.id, CASE WHEN tn.key IS NULL THEN json_extract(tn.value,'$.value') \
+               WHEN json_extract(tn.value,'$.value') IS NULL THEN tn.key \
+               ELSE tn.key || ':' || json_extract(tn.value,'$.value') END AS tag \
+             FROM authored.annotation tn WHERE tn.kind = 'tag' AND {}) pt \
+           JOIN authored.annotation_link pl ON pl.annotation = pt.id AND pl.role = 'about' \
+           WHERE pl_lower(substr(pt.tag, 1, 8)) = 'project:' AND length(pt.tag) > 8 \
+             AND (pl.ref GLOB 'cwd:*' OR pl.ref GLOB 'repo:*') \
+           ORDER BY 1, 2))",
+        crate::annotations::sql::current_annotation("tn")
+    )
+}
 
 /// The first directory of the session `s`, where it started.
 fn start(s: &str) -> String {
@@ -595,18 +753,20 @@ fn start(s: &str) -> String {
 /// else that of its starting directory.
 pub(crate) fn session(s: &str, of: &str) -> String {
     format!(
-        "pl_primary_place('{of}', {}, {}, {s}.started_at, {CURRENT})",
+        "pl_primary_place('{of}', {}, {}, {s}.started_at, {})",
         worked(s),
-        start(s)
+        start(s),
+        read_from(of)
     )
 }
 
 /// How the repository [`session`] gives is known.
 pub(crate) fn session_basis(s: &str) -> String {
     format!(
-        "pl_repository_basis({}, {}, {s}.started_at, {CURRENT})",
+        "pl_repository_basis({}, {}, {s}.started_at, {})",
         worked(s),
-        start(s)
+        start(s),
+        read_from("repo")
     )
 }
 
@@ -623,14 +783,16 @@ fn worked(s: &str) -> String {
 pub(crate) fn sessions_and(of: &str, population: &str) -> String {
     format!(
         "SELECT found.value ->> 0 AS pk, found.value ->> 1 AS value \
-         FROM json_each(pl_session_places('{of}', '{population}', NULL, {CURRENT})) found"
+         FROM json_each(pl_session_places('{of}', '{population}', NULL, {})) found",
+        read_from(of)
     )
 }
 
 /// The sessions a value names, as a set the statement computes once.
 pub(crate) fn sessions_named(of: &str, population: &str, value: &str) -> String {
     format!(
-        "SELECT found.value ->> 0 FROM json_each(pl_session_places('{of}', '{population}', {value}, {CURRENT})) found"
+        "SELECT found.value ->> 0 FROM json_each(pl_session_places('{of}', '{population}', {value}, {})) found",
+        read_from(of)
     )
 }
 
@@ -658,19 +820,21 @@ pub(crate) fn response_basis(m: &str, s: &str) -> String {
 
 pub(crate) fn response(m: &str, s: &str) -> String {
     format!(
-        "CASE WHEN {} THEN pl_worked_in('project', {}, {}, {m}.at, {CURRENT}) END",
+        "CASE WHEN {} THEN pl_worked_in('project', {}, {}, {m}.at, {}) END",
         is_response(m),
         span(m),
-        start(s)
+        start(s),
+        read_from("project")
     )
 }
 
 pub(crate) fn response_named(m: &str, s: &str, of: &str, value: &str) -> String {
     format!(
-        "CASE WHEN {} THEN pl_works_in('{of}', {}, {}, {m}.at, {value}, {CURRENT}) END",
+        "CASE WHEN {} THEN pl_works_in('{of}', {}, {}, {m}.at, {value}, {}) END",
         is_response(m),
         span(m),
-        start(s)
+        start(s),
+        read_from(of)
     )
 }
 
@@ -684,17 +848,19 @@ fn call_span(t: &str, m: &str) -> String {
 
 pub(crate) fn call(t: &str, m: &str, s: &str, of: &str) -> String {
     format!(
-        "pl_worked_in('{of}', {}, {}, coalesce({t}.at, {m}.at), {CURRENT})",
+        "pl_worked_in('{of}', {}, {}, coalesce({t}.at, {m}.at), {})",
         call_span(t, m),
-        start(s)
+        start(s),
+        read_from(of)
     )
 }
 
 pub(crate) fn call_named(t: &str, m: &str, s: &str, of: &str, value: &str) -> String {
     format!(
-        "pl_works_in('{of}', {}, {}, coalesce({t}.at, {m}.at), {value}, {CURRENT})",
+        "pl_works_in('{of}', {}, {}, coalesce({t}.at, {m}.at), {value}, {})",
         call_span(t, m),
-        start(s)
+        start(s),
+        read_from(of)
     )
 }
 
@@ -707,8 +873,9 @@ pub(crate) fn started_in(s: &str) -> String {
 pub(crate) fn started_in_named(s: &str, of: &str, value: &str) -> String {
     let named = |r: &str| {
         format!(
-            "pl_works_in('{of}', 'start[]', {0}, {r}.started_at, {value}, {CURRENT})",
-            start(r)
+            "pl_works_in('{of}', 'start[]', {0}, {r}.started_at, {value}, {1})",
+            start(r),
+            read_from(of)
         )
     };
     format!("coalesce({}, {})", root(s, &named), named(s))
@@ -716,8 +883,9 @@ pub(crate) fn started_in_named(s: &str, of: &str, value: &str) -> String {
 
 fn started(s: &str) -> String {
     format!(
-        "pl_worked_in('project', 'start[]', {0}, {s}.started_at, {CURRENT})",
-        start(s)
+        "pl_worked_in('project', 'start[]', {0}, {s}.started_at, {1})",
+        start(s),
+        read_from("project")
     )
 }
 
@@ -750,10 +918,13 @@ impl Reader<'_> {
     /// repository's name, `owner/name` and remote, else the project's name.
     pub fn names_at(&self, directories: &[String]) -> Result<Vec<String>> {
         let checkouts = Checkouts::read(self.conn()?)?;
+        let no_statements = StatedProjects::default();
         let mut names: Vec<String> = Vec::new();
         for directory in directories {
-            let project = checkouts.project(directory_key(directory), None, None);
-            names.push(project.shown().to_owned());
+            // Notes are filed by repository and directory, not by a project
+            // that several of them make up.
+            let project = checkouts.project(directory_key(directory), None, None, &no_statements);
+            names.push(project.derived_name().to_owned());
             if let Some(repository) = &project.repository
                 && !repository.key.starts_with("root:")
             {

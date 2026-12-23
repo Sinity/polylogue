@@ -636,6 +636,142 @@ fn paths_in_commands_have_a_basis_of_their_own() {
     assert_eq!(rows(&w, "tool_calls where repo:api", &["tool"]).len(), 4);
 }
 
+/// A project made of a directory inside one repository, the directory its
+/// files moved to and a repository elsewhere is stated by tagging the three.
+/// Reading follows the tags at once; the index does not change.
+#[test]
+fn a_project_is_the_places_stated_for_it_old_and_new() {
+    let mut w = WriterArchive::new();
+    let hall = "https://example.org/op/hall";
+    lookups(
+        &mut w,
+        vec![
+            dated("/w/hall", 0, holds(hall, None)),
+            dated("/w/trees/hall-fix", 0, holds(hall, Some("/w/hall"))),
+            dated("/w/glass", 0, holds("https://example.org/op/glass", None)),
+        ],
+    );
+    let shell = |call: &str, command: &str| vec![shell_block(call, command)];
+    let mut messages = vec![
+        asks("p1", "s", 1),
+        says(
+            "old",
+            "s",
+            1,
+            shell("c1", "cd /w/hall/plans/lantern/a && ls"),
+        ),
+        says(
+            "tree",
+            "s",
+            1,
+            shell("c2", "cd /w/trees/hall-fix/plans/lantern && ls"),
+        ),
+        says("new", "s", 1, shell("c3", "cd /moved/lantern-files && ls")),
+        says("glass", "s", 1, shell("c4", "cd /w/glass/src && ls")),
+        says("hall", "s", 1, shell("c5", "cd /w/hall/src && ls")),
+        says(
+            "both",
+            "s",
+            1,
+            shell("c6", "git -C /w/hall diff && git -C /w/glass diff"),
+        ),
+    ];
+    let mut cost = 250;
+    for (n, m) in messages.iter_mut().enumerate() {
+        m.at = Timestamp::from_unix_ms(YEAR + DAY + n as i64 * 1000);
+        if m.role == Role::Assistant {
+            *m = priced(m.clone(), HAIKU, cost);
+            cost *= 2;
+        }
+    }
+    w.write_session(session("s", "/w/hall", 1), messages);
+    let spent = |w: &WriterArchive| -> Vec<(String, i64)> {
+        rows(
+            w,
+            "messages where written_by:model | group by worked_in | agg sum(cost) as spent | sort by worked_in",
+            &[],
+        )
+        .iter()
+        .map(|g| {
+            (
+                g["worked_in"].as_str().unwrap().to_owned(),
+                g["spent"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+    };
+    let costs = |expected: &[(&str, i64)]| -> Vec<(String, i64)> {
+        expected
+            .iter()
+            .map(|(name, nusd)| ((*name).to_owned(), *nusd))
+            .collect()
+    };
+    let (old, tree, new, glass, in_hall, both) = (250, 500, 1_000, 2_000, 4_000, 8_000);
+    let unstated = costs(&[
+        ("glass", glass),
+        ("glass + hall", both),
+        ("hall", old + tree + in_hall),
+        ("lantern-files", new),
+    ]);
+    assert_eq!(spent(&w), unstated);
+
+    let spans = "SELECT places, basis FROM work_span ORDER BY from_order";
+    let stored = w.rows(spans);
+    let tags = [
+        "cwd:/w/hall/plans/lantern",
+        "cwd:/moved/lantern-files",
+        "repo:glass",
+    ]
+    .map(|place| w.note("tag", Some("project:lantern"), None, place));
+    assert_eq!(
+        spent(&w),
+        costs(&[
+            ("hall", in_hall),
+            ("hall + lantern", both),
+            ("lantern", old + tree + new + glass),
+        ])
+    );
+    assert_eq!(w.rows(spans), stored);
+    let count = |text: &str| rows(&w, text, &["id"]).len();
+    assert_eq!(count("messages where worked_in:lantern"), 5);
+    assert_eq!(count("messages where worked_in:hall"), 2);
+    assert_eq!(ids(&w, "project:lantern"), ["s"]);
+    assert_eq!(ids(&w, "project:hall"), ["s"]);
+    // The repository is still itself, and has no project of its own name.
+    assert_eq!(ids(&w, "repo:glass"), ["s"]);
+    assert!(ids(&w, "project:glass").is_empty());
+
+    // A second project for one place shares its work; the total stays.
+    w.note("tag", Some("project:kestrel"), None, "repo:glass");
+    let shared = spent(&w);
+    assert_eq!(
+        shared,
+        costs(&[
+            ("hall", in_hall),
+            ("hall + kestrel + lantern", both),
+            ("kestrel + lantern", glass),
+            ("lantern", old + tree + new),
+        ])
+    );
+    let total = |groups: &[(String, i64)]| groups.iter().map(|(_, n)| n).sum::<i64>();
+    assert_eq!(total(&shared), total(&unstated));
+
+    // Withdrawing the first tag takes the old place back to its repository.
+    w.user(polylogue_model::user::UserWrite::WithdrawAnnotations {
+        targets: vec![
+            polylogue_model::Reference::parse(&format!("annotation:{}", tags[0])).unwrap(),
+        ],
+        reason: None,
+    })
+    .unwrap();
+    assert_eq!(
+        spent(&w)[0],
+        ("hall".to_owned(), old + tree + in_hall),
+        "{:?}",
+        spent(&w)
+    );
+}
+
 /// A temporary directory says nothing, not even as the start.
 #[test]
 fn work_with_no_evidence_is_unknown() {
