@@ -156,10 +156,10 @@ export class Host {
 
   inspect(receipt) { return this.message({ type: "inspect", receipt }); }
 
-  async file(result, id, length) {
+  async file(result, length) {
     const upload = new FileUpload(this.runtime);
     try {
-      await upload.send({ type: "file", result, id, length });
+      await upload.send({ type: "file", result, length });
       return upload;
     } catch (error) { upload.close(); throw error; }
   }

@@ -20,8 +20,9 @@ token or pairing step.
 - The host inspects that exact reading and lists the files it names. Each
   retrieval streams through the page to a separate immutable file beside the
   log. Its descriptor names the source receipt, slot and observed scope.
-  A late download never restates the conversation. Verified file receipts
-  survive a lost reply and can be recovered without fetching the body again.
+  A late download never restates the conversation. The host says which files
+  have a stored result, so a lost reply or a restart does not fetch a body
+  again.
 - The extension commits the capture and its unique observation ID to IndexedDB
   before delivery. It retries those exact bytes until acknowledged or refused.
   Waiting originals survive restart, and the popup can export refused ones.

@@ -288,7 +288,7 @@ export class Capturer {
         if (captureState.holdsCapture(state)) {
           const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
           if ((work.background || replyTo) && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
-            return { outcome, provider, conversation, observed, files: this.retrieve(prior, work), ...settled };
+            return { outcome, provider, conversation, observed, files: this.retrieve(prior, { ...work, retry: true }), ...settled };
           }
           return { outcome, provider, conversation, observed, confirmedTurn: null, ...settled };
         }
@@ -331,74 +331,62 @@ export class Capturer {
     await Promise.all(this.downloading.values());
   }
 
-  /** Lists the files an accepted capture refers to, once. */
-  async listFiles(item) {
-    if (item.files) return;
-    const { receipt, conversation, provider, scope } = item;
+  /** The files an accepted capture refers to, each with the `result` the
+   * host holds for it. */
+  async files({ receipt, conversation, provider, scope }) {
     const listed = await this.host.inspect(receipt);
     if (listed.conversation?.provider !== provider || listed.conversation?.id !== conversation
       || (listed.scope ?? null) !== scope || !Array.isArray(listed.files)) throw new CaptureError("wrong_capture");
-    item.files = listed.files.filter((file) => !file.inline).map((file) => ({ file, id: crypto.randomUUID() }));
-    await this.outbox.attempts(item);
+    return listed.files.filter((file) => !file.inline);
   }
 
-  /** Continues file retrieval for every accepted capture, including ones
-   * delivered after their page closed: a capture with no files is retired;
-   * downloads go through an open tab of the same provider, whose answers are
-   * checked against the capture's account. */
-  async resumeFiles() {
+  /** Continues file retrieval for every accepted capture through an open tab
+   * of the same provider, whose answers are checked against the capture's
+   * account. A capture just `delivered` whose page has closed is retired
+   * without a tab when it has no files. */
+  async resumeFiles(delivered = new Map()) {
     const unfinished = await this.outbox.unfinished();
     if (!unfinished.length) return;
     const tabs = await chatTabs(this.chrome);
+    const deferred = await this.scheduler.deferredProviders();
     for (const item of unfinished) {
       if (this.downloading.has(item.id)) continue;
       const tab = tabs.find((candidate) => providerOf(candidate.url) === item.provider);
       if (tab) {
-        void this.retrieve(item, { tabId: tab.id, background: true });
+        if (!deferred.includes(item.provider)) void this.retrieve(item, { tabId: tab.id, background: true });
         continue;
       }
+      if (!delivered.has(item.id)) continue;
       try {
-        await this.listFiles(item);
-        if (item.files.every((attempt) => attempt.done)) await this.outbox.complete(item.id);
+        if (!(await this.files(item)).length) await this.outbox.complete(item.id);
       } catch (error) {
         this.log(`File discovery for a ${item.provider} capture is waiting: ${error.code || error.message}`);
       }
     }
   }
 
+  /** Retrieves the files the host holds no result for. With `work.retry`,
+   * also asks again for those the provider refused. */
   async fetchFiles(item, work) {
     const { id, receipt, conversation, provider, scope } = item;
-    const resumed = Boolean(item.files);
-    await this.listFiles(item);
     let stored = false;
-    for (const attempt of item.files) {
-      if (attempt.done) continue;
-      const { file } = attempt;
-      if (!file.slot) {
-        item.failed = true;
+    // A weakly attributed retrieval is retained, but cannot complete a
+    // provider import that requires confirmed attachment availability.
+    let failed = false;
+    for (const file of await this.files(item)) {
+      if (!file.slot || !scope) failed = true;
+      if (!file.slot) continue;
+      if (file.result && !(file.result.refusal && work.retry)) {
+        if (file.result.refusal) failed = true;
+        else stored = true;
         continue;
       }
-      // A weakly attributed retrieval is retained, but cannot complete a
-      // provider import that requires confirmed attachment availability.
-      if (!scope) item.failed = true;
-      const result = { receipt, slot: file.slot, scope, refusal: attempt.refusal ?? null };
-      if (resumed && await this.host.message({ type: "file_receipt", result, id: attempt.id })) {
-        stored ||= !result.refusal;
-        attempt.done = true;
-        await this.outbox.attempts(item);
-        continue;
-      }
-      if (result.refusal) {
-        await (await this.host.file(result, attempt.id, 0)).finish();
-        attempt.done = true;
-        await this.outbox.attempts(item);
-        continue;
-      }
+      const result = { receipt, slot: file.slot, scope, refusal: null };
       let upload;
       const stream = {
         start: async (facts) => {
           if (facts.status !== 200 || (facts.info?.scope ?? null) !== scope) throw new CaptureError("provider_scope_changed");
-          upload = await this.host.file(result, attempt.id, file.size ?? null);
+          upload = await this.host.file(result, file.size ?? null);
         },
         write: (bytes) => upload.write(bytes),
         finish: () => upload.finish(),
@@ -416,19 +404,14 @@ export class Capturer {
         if (answer.status === 429 || answer.status >= 500 || answer.error === "provider_scope_changed"
           || (work.background && [401, 403].includes(answer.status))) throw refused(answer);
         if (answer.status !== 200 || !answer.body) {
-          result.refusal = answer.error || `http_${answer.status}`;
-          attempt.refusal = result.refusal;
-          item.failed = true;
-          await this.outbox.attempts(item);
-          upload = await this.host.file(result, attempt.id, 0);
+          failed = true;
+          upload = await this.host.file({ ...result, refusal: answer.error || `http_${answer.status}` }, 0);
           await upload.finish();
         } else stored = true;
-        attempt.done = true;
-        await this.outbox.attempts(item);
       } finally { upload?.close(); }
     }
     await this.outbox.complete(id);
-    return { stored, failed: Boolean(item.failed) };
+    return { stored, failed };
   }
 
   // Retry only the immutable evidence report, including after a worker
