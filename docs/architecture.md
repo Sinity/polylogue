@@ -173,7 +173,7 @@ holds three directories, the run state, the tool-database comparison cache and t
 | Path | Holds | Can be rebuilt from |
 |---|---|---|
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
-| `index/` | `index.db` and the generation it selects, containing the catalog, content and full-text files; `vectors/`, the compact search form of the stored vectors | the archive |
+| `index/` | `index.db` and the generation it selects, containing the catalog, content and search files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
 | `run-state.json` | what the daemon saw of the files in its runs: the last count of stored files by state, which replies show as from the previous run until this run has counted, and each machine's last completed walk of its watched folders | the next count and walk; neither is a function of the archive, so neither is in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
 | `tool-database-comparison.db` | for each tool-database input, what its newest stored dump states (the header, and each row's key and hash), stamped with the stored revision it was built from ([capture](capture.md#tool-databases)) | the archive, one replay of each database's stored dump at that database's next read. Deleting it is always safe, while the daemon runs too; it is run state, not archive content, and a backup or copy of `archive/` does not hold it |
@@ -208,8 +208,9 @@ The index (`index/index.db`) is one SQLite file, so that a chain's parse rows,
 the session rows composed from them, the texts they name and the chain's
 state commit in one transaction. Its tables are in groups, each with its own
 identity, so a release that changes one group recomputes that group alone
-([index groups](#the-indexs-table-groups)). The full-text files beside it are
-named by the index and replaced with it.
+([index groups](#the-indexs-table-groups)). The search files beside it (the
+prose index and the full-text files of tool output, [search](search.md#index-maintenance))
+are named by the index and replaced with it.
 
 For each message or event the index keeps every statement a parse made
 about it, with its source positions. One statement is selected to supply
@@ -249,7 +250,8 @@ are not yet synced to disk, and no store returns before `inputs.db` knows its bl
 parse in the index is the parse of its chain's bytes up to the length its
 state names. A session's rows equal the composition of the parses present:
 every composed row names a statement present and content still stored
-([composition](#composition)).
+([composition](#composition)). An index nobody reads yet has composed rows
+only from the end of its fill.
 
 A stop at any instant, a crash or a kill, leaves at most these states, and
 the normal start continues from each:
@@ -299,9 +301,9 @@ meta holds the archive's identity and the commit numbers of `inputs.db` and
 | current | serves it, and catch-up takes in what the archive committed after it |
 
 A new index is created empty in its own directory under `index/`.
-The daemon syncs the catalog and its full-text set, then atomically replaces
+The daemon syncs the catalog and its search files, then atomically replaces
 `index/index.db` with a relative link to the catalog. The content file, WAL
-and full-text files are beside that catalog. Healthy flat indexes remain in
+and search files are beside that catalog. Healthy flat indexes remain in
 use until they need replacement.
 
 The index writer and its parser's reads use the same files for the life of
@@ -312,7 +314,7 @@ and open connections pin the files they use. Summary requests and cached
 parsing counts stay with those files. Archive open collects unselected
 directories once those pins are released.
 
-Its full-text file set is checked at open as well; a mismatch recomputes the
+Its search files are checked at open as well; a mismatch recomputes the
 search group. A temporary access failure leaves the index in place and
 returns the error. An archive and its index moved or copied together stay
 paired by identity and commit numbers.
@@ -478,8 +480,8 @@ store's module documentation, not of this page.
   session rows a transaction's statements change in that transaction,
   incrementally from what changed, before it commits. No composed row
   trails its statements, so no read reports a session as being composed.
-  The tables `compose_pending` and `compose_released` stay in the `parse`
-  group, unused, until its next change drops them.
+  The one exception is an index nobody reads yet, which is composed once
+  at the end of its fill ([one path](#one-path)).
 - **A session and its transcript commit together.** Once the writer has
   composed a session's rows it resolves duplicates and active paths,
   including any paths through changed messages in other sessions. It writes
@@ -561,6 +563,20 @@ rules for what is pending and how sources are read.
   committed more meanwhile, in which case it catches up again first.
   Readers already running finish on their old files, and capture continues
   throughout. Cancelling before the switch abandons the new index.
+- **An index nobody reads yet is filled without what only reads need.**
+  This is an index built beside the serving one, or prepared on a copy of
+  the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
+  Its batches store statements only: they compose no session rows, publish
+  no transcript lines and keep none of the indexes only reads use. The end
+  of the fill composes everything once. Workers resolve ranges of messages
+  and events from the stored statements, with the code an update uses, and
+  the writer writes the resulting rows in several transactions. It then
+  builds the remaining indexes and marks every session, and each session's
+  fold publishes its transcript once. The index records how far such a fill
+  has come, so an interrupted one goes on from there; what arrives once
+  composing has begun is composed with its batch. The index cannot be
+  selected before the fill has ended. The result equals an index that served
+  throughout. An index that serves while it fills publishes as it goes.
 - **A part parsed from an earlier state changes nothing.** It is refused,
   not reported as a failure, and the chain stays pending.
 - **Failures show only while they last.** A chain whose bytes its parser
@@ -604,6 +620,8 @@ inside one transaction.
   nobody waits for. A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
   reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
+  During a fill nobody reads, batches go on beside the copy, up to a larger
+  log limit, since a long log slows only readers.
 - **The parser for stored bytes** is selected from the archive's format and
   recorded path, never from what a source holds now.
 - **After a crash or a failed commit** the index is at its last committed
@@ -639,7 +657,7 @@ open path does only that work:
 | `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `live` | live intervals and processes | `parse` |
-| `search` | search membership, the tool-call trigram index, alternate text, and the full-text files | `parse` |
+| `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
 | `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members | `base` |
 
 What a change costs:
@@ -676,12 +694,12 @@ fills the same way. A group recompute runs at idle priority after live
 inputs. A stop during it leaves the group partly filled, and the next start
 continues it. The `parse` group holds the chain statements and the displayed rows
 composed from them; both are rebuilt from stored originals. An
-emptied `search` group selects fresh full-text files because text keys can
+emptied `search` group selects fresh search files because text and block keys can
 be reassigned when rebuilding the parse rows. The writer releases the old
 files and attaches the selected set. Tool-call triggers need their prior
 postings on the first edit, so the schema transaction rebuilds those
-postings from the existing calls before any catch-up. Full-text workers can
-then fill the separate files through the usual queue.
+postings from the existing calls before any catch-up. Search threads
+then fill the separate files through the usual queues.
 
 ### Targets
 

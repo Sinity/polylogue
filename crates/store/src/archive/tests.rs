@@ -461,8 +461,8 @@ fn a_moved_group_rule_recomputes_only_that_group() {
             "INSERT INTO input_key(pk, id) VALUES (1, 'synthetic');
              INSERT INTO repository(path, root_commits, input_pk, chain)
                VALUES ('/synthetic/repo', '[]', 1, 0);
-             INSERT INTO catch_up_order(input, format, chain, observed_at)
-               VALUES ('synthetic', 'synthetic-format', 0, 1);
+             INSERT INTO catch_up_order(input, format, observed_at)
+               VALUES ('synthetic', 'synthetic-format', 1);
              INSERT INTO meta VALUES ('index-marker', 'present');",
         )
         .unwrap();

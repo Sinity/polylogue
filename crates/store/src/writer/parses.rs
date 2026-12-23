@@ -471,7 +471,7 @@ fn write_copies(
             && !touched.messages.contains_key(&id)
             && tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM message_parse
-                  WHERE pl_id_key(message_id)=pl_id_key(?1) AND message_id=?1 LIMIT 1 OFFSET 1)",
+                  WHERE message_id=?1 LIMIT 1 OFFSET 1)",
                 [&id],
             )?
         {

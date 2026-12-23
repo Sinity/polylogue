@@ -460,6 +460,9 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
             }
             quick_check(conn, &schema, schema.clone(), file, found)?;
         }
+        if let Some(prose) = crate::search::files::prose(conn)? {
+            prose_checksums(&prose, found)?;
+        }
         if !index_only {
             for file in crate::schema::ARCHIVE_FILES {
                 let attached: bool = conn.scalar(
@@ -491,6 +494,29 @@ fn databases(pool: &ReadPool, found: &mut Verification, index_only: bool) -> Res
         crate::source::attach(&attached, &paths, &[crate::source::ArchiveSchema::Vectors])?;
         schema_check(&attached, &crate::schema::VECTORS, found)?;
     }
+    Ok(())
+}
+
+/// The checksums of the prose index's files.
+fn prose_checksums(prose: &crate::search::prose::Prose, found: &mut Verification) -> Result<()> {
+    let _checking: crate::activity::ActivityGuard =
+        crate::activity::doing_on("checking database pages", "prose");
+    let started = Instant::now();
+    let damaged = prose.damaged()?;
+    let file = crate::search::prose::DIRECTORY.to_owned();
+    let result = if damaged.is_empty() {
+        vec!["ok".to_owned()]
+    } else {
+        let detail = format!("wrong checksum: {}", damaged.join(", "));
+        found.problem(ProblemKind::Database, &file, detail.clone());
+        vec![detail]
+    };
+    found.databases.push(DatabaseCheck {
+        elapsed_ms: elapsed_ms(started),
+        schema: file.clone(),
+        file,
+        result,
+    });
     Ok(())
 }
 

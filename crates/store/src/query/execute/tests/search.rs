@@ -10,13 +10,19 @@ use std::sync::{
 fn downward() -> String {
     format!(
         "WITH hits AS MATERIALIZED ({}) {DOWNWARD}",
-        crate::search::ranked_texts(crate::search::SnippetIndex::Prose, "?1", None, None)
+        crate::search::prose_hits(
+            crate::search::prose::Kind::Text,
+            "'\"' || ?1 || '\"'",
+            "",
+            true,
+            None
+        )
     )
 }
 
 const DOWNWARD: &str = "SELECT id,rank FROM (
     SELECT s.id,s.last_active_at,(SELECT min(h.rank) FROM hits h
-      JOIN block b ON b.text_id=h.text_id JOIN message m ON m.pk=b.message_pk
+      JOIN block b ON b.pk=h.block JOIN message m ON m.pk=b.message_pk
       WHERE b.kind='text' AND (m.written_by IN ('human','model','unknown') OR m.prompt_kind='compaction_summary')
         AND m.duplicate_of IS NULL AND coalesce(m.on_active_path,1)=1
         AND m.session_pk IN (WITH RECURSIVE tree(pk) AS (
@@ -317,6 +323,15 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let program = crate::query::compile(r#"messages where "needle" role:user"#, &options).unwrap();
     assert_eq!(ids(&pages(&reader, &program)), ["test:strong", "test:weak"]);
     assert_eq!(reader.query_count(&program).unwrap(), Some((2, 0)));
+    // The word alone: its hits could be counted without reading a message.
+    let program = crate::query::compile(r#"messages where "needle""#, &options).unwrap();
+    let rows = pages(&reader, &program);
+    let shown = ids(&rows);
+    assert!(!shown.contains(&"test:hidden-hit"), "{shown:?}");
+    assert_eq!(
+        reader.query_count(&program).unwrap(),
+        Some((shown.len() as u64, 0))
+    );
 }
 
 pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
@@ -351,7 +366,7 @@ fn read(fixture: &WriterArchive, analyzed: bool) -> (u64, u64) {
     });
     let (expected, original_steps) = counted(&reader, || {
         reader
-            .query(&downward(), &[crate::SqlValue::Text("\"needle\"".into())])
+            .query(&downward(), &[crate::SqlValue::Text("needle".into())])
             .unwrap()
     });
     assert_eq!(result(&actual), result(&expected));
@@ -596,7 +611,6 @@ fn rare_ranked_pages_skip_a_catalog_sized_scope_probe() {
             crate::query::compile("sessions where kind:main needle", &options_for_search())
                 .unwrap();
         program.page_size = 1;
-        assert!(program.statements.search.as_ref().unwrap().scope.is_some());
         for analyzed in [false, true] {
             if analyzed {
                 analyze(&fixture);
@@ -836,14 +850,14 @@ fn recency_scope_and_index_agree_across_batches_shared_children_and_unknown_time
                 assert_eq!(
                     reader
                         .search_driver(
-                            &scope.blocks,
+                            &scope.units,
                             &crate::selection::values(&program.params),
                             if output {
                                 SnippetIndex::Output
                             } else {
                                 SnippetIndex::Prose
                             },
-                            "needle",
+                            "\"needle\"",
                             true
                         )
                         .unwrap(),
@@ -1017,7 +1031,16 @@ fn scope_and_index_plans_agree_on_rows_sources_counts_and_continuations() {
 #[test]
 fn a_search_runs_each_plan_as_its_own_statement() {
     for (shared, query, plan) in [
-        (0, "sessions where id:test:new needle", SearchDriver::Index),
+        (
+            0,
+            "sessions where id:test:new output:needle",
+            SearchDriver::Index,
+        ),
+        (
+            512,
+            "sessions where id:test:new output:needle",
+            SearchDriver::Scope,
+        ),
         (
             512,
             "sessions where id:test:new needle",
@@ -1035,13 +1058,14 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         ),
         (
             512,
-            "messages where id:test:hit-000032 needle",
+            "messages where id:test:hit-000032 output:needle",
             SearchDriver::Scope,
         ),
     ] {
-        let mut fixture = many_hits(32, false);
+        let output = query.contains("output:");
+        let mut fixture = many_hits(32, output);
         if shared > 0 {
-            shared_body_outside_scope(&mut fixture, "needle token000032", false, shared);
+            shared_body_outside_scope(&mut fixture, "needle token000032", output, shared);
         }
         let mut program = crate::query::compile(query, &options_for_search()).unwrap();
         program.page_size = 1;
@@ -1054,7 +1078,7 @@ fn a_search_runs_each_plan_as_its_own_statement() {
         assert_eq!(
             reader
                 .search_driver(
-                    &scope.blocks,
+                    &scope.units,
                     &crate::selection::values(&program.params),
                     search.index,
                     &search.expression,
@@ -1763,7 +1787,7 @@ fn snippet_reuse_does_not_rescan_many_hit_sessions() {
         let conn = reader.conn().unwrap();
         conn.authorizer(Some(|context: AuthContext<'_>| {
             if matches!(context.action,AuthAction::Read { table_name, .. }
-                if table_name.starts_with("text_fts") || table_name.starts_with("output_fts"))
+                if table_name == "prose" || table_name.starts_with("output_fts"))
             {
                 Authorization::Deny
             } else {

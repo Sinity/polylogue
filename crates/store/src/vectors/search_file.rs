@@ -9,14 +9,19 @@
 //! keys' revision) and carries a checksum of itself; it is written after
 //! the records it counts are synced, so a crash leaves records the header
 //! does not count, which the next append overwrites.
+//!
+//! A loaded set maps the file and reads its records' values there. The
+//! records a header counts never change in place: an append writes after
+//! them, and any other change writes a new file and renames it.
 
 use super::Space;
 use super::search::{HASH_BYTES, LoadedVectors, Record};
 use crate::Result;
 use crate::archive::Archive;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const MAGIC: &[u8; 8] = b"PLGVEC01";
 const HEADER_BYTES: usize = 8 + 32 + 4 + 4 + 8 + 8 + 8 + 32;
@@ -112,29 +117,29 @@ impl SearchFile {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let length = file.metadata()?.len();
-        let mut file = BufReader::with_capacity(1 << 20, file);
-        let mut header = [0u8; HEADER_BYTES];
-        if file.read_exact(&mut header).is_err() {
-            return Ok(None);
-        }
-        let Some(held) = self.parse(&header) else {
+        // SAFETY: the daemon is the file's only writer, and it never cuts
+        // the file short nor changes the records mapped here.
+        #[allow(unsafe_code)]
+        let map = Arc::new(unsafe { memmap2::Mmap::map(&file) }?);
+        let Some(held) = map
+            .first_chunk::<HEADER_BYTES>()
+            .and_then(|header| self.parse(header))
+        else {
             return Ok(None);
         };
         let search_dims = held.search_dims as usize;
         let size = record_bytes(search_dims);
-        if length < HEADER_BYTES as u64 + held.records * size as u64 {
+        if (map.len() as u64) < HEADER_BYTES as u64 + held.records * size as u64 {
             return Ok(None);
         }
         let mut extension = LoadedVectors::empty(space)
             .extended(held.revision)
             .expect("an empty set is whole");
         extension.set_dims(held.dims as usize);
-        let mut record = vec![0u8; size];
-        let mut values = vec![0i8; search_dims];
         let mut last = 0;
-        for _ in 0..held.records {
-            file.read_exact(&mut record)?;
+        for number in 0..held.records as usize {
+            let start = HEADER_BYTES + number * size;
+            let record = &map[start..start + size];
             let id = i64::from_le_bytes(record[..8].try_into().expect("8 bytes"));
             let hash_len = usize::from(record[8]);
             // Records are in row order; anything else is not this format.
@@ -147,15 +152,13 @@ impl SearchFile {
                     .try_into()
                     .expect("4 bytes"),
             );
-            for (value, byte) in values.iter_mut().zip(&record[13 + HASH_BYTES..]) {
-                *value = *byte as i8;
-            }
-            extension.push_record(&Record {
+            let record = Record {
                 id,
                 hash: &record[9..9 + hash_len],
                 scale,
-                values: &values,
-            })?;
+                values: &record[13 + HASH_BYTES..],
+            };
+            extension.push_mapped(&record, &map, start + 13 + HASH_BYTES, size)?;
         }
         if last != held.through {
             return Ok(None);
@@ -198,7 +201,6 @@ impl SearchFile {
         let size = record_bytes(set.search_dims());
         let write = |file: File, from: usize| -> Result<File> {
             let mut out = BufWriter::with_capacity(1 << 20, file);
-            let mut values = vec![0u8; set.search_dims()];
             for number in from..set.vectors() {
                 let record = set.record(number);
                 let mut hash = [0u8; HASH_BYTES];
@@ -207,10 +209,7 @@ impl SearchFile {
                 out.write_all(&[record.hash.len() as u8])?;
                 out.write_all(&hash)?;
                 out.write_all(&record.scale.to_le_bytes())?;
-                for (byte, value) in values.iter_mut().zip(record.values) {
-                    *byte = *value as u8;
-                }
-                out.write_all(&values)?;
+                out.write_all(record.values)?;
             }
             let file = out.into_inner().map_err(|error| error.into_error())?;
             // The header counts only records that reached the disk.

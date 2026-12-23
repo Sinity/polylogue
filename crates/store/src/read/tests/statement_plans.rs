@@ -83,14 +83,13 @@ fn the_sessions_an_input_states_are_found_by_the_inputs_key() {
 #[test]
 fn statements_named_by_a_message_id_are_found_by_it() {
     for sql in [
-        "SELECT * FROM message_parse WHERE pl_id_key(message_id)=pl_id_key('x')
-         AND message_id='x' AND hash=X'00'",
+        "SELECT * FROM message_parse WHERE message_id='x' AND hash=X'00'",
         "SELECT DISTINCT input_pk FROM message_parse
-         WHERE pl_id_key(message_id)=pl_id_key('x') AND message_id='x'",
+         WHERE message_id='x'",
         "SELECT * FROM current_message_parse
-         WHERE pl_id_key(message_id)=pl_id_key('x') AND message_id='x'",
+         WHERE message_id='x'",
         "SELECT count(*) FROM message_parse source JOIN input_key r ON r.pk=source.input_pk
-         WHERE pl_id_key(source.message_id)=pl_id_key('x') AND source.message_id='x'",
+         WHERE source.message_id='x'",
         crate::query::references::message_sessions("x")
             .0
             .replace("?1", "'x'")

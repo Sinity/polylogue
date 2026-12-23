@@ -14,13 +14,13 @@
 use crate::ConnExt as _;
 use crate::{Result, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 mod active_path;
 pub(crate) mod ask;
 pub(crate) mod counts;
-mod duplicates;
+pub(crate) mod duplicates;
 mod lineage;
 pub(crate) mod lines;
 pub(crate) mod links;
@@ -33,6 +33,7 @@ pub(crate) mod session;
 pub(crate) mod span;
 mod title;
 mod tool_calls;
+pub(crate) mod unread_fill;
 pub(crate) mod values;
 
 pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
@@ -314,6 +315,7 @@ pub(crate) fn publish_transcript(
     mut from: Key,
     check_duplicates: bool,
     check_path: bool,
+    left: &lines::Left,
     projected: &mut lines::ProjectedEntries,
 ) -> Result<Key> {
     let duplicates = if check_duplicates || from.is_start() {
@@ -381,8 +383,16 @@ pub(crate) fn publish_transcript(
             }
         }
     }
-    lines::publish(tx, pk, &from, projected)?;
+    lines::publish(tx, pk, &from, left, projected)?;
     Ok(from.min(fold_from))
+}
+
+/// Computes the marks a session's transcript and folds read
+/// (`duplicate_of`, `on_active_path`) from its composed rows alone.
+fn publish_marks(tx: &Connection, pk: i64) -> Result<()> {
+    duplicates::apply(tx, &duplicates::compute(tx, pk)?)?;
+    active_path::publish(tx, pk)?;
+    Ok(())
 }
 
 /// Marks every session pending from the start for the convergence tests.
@@ -555,11 +565,22 @@ impl<'a> Pass<'a> {
             whole: FromStartCount::default(),
         };
         between_batches()?;
-        while let Some(mut pending) = self.next_page(read, &mut progress)? {
-            while !pending.is_empty() {
-                let batch = self.commit_batch(read, &mut pending, waiting, stopping)?;
-                done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
-                between_batches()?;
+        if let Some(workers) = &self.fold_workers {
+            done += parallel::Rolling::new(self, workers).run(
+                read,
+                write,
+                stopping,
+                waiting,
+                between_batches,
+                &mut progress,
+            )?;
+        } else {
+            while let Some(mut pending) = self.next_page(read, &mut progress)? {
+                while !pending.is_empty() {
+                    let batch = self.commit_batch(read, &mut pending, waiting, stopping)?;
+                    done += self.compute(read, write, batch, stopping, &mut progress.whole)?;
+                    between_batches()?;
+                }
             }
         }
         let whole = progress.whole;
@@ -691,12 +712,7 @@ impl<'a> Pass<'a> {
             if stopping() {
                 return Err(StoreError::WriterGone);
             }
-            let snapshot = read.unchecked_transaction()?;
-            let open = crate::timing::OpenRead::begin();
-            let prepared = Prepared::read(&snapshot, pk, self.work_kib)?;
-            drop(snapshot);
-            drop(open);
-            let Some(prepared) = prepared else {
+            let Some(prepared) = Prepared::at(read, pk, self.work_kib)? else {
                 pending.pop_front();
                 continue;
             };
@@ -708,6 +724,7 @@ impl<'a> Pass<'a> {
                     Some(claim) => Some(claim),
                     None if waiting && batch.kib > 0 => break,
                     None if waiting => {
+                        // The owner folds it: its charge is read again.
                         owners.wait(pk);
                         continue;
                     }
@@ -737,6 +754,30 @@ impl<'a> Pass<'a> {
         stopping: &dyn Fn() -> bool,
         whole: &mut FromStartCount,
     ) -> Result<u64> {
+        let (folds, mut second) = self.begin(read, write, batch.sessions, stopping)?;
+        for fold in folds {
+            if stopping() {
+                return Err(StoreError::WriterGone);
+            }
+            finish_fold(
+                fold.run(read, self.end_states.as_deref())?,
+                whole,
+                &mut second,
+            );
+        }
+        write_folds(write, second, batch.claims)
+    }
+
+    /// Computes what precedes the sessions' folds and publishes the row
+    /// values the folds read. Returns the folds left, and the writes of
+    /// sessions that are gone.
+    fn begin(
+        &self,
+        read: &Connection,
+        write: &mut dyn FnMut(Write) -> Result<Applied>,
+        sessions: Vec<Prepared>,
+        stopping: &dyn Fn() -> bool,
+    ) -> Result<(Vec<Fold>, Vec<SessionWrite>)> {
         // A rule change can require publishing new row values before folding.
         let mut taken = Vec::new();
         let mut first = Vec::new();
@@ -746,7 +787,7 @@ impl<'a> Pass<'a> {
             pk,
             token: estimated,
             ..
-        } in batch.sessions
+        } in sessions
         {
             if stopping() {
                 return Err(crate::StoreError::WriterGone);
@@ -769,6 +810,7 @@ impl<'a> Pass<'a> {
                     output: Output::default(),
                     restart: None,
                     folded: None,
+                    transcript: None,
                 });
                 continue;
             }
@@ -806,6 +848,7 @@ impl<'a> Pass<'a> {
                     output,
                     restart,
                     folded: None,
+                    transcript: None,
                 });
                 None
             } else {
@@ -838,24 +881,7 @@ impl<'a> Pass<'a> {
                 accepted.next().expect("one answer per write")
             });
         }
-        let folds = taken.into_iter();
-        if let Some(workers) = &self.fold_workers
-            && folds.len() > 1
-        {
-            workers.finish(self, read, stopping, whole, folds, &mut second)?;
-        } else {
-            for fold in folds {
-                if stopping() {
-                    return Err(StoreError::WriterGone);
-                }
-                finish_fold(
-                    fold.run(read, self.end_states.as_deref())?,
-                    whole,
-                    &mut second,
-                );
-            }
-        }
-        write_folds(write, second, batch.claims)
+        Ok((taken, second))
     }
 
     /// Each session is read in a pinned snapshot.
@@ -902,6 +928,12 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn at(read: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
+        let snapshot = read.unchecked_transaction()?;
+        let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
+        Self::read(&snapshot, pk, work_kib)
+    }
+
     fn read(snapshot: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
         let Some((token, _)) = Token::read(snapshot, pk)? else {
             return Ok(None);
@@ -964,6 +996,7 @@ impl Fold {
             return Ok(None);
         }
         let id = session_id(snapshot, pk)?;
+        let transcript = lines::unpublished(snapshot, pk)?;
         let doing = crate::activity::doing_on("folding session summaries", id.clone());
         let run = ordered::OrderedSummaryDriver {
             conn: snapshot,
@@ -1005,6 +1038,7 @@ impl Fold {
                     kept: run.kept,
                     end: run.end,
                 }),
+                transcript,
             },
             from_start,
         )))
@@ -1160,6 +1194,9 @@ struct SessionWrite {
     restart: Option<Key>,
     /// Where the folds started and the states they kept, when they ran.
     folded: Option<Folded>,
+    /// The session's whole transcript, when its rows were composed by a
+    /// fill that published none ([`unread_fill`]).
+    transcript: Option<lines::Lines>,
 }
 
 struct Folded {
@@ -1247,6 +1284,9 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
         } else {
             None
         };
+        if let Some(transcript) = &session.transcript {
+            lines::apply(tx, session.pk, transcript)?;
+        }
         apply_output(tx, session.pk, &session.output)?;
         if moves_activity {
             let root_after = crate::lineage::stored_root(tx, session.pk)?;

@@ -386,6 +386,14 @@ fn index_opens(snapshot: &Snapshot) -> std::result::Result<(), String> {
     }
     let conn = Connection::open_in_memory().unwrap();
     crate::sql_functions::register(&conn).unwrap();
+    // Indexes of recorded layouts up to 38 call it.
+    conn.create_scalar_function(
+        "pl_id_key",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |_| Ok(0),
+    )
+    .unwrap();
     let mut versions = BTreeMap::new();
     for (name, rule, sql) in &snapshot.groups {
         conn.execute_batch(sql).unwrap();

@@ -60,9 +60,6 @@ const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQL
 /// Functions that index tables, triggers and views need on every connection.
 pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
     crate::content::register_group_body(conn)?;
-    conn.create_scalar_function("pl_id_key", 1, FLAGS, |ctx| {
-        Ok(ctx.get::<Option<String>>(0)?.map(|id| id_key(&id)))
-    })?;
     conn.create_scalar_function("pl_lower", 1, FLAGS, |ctx| {
         Ok(ctx
             .get::<Option<String>>(0)?
@@ -90,15 +87,6 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         }
         Ok(targets.into_iter().next().unwrap_or(fallback))
     })
-}
-
-/// The compact key the statement tables index a stated ID by: its first
-/// eight hash bytes. Hash order spreads the IDs evenly, and an index of
-/// eight-byte keys stays a fraction of one keyed by the IDs themselves.
-/// Keys can collide, so every lookup also compares the ID.
-pub(crate) fn id_key(id: &str) -> i64 {
-    let hash = blake3::hash(id.as_bytes());
-    i64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes"))
 }
 
 #[allow(unsafe_code)]

@@ -343,7 +343,8 @@ fn import_prints_a_runnable_next_call() {
 }
 
 /// A file no parser reads comes back byte for byte: whole to standard output
-/// or a file, or from an offset.
+/// or a file, or from an offset. So does a stored body no input names, by its
+/// hash.
 #[test]
 fn an_unparsed_input_reads_back_as_it_was_stored() {
     let dir = tempfile::tempdir().unwrap();
@@ -361,7 +362,20 @@ fn an_unparsed_input_reads_back_as_it_was_stored() {
         .collect();
     let source = dir.path().join("damaged.ndjson");
     std::fs::write(&source, &bytes).unwrap();
+    // A body no input names, as an earlier conversion left its originals.
+    let unnamed: Vec<u8> = bytes.iter().rev().copied().collect();
+    {
+        let (archive, _lock) =
+            polylogue_store::Archive::open_or_create(&dir.path().join("archive")).unwrap();
+        let writer = polylogue_store::writer::Writer::start(&archive).unwrap();
+        let body = archive.prepare_bytes(unnamed.as_slice()).unwrap();
+        writer.archive().store_blobs(vec![body]).unwrap();
+    }
     let _daemon: crate::cli::Daemon = start_daemon(&env);
+    let unnamed_id = blake3::hash(&unnamed).to_string();
+    let out = cli(&env, &["dev", "input", &unnamed_id]);
+    assert_eq!(out.status.code(), Some(0), "{:?}", out.stderr);
+    assert!(out.stdout == unnamed);
     let source = source.to_str().unwrap();
     // Stored, and no parser reads it, so the import waits for none.
     let out = cli(&env, &["import", source, "--origin", "tool-context"]);

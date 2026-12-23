@@ -17,7 +17,7 @@ row! {
         const OF_VERSION = "SELECT DISTINCT f.source_block_position, f.field, CAST(r.block_shape AS TEXT) AS layout
             FROM message_parse r
             JOIN message_hook_field f ON f.input_pk=r.input_pk AND f.chain=r.chain AND f.message_id=r.message_id
-            WHERE pl_id_key(r.message_id)=pl_id_key(?1) AND r.message_id=?1 AND r.hash=?2
+            WHERE r.message_id=?1 AND r.hash=?2
             ORDER BY length(f.source_block_position), f.source_block_position, f.field";
     }
 }

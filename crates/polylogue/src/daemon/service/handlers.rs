@@ -84,6 +84,14 @@ impl Operation for Sql {
     }
 }
 
+/// Where `dev input` reads from.
+enum Stored {
+    /// A version of an input.
+    Chain(i64),
+    /// A body no input is named after; it has no versions.
+    Body(polylogue_model::BlobHash),
+}
+
 pub(crate) struct StoredInput;
 impl Operation for StoredInput {
     type Arguments = protocol::input::Arguments;
@@ -102,10 +110,20 @@ impl Operation for StoredInput {
             chain,
         } = arguments;
         let reader = call.reader()?;
-        let Some((chain, size)) = reader.stored_input(&input, chain)? else {
+        let source = match (reader.stored_input(&input, chain)?, chain) {
+            (Some((chain, size)), _) => Some((Stored::Chain(chain), size)),
+            (None, None) => match polylogue_model::BlobHash::parse(&input) {
+                Ok(hash) => reader
+                    .stored_body(&hash)?
+                    .map(|size| (Stored::Body(hash), size)),
+                Err(_) => None,
+            },
+            (None, Some(_)) => None,
+        };
+        let Some((source, size)) = source else {
             return Ok(error(
                 polylogue_model::Code::NotFound,
-                format!("the archive holds no such input: {input}"),
+                format!("the archive holds no such input or stored body: {input}"),
             ));
         };
         if offset > size {
@@ -119,14 +137,19 @@ impl Operation for StoredInput {
             return Err(Failure::bad_request("ask for at least one byte"));
         }
         let end = size.min(offset.saturating_add(length));
-        let bytes = if end == offset {
-            Vec::new()
-        } else {
-            reader.stored_range(&input, chain, offset, end, &reader.blob_reader()?)?
+        let bytes = match &source {
+            _ if end == offset => Vec::new(),
+            Stored::Chain(chain) => {
+                reader.stored_range(&input, *chain, offset, end, &reader.blob_reader()?)?
+            }
+            Stored::Body(hash) => reader.stored_body_range(hash, offset, end)?,
         };
         Ok(Answer::ok(protocol::input::Page {
             input,
-            chain,
+            chain: match source {
+                Stored::Chain(chain) => Some(chain),
+                Stored::Body(_) => None,
+            },
             size,
             offset,
             content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),

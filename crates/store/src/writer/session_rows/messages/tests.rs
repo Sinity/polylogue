@@ -393,8 +393,10 @@ fn fill_marks_divergent_statements_across_withdrawn_ranges_atomically() {
          INSERT INTO message_parse VALUES (1,NULL),(2,NULL),(65536,NULL),(65537,NULL),(9223372036854775807,NULL);
          INSERT INTO statement_apart VALUES (1,2),(2,NULL),(65536,1),(65537,2),(9223372036854775807,1);",
     ).unwrap();
+    let apart = statements_apart(&db, None).unwrap();
+    assert_eq!(apart.len(), 4);
     let tx = db.transaction().unwrap();
-    assert_eq!(fill_statements_apart(&tx).unwrap(), 4);
+    mark_apart(&tx, &apart).unwrap();
     let actual: Vec<Option<i64>> = tx
         .prepare("SELECT apart FROM message_parse ORDER BY pk")
         .unwrap()

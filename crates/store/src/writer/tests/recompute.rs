@@ -196,19 +196,17 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
         if *group == "search" {
             for n in 0..crate::search::files::FILES {
                 let schema = crate::search::files::schema(n);
-                for table in ["text_fts", "output_fts"] {
-                    let mut ids: Vec<i64> = conn
-                        .prepare(&format!(
-                            "SELECT rowid FROM {schema}.{table} WHERE rowid > 0"
-                        ))
-                        .unwrap()
-                        .query_map([], |r| r.get(0))
-                        .unwrap()
-                        .collect::<rusqlite::Result<_>>()
-                        .unwrap();
-                    ids.sort_unstable();
-                    out.push(format!("{schema}.{table} {ids:?}"));
-                }
+                let mut ids: Vec<i64> = conn
+                    .prepare(&format!(
+                        "SELECT rowid FROM {schema}.output_fts WHERE rowid > 0"
+                    ))
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                ids.sort_unstable();
+                out.push(format!("{schema}.output_fts {ids:?}"));
                 let totals: Vec<(String, i64, i64)> = conn
                     .prepare(&format!(
                         "SELECT name, entries, tokens FROM {schema}.totals ORDER BY name"
@@ -220,6 +218,20 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
                     .unwrap();
                 out.push(format!("{schema}.totals {totals:?}"));
             }
+            let mut prose: Vec<String> = conn
+                .prepare(
+                    "SELECT json_array(p.kind, m.id, d.id, p.at, p.at_until, p.own, p.eligible, p.length)
+                     FROM prose(NULL) p
+                     LEFT JOIN message m ON p.kind <> 3 AND m.pk = p.message
+                     LEFT JOIN document d ON p.kind = 3 AND d.pk = p.message",
+                )
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            prose.sort();
+            out.push(format!("prose {prose:?}"));
             let commands: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM tool_call_trigram WHERE tool_call_trigram MATCH ?1",
@@ -492,7 +504,7 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
         }
         let rows = tx
             .prepare(
-                "SELECT 'order ' || input || ' ' || format || ' ' || chain || ' ' || ifnull(observed_at, '-')
+                "SELECT 'order ' || input || ' ' || format || ' ' || ifnull(observed_at, '-')
                  FROM catch_up_order
                  UNION ALL SELECT 'side ' || input || ' ' || origin || ' ' || kind || ' ' || ifnull(session_id, '-')
                  FROM side_file ORDER BY 1",

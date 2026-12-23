@@ -6,15 +6,22 @@
 //! through the writer's own [`answer_settle`]. The real writer tests below
 //! exercise the same requests alongside replay of already stored inputs.
 
-use super::documents::{doc_batch, document};
 use super::*;
 use crate::fault::{self, Action};
-use crate::writer::search::{SETTLES_IN_FLIGHT, SearchWait, Worker, answer_settle};
+use crate::writer::search::{Part, SETTLES_IN_FLIGHT, SearchWait, Worker, answer_settle};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
-/// The prose index's role in `block.role` and `search_pending.role`.
-const PROSE: i64 = 1;
+/// A session whose one message holds the tool output `body`.
+fn output_batch(name: &str, body: &str) -> Batch {
+    let mut message = text_message(name, name, Role::Assistant, "", None);
+    message.blocks = vec![crate::fixture::writer::result_block(
+        "call",
+        polylogue_model::ToolOutcome::Ok,
+        body,
+    )];
+    batch(name, Route::Capture, 0, vec![row(0, message)], &[name])
+}
 
 enum Event {
     /// The thread finished a step; whether it has more to do at once.
@@ -55,7 +62,7 @@ impl Settles {
         for n in 0..(count + 1) * files {
             let name = format!("text-{n}");
             w.store_reading(
-                doc_batch(&name, document(&name, &format!("walrus {n}"), 1)),
+                output_batch(&name, &format!("walrus {n}")),
                 Some(&SOURCE_RECORD),
             )
             .unwrap();
@@ -68,7 +75,7 @@ impl Settles {
         let index = rusqlite::Connection::open(&index_db).unwrap();
         index.busy_timeout(Duration::from_secs(30)).unwrap();
         let queued: Vec<i64> = index
-            .prepare("SELECT text_id FROM search_pending WHERE role = 1 ORDER BY text_id")
+            .prepare("SELECT text_id FROM output_pending ORDER BY text_id")
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
@@ -83,22 +90,19 @@ impl Settles {
         assert_eq!(texts.len(), count);
         for extra in in_file {
             index
-                .execute("DELETE FROM search_pending WHERE text_id = ?1", [extra])
+                .execute("DELETE FROM output_pending WHERE text_id = ?1", [extra])
                 .unwrap();
         }
 
-        let (sender, requests) = sync_channel(64);
-        let queue = Arc::new(WriterQueue {
-            summary_workers: Mutex::default(),
-            bulk: Mutex::new(Some(sender)),
-            wake: Arc::new(Mutex::new(None)),
-            location: w.archive.clone(),
-            files: Weak::new(),
-            commits: Arc::default(),
-            published: Arc::default(),
-            dispatch: Default::default(),
-        });
-        let mut worker = Worker::new(file, index_db, queue, w.archive.stop().child(), 4, 1);
+        let (queue, requests) = stand_in_queue(&w);
+        let mut worker = Worker::new(
+            Part::Output(file),
+            index_db,
+            queue,
+            w.archive.stop().child(),
+            4,
+            1,
+        );
         let (steps, step_requests) = channel::<Vec<SearchWait>>();
         let (event, events) = channel();
         let done = event.clone();
@@ -143,7 +147,7 @@ impl Settles {
     }
 
     fn wait_for_search(&self, through: i64, reply: SearchReply) {
-        self.step(SearchWait::for_threads((through, PROSE), 1, reply, None).collect());
+        self.step(SearchWait::for_threads(vec![through], reply, None).collect());
     }
 
     fn next(&self) -> Event {
@@ -191,7 +195,7 @@ impl Settles {
         self.received + self.answering.take().map_or(0, |a| a.join().unwrap())
     }
 
-    /// The document blocks naming `text` come back (`member`) or leave,
+    /// The tool blocks naming `text` come back (`member`) or leave,
     /// in one transaction; the membership triggers queue the change.
     fn set_member(&self, text: i64, member: bool) {
         let tx = self.index.unchecked_transaction().unwrap();
@@ -199,13 +203,12 @@ impl Settles {
         tx.commit().unwrap();
     }
 
-    /// Whether a block in the prose role names `text`.
+    /// Whether a tool block names `text`.
     fn member(&self, text: i64) -> bool {
         self.index
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM document_block WHERE text_id = ?1)
-                    OR EXISTS(SELECT 1 FROM block WHERE text_id = ?1 AND role = ?2)",
-                [text, PROSE],
+                "SELECT EXISTS(SELECT 1 FROM block WHERE text_id = ?1 AND role = 2)",
+                [text],
                 |row| row.get(0),
             )
             .unwrap()
@@ -214,8 +217,8 @@ impl Settles {
     fn pending(&self, text: i64) -> bool {
         self.index
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2)",
-                [text, PROSE],
+                "SELECT EXISTS(SELECT 1 FROM output_pending WHERE text_id = ?1)",
+                [text],
                 |row| row.get(0),
             )
             .unwrap()
@@ -231,13 +234,88 @@ impl Settles {
     }
 }
 
+/// The queue of a writer that is not there, and what is sent to it.
+fn stand_in_queue(w: &TestArchive) -> (Arc<WriterQueue>, Receiver<IndexWriterMessage>) {
+    let (sender, requests) = sync_channel(64);
+    let queue = Arc::new(WriterQueue {
+        summary_workers: Mutex::default(),
+        bulk: Mutex::new(Some(sender)),
+        wake: Arc::new(Mutex::new(None)),
+        location: w.archive.clone(),
+        files: Weak::new(),
+        commits: Arc::default(),
+        published: Arc::default(),
+        dispatch: Default::default(),
+    });
+    (queue, requests)
+}
+
+/// A wait that arrives while a long walk has entries uncommitted starts from
+/// the first row. Each queue row still has one settle: a second could answer
+/// a change queued after the first.
+#[test]
+fn a_search_wait_during_a_long_prose_walk_settles_each_row_once() {
+    let mut w = test_archive();
+    fault::clear();
+    fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
+    for n in 0..3 {
+        let name = format!("text-{n}");
+        let message = text_message(&name, &name, Role::User, &format!("walrus {n}"), None);
+        w.store_reading(
+            batch(&name, Route::Capture, 0, vec![row(0, message)], &[&name]),
+            Some(&SOURCE_RECORD),
+        )
+        .unwrap();
+    }
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    w.writer.stop();
+    fault::clear();
+    let index_db = w.archive.index_db().canonicalize().unwrap();
+    let index = rusqlite::Connection::open(&index_db).unwrap();
+    index.busy_timeout(Duration::from_secs(30)).unwrap();
+    let waiting = |index: &rusqlite::Connection| -> i64 {
+        index
+            .query_row("SELECT count(*) FROM prose_pending", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(waiting(&index), 3);
+    let (queue, requests) = stand_in_queue(&w);
+    let mut worker = Worker::new(Part::Prose, index_db, queue, w.archive.stop().child(), 4, 1);
+    let answering = std::thread::spawn(move || {
+        let mut settled = Vec::new();
+        for request in requests {
+            if let IndexWriterMessage::SearchSettle(entries, _) = &request
+                && let crate::text_rows::WrittenEntries::Prose(rows) = entries.as_ref()
+            {
+                settled.extend(rows.iter().map(|(key, _)| *key));
+            }
+            answer(&index, request);
+        }
+        (settled, waiting(&index))
+    });
+    // The first batch holds one row and commits nothing.
+    let mut after = None;
+    assert!(worker.step(Vec::new(), &mut after));
+    let (reply, waited_on) = sync_channel(1);
+    let waits = SearchWait::for_threads(vec![i64::MAX - 1], reply, None).collect();
+    worker.step(waits, &mut after);
+    waited_on.recv().unwrap().unwrap();
+    drop(worker);
+    let (mut settled, left) = answering.join().unwrap();
+    assert_eq!(left, 0);
+    assert_eq!(settled.len(), 3);
+    settled.sort_unstable();
+    settled.dedup();
+    assert_eq!(settled.len(), 3);
+}
+
 fn has_entry(file: &std::path::Path, text: i64) -> bool {
     rusqlite::Connection::open(file)
         .unwrap()
         .query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM {}_docsize WHERE id = ?1)",
-                crate::search::table_of_role(PROSE)
+                crate::search::OUTPUT_TABLE
             ),
             [text],
             |row| row.get(0),
@@ -245,21 +323,25 @@ fn has_entry(file: &std::path::Path, text: i64) -> bool {
         .unwrap()
 }
 
-/// Moves the document blocks naming `text` back from (`member`) or into a
+/// Moves the tool blocks naming `text` back from (`member`) or into a
 /// side table of this connection, through the ordinary delete and insert
 /// the membership triggers follow.
 fn flip_member(conn: &rusqlite::Connection, text: i64, member: bool) {
-    conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS held_back AS SELECT * FROM main.document_block WHERE 0",
-    )
+    // Every stored column; `role` is computed.
+    const COLUMNS: &str = "pk, message_pk, session_pk, position, kind, text_id, content_group,
+        content_start, content_length, data_length, call_id, blob_hash, direction, media_type,
+        file_name, size, url, encrypted, other_type, source_position";
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS held_back AS SELECT {COLUMNS} FROM main.block WHERE 0"
+    ))
     .unwrap();
     let (from, to) = if member {
-        ("temp.held_back", "main.document_block")
+        ("temp.held_back", "main.block")
     } else {
-        ("main.document_block", "temp.held_back")
+        ("main.block", "temp.held_back")
     };
     conn.execute(
-        &format!("INSERT INTO {to} SELECT * FROM {from} WHERE text_id = ?1"),
+        &format!("INSERT INTO {to}({COLUMNS}) SELECT {COLUMNS} FROM {from} WHERE text_id = ?1"),
         [text],
     )
     .unwrap();
@@ -560,11 +642,8 @@ fn seeded_archive(name: &str, body: &str) -> TestArchive {
     fault::clear();
     let w = test_archive();
     fault::arm("search.read_queue", "background", Action::Fail, 0, u32::MAX);
-    w.store_reading(
-        doc_batch(name, document(name, body, 1)),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    w.store_reading(output_batch(name, body), Some(&SOURCE_RECORD))
+        .unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     w
 }
@@ -572,7 +651,7 @@ fn seeded_archive(name: &str, body: &str) -> TestArchive {
 /// Acquire the original and finish following it before opening a replay
 /// batch. A new capture would itself ask the writer to commit and follow.
 fn catch_up(w: &TestArchive, name: &str) -> (Batch, ParseCheckpoint) {
-    let reading = doc_batch(name, document(name, &format!("narwhal {name}"), 1));
+    let reading = output_batch(name, &format!("narwhal {name}"));
     let bytes: Vec<u8> = name.bytes().cycle().take(100).collect();
     let (stored, parse) = w.commit_reading(reading, &bytes).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
@@ -651,7 +730,7 @@ fn prepare_written_entry(w: &TestArchive) -> (i64, crate::text_rows::WrittenEntr
         None,
     )
     .unwrap();
-    let (text_id, _) = entries.last_key().expect("at least one pending text");
+    let text_id = entries.last_key().expect("at least one pending text");
     let file = crate::search::files::file_of(text_id);
     let path = crate::search::files::paths(&index)
         .unwrap()
@@ -668,7 +747,7 @@ fn pending_count(w: &TestArchive, text_id: i64) -> i64 {
     let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
     index
         .query_row(
-            "SELECT count(*) FROM search_pending WHERE text_id = ?1",
+            "SELECT count(*) FROM output_pending WHERE text_id = ?1",
             [text_id],
             |row| row.get(0),
         )
@@ -695,7 +774,12 @@ impl HeldSettles {
         fault::arm("search.before_queue", "", Action::Record, 0, u32::MAX);
         let first = GatedParse::queue(w, first);
         first.wait();
-        let answers = [written, duplicate, Default::default()].map(|entries| {
+        let answers = [
+            written,
+            duplicate,
+            crate::text_rows::WrittenEntries::Output(vec![]),
+        ]
+        .map(|entries| {
             let (reply, answer) = sync_channel(1);
             w.writer
                 .index

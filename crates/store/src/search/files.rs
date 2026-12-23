@@ -8,14 +8,16 @@
 //! between the two is removed at the next open ([`sweep`]).
 //!
 //! Every connection opened on an index attaches its files as `search_0` …
-//! ([`attach`]).
+//! ([`attach`]). The set's directory also holds the prose index
+//! ([`super::prose`]); the files hold tool output.
 
+use super::prose::Prose;
 use crate::ConnExt as _;
 use crate::paths::HomePaths;
 use crate::{Result, StoreError};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// How many files hold an index's entries. Results do not depend on it.
 pub(crate) const FILES: usize = 4;
@@ -27,8 +29,8 @@ pub(crate) const SCHEMA: &str = include_str!("../schema/search.sql");
 const META: &str = "search_files";
 pub(super) const ID: &str = "search_set";
 
-/// The value of [`META`] for an index held in memory: its files are
-/// in-memory databases attached to its one connection.
+/// How the value of [`META`] starts for an index held in memory: its files
+/// are in-memory databases attached to its one connection.
 const IN_MEMORY: &str = ":memory:";
 
 /// The file holding text `id`'s entries. A search thread selects its
@@ -69,7 +71,7 @@ pub(crate) fn paths(conn: &Connection) -> Result<Option<Vec<PathBuf>>> {
     let Some(name) = named(conn)? else {
         return Ok(None);
     };
-    if name == IN_MEMORY {
+    if name.starts_with(IN_MEMORY) {
         return Ok(None);
     }
     let index = main_path(conn).ok_or_else(|| {
@@ -101,7 +103,8 @@ fn valid_name(name: &str) -> bool {
 /// that creates its schema.
 pub(crate) fn create(conn: &Connection) -> Result<()> {
     let Some(index) = main_path(conn) else {
-        crate::meta_set(conn, META, IN_MEMORY)?;
+        let name = format!("{IN_MEMORY}{}", uuid::Uuid::now_v7().simple());
+        crate::meta_set(conn, META, name)?;
         return Ok(());
     };
     let id = uuid::Uuid::now_v7().simple().to_string();
@@ -119,6 +122,7 @@ pub(crate) fn create(conn: &Connection) -> Result<()> {
         drop(file);
         std::fs::File::open(path)?.sync_all()?;
     }
+    super::prose::create(&dir.join(super::prose::DIRECTORY))?;
     std::fs::File::open(dir)?.sync_all()?;
     if let Some(parent) = dir.parent() {
         std::fs::File::open(parent)?.sync_all()?;
@@ -180,7 +184,7 @@ pub(crate) fn matches_selected(conn: &Connection) -> Result<bool> {
             })
             .collect::<Vec<_>>();
         format!(
-            "SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='{META}' AND value='{IN_MEMORY}')
+            "SELECT EXISTS(SELECT 1 FROM main.meta WHERE key='{META}' AND value LIKE '{IN_MEMORY}%')
                     OR (selected.id IS NOT NULL AND ({}))
              FROM (SELECT (SELECT value FROM main.meta WHERE key='{ID}') AS id) selected",
             checks.join(" AND ")
@@ -208,7 +212,7 @@ pub(crate) fn attach(conn: &Connection) -> Result<()> {
     if attached(conn)? {
         return Ok(());
     }
-    if name == IN_MEMORY {
+    if name.starts_with(IN_MEMORY) {
         for n in 0..FILES {
             conn.execute("ATTACH DATABASE ':memory:' AS ?1", [schema(n)])?;
             conn.execute_batch(&in_schema(SCHEMA, &schema(n)))?;
@@ -229,7 +233,35 @@ pub(crate) fn attach(conn: &Connection) -> Result<()> {
             )?;
         }
     }
-    super::rank::register(conn)
+    super::rank::register(conn)?;
+    match prose(conn)? {
+        Some(prose) => super::prose::table::attach(conn, prose),
+        None => Ok(()),
+    }
+}
+
+/// The prose index of the index `conn` has open.
+pub(crate) fn prose(conn: &Connection) -> Result<Option<Arc<Prose>>> {
+    let Some(name) = named(conn)? else {
+        return Ok(None);
+    };
+    let directory = match paths(conn)? {
+        Some(files) => {
+            let set = files[0].parent().expect("a file in the directory");
+            Some(set.join(super::prose::DIRECTORY))
+        }
+        None => None,
+    };
+    Prose::open(&name, directory.as_deref()).map(Some)
+}
+
+/// Checks that the prose index holds nothing the index has lost
+/// ([`super::prose::queue::verify`]).
+pub(crate) fn verify_prose(conn: &Connection) -> Result<()> {
+    match prose(conn)? {
+        Some(prose) => super::prose::queue::verify(conn, &prose),
+        None => Ok(()),
+    }
 }
 
 /// The schema text with its statements aimed at `schema`.
@@ -242,22 +274,20 @@ fn in_schema(sql: &str, schema: &str) -> String {
     .replace("INSERT INTO ", &format!("INSERT INTO {schema}."))
 }
 
-/// Queue a full-text entry for every text a block names, in each role it
-/// is named in, for the ordinary search workers; the group starts with an
-/// empty set of files. Refresh authored search text in the same writer
-/// transaction. Return the number of entries waiting.
+/// Queues every tool output text and every block of prose for the ordinary
+/// search threads; the group starts with an empty set. Refreshes authored
+/// search text in the same writer transaction. Returns the number of
+/// entries waiting.
 pub(crate) fn refill(conn: &Connection) -> Result<u64> {
     let waiting = conn.execute(
-        "INSERT INTO search_pending(text_id, role, wanted)
-         SELECT text_id, role, 1 FROM block WHERE text_id IS NOT NULL
-         UNION
-         SELECT text_id, 1, 1 FROM document_block WHERE text_id IS NOT NULL
-         ORDER BY 1, 2
-         ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1",
+        "INSERT INTO output_pending(text_id, wanted)
+         SELECT DISTINCT text_id, 1 FROM block WHERE text_id IS NOT NULL AND role = 2
+         ORDER BY 1
+         ON CONFLICT (text_id) DO UPDATE SET wanted = 1",
         [],
     )?;
     crate::alternates::project(conn)?;
-    Ok(waiting as u64)
+    Ok(waiting as u64 + super::prose::queue::refill(conn)?)
 }
 
 /// The caller holds the directory exclusively, before the writer pins it.

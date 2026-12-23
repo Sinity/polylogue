@@ -836,12 +836,12 @@ fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown()
         components: vec![
             polylogue_store::memory::Component {
                 name: "index writer page cache".into(),
-                limit_bytes: 512 << 20,
+                limit_bytes: Some(512 << 20),
                 used_bytes: Some(96 << 20),
             },
             polylogue_store::memory::Component {
                 name: "summary work in flight".into(),
-                limit_bytes: 256 << 20,
+                limit_bytes: Some(256 << 20),
                 used_bytes: None,
             },
         ],

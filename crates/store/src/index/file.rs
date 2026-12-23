@@ -165,7 +165,8 @@ impl IndexState {
             let conn = index.as_ref().expect("an installed index has a connection");
             conn.busy_timeout(INSPECTION_WAIT)?;
             let search = crate::search::files::attach(conn)
-                .and_then(|()| crate::search::files::verify_identity(conn));
+                .and_then(|()| crate::search::files::verify_identity(conn))
+                .and_then(|()| crate::search::files::verify_prose(conn));
             conn.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
             if let Err(error) = search {
                 if !invalid_index_data(&error) {

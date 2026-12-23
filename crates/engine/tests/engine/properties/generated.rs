@@ -117,74 +117,23 @@ fn view(w: &ClaudeHome) -> Vec<Vec<Record>> {
         .collect()
 }
 
-/// What the search indexes hold, by content rather than row id: for each
-/// index the hashes of the texts in it, and each term's document and
-/// occurrence counts over every full-text file. A first build fills the
-/// files while it composes and a live pass through the search queue; both
-/// must give the same index.
-fn search_index(w: &ClaudeHome) -> Vec<serde_json::Value> {
-    let archive = polylogue_store::paths::HomePaths::of(&w.root);
-    let conn = polylogue_store::archive::open_read(&archive.index_db()).unwrap();
-    let files = conn
-        .prepare("SELECT name FROM pragma_database_list WHERE name LIKE 'search_%' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .unwrap();
-    assert!(!files.is_empty());
-    let mut out = Vec::new();
-    for fts in ["text_fts", "output_fts"] {
-        let mut keys = Vec::new();
-        let mut vocabulary = Vec::new();
-        for file in &files {
-            keys.push(format!("SELECT rowid FROM {file}.{fts} WHERE rowid > 0"));
-            let vocab = format!("vocab_{file}_{fts}");
-            conn.execute_batch(&format!(
-                "CREATE VIRTUAL TABLE temp.{vocab} USING fts5vocab({file}, {fts}, 'row')"
-            ))
-            .unwrap();
-            vocabulary.push(format!("SELECT term, doc, cnt FROM temp.{vocab}"));
-        }
-        let mut rows = |sql: String| {
-            let mut statement = conn.prepare(&sql).unwrap();
-            let names: Vec<String> = statement
-                .column_names()
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect();
-            let found = statement
-                .query_map([], |row| {
-                    let mut value = serde_json::Map::new();
-                    for (n, name) in names.iter().enumerate() {
-                        let cell = match row.get_ref(n)? {
-                            rusqlite::types::ValueRef::Integer(i) => serde_json::json!(i),
-                            rusqlite::types::ValueRef::Text(t) => {
-                                serde_json::json!(String::from_utf8_lossy(t))
-                            }
-                            other => serde_json::json!(format!("{other:?}")),
-                        };
-                        value.insert(name.clone(), cell);
-                    }
-                    Ok(serde_json::Value::Object(value))
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .unwrap();
-            out.extend(found);
-        };
-        rows(format!(
-            "SELECT '{fts}' AS idx, hex(t.hash) AS h FROM text t
-             WHERE t.id IN ({}) ORDER BY h",
-            keys.join(" UNION ALL ")
-        ));
-        rows(format!(
-            "SELECT '{fts} terms' AS idx, term, sum(doc) AS doc, sum(cnt) AS cnt
-             FROM ({}) GROUP BY term ORDER BY term",
-            vocabulary.join(" UNION ALL ")
-        ));
-    }
-    out
+/// What the search indexes hold, by content rather than row id: their
+/// entries, and each term's entry and occurrence counts. A first build
+/// writes them after it composes and a live pass through the search queue;
+/// both must give the same index.
+fn search_index(w: &ClaudeHome) -> Vec<(String, Vec<String>)> {
+    let index = polylogue_store::paths::HomePaths::of(&w.root).index_db();
+    [
+        "search prose",
+        "search prose terms",
+        "search output_fts",
+        "search output_fts terms",
+    ]
+    .map(|name| {
+        let rows = polylogue_store::index_rows::rows(&index, name).unwrap();
+        (name.to_owned(), rows)
+    })
+    .into()
 }
 
 struct ArchiveInventory {
@@ -430,7 +379,7 @@ proptest! {
         let whole_archive = run_all_at_once(&c);
         let whole = view(&whole_archive);
         let whole_search = search_index(&whole_archive);
-        prop_assert!(whole_search.iter().any(|v| v["idx"] == "text_fts"));
+        prop_assert!(!whole_search[0].1.is_empty());
         let f = pick % c.files.len();
         let (name, lines) = &c.files[f];
         let k = cut % (lines.len() + 1);

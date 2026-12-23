@@ -7,8 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 
-/// The index a snippet's terms search: prose (`text_fts`) or tool output
-/// (`output_fts`).
+/// The index a snippet's terms search: prose or tool output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnippetIndex {
