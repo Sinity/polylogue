@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 pub(super) const MAP_HEADING: &str = "\nEntry map (whole / shortened / omitted):\n";
 /// Bytes of a quoted passage in an entry's shortest form; each longer form
 /// doubles them.
-const SHORT_QUOTE: usize = 240;
+const SHORT_QUOTE: usize = 160;
 
 /// One form of an entry.
 #[derive(Default)]

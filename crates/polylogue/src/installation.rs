@@ -98,11 +98,14 @@ pub(crate) trait Content {
     }
 }
 
+/// Whether a file's bytes are Polylogue's own.
+type IsOurs<'a> = Box<dyn Fn(&[u8]) -> bool + 'a>;
+
 /// A file that is all Polylogue's. `ours` recognizes one an install wrote,
 /// by this version or an earlier one.
 pub(crate) struct Whole<'a> {
     pub bytes: Vec<u8>,
-    pub ours: Box<dyn Fn(&[u8]) -> bool + 'a>,
+    pub ours: IsOurs<'a>,
 }
 
 impl Content for Whole<'_> {

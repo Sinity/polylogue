@@ -33,7 +33,7 @@ pub(super) fn install(
         dry_run: false,
         json: false,
         parts_alone: false,
-        preview: String::new(),
+        preview: "polylogue install --dry-run".into(),
     };
     crate::installation::run(&[part], &request, &mut std::io::sink()).map(|_| ())
 }
@@ -595,7 +595,7 @@ fn install_writes_a_file_and_refuses_symlinks() {
             .unwrap_err()
             .to_string(),
         format!(
-            "{} is a symlink to a managed file; configure its source instead",
+            "{} is a symlink to a managed file; configure its source instead; `polylogue install --dry-run` prints Polylogue's part",
             link.display()
         )
     );

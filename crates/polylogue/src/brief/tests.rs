@@ -571,9 +571,9 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
             "- 2026-10-01 12:00 +00:00  parser work  session:claude-code:s1\n",
             "    3 messages\n",
             "    did: 1 commit (abc1234f); issues mentioned example/morrow#42; changed 1 file: a.rs; claimed pl-1; no close or release observed\n",
-            "    latest prompt  2026-10-01 12:00 +00:00  message:claude-code:s1:1:\n",
+            "    latest prompt  2026-10-01 12:00 +00:00  message:claude-code:p1:\n",
             "fix the parser\n",
-            "    last answer  message:claude-code:s1:3:\n",
+            "    last answer  message:claude-code:a2:\n",
             "Finished the parser fix; one test still fails.\n",
             "- 2026-10-01 11:59 +00:00  formatting  session:claude-code:s2\n",
             "    1 message\n",
@@ -1103,7 +1103,7 @@ fn recall_fits_its_budget_and_counts_what_it_left_out() {
     assert!((1..12).contains(&shown), "{shown} shown\n{}", p.text);
     assert!(
         p.text.contains(&format!(
-            "- matching messages: 0 whole / {shown} shortened / {} omitted; expand: `polylogue 'wombat burrow' brief --budget none`",
+            "- messages agents and tools wrote: 0 whole / {shown} shortened / {} omitted; expand: `polylogue 'wombat burrow' brief --budget none`",
             12 - shown
         )),
         "{}",
@@ -1115,8 +1115,8 @@ fn recall_fits_its_budget_and_counts_what_it_left_out() {
             .map(|l| l.item.clone())
             .collect::<Vec<_>>(),
         [
-            format!("{} matching messages", 12 - shown),
-            format!("{shown} shortened matching messages")
+            format!("{} messages agents and tools wrote", 12 - shown),
+            format!("{shown} shortened messages agents and tools wrote")
         ]
     );
 }
@@ -1331,9 +1331,9 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
             "live sessions",
             "recent sessions",
             "repository scope",
-            "open Beads",
             "pages",
             "method checks",
+            "open Beads",
             "command durations",
             "notices",
             "annotations by other authors"
@@ -1515,35 +1515,28 @@ fn takeover_prompt_times_match_records() {
             .text
             .contains("Times are in Europe/Warsaw.\nThe operator's prompts in it, oldest first:")
     );
-    let prompts: Vec<serde_json::Value> = prepared
-        .text
-        .lines()
-        .filter_map(|line| line.strip_prefix("┃ "))
-        .map(|line| serde_json::from_str(line).unwrap())
+    let lines: Vec<&str> = prepared.text.lines().collect();
+    let prompts: Vec<&[&str]> = lines
+        .windows(2)
+        .filter(|pair| pair[0].contains("  message:codex:"))
         .collect();
-    assert_eq!(prompts.len(), 3);
-    for (prompt, (id, at, text)) in prompts.iter().zip([
-        (
-            "codex:later-clock",
-            "2026-10-25 02:30 +01:00",
-            "first prompt",
-        ),
-        (
-            "codex:earlier-clock",
-            "2026-10-25 02:30 +02:00",
-            "second prompt",
-        ),
-        ("codex:unknown-clock", "unknown time", "third prompt"),
-    ]) {
-        assert_eq!(prompt["refs"], serde_json::json!([format!("message:{id}")]));
-        assert!(
-            prompt["attribution"]
-                .as_str()
-                .unwrap()
-                .ends_with(&format!("message:{id}; at:{at}"))
-        );
-        assert_eq!(prompt["source"].as_str().unwrap().trim(), text);
-    }
+    assert_eq!(
+        prompts,
+        [
+            [
+                "- 2026-10-25 02:30 +01:00  message:codex:later-clock",
+                "    ┃ first prompt"
+            ],
+            [
+                "- 2026-10-25 02:30 +02:00  message:codex:earlier-clock",
+                "    ┃ second prompt"
+            ],
+            [
+                "- unknown time  message:codex:unknown-clock",
+                "    ┃ third prompt"
+            ],
+        ]
+    );
 }
 
 #[test]
@@ -1932,11 +1925,11 @@ fn older_observed_claims_remain_visible_without_claiming_external_state() {
     assert_eq!(
         section_text(
             &p.text,
-            "Bead claims last observed here, with no observed close or release:"
+            "Tasks sessions here last claimed, with no close or release seen; their tracker was not checked. When the session was last active:"
         ),
         concat!(
-            "Bead claims last observed here, with no observed close or release:\n",
-            "- pl-1: last observed claim by claude-code:s1; session last active 2026-10-01 12:00 +00:00; no close or release observed; current external state unverified\n",
+            "Tasks sessions here last claimed, with no close or release seen; their tracker was not checked. When the session was last active:\n",
+            "- 2026-10-01 12:00 +00:00  pl-1  session:claude-code:s1\n",
         )
     );
     assert!(p.refs.contains(&"session:claude-code:s1".into()));
@@ -2032,7 +2025,7 @@ fn contrary_note_comes_before_the_claim_under_a_tight_budget() {
         concat!(
             "Notes:\n",
             "- 2026-10-01 12:00 +00:00  [note] by operator via cli, about repo:synthetic  annotation:original@original-v1\n",
-            "    contradicted by  2026-10-01 12:00 +00:00  [note] by operator via cli, about repo:synthetic, annotation:original@original-v1  annotation:correction@correction-v1:\n",
+            "    contradicted by  2026-10-01 12:00 +00:00  [note] by operator via cli, about annotation:original@original-v1, repo:synthetic  annotation:correction@correction-v1:\n",
             "Correction: the parser accepts birch.\n",
             "    the note itself:\n",
             "The parser accepts cedar.\n",
@@ -2502,7 +2495,7 @@ fn unavailable_selected_message_is_identified_as_missing() {
             .any(|entry| entry.item.contains("message:test:missing")
                 && entry.reason.contains("not available"))
     );
-    assert!(prepared.text.contains("Details not available"));
+    assert!(prepared.text.contains("details not available"));
 }
 
 #[test]
