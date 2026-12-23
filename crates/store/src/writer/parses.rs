@@ -45,7 +45,8 @@ pub(crate) struct ChangedNames {
     pub replaced: BTreeMap<(i64, i64), super::statements::ReplacedChain>,
     /// Link statements, as stated.
     pub links: BTreeSet<Vec<u8>>,
-    /// Links stated for the first time, and link statements withdrawn.
+    /// Links stated for the first time, and links no other chain states any
+    /// more when one withdraws its statement.
     /// Only these can change which conversation is the origin of a message
     /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
