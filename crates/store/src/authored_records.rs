@@ -12,7 +12,7 @@ mod tests;
 pub(crate) use records::declared_rows;
 pub(crate) use records::delivery_from;
 pub(crate) use records::{
-    capture, delivery_events_from, insert_delivery, insert_delivery_event, insert_saved_result,
+    capture, delivery_events, insert_delivery, insert_delivery_event, insert_saved_result,
 };
 
 use crate::OptionExt as _;
@@ -175,15 +175,12 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
             return Err(StoreError::internal("saved revision numbers start at one"));
         }
     }
-    // Restored records can include later events written by other requests.
-    // The request still owns its delivery body and its own delivery result.
+    // A change stored when each repeated its record's history can hold other
+    // requests' events. The request owns the delivery body and what it added.
     if let Some(expected) = crate::user_writes::prepare_delivery(&prepared.request) {
         let mut effect = prepared.effect.clone();
         for change in &mut effect.deliveries {
-            change
-                .delivery
-                .events
-                .retain(|event| event.request == prepared.request.id);
+            change.delivery.events.clear();
         }
         if effect != expected.effect || prepared.outcome != expected.outcome {
             return Err(StoreError::internal(
@@ -210,12 +207,16 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
                 ));
             }
         }
-        for event in added {
-            if identity(event) != request || !all.contains(event) {
-                return Err(StoreError::internal(
-                    "authored event additions disagree with their recorded history",
-                ));
-            }
+        let own = |event: &&T| identity(event) == request;
+        if !added.iter().all(|event| own(&event)) {
+            return Err(StoreError::internal(
+                "an authored change adds another request's event",
+            ));
+        }
+        if !all.is_empty() && !all.iter().filter(own).eq(added) {
+            return Err(StoreError::internal(
+                "authored event additions disagree with their recorded history",
+            ));
         }
         Ok(())
     }

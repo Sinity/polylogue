@@ -179,9 +179,16 @@ pub(crate) fn capture(
                 .ok_or_else(|| StoreError::internal("signal checkpoint missing after commit"))?,
         );
     }
-    let ids:Vec<String>=conn.prepare("SELECT DISTINCT delivery FROM authored.notice_event WHERE commit_number=?1 ORDER BY delivery")?.query_map([counter],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
-    for id in &ids {
-        effect.notice_events.extend(events(conn, id)?);
+    let mut query = conn.prepare(
+        "SELECT delivery,body FROM authored.notice_event WHERE commit_number=?1 ORDER BY delivery,at,request,request_position",
+    )?;
+    let mut rows = query.query([counter])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        ids.push(row.get(0)?);
+        effect
+            .notice_events
+            .push(crate::encoding::unpack_json(&row.get::<_, Vec<u8>>(1)?)?);
     }
     Ok(ids)
 }

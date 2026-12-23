@@ -192,6 +192,10 @@ const SUMMARY_FIELDS: &[&str] = &[
     "live",
 ];
 
+/// The parties of a session's time its header names. A session has one for
+/// every distinct command it ran, and the header is part of every page.
+const HEADER_PARTIES: usize = 8;
+
 /// The SQLite steps one header statement may spend before its figures are
 /// deferred: a page of a reading costs what the page holds, not what the
 /// session or its subagent tree holds. The summary's fields of a current
@@ -274,12 +278,14 @@ pub(super) fn figures(
             })
         })
         .collect();
-    // Where the time went, from the same stored reply `| measure time`
-    // returns: each party's milliseconds, largest first. Behind is unknown.
+    // Where most of the time went, from the same stored reply `| measure
+    // time` returns whole: the largest parties' milliseconds, largest first.
+    // Behind is unknown.
     let parties = polylogue_store::measure::time::stored_time(reader, session)?.map(|time| {
         let mut parties = time.parties;
         parties.retain(|part| part.ms > 0);
         parties.sort_by(|a, b| b.ms.cmp(&a.ms).then_with(|| a.party.cmp(&b.party)));
+        parties.truncate(HEADER_PARTIES);
         parties
     });
     figures.push(Figure {

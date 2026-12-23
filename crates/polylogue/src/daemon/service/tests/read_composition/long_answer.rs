@@ -571,3 +571,67 @@ fn raw_pages_with_large_session_instructions_match_the_stream() {
     }
     panic!("a raw record should finish in a bounded number of pages");
 }
+
+/// A header is part of every page, so it names the commands that took
+/// longest and not each of the hundreds a long session ran.
+#[test]
+fn a_session_of_many_distinct_commands_still_fits_a_page() {
+    let thread = "019a0000-0000-7000-8000-000000000002";
+    let home = ClaudeHome::new();
+    let rollouts = home.home.join(".codex/sessions/2026/03/01");
+    std::fs::create_dir_all(&rollouts).unwrap();
+    let start = polylogue_model::Timestamp::parse_rfc3339("2026-03-01T10:00:00Z")
+        .unwrap()
+        .unix_ms();
+    let mut at = start;
+    let mut line = |after_ms: i64, ty: &str, payload: Value| {
+        at += after_ms;
+        let at = polylogue_model::Timestamp::from_unix_ms(at).unwrap();
+        json!({"timestamp":at,"type":ty,"payload":payload}).to_string()
+    };
+    let mut lines = vec![line(
+        0,
+        "session_meta",
+        json!({"id":thread,"cwd":"/synthetic"}),
+    )];
+    for n in 1..=400 {
+        let call = format!("call-{n}");
+        let arguments = json!({"command":[format!("synthetic-program-with-a-long-name-{n}")]});
+        lines.push(line(
+            10,
+            "response_item",
+            json!({"type":"function_call","name":"shell","arguments":arguments.to_string(),"call_id":call}),
+        ));
+        // Each command takes longer than the one before it.
+        lines.push(line(
+            1_000 + n,
+            "response_item",
+            json!({"type":"function_call_output","id":format!("output-{n}"),"call_id":call,"output":"done"}),
+        ));
+    }
+    lines.push(String::new());
+    std::fs::write(
+        rollouts.join(format!("rollout-2026-03-01T10-00-00-{thread}.jsonl")),
+        lines.join("\n"),
+    )
+    .unwrap();
+    let runtime = captured(&home, 64 << 20);
+    let read = ReadRequest::new("message:codex:output-7", ReadOptions::default());
+    let page = page(&runtime.daemon, read_call(read));
+    let parties = page
+        .document
+        .header
+        .figures
+        .iter()
+        .find(|figure| figure.name == "time_parties")
+        .and_then(|figure| figure.value.value())
+        .and_then(Value::as_array)
+        .expect("the header says where the time went");
+    assert_eq!(parties.len(), 8);
+    let tools: Vec<&str> = parties
+        .iter()
+        .filter(|part| part["party"] == "tool")
+        .filter_map(|part| part["key"].as_str())
+        .collect();
+    assert_eq!(tools[0], "synthetic-program-with-a-long-name-400");
+}

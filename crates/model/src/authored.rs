@@ -170,6 +170,10 @@ impl DeliveryRecord {
     }
 }
 
+// What one request changed of a record: the record as it was made, and the
+// events this request added. Changes stored before 2027 repeat in the
+// record's `events` every event it held by then.
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryChange {
     pub delivery: DeliveryRecord,
