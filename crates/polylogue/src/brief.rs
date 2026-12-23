@@ -199,12 +199,9 @@ pub struct SearchSummary {
     pub more: bool,
 }
 
-/// A brief's first line: its form and, when it is delivered, its delivery.
+/// A brief's first line, ended.
 fn first_line(form: &str, delivery_id: Option<&str>) -> String {
-    match delivery_id {
-        Some(id) => format!("[polylogue {form} delivery:{id}: refs in entry map]\n"),
-        None => format!("[polylogue {form}: refs in entry map]\n"),
-    }
+    polylogue_model::delivery::brief_first_line(form, delivery_id) + "\n"
 }
 
 /// ` (delivery ID)` after a brief's title when it is delivered.

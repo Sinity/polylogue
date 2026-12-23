@@ -85,12 +85,11 @@ pub(crate) fn briefing(
         Default::default(),
     )?;
     drop(reader);
-    let mut text = format!("Hand-off from {}", c.source);
-    if let Some(at) = &at {
-        text.push_str(&format!(", continuing from {at}"));
-    }
-    text.push_str(":\n");
-    text.push_str(&prepared.text);
+    let text = format!(
+        "{}\n{}",
+        polylogue_model::delivery::hand_off_header(c.source, at.as_ref()),
+        prepared.text
+    );
     let mut refs = vec![format!("session:{}", c.source)];
     refs.extend(at.as_ref().map(polylogue_model::Reference::to_string));
     refs.extend(prepared.refs.iter().cloned());

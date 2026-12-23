@@ -48,6 +48,7 @@ mod records;
 pub mod repo_lookup;
 pub mod row_dump;
 pub mod schema;
+pub mod session_references;
 pub mod time;
 mod tool_output;
 

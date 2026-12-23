@@ -31,8 +31,8 @@ use polylogue_model::DeliveryOutcome;
 use polylogue_model::JsonExt as _;
 use polylogue_model::SessionId;
 use polylogue_model::live::channel::{HookEvent, HookRole};
-use polylogue_sources::Support;
 use polylogue_sources::origin::by_name;
+use polylogue_sources::session_references;
 use polylogue_store::paths::HomePaths;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -481,30 +481,14 @@ fn pasted_sessions(prompt: &str) -> Vec<String> {
             out.push(reference);
         }
     };
-    for word in prompt.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c)) {
-        let word = word.trim_end_matches(['.', ':']);
-        if let Some(id) = session_link(word) {
-            push(format!("session:{id}"));
-        } else if let Some((origin, native)) = word.split_once(':')
-            && by_name(origin).is_some_and(|o| o.support == Support::Parsed)
-            && let Ok(id) = SessionId::parse(word)
-            && !native.is_empty()
-        {
+    for word in session_references::words(prompt) {
+        if let Some(id) = session_references::named(word) {
             push(format!("session:{id}"));
         } else if polylogue_query::defaults::id_shaped(word) {
             push(word.to_owned());
         }
     }
     out
-}
-
-/// A conversation page of a supported web origin, read by the origins'
-/// one URL catalog (`conversation_session`).
-fn session_link(word: &str) -> Option<SessionId> {
-    let url = word.split('#').next()?;
-    url.starts_with("https://")
-        .then(|| polylogue_sources::origin::conversation_session(url))
-        .flatten()
 }
 
 /// A session-start result uses the same stored input as the hook event.

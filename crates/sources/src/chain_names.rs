@@ -344,6 +344,10 @@ fn settle_from<E>(
         .collect();
     join(out, earlier)?;
     let written = number_content(out, &written, earlier, start)?;
+    for row in &out.messages {
+        out.links
+            .extend(crate::session_references::links(&row.message));
+    }
     let mut seen = std::collections::HashSet::new();
     out.links.retain(|link| seen.insert(link.clone()));
     let mut declared = HashSet::new();
