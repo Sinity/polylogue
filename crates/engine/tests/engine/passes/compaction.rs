@@ -73,9 +73,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
         fields: vec!["id".into()],
-        saved_results: Default::default(),
         conversation_session: None,
     };
     let program =
