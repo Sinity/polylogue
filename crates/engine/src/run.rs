@@ -315,11 +315,12 @@ impl Engine {
         }
     }
 
-    /// A step failed part way: what it read and did not use is read again.
+    /// A step failed part way: capture compares the sources again with what
+    /// the archive holds. Catch-up keeps its place: each of its parts leaves
+    /// what it did not finish to the next step.
     fn step_failed(&mut self) {
         self.capture.reload();
         self.capture.walk();
-        self.catch_up.walk_again();
     }
 
     /// At a stop, however it was asked for: tasks no worker started are
