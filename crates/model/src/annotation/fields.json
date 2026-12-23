@@ -1,0 +1,353 @@
+{
+  "delegation/directive_mode": {
+    "type": "enum",
+    "values": [
+      "imperative",
+      "collaborative",
+      "goal_delegation",
+      "question",
+      "mixed",
+      "not_observed"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow the work order frames the requested action.",
+    "evidence": true
+  },
+  "delegation/prohibitions": {
+    "type": "enum",
+    "values": [
+      "none",
+      "implicit",
+      "explicit",
+      "multiple"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow explicitly the work order constrains forbidden actions.",
+    "evidence": true
+  },
+  "delegation/autonomy": {
+    "type": "enum",
+    "values": [
+      "low",
+      "bounded",
+      "high",
+      "unspecified"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow much execution discretion the delegate receives.",
+    "evidence": true
+  },
+  "delegation/output_contract": {
+    "type": "enum",
+    "values": [
+      "unspecified",
+      "informal",
+      "structured",
+      "machine_readable"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow specifically the expected result shape is declared.",
+    "evidence": true
+  },
+  "delegation/scope_control": {
+    "type": "enum",
+    "values": [
+      "open",
+      "bounded",
+      "owned_paths",
+      "owned_and_avoid_paths"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow the work order bounds the implementation surface.",
+    "evidence": true
+  },
+  "delegation/verification_demand": {
+    "type": "enum",
+    "values": [
+      "none",
+      "self_check",
+      "focused_tests",
+      "broad_gate"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nThe strongest explicit verification obligation.",
+    "evidence": true
+  },
+  "delegation/checkpoint_escalation": {
+    "type": "enum",
+    "values": [
+      "none",
+      "checkpoint",
+      "escalation",
+      "both"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nWhether checkpoints or escalation conditions are specified.",
+    "evidence": true
+  },
+  "delegation/relational_frame": {
+    "type": "enum",
+    "values": [
+      "directive",
+      "collaborative",
+      "advisory",
+      "evaluative",
+      "mixed"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nThe interpersonal frame expressed by the work order.",
+    "evidence": true
+  },
+  "delegation/rationale_visibility": {
+    "type": "enum",
+    "values": [
+      "none",
+      "partial",
+      "explicit"
+    ],
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow much rationale for constraints and choices is exposed.",
+    "evidence": true
+  },
+  "delegation/applicable": {
+    "type": "bool",
+    "on": [
+      "sessions"
+    ],
+    "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nWhether the discourse construct applies to this delegation.",
+    "evidence": true
+  },
+  "activity/primary": {
+    "type": "enum",
+    "values": [
+      "debugging",
+      "design",
+      "implementation",
+      "research",
+      "writing",
+      "ideation",
+      "ops",
+      "procurement"
+    ],
+    "on": [
+      "sessions",
+      "messages"
+    ],
+    "instruction": "Identify the primary activity in this session, message or block.\n\nPrimary activity evidenced by the target.",
+    "evidence": true
+  },
+  "goal/event": {
+    "type": "enum",
+    "values": [
+      "opened",
+      "blocked",
+      "resumed",
+      "declared_resolved",
+      "superseded",
+      "explicitly_abandoned"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nThe prospective event actually declared by an actor.",
+    "evidence": true
+  },
+  "goal/goal_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nStable goal/question graph identity addressed by the declaration.",
+    "evidence": true
+  },
+  "goal/declared_by_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nActor ref whose declaration the annotation records.",
+    "evidence": true
+  },
+  "goal/declaration_authority": {
+    "type": "enum",
+    "values": [
+      "actor_declared"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nAuthority mode; the seed admits declarations, not inferred lifecycle states.",
+    "evidence": true
+  },
+  "goal/opening_event_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nOpening event ref for a close/block/resume/supersession declaration when known.",
+    "evidence": true
+  },
+  "goal/related_goal_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record the goal event the actor declared. Silence alone does not establish abandonment or resolution.\n\nReplacement or related goal identity for a supersession declaration.",
+    "evidence": true
+  },
+  "outcome/type": {
+    "type": "enum",
+    "values": [
+      "test_passed",
+      "commit_observed",
+      "deployment_observed",
+      "user_accepted",
+      "answer_declared",
+      "unknown"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record observed evidence of the outcome and who or what established it. Distinguish retrospective reports from evidence recorded at the time.\n\nObserved or explicitly unknown outcome evidence.",
+    "evidence": true
+  },
+  "outcome/authority": {
+    "type": "enum",
+    "values": [
+      "structural",
+      "rule",
+      "judged"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record observed evidence of the outcome and who or what established it. Distinguish retrospective reports from evidence recorded at the time.\n\nAuthority class under which the evidence is asserted.",
+    "evidence": true
+  },
+  "outcome/authority_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record observed evidence of the outcome and who or what established it. Distinguish retrospective reports from evidence recorded at the time.\n\nNamed parser, rule, metric, judgment, or operator authority.",
+    "evidence": true
+  },
+  "outcome/temporal_mode": {
+    "type": "enum",
+    "values": [
+      "observed",
+      "historical_backfill"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Record observed evidence of the outcome and who or what established it. Distinguish retrospective reports from evidence recorded at the time.\n\nWhether this is contemporaneous evidence or an explicit historical backfill.",
+    "evidence": true
+  },
+  "knowledge/type": {
+    "type": "enum",
+    "values": [
+      "decision",
+      "lesson",
+      "preference",
+      "fact_candidate",
+      "fact_established",
+      "commitment"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Identify a decision, lesson, preference, fact or commitment and cite its source and authority.\n\nKnowledge artifact family.",
+    "evidence": true
+  },
+  "knowledge/statement": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Identify a decision, lesson, preference, fact or commitment and cite its source and authority.\n\nThe bounded proposition or commitment represented by the artifact.",
+    "evidence": true
+  },
+  "knowledge/authority": {
+    "type": "enum",
+    "values": [
+      "agent_candidate",
+      "actor_declared",
+      "structural",
+      "rule",
+      "operator_judged"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Identify a decision, lesson, preference, fact or commitment and cite its source and authority.\n\nAuthority class under which the artifact is proposed or established.",
+    "evidence": true
+  },
+  "knowledge/authority_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Identify a decision, lesson, preference, fact or commitment and cite its source and authority.\n\nNamed actor, parser, rule, or judgment authority.",
+    "evidence": true
+  },
+  "reuse/purpose": {
+    "type": "enum",
+    "values": [
+      "snippet",
+      "recipe",
+      "demo"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Judge whether the cited material can be reused as a snippet, recipe or demo.\n\nReuse purpose being judged independently.",
+    "evidence": true
+  },
+  "reuse/worthy": {
+    "type": "bool",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Judge whether the cited material can be reused as a snippet, recipe or demo.\n\nWhether the target is worthy for the declared reuse purpose.",
+    "evidence": true
+  },
+  "reuse/authority": {
+    "type": "enum",
+    "values": [
+      "agent_candidate",
+      "operator_judged"
+    ],
+    "on": [
+      "messages"
+    ],
+    "instruction": "Judge whether the cited material can be reused as a snippet, recipe or demo.\n\nAuthority class for the purpose-specific judgment.",
+    "evidence": true
+  },
+  "reuse/authority_ref": {
+    "type": "text",
+    "on": [
+      "messages"
+    ],
+    "instruction": "Judge whether the cited material can be reused as a snippet, recipe or demo.\n\nNamed classifier, agent, or operator judgment authority.",
+    "evidence": true
+  }
+}

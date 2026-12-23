@@ -119,3 +119,16 @@ fn an_abstention_says_why_and_is_no_answer() {
     assert!(read(json!({"value":1,"abstain":"unsure"})).is_err());
     assert!(read(json!({"value":1,"confidence":0.5})).is_err());
 }
+
+#[test]
+fn every_shipped_field_can_be_asked() {
+    assert_eq!(shipped().len(), 29);
+    for (name, field) in shipped() {
+        assert!(valid_name(name), "{name}");
+        assert_eq!(field.validate(), Ok(()), "{name}");
+        assert!(field.evidence, "{name}");
+    }
+    let scope = &shipped()["delegation/scope_control"];
+    assert!(scope.accepts(&json!("bounded")).is_ok());
+    assert!(scope.accepts(&json!("wide")).is_err());
+}

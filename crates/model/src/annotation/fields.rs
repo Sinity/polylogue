@@ -4,6 +4,7 @@
 use super::values::{canonical, equal, number};
 use crate::Json;
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::LazyLock};
 
 crate::stored_names! {
     /// What an answer is. `set` holds several of the field's `values`, `ref`
@@ -196,6 +197,16 @@ impl Field {
             FieldType::Ref => "a reference such as message:ORIGIN:ID".into(),
         }
     }
+}
+
+/// The fields that come with the program, by name. Naming one in a write
+/// records it in the archive first, so an answer always links the exact
+/// wording it was made under.
+pub fn shipped() -> &'static BTreeMap<String, Field> {
+    static FIELDS: LazyLock<BTreeMap<String, Field>> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("fields.json")).expect("shipped field definitions")
+    });
+    &FIELDS
 }
 
 #[cfg(test)]

@@ -2,6 +2,7 @@
 //! current follows the shared descendant rule of the `authored` crate over
 //! these links; the store keeps that in an index written with each record.
 use crate::JsonExt;
+pub mod fields;
 pub mod policy;
 pub mod uniqueness;
 pub mod values;

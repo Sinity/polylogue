@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
-mod number;
+pub(super) mod number;
 pub(super) mod schema;
 
 macro_rules! record {
