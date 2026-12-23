@@ -453,7 +453,7 @@ impl Owners {
 /// sets the flag, even for unchanged bytes. Later parts merge against that
 /// occurrence. Only keys still absent after the last part are withdrawn.
 #[derive(Debug, Default)]
-pub(super) struct Restated {
+pub(crate) struct Restated {
     pub messages: HashMap<(String, String), bool>,
     pub events: HashMap<String, bool>,
 }
