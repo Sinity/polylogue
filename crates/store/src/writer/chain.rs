@@ -474,6 +474,7 @@ impl IndexWriterThread {
                     capture_read: None,
                     release: Default::default(),
                 };
+                let mut committed = None;
                 replacement.read_parts(|step| {
                     let mode = if step.delivery.is_some() {
                         rows::AppendMode::Step
@@ -482,8 +483,13 @@ impl IndexWriterThread {
                     } else {
                         rows::AppendMode::ReplacementPart
                     };
-                    let source_commit =
-                        crate::source::parse_commit(archive, &input.id, chain, step.parsed_upto)?;
+                    let source_commit = crate::source::parse_commit(
+                        archive,
+                        &input.id,
+                        chain,
+                        step.parsed_upto,
+                        committed.take(),
+                    )?;
                     rows::write_append(
                         tx,
                         &batch,
@@ -498,6 +504,7 @@ impl IndexWriterThread {
                         },
                         touched,
                     )?;
+                    committed = Some(source_commit);
                     Ok(true)
                 })?;
                 Ok(())

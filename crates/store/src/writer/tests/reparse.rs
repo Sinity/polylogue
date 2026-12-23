@@ -391,11 +391,26 @@ fn given(replacement: &mut Replacement) -> (usize, usize) {
 fn a_parse_that_states_the_stored_rows_gives_the_writer_none_of_them() {
     let w = test_archive();
     write(&w, fixture(false));
-    let before = natural_rows(&w);
+    // Everything but the parser versions, which do change.
+    let shown = |w: &TestArchive| {
+        let mut rows = natural_rows(w);
+        rows.as_object_mut().unwrap().remove("parse").unwrap();
+        rows
+    };
+    let before = shown(&w);
     let keys = |w: &TestArchive| {
         let pool = ReadPool::open(&w.archive).unwrap();
         let reader = pool.reader().unwrap();
-        ["message_parse", "event_parse", "message", "event"].map(|table| {
+        // A session composed or summarized again takes the transaction's number.
+        [
+            "message_parse",
+            "event_parse",
+            "message",
+            "event",
+            "session",
+            "session_link",
+        ]
+        .map(|table| {
             reader
                 .query(&format!("SELECT * FROM {table}"), &[])
                 .unwrap()
@@ -413,7 +428,7 @@ fn a_parse_that_states_the_stored_rows_gives_the_writer_none_of_them() {
         committed.recv().unwrap().unwrap();
     }
     write(&w, []);
-    assert_eq!(natural_rows(&w), before);
+    assert_eq!(shown(&w), before);
     assert_eq!(keys(&w), stored);
     let pool = ReadPool::open(&w.archive).unwrap();
     assert_eq!(

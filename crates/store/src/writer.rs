@@ -2832,6 +2832,7 @@ impl IndexWriterThread {
                             &b.source.input.id,
                             *chain,
                             p.parsed_upto,
+                            None,
                         )?;
                         let state = rows::write_append(
                             tx,
