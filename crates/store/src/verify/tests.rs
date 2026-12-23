@@ -538,7 +538,7 @@ fn verifies_full_text_after_a_merge_and_reports_damage() {
                 .collect::<Vec<_>>()
                 .join(" ");
             tx.execute(
-                "INSERT INTO text_fts(rowid, body) VALUES (?1, ?2)",
+                "INSERT INTO output_fts(rowid, body) VALUES (?1, ?2)",
                 params![id, body],
             )
             .unwrap();
@@ -548,19 +548,47 @@ fn verifies_full_text_after_a_merge_and_reports_damage() {
     let check = || verify_index(&pool, &mut |_| Ok(())).unwrap();
     assert_eq!(kinds(&check()), []);
     writer
-        .execute_batch("INSERT INTO text_fts(text_fts) VALUES ('optimize')")
+        .execute_batch("INSERT INTO output_fts(output_fts) VALUES ('optimize')")
         .unwrap();
     assert_eq!(kinds(&check()), []);
     assert_eq!(
         writer
             .execute(
-                "DELETE FROM text_fts_data
-                 WHERE id = (SELECT min(id) FROM text_fts_data WHERE id > 1000)",
+                "DELETE FROM output_fts_data
+                 WHERE id = (SELECT min(id) FROM output_fts_data WHERE id > 1000)",
                 [],
             )
             .unwrap(),
         1,
     );
     let found = check();
+    assert_eq!(kinds(&found), [ProblemKind::Database], "{found:?}");
+}
+
+#[test]
+fn verifies_the_prose_index_and_reports_damage() {
+    let mut fixture = crate::fixture::writer::WriterArchive::new();
+    fixture.write(
+        "s",
+        crate::fixture::writer::prose("s", 1, 1_000, "synthetic walrus prose"),
+    );
+    let pool = fixture.reads().unwrap();
+    assert_eq!(kinds(&verify_index(&pool, &mut |_| Ok(())).unwrap()), []);
+    let directory = {
+        let reader = pool.reader().unwrap();
+        crate::search::files::paths(reader.conn().unwrap())
+            .unwrap()
+            .unwrap()[0]
+            .with_file_name(crate::search::prose::DIRECTORY)
+    };
+    let terms = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "term"))
+        .unwrap();
+    let mut bytes = std::fs::read(&terms).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&terms, bytes).unwrap();
+    let found = verify_index(&pool, &mut |_| Ok(())).unwrap();
     assert_eq!(kinds(&found), [ProblemKind::Database], "{found:?}");
 }

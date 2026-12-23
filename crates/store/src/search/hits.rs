@@ -38,30 +38,36 @@ impl Reader<'_> {
                 break;
             }
             let wanted = serde_json::to_string(&pending).expect("snippet scope serializes");
-            let scope = scope_ctes(terms.index, false);
-            let probe = format!("WITH RECURSIVE {scope} SELECT DISTINCT block FROM eligible");
-            let driver = self.search_driver(
-                &probe,
-                &[
-                    crate::SqlValue::Text(fts.clone()),
-                    crate::SqlValue::Text(wanted.clone()),
-                ],
-                terms.index,
-                &fts,
-                false,
-            )?;
-            let sql = if driver == SearchDriver::Scope {
-                let scope = scope_ctes(terms.index, true);
-                format!(
-                    "WITH RECURSIVE {scope}, \
-                    texts AS MATERIALIZED (SELECT DISTINCT text_id FROM eligible), \
-                    matches AS MATERIALIZED ({}), \
-                    candidates AS (SELECT e.*,h.rank FROM matches h JOIN eligible e USING(text_id)), {}",
-                    ranked_texts(terms.index, "?1", Some("texts"), None),
-                    selected()
-                )
+            let sql = if terms.index == SnippetIndex::Prose {
+                prose_sql()
             } else {
-                index_sql(terms.index)
+                let probe = format!(
+                    "WITH RECURSIVE {} SELECT DISTINCT block FROM eligible",
+                    scope_ctes(false)
+                );
+                let driver = self.search_driver(
+                    &probe,
+                    &[
+                        crate::SqlValue::Text(fts.clone()),
+                        crate::SqlValue::Text(wanted.clone()),
+                    ],
+                    terms.index,
+                    &fts,
+                    false,
+                )?;
+                if driver == SearchDriver::Scope {
+                    let scope = scope_ctes(true);
+                    format!(
+                        "WITH RECURSIVE {scope}, \
+                        texts AS MATERIALIZED (SELECT DISTINCT text_id FROM eligible), \
+                        matches AS MATERIALIZED ({}), \
+                        candidates AS (SELECT e.*,h.rank FROM matches h JOIN eligible e USING(text_id)), {}",
+                        ranked_texts("?1", Some("texts"), None),
+                        selected()
+                    )
+                } else {
+                    output_sql()
+                }
             };
             let conn = self.conn()?;
             let mut statement = conn.prepare_cached(&sql)?;
@@ -85,6 +91,7 @@ impl Reader<'_> {
         Ok(hits)
     }
 
+    /// What reads a search's rows. `scope` streams what the scope is read by.
     pub(crate) fn search_driver(
         &self,
         scope: &str,
@@ -98,10 +105,13 @@ impl Reader<'_> {
         // block texts alone: counting them must stay cheaper than the plan
         // it chooses, so no block or message row is read to drop the few
         // occurrences the search itself will not use.
-        let mut indexed = conn.prepare_cached(&format!(
-            "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
-            matching_texts(index, "?1")
-        ))?;
+        let mut indexed = conn.prepare_cached(&match index {
+            SnippetIndex::Prose => format!("SELECT 1 FROM {}(?1)", super::prose::table::NAME),
+            SnippetIndex::Output => format!(
+                "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
+                matching_texts("?1")
+            ),
+        })?;
         let mut index_rows = indexed.query([fts])?;
         let mut occurrences = 0u64;
         // A rare index leg is cheaper to read directly than to establish a
@@ -147,61 +157,85 @@ impl Reader<'_> {
     }
 }
 
-fn parts(index: SnippetIndex) -> (&'static str, &'static str) {
-    match index {
-        SnippetIndex::Prose => (
-            "'text'",
-            " AND (m.written_by IN ('human','model','unknown') OR m.prompt_kind IS 'compaction_summary')",
-        ),
-        SnippetIndex::Output => ("'tool_result','tool_call'", ""),
-    }
-}
-
 const WANTED: &str = "wanted AS MATERIALIZED (SELECT json_extract(value,'$[0]') AS ordinal,json_extract(value,'$[1]') AS pk,json_extract(value,'$[2]') AS is_session FROM json_each(?2))";
 
-fn scope_ctes(index: SnippetIndex, materialize: bool) -> String {
-    let (kinds, writer) = parts(index);
+/// The tool output blocks of the wanted sessions and messages.
+fn scope_ctes(materialize: bool) -> String {
+    let kinds = "'tool_result','tool_call'";
     let storage = if materialize { "" } else { "NOT " };
     let shown = crate::session_sql::own_messages("m", None);
+    let tree = tree();
     format!(
-        "{WANTED}, \
-      tree(ordinal,pk) AS (SELECT ordinal,pk FROM wanted WHERE is_session=1 \
-        UNION SELECT t.ordinal,c.pk FROM tree t CROSS JOIN session p ON p.pk=t.pk \
-        CROSS JOIN session_link l ON l.parent_id=p.id AND l.kind IN ({STRUCTURAL_KINDS}) CROSS JOIN session c ON c.id=l.child_id), \
+        "{WANTED}, {tree}, \
       eligible AS {storage}MATERIALIZED (\
-        SELECT w.ordinal,b.pk AS block,b.text_id,m.session_pk,s.id AS session,m.id AS message,m.at \
-        FROM wanted w CROSS JOIN message m ON m.pk=w.pk CROSS JOIN block b ON b.message_pk=m.pk \
-        CROSS JOIN session s ON s.pk=m.session_pk WHERE w.is_session=0 AND b.text_id IS NOT NULL AND b.kind IN ({kinds}){writer} \
+        SELECT w.ordinal,b.pk AS block,b.text_id,m.session_pk,m.pk AS message,m.at \
+        FROM wanted w CROSS JOIN message m ON m.pk=w.pk CROSS JOIN block b ON b.message_pk=m.pk WHERE w.is_session=0 AND b.text_id IS NOT NULL AND b.kind IN ({kinds}) \
         UNION ALL \
-        SELECT t.ordinal,b.pk,b.text_id,m.session_pk,s.id,m.id,m.at \
-        FROM tree t CROSS JOIN message m ON m.session_pk=t.pk CROSS JOIN block b ON b.message_pk=m.pk \
-        CROSS JOIN session s ON s.pk=m.session_pk WHERE {shown} \
-          AND b.text_id IS NOT NULL AND b.kind IN ({kinds}){writer})"
+        SELECT t.ordinal,b.pk,b.text_id,m.session_pk,m.pk,m.at \
+        FROM tree t CROSS JOIN message m ON m.session_pk=t.pk CROSS JOIN block b ON b.message_pk=m.pk WHERE {shown} \
+          AND b.text_id IS NOT NULL AND b.kind IN ({kinds}))"
     )
 }
 
 fn selected() -> String {
     format!(
-        "ranked AS ({}) SELECT ordinal,block,session_pk,session,message FROM ranked",
+        "ranked AS ({}) SELECT r.ordinal,r.block,r.session_pk,s.id,m.id FROM ranked r \
+         CROSS JOIN session s ON s.pk=r.session_pk CROSS JOIN message m ON m.pk=r.message",
         super::best_source("candidates", "ordinal")
     )
 }
 
-fn index_sql(index: SnippetIndex) -> String {
-    let (kinds, writer) = parts(index);
+/// The sessions wanted and the subagent sessions under them.
+fn tree() -> String {
     format!(
-        "WITH RECURSIVE {WANTED}, \
-      texts AS MATERIALIZED ({}), \
-      matched AS MATERIALIZED (SELECT b.pk AS block,m.pk AS message_pk,m.session_pk,s.id AS session,m.id AS message,m.at,h.rank,{} AS shown \
-        FROM texts h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id \
-        CROSS JOIN message m ON m.pk=b.message_pk CROSS JOIN session s ON s.pk=m.session_pk WHERE b.kind IN ({kinds}){writer}), \
+        "tree(ordinal,pk) AS (SELECT ordinal,pk FROM wanted WHERE is_session=1 \
+        UNION SELECT t.ordinal,c.pk FROM tree t CROSS JOIN session p ON p.pk=t.pk \
+        CROSS JOIN session_link l ON l.parent_id=p.id AND l.kind IN ({STRUCTURAL_KINDS}) CROSS JOIN session c ON c.id=l.child_id)"
+    )
+}
+
+/// The chosen prose hits, looked for only among those of the wanted
+/// messages and sessions.
+fn prose_sql() -> String {
+    let hits = |among: &str| {
+        super::prose_hits(
+            super::prose::Kind::Text,
+            "?1",
+            &format!(" AND prose_hit.eligible=1 AND {among}"),
+            true,
+            None,
+        )
+    };
+    format!(
+        "WITH RECURSIVE {WANTED}, {tree}, \
+      candidates AS (\
+        SELECT w.ordinal,h.block,h.session AS session_pk,h.message,h.at,h.rank FROM ({messages}) h \
+        JOIN wanted w ON w.pk=h.message AND w.is_session=0 \
+        UNION ALL \
+        SELECT t.ordinal,h.block,h.session,h.message,h.at,h.rank FROM ({sessions}) h \
+        JOIN tree t ON t.pk=h.session), {selected}",
+        tree = tree(),
+        messages = hits("prose_hit.message IN (SELECT pk FROM wanted WHERE is_session=0)"),
+        sessions = hits("prose_hit.own=1 AND prose_hit.session IN (SELECT pk FROM tree)"),
+        selected = selected()
+    )
+}
+
+fn output_sql() -> String {
+    let shown = crate::session_sql::own_messages("m", None);
+    let matched = format!(
+        "SELECT b.pk AS block,m.pk AS message,m.session_pk,m.at,h.rank,{shown} AS shown \
+         FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id \
+         CROSS JOIN message m ON m.pk=b.message_pk WHERE b.kind IN ('tool_result','tool_call')",
+        ranked_texts("?1", None, None)
+    );
+    format!(
+        "WITH RECURSIVE {WANTED}, matched AS MATERIALIZED ({matched}), \
       ancestors(block,session_pk) AS (SELECT block,session_pk FROM matched WHERE shown \
         AND EXISTS(SELECT 1 FROM wanted WHERE is_session=1) \
         UNION SELECT c.block,p.pk FROM ancestors c CROSS JOIN session cs ON cs.pk=c.session_pk CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) CROSS JOIN session p ON p.id=l.parent_id), \
-      candidates AS (SELECT w.ordinal,m.block,m.session_pk,m.session,m.message,m.at,m.rank FROM wanted w JOIN matched m ON m.message_pk=w.pk WHERE w.is_session=0 \
-        UNION ALL SELECT w.ordinal,m.block,m.session_pk,m.session,m.message,m.at,m.rank FROM wanted w JOIN ancestors a ON a.session_pk=w.pk JOIN matched m ON m.block=a.block WHERE w.is_session=1), {}",
-        ranked_texts(index, "?1", None, None),
-        crate::session_sql::own_messages("m", None),
+      candidates AS (SELECT w.ordinal,m.block,m.session_pk,m.message,m.at,m.rank FROM wanted w JOIN matched m ON m.message=w.pk WHERE w.is_session=0 \
+        UNION ALL SELECT w.ordinal,m.block,m.session_pk,m.message,m.at,m.rank FROM wanted w JOIN ancestors a ON a.session_pk=w.pk JOIN matched m ON m.block=a.block WHERE w.is_session=1), {}",
         selected()
     )
 }

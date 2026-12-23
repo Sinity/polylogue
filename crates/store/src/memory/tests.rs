@@ -17,7 +17,7 @@ fn the_index_writer_fills_with_the_fill_cache_and_then_serves_with_the_smaller_o
     let w = WriterArchive::at(&dir.path().join("archive"));
     w.writer.flush().unwrap();
     let filling = index_writer(&w.archive);
-    assert_eq!(filling.limit_bytes, INDEX_FILL_CACHE);
+    assert_eq!(filling.limit_bytes, Some(INDEX_FILL_CACHE));
     // Sampled by the writer itself between its turns.
     assert!(
         filling.used_bytes.is_some_and(|used| used > 0),
@@ -26,7 +26,10 @@ fn the_index_writer_fills_with_the_fill_cache_and_then_serves_with_the_smaller_o
 
     w.writer.index_filled();
     w.writer.flush().unwrap();
-    assert_eq!(index_writer(&w.archive).limit_bytes, INDEX_WRITER_CACHE);
+    assert_eq!(
+        index_writer(&w.archive).limit_bytes,
+        Some(INDEX_WRITER_CACHE)
+    );
 }
 
 #[test]

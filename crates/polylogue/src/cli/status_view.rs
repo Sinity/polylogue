@@ -829,14 +829,12 @@ fn memory(status: &Answer) -> Vec<String> {
     let mut lines: Vec<String> = memory
         .components
         .iter()
-        .map(|part| match part.used_bytes {
-            Some(used) => format!(
-                "{} · {} of {}",
-                clean(&part.name),
-                bytes(used),
-                bytes(part.limit_bytes)
-            ),
-            None => format!("{} · {}", clean(&part.name), bytes(part.limit_bytes)),
+        .map(|part| {
+            let size = match (part.used_bytes, part.limit_bytes) {
+                (Some(used), Some(limit)) => format!("{} of {}", bytes(used), bytes(limit)),
+                (used, limit) => known(used.or(limit)),
+            };
+            format!("{} · {size}", clean(&part.name))
         })
         .collect();
     let process = &memory.process;

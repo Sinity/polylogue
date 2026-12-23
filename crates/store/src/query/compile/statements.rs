@@ -92,11 +92,13 @@ pub struct SimilarSearch {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TextSearch {
     pub index: polylogue_query::search::SnippetIndex,
-    /// The match expression, for the planning probe and the rank boundary.
+    /// The match expression, for the planning probe.
     pub expression: String,
     /// The index drives: the keys of rows reached by the best-ranked
     /// indexed texts, how many bound after the query's parameters.
     pub by_index: String,
+    /// Whether more hits follow that many.
+    pub more: String,
     /// The non-text scope can drive instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopedSearch>,
@@ -104,10 +106,10 @@ pub struct TextSearch {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ScopedSearch {
-    /// Streams in-scope block occurrences for the bounded planning probe.
-    pub blocks: String,
-    /// The scope drives: the keys of rows reached through the scope's
-    /// blocks.
+    /// Streams what the scope is read by, for the bounded planning probe:
+    /// blocks of tool output, or the sessions or messages of prose.
+    pub units: String,
+    /// The scope drives: the keys of rows reached through those.
     pub by_scope: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recent: Option<RecentSearch>,

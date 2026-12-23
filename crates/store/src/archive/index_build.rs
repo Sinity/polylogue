@@ -241,6 +241,11 @@ impl Archive {
         if !same_cut(*position, replayed) || crate::writer::taking_in(&index)?.is_some() {
             return Ok(None);
         }
+        if !crate::summary::unread_fill::finished(&index)? {
+            return Err(StoreError::invalid(
+                "the candidate's first fill has not ended",
+            ));
+        }
         crate::search::files::verify_identity(&index)?;
         files.sync(&index)?;
         let already_selected = file_identity(&self.index_db())? == Some(files.identity);

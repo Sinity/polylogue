@@ -915,7 +915,10 @@ impl Reader<'_> {
             ))?
             .query_map(rusqlite::params![due_before, quiet, own], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
-        let (texts, more) = bounded(conn, "SELECT 1 FROM main.search_pending")?;
+        let (texts, more) = bounded(
+            conn,
+            "SELECT 1 FROM main.output_pending UNION ALL SELECT 1 FROM main.prose_pending",
+        )?;
         if texts > 0 {
             missing.push(Missing::counted(MissingKind::SearchText, texts, more));
         }

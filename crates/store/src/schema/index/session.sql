@@ -159,28 +159,6 @@ CREATE TRIGGER session_directory_removed AFTER DELETE ON session BEGIN
   DELETE FROM session_directory WHERE session_pk = OLD.pk;
 END;
 
--- A stated session whose composed rows (session, message, message_route,
--- block, tool_call, event, session_link and its transcript) may trail its
--- statements since commit from_counter. The component is keyed by session:
--- the writer marks every session, by its stated and shown IDs, that a
--- deferred change can reach through aliases, shared message IDs, links,
--- copied prefixes and call outcomes, and composing a marked session
--- composes it whole. Reads of a marked session report it pending.
--- marked_at is the last commit that marked it: a composition read at a
--- snapshot applies only while the marks it read are unchanged.
-CREATE TABLE compose_pending (
-  session_id        TEXT PRIMARY KEY,
-  from_counter      INTEGER NOT NULL,
-  marked_at         INTEGER NOT NULL
-) STRICT, WITHOUT ROWID;
-
--- Content groups a withdrawn or replaced statement named while composition
--- was deferred: stale block rows can still name them, so they are freed
--- when composition applies, once nothing names them.
-CREATE TABLE compose_released (
-  content_group     INTEGER PRIMARY KEY
-) STRICT;
-
 -- A chain's statement keeps its own names, coordinates and body even
 -- when it stops supplying the displayed message. message_pk links every
 -- associated statement, including the selected one, to the displayed row.
@@ -217,9 +195,10 @@ CREATE TABLE message_parse (
   -- `statement_apart` by its triggers once the index has filled; a fill
   -- from empty leaves it NULL and sets it in one pass at its end.
   apart             INTEGER CHECK (apart IN (1, 2)),
-  UNIQUE (input_pk, chain, message_id, session_id)
+  -- By message ID first: IDs start with their session's, so a chain's
+  -- entries lie together, and every statement of an ID is found by it.
+  UNIQUE (message_id, input_pk, chain, session_id)
 ) STRICT;
-CREATE INDEX message_parse_id ON message_parse(pl_id_key(message_id));
 CREATE INDEX message_parse_sparse ON message_parse(message_id) WHERE typeof(block_shape)='blob';
 CREATE UNIQUE INDEX message_parse_message ON message_parse(message_pk, pk);
 CREATE INDEX message_parse_session ON message_parse(session_id,input_pk,chain,position,record_position);
@@ -272,9 +251,10 @@ CREATE TABLE message (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
-CREATE INDEX message_statement ON message(statement_pk);
 CREATE UNIQUE INDEX message_id ON message(id);
-CREATE INDEX message_session ON message(session_pk, session_order, id);
+-- The order holds the time, the input and the place in it, so an ID only
+-- separates exact ties: a read that needs their order sorts the tie.
+CREATE INDEX message_session ON message(session_pk, session_order);
 CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of IS NULL;
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
@@ -301,7 +281,6 @@ CREATE TABLE message_route (
   FOREIGN KEY (message_pk, statement_pk) REFERENCES message_parse(message_pk, pk) DEFERRABLE INITIALLY DEFERRED,
   PRIMARY KEY (message_pk, field_group)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX message_route_source ON message_route(statement_pk);
 
 -- One content item of a message, naming a piece of its selected statement's content.
 CREATE TABLE block (
@@ -406,6 +385,8 @@ CREATE TABLE event_parse (
   after_message_id  TEXT,
   kind              TEXT NOT NULL,
   at                INTEGER,
+  at_until          INTEGER,
+  at_precision      TEXT,
   hash              BLOB NOT NULL,
   imported_sources  TEXT NOT NULL CHECK (json_valid(imported_sources)),
   content_group     INTEGER NOT NULL REFERENCES content_group(id),
@@ -414,12 +395,12 @@ CREATE TABLE event_parse (
   data_length       INTEGER NOT NULL,
   UNIQUE (input_pk, chain, event_id)
 ) STRICT;
-CREATE INDEX event_parse_id ON event_parse(pl_id_key(coalesce(shown_as,event_id)));
+-- A statement is found by the event ID it states through event_parse_key
+-- (row_keys.rs), and by another name it is shown as here.
+CREATE INDEX event_parse_shown_as ON event_parse(shown_as) WHERE shown_as IS NOT NULL;
 CREATE INDEX event_parse_session ON event_parse(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX event_parse_source ON event_parse(input_pk, chain, source_start);
 CREATE INDEX event_parse_group ON event_parse(content_group);
--- The events that follow a message: its composition places them.
-CREATE INDEX event_parse_after ON event_parse(after_message_id) WHERE after_message_id IS NOT NULL;
 
 -- Placement and fields indexed for the displayed event.
 CREATE TABLE event (
@@ -437,9 +418,9 @@ CREATE TABLE event (
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
--- Composition reads an event's row by the ID it is shown as.
-CREATE INDEX event_id ON event(id);
-CREATE INDEX event_session_order ON event(session_pk, session_order, id) WHERE session_pk IS NOT NULL;
+-- An event's row is found by the ID it is shown as through event_key
+-- (row_keys.rs).
+CREATE INDEX event_session_order ON event(session_pk, session_order) WHERE session_pk IS NOT NULL;
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
 CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS NOT NULL;
@@ -641,7 +622,6 @@ CREATE TABLE transcript_line (
   message_pk        INTEGER,
   event_pk          INTEGER,
   time_bound        INTEGER,
-  row_key           BLOB,
   body              BLOB NOT NULL,
   class             INTEGER NOT NULL,
   call_id           TEXT,
@@ -652,7 +632,6 @@ CREATE INDEX transcript_line_message ON transcript_line(message_pk) WHERE messag
 CREATE INDEX transcript_line_event ON transcript_line(event_pk) WHERE event_pk IS NOT NULL;
 CREATE INDEX transcript_line_call ON transcript_line(session_pk, call_id, position, class)
   WHERE call_id IS NOT NULL;
-CREATE INDEX transcript_line_row ON transcript_line(session_pk, row_key) WHERE row_key IS NOT NULL;
 CREATE INDEX transcript_line_prompt ON transcript_line(session_pk, position) WHERE class & 63 = 32;
 CREATE INDEX transcript_line_compaction ON transcript_line(session_pk, position) WHERE class & 15 = 9;
 CREATE INDEX transcript_line_microcompaction ON transcript_line(session_pk, position) WHERE class & 15 = 10;

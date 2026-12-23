@@ -1,0 +1,522 @@
+//! Which entries match an expression, and their relevance.
+//!
+//! The expression is what [`polylogue_query::search::SnippetTerms::fts`]
+//! writes: quoted phrases, a `*` after one whose last word is a prefix, AND,
+//! OR and parentheses. Relevance is FTS5's `bm25()` over the phrases of the
+//! expression, as tool output is ranked ([`crate::search::rank`]). Its
+//! statistics count the entries present and nothing else, so a search does
+//! not depend on what was removed or on how the entries lie in segments.
+
+use super::{Snapshot, failed, word};
+use crate::search::rank::{B, K1, idf};
+use crate::{Result, StoreError};
+use polylogue_model::LockExt as _;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tantivy::columnar::Column;
+use tantivy::index::{InvertedIndexReader, SegmentId};
+use tantivy::postings::{Postings as _, SegmentPostings};
+use tantivy::schema::IndexRecordOption;
+use tantivy::{DocId, DocSet as _, SegmentReader, TERMINATED, Term};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Expression {
+    /// The phrase at this place in the expression's list.
+    Phrase(usize),
+    All(Vec<Expression>),
+    Any(Vec<Expression>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Phrase {
+    pub words: Vec<String>,
+    pub prefix: bool,
+}
+
+/// Reads an expression and lists its phrases in the order written.
+pub(super) fn parse(text: &str) -> Result<(Expression, Vec<Phrase>)> {
+    let mut parser = Parser {
+        rest: text,
+        phrases: vec![],
+    };
+    let expression = parser.any()?;
+    if !parser.rest.trim_start().is_empty() {
+        return Err(parser.refused());
+    }
+    Ok((expression, parser.phrases))
+}
+
+struct Parser<'a> {
+    rest: &'a str,
+    phrases: Vec<Phrase>,
+}
+
+impl Parser<'_> {
+    fn refused(&self) -> StoreError {
+        StoreError::Invalid("a prose search has an unreadable match expression".into())
+    }
+
+    fn take(&mut self, token: &str) -> bool {
+        let rest = self.rest.trim_start();
+        match rest.strip_prefix(token) {
+            Some(after) => {
+                self.rest = after;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn any(&mut self) -> Result<Expression> {
+        let mut parts = vec![self.all()?];
+        while self.take("OR ") {
+            parts.push(self.all()?);
+        }
+        Ok(joined(parts, Expression::Any))
+    }
+
+    fn all(&mut self) -> Result<Expression> {
+        let mut parts = vec![self.one()?];
+        while self.take("AND ") {
+            parts.push(self.one()?);
+        }
+        Ok(joined(parts, Expression::All))
+    }
+
+    fn one(&mut self) -> Result<Expression> {
+        if self.take("(") {
+            let inner = query_language::depth::deeper(|| self.any())?;
+            return if self.take(")") {
+                Ok(inner)
+            } else {
+                Err(self.refused())
+            };
+        }
+        if !self.take("\"") {
+            return Err(self.refused());
+        }
+        let Some((phrase, after)) = self.rest.split_once('"') else {
+            return Err(self.refused());
+        };
+        self.rest = after;
+        let words: Vec<_> = polylogue_model::text::tokens(phrase)
+            .into_iter()
+            .map(|(start, end)| word(&phrase[start..end]))
+            .collect();
+        if words.is_empty() {
+            return Err(self.refused());
+        }
+        let prefix = self.rest.starts_with('*') && self.take("*");
+        self.phrases.push(Phrase { words, prefix });
+        Ok(Expression::Phrase(self.phrases.len() - 1))
+    }
+}
+
+fn joined(mut parts: Vec<Expression>, many: fn(Vec<Expression>) -> Expression) -> Expression {
+    if parts.len() == 1 {
+        parts.pop().expect("one part")
+    } else {
+        many(parts)
+    }
+}
+
+/// The entries and words present in each segment as of its last removals,
+/// kept while the index is open.
+#[derive(Debug, Default)]
+pub(super) struct Statistics(Mutex<HashMap<(SegmentId, u32), (u64, u64)>>);
+
+impl Statistics {
+    fn of(&self, snapshot: &Snapshot) -> Result<(u64, u64)> {
+        let mut known = self.0.locked();
+        let mut kept = HashMap::new();
+        let mut total = (0, 0);
+        for segment in snapshot.searcher.segment_readers() {
+            let key = (segment.segment_id(), segment.num_deleted_docs());
+            let counted = match known.get(&key) {
+                Some(counted) => *counted,
+                None => {
+                    let lengths = column(segment, "length")?;
+                    let words = segment
+                        .doc_ids_alive()
+                        .map(|doc| lengths.first(doc).unwrap_or(0) as u64)
+                        .sum();
+                    (u64::from(segment.num_docs()), words)
+                }
+            };
+            kept.insert(key, counted);
+            total.0 += counted.0;
+            total.1 += counted.1;
+        }
+        *known = kept;
+        Ok(total)
+    }
+}
+
+pub(super) fn column(segment: &SegmentReader, name: &str) -> Result<Column<i64>> {
+    segment.fast_fields().i64(name).map_err(failed)
+}
+
+/// The columns searches filter by, as they are tested against an entry.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Condition {
+    pub column: &'static str,
+    pub test: Test,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Test {
+    Equal(i64),
+    Less(i64),
+    AtMost(i64),
+    More(i64),
+    AtLeast(i64),
+}
+
+impl Test {
+    fn holds(self, value: i64) -> bool {
+        match self {
+            Self::Equal(x) => value == x,
+            Self::Less(x) => value < x,
+            Self::AtMost(x) => value <= x,
+            Self::More(x) => value > x,
+            Self::AtLeast(x) => value >= x,
+        }
+    }
+}
+
+/// An entry that matches: its segment, its place there, and its relevance
+/// (lower first; 0 when none was asked for).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Match {
+    pub segment: u32,
+    pub doc: DocId,
+    pub rank: f64,
+}
+
+/// The entries matching `expression`, or all for `None`, and every
+/// condition. The statistics that rank them are those of all entries, whatever the conditions.
+pub(super) fn find(
+    snapshot: &Snapshot,
+    expression: Option<&str>,
+    conditions: &[Condition],
+    ranked: bool,
+) -> Result<Vec<Match>> {
+    let (expression, phrases) = match expression.map(parse).transpose()? {
+        Some((expression, phrases)) => (Some(expression), phrases),
+        None => (None, vec![]),
+    };
+    // Each phrase's entries in each segment, with how often it occurs.
+    let segments = snapshot.searcher.segment_readers();
+    let body = snapshot
+        .searcher
+        .schema()
+        .get_field("body")
+        .map_err(failed)?;
+    let mut held: Vec<Vec<Vec<(DocId, u32)>>> = Vec::with_capacity(segments.len());
+    let mut holding = vec![0u64; phrases.len()];
+    for segment in segments {
+        let index = segment.inverted_index(body).map_err(failed)?;
+        let mut of_segment = Vec::with_capacity(phrases.len());
+        for (phrase, holding) in phrases.iter().zip(&mut holding) {
+            let mut found = occurrences(&index, body, phrase)?;
+            if let Some(alive) = segment.alive_bitset() {
+                found.retain(|(doc, _)| alive.is_alive(*doc));
+            }
+            *holding += found.len() as u64;
+            of_segment.push(found);
+        }
+        held.push(of_segment);
+    }
+    let weights = if ranked {
+        let (entries, words) = snapshot.statistics.of(snapshot)?;
+        Some((
+            holding
+                .iter()
+                .map(|&hits| idf(entries as i64, hits as i64))
+                .collect::<Vec<_>>(),
+            words as f64 / entries as f64,
+        ))
+    } else {
+        None
+    };
+    let mut matches = Vec::new();
+    for (ordinal, (segment, held)) in segments.iter().zip(&mut held).enumerate() {
+        let mut docs = match &expression {
+            Some(expression) => matching(expression, held, true),
+            None => segment.doc_ids_alive().collect(),
+        };
+        for condition in conditions {
+            if docs.is_empty() {
+                break;
+            }
+            let values = column(segment, condition.column)?;
+            docs.retain(|&doc| {
+                values
+                    .first(doc)
+                    .is_some_and(|value| condition.test.holds(value))
+            });
+        }
+        if docs.is_empty() {
+            continue;
+        }
+        let lengths = weights
+            .is_some()
+            .then(|| column(segment, "length"))
+            .transpose()?;
+        let mut at = vec![0usize; phrases.len()];
+        for doc in docs {
+            let rank = match (&weights, &lengths) {
+                (Some((idf, average)), Some(lengths)) => {
+                    let length = lengths.first(doc).unwrap_or(0) as f64;
+                    let mut score = 0.0;
+                    for ((found, at), idf) in held.iter().zip(&mut at).zip(idf) {
+                        *at += found[*at..].partition_point(|(other, _)| *other < doc);
+                        let frequency = match found.get(*at) {
+                            Some((other, count)) if *other == doc => f64::from(*count),
+                            _ => 0.0,
+                        };
+                        score += idf
+                            * ((frequency * (K1 + 1.0))
+                                / (frequency + K1 * (1.0 - B + B * length / average)));
+                    }
+                    -score
+                }
+                _ => 0.0,
+            };
+            matches.push(Match {
+                segment: ordinal as u32,
+                doc,
+                rank,
+            });
+        }
+    }
+    Ok(matches)
+}
+
+impl Snapshot {
+    /// Each word of the index in order, with how many entries hold it and
+    /// how often it occurs in them.
+    pub(crate) fn terms(&self, mut each: impl FnMut(&str, u64, u64)) -> Result<()> {
+        let body = self.searcher.schema().get_field("body").map_err(failed)?;
+        let mut terms = std::collections::BTreeMap::<Vec<u8>, (u64, u64)>::new();
+        for segment in self.searcher.segment_readers() {
+            let index = segment.inverted_index(body).map_err(failed)?;
+            let mut stream = index.terms().stream()?;
+            while let Some((term, info)) = stream.next() {
+                let mut list =
+                    index.read_postings_from_terminfo(info, IndexRecordOption::WithFreqs)?;
+                let (mut rows, mut occurrences) = (0, 0);
+                while list.doc() != TERMINATED {
+                    if !segment.is_deleted(list.doc()) {
+                        rows += 1;
+                        occurrences += u64::from(list.term_freq());
+                    }
+                    list.advance();
+                }
+                if rows > 0 {
+                    let total = terms.entry(term.to_vec()).or_default();
+                    total.0 += rows;
+                    total.1 += occurrences;
+                }
+            }
+        }
+        for (term, (rows, occurrences)) in terms {
+            each(&String::from_utf8_lossy(&term), rows, occurrences);
+        }
+        Ok(())
+    }
+}
+
+impl Expression {
+    fn phrases(&self, into: &mut Vec<usize>) {
+        query_language::depth::deeper(|| match self {
+            Self::Phrase(at) => into.push(*at),
+            Self::All(parts) | Self::Any(parts) => {
+                parts.iter().for_each(|part| part.phrases(into));
+            }
+        });
+    }
+}
+
+/// The entries holding what `expression` asks for, in order. Of a phrase in
+/// an AND, `held` keeps only the entries the whole AND matches: elsewhere it
+/// adds nothing to an entry's relevance. For the `whole` expression the
+/// entries returned say so.
+fn matching(expression: &Expression, held: &mut [Vec<(DocId, u32)>], whole: bool) -> Vec<DocId> {
+    query_language::depth::deeper(|| match expression {
+        Expression::Phrase(at) => held[*at].iter().map(|(doc, _)| *doc).collect(),
+        Expression::All(parts) => {
+            let mut found: Vec<_> = parts
+                .iter()
+                .map(|part| matching(part, held, false))
+                .collect();
+            found.sort_by_key(Vec::len);
+            let mut parts = found.into_iter();
+            let mut docs = parts.next().unwrap_or_default();
+            for part in parts {
+                let mut at = 0;
+                docs.retain(|doc| {
+                    at += part[at..].partition_point(|other| other < doc);
+                    part.get(at) == Some(doc)
+                });
+            }
+            if !whole {
+                let mut phrases = vec![];
+                expression.phrases(&mut phrases);
+                for phrase in phrases {
+                    held[phrase].retain(|(doc, _)| docs.binary_search(doc).is_ok());
+                }
+            }
+            docs
+        }
+        Expression::Any(parts) => {
+            let mut docs: Vec<_> = parts
+                .iter()
+                .flat_map(|part| matching(part, held, false))
+                .collect();
+            docs.sort_unstable();
+            docs.dedup();
+            docs
+        }
+    })
+}
+
+/// The entries of a segment holding `phrase` and how often, removed entries
+/// included, in order.
+fn occurrences(
+    index: &InvertedIndexReader,
+    body: tantivy::schema::Field,
+    phrase: &Phrase,
+) -> Result<Vec<(DocId, u32)>> {
+    let single = phrase.words.len() == 1;
+    let option = if single {
+        IndexRecordOption::WithFreqs
+    } else {
+        IndexRecordOption::WithFreqsAndPositions
+    };
+    let postings = |word: &str| index.read_postings(&Term::from_field_text(body, word), option);
+    let (last, before) = phrase.words.split_last().expect("a phrase has a word");
+    let mut lasts = Vec::new();
+    if phrase.prefix {
+        let mut terms = index.terms().range().ge(last.as_bytes()).into_stream()?;
+        while terms.advance() {
+            if !terms.key().starts_with(last.as_bytes()) {
+                break;
+            }
+            lasts.push(index.read_postings_from_terminfo(terms.value(), option)?);
+        }
+    } else {
+        lasts.extend(postings(last)?);
+    }
+    let mut found = Vec::new();
+    if single {
+        for mut list in lasts {
+            while list.doc() != TERMINATED {
+                found.push((list.doc(), list.term_freq()));
+                list.advance();
+            }
+        }
+        if phrase.prefix {
+            found = summed(found);
+        }
+        return Ok(found);
+    }
+    let mut lists = Vec::with_capacity(before.len());
+    for word in before {
+        match postings(word)? {
+            Some(list) => lists.push(list),
+            None => return Ok(found),
+        }
+    }
+    // Where the last word must stand in each entry holding the others.
+    let places = places(&mut lists);
+    let mut positions = Vec::new();
+    for mut list in lasts {
+        for (doc, wanted) in &places {
+            if list.doc() < *doc && list.seek(*doc) == TERMINATED {
+                break;
+            }
+            if list.doc() == *doc {
+                list.positions(&mut positions);
+                let count = common(wanted, &positions).len() as u32;
+                if count > 0 {
+                    found.push((*doc, count));
+                }
+            }
+        }
+    }
+    Ok(if phrase.prefix { summed(found) } else { found })
+}
+
+/// The entries in which the words of `lists` follow one another, with the
+/// positions after each such run.
+fn places(lists: &mut [SegmentPostings]) -> Vec<(DocId, Vec<u32>)> {
+    let mut found = Vec::new();
+    let mut positions = Vec::new();
+    'entries: loop {
+        let mut doc = lists[0].doc();
+        // Every list stands at one entry, or the first moves on.
+        let mut at = 1;
+        while at < lists.len() {
+            if doc == TERMINATED {
+                return found;
+            }
+            let other = if lists[at].doc() < doc {
+                lists[at].seek(doc)
+            } else {
+                lists[at].doc()
+            };
+            if other == doc {
+                at += 1;
+            } else if other == TERMINATED {
+                return found;
+            } else {
+                doc = lists[0].seek(other);
+                at = 1;
+            }
+        }
+        if doc == TERMINATED {
+            return found;
+        }
+        let mut next: Option<Vec<u32>> = None;
+        for list in lists.iter_mut() {
+            list.positions(&mut positions);
+            let standing = match next {
+                None => std::mem::take(&mut positions),
+                Some(wanted) => common(&wanted, &positions),
+            };
+            if standing.is_empty() {
+                lists[0].advance();
+                continue 'entries;
+            }
+            next = Some(standing.into_iter().map(|place| place + 1).collect());
+        }
+        found.push((doc, next.expect("a phrase has a first word")));
+        lists[0].advance();
+    }
+}
+
+/// The numbers in both ordered lists.
+fn common(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut at = 0;
+    a.iter()
+        .copied()
+        .filter(|x| {
+            at += b[at..].partition_point(|other| other < x);
+            b.get(at) == Some(x)
+        })
+        .collect()
+}
+
+/// One count for each entry, over the words a prefix stands for.
+fn summed(mut found: Vec<(DocId, u32)>) -> Vec<(DocId, u32)> {
+    found.sort_unstable_by_key(|(doc, _)| *doc);
+    found.dedup_by(|next, kept| {
+        let same = next.0 == kept.0;
+        if same {
+            kept.1 += next.1;
+        }
+        same
+    });
+    found
+}

@@ -15,7 +15,10 @@ const MESSAGES: usize = 1_000;
 
 /// An archive whose index is still filling, with statements to mark apart.
 fn filling(root: &std::path::Path) -> WriterArchive {
-    let mut fixture = WriterArchive::at(root);
+    filled(WriterArchive::at(root))
+}
+
+fn filled(mut fixture: WriterArchive) -> WriterArchive {
     for n in 0..SESSIONS {
         let session = format!("restated-{n}");
         let id = sid(&session);
@@ -109,7 +112,7 @@ fn a_page_limit_fails_the_apart_update_at_the_limit() {
 }
 
 #[test]
-fn a_full_temporary_directory_fails_the_apart_update_below_the_limit() {
+fn a_full_temporary_directory_fails_the_end_of_an_unread_fill_below_the_limit() {
     // Statement journals go to a file at once, as a large one does once
     // it spills; SQLite takes this only before it starts.
     #[allow(unsafe_code)]
@@ -123,14 +126,13 @@ fn a_full_temporary_directory_fails_the_apart_update_below_the_limit() {
     assert_eq!(spill, rusqlite::ffi::SQLITE_OK);
     install_diagnosis();
     vfs::install();
-    let dir = tempfile::tempdir().unwrap();
-    let fixture = filling(&dir.path().join("archive"));
+    let fixture = filled(WriterArchive::preparing());
     vfs::fail(vfs::Role::Temporary, vfs::Fails::Write);
 
     let failure = end_fill(&fixture);
     assert!(vfs::fired() > 0);
-    assert_eq!(failure.subject, "index start: apart update");
-    let line = diagnosis("index start: apart update");
+    assert_eq!(failure.subject, "index start: composition");
+    let line = diagnosis("index start: composition");
     assert!(line.contains(": SQLITE_FULL (13); "), "{line}");
     assert_no_os_cause(&line);
     assert!(!line.contains("at its limit"), "{line}");

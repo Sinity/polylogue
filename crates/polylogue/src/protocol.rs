@@ -75,7 +75,7 @@ pub mod input {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(deny_unknown_fields)]
     pub struct Arguments {
-        /// The input's ID: the BLAKE3 of an imported file, or the ID a trace shows
+        /// The input's ID: the BLAKE3 of an imported file, or the ID a trace shows. The BLAKE3 of a stored body no input names also reads it
         #[schemars(extend("argument_form" = "positional"))]
         pub input: String,
         /// Read from this byte (default: the first)
@@ -92,7 +92,9 @@ pub mod input {
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     pub struct Page {
         pub input: String,
-        pub chain: i64,
+        /// The version read; absent for a stored body no input names
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub chain: Option<i64>,
         /// Bytes this version of the input holds
         pub size: u64,
         pub offset: u64,

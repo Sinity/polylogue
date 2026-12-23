@@ -1331,15 +1331,18 @@ fn status_details_report_memory_against_the_fixed_sizes() {
     };
     let writer = component("index writer page cache");
     assert!(
-        [512 << 20, 2 << 30].contains(&writer.limit_bytes),
+        [Some(512 << 20), Some(2 << 30)].contains(&writer.limit_bytes),
         "{writer:?}"
     );
     assert!(writer.used_bytes.is_some_and(|used| used > 0), "{writer:?}");
-    assert_eq!(component("inputs writer page cache").limit_bytes, 32 << 20);
+    assert_eq!(
+        component("inputs writer page cache").limit_bytes,
+        Some(32 << 20)
+    );
     let parse = component("parse work in flight");
-    assert_eq!(parse.limit_bytes, daemon.config.bytes_in_flight);
+    assert_eq!(parse.limit_bytes, Some(daemon.config.bytes_in_flight));
     assert!(parse.used_bytes.is_some(), "{parse:?}");
-    assert_eq!(component("prepared sessions").limit_bytes, 512 << 20);
+    assert_eq!(component("prepared sessions").limit_bytes, Some(512 << 20));
     assert_eq!(component("read pool page caches together").used_bytes, None);
     // The test runs on Linux, whose kernel counts the process's memory.
     assert!(

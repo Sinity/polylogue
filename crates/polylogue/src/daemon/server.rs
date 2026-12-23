@@ -738,7 +738,7 @@ fn serve_owned(
         let _storage: polylogue_store::cancellation::CancellationWake =
             polylogue_store::storage_failure::on_failure(move || on_storage_failure.cancel());
         steps.next("starting the writers");
-        let engine = polylogue_engine::Engine::new(engine, archive)
+        let engine = polylogue_engine::Engine::preparing(engine, archive)
             .map_err(|e| ServeFailure::Start(std::io::Error::other(e.to_string())))?;
         steps.next("preparing the index");
         let result = engine.prepare_index();

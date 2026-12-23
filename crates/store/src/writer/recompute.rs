@@ -137,14 +137,16 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
     for pk in input_pks {
         super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
-    session_rows::compose(
-        &session_rows::Context {
-            tx,
-            counter,
-            changes: &changes,
-        },
-        touched,
-    )?;
+    if crate::summary::unread_fill::composes(tx)? {
+        session_rows::compose(
+            &session_rows::Context {
+                tx,
+                counter,
+                changes: &changes,
+            },
+            touched,
+        )?;
+    }
     for pk in input_pks {
         let input: String = tx.scalar("SELECT id FROM input_key WHERE pk = ?1", [pk])?;
         capture::take_in_stated_activity(tx, tx, &input)?;

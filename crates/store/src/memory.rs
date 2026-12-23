@@ -42,6 +42,14 @@ pub const PARSE_IN_FLIGHT: u64 = 512 << 20;
 pub const PREPARED_VALUES: usize = 256 << 20;
 /// Summary work in flight, estimated per input row before a fold starts.
 pub const SUMMARY_WORK: u64 = 256 << 20;
+/// The page caches together of the workers that read the index at the end
+/// of a fill nobody reads and in the summary pass after it.
+pub const AFTER_FILL_CACHES: u64 = 256 << 20;
+/// What the pass after a fill nobody reads may add to [`SUMMARY_WORK`]: the
+/// page cache the fill's writer gives back at its end, less those caches. A
+/// few sessions of several hundred thousand rows can hold most of an
+/// archive's rows; one larger than the allowance is folded alone.
+pub const AFTER_FILL_WORK: u64 = INDEX_FILL_CACHE - INDEX_WRITER_CACHE - AFTER_FILL_CACHES;
 /// The daemon's prepared sessions: the latency of the sessions read next.
 pub const RESIDENT: u64 = 512 << 20;
 
@@ -55,8 +63,9 @@ pub(crate) const fn mib(bytes: u64) -> i64 {
 #[serde(deny_unknown_fields)]
 pub struct Component {
     pub name: String,
-    /// Its fixed size.
-    pub limit_bytes: u64,
+    /// Its fixed size; absent for one that grows with what the archive holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<u64>,
     /// What it holds now; absent when that is not measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub used_bytes: Option<u64>,
@@ -111,7 +120,7 @@ impl Part {
         };
         Component {
             name: self.name.to_owned(),
-            limit_bytes: self.limit.load(Ordering::Relaxed),
+            limit_bytes: Some(self.limit.load(Ordering::Relaxed)),
             used_bytes: used,
         }
     }
@@ -185,7 +194,7 @@ impl crate::Archive {
             ]
             .map(|(name, limit_bytes)| Component {
                 name: name.to_owned(),
-                limit_bytes,
+                limit_bytes: Some(limit_bytes),
                 used_bytes: None,
             }),
         );

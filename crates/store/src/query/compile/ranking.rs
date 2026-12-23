@@ -131,9 +131,16 @@ pub(crate) struct FullTextPart {
     /// The match expression and its parameter.
     pub expression: String,
     pub parameter: String,
-    /// The CTE of `(text_id, rank)`; its hit CTEs are named after it.
+    /// The CTE of the hits ([`units::Hits`]); its other CTEs are named
+    /// after it.
     pub name: String,
+    /// The kind of prose entry searched and the conditions on it; `None`
+    /// for tool output.
+    pub prose: Option<(crate::search::prose::Kind, String)>,
     pub ctes: std::ops::Range<usize>,
+    /// The condition that a prose hit's session is shown by default, for a
+    /// statement that reads the hits and no row of theirs.
+    pub shown: String,
     /// The same membership relation without scores or chosen sources.
     pub matching: Vec<String>,
     /// The hit CTEs reading the scope's candidate blocks, when the scope
@@ -142,6 +149,31 @@ pub(crate) struct FullTextPart {
 }
 
 impl FullTextPart {
+    /// The statement of the hits, for the CTE [`Self::name`]; `narrowed`
+    /// adds conditions on prose hits, and `limit` keeps the best that many.
+    pub fn hits(&self, narrowed: &str, ranked: bool, limit: Option<&str>) -> String {
+        match &self.prose {
+            Some((kind, conditions)) => crate::search::prose_hits(
+                *kind,
+                &self.parameter,
+                &format!("{conditions}{narrowed}"),
+                ranked,
+                limit,
+            ),
+            None if ranked => crate::search::ranked_texts(&self.parameter, None, limit),
+            None => crate::search::matching_texts(&self.parameter),
+        }
+    }
+
+    /// The column that orders equally ranked hits.
+    pub fn key(&self) -> &'static str {
+        if self.prose.is_some() {
+            "block"
+        } else {
+            "text_id"
+        }
+    }
+
     pub fn candidates(&self) -> String {
         format!("{}_scope_candidates", self.name)
     }

@@ -319,74 +319,72 @@ fn send_step(sender: &WriterSender, write: Write) -> Result<Applied> {
         .ask(|reply| IndexWriterMessage::SummaryWrite(Box::new(write), true, reply))
 }
 
-#[test]
-fn a_large_fold_publishes_its_result_before_lending_another_session() {
-    let mut fixture = WriterArchive::new();
-    let sender = fixture.writer.sender();
-    let pause = sender.pause_summary_for_test();
-    let prompt = |name, id, at| {
-        message(
-            id,
-            name,
-            Role::User,
-            at,
-            vec![Block::Text {
-                text: format!("request {id}"),
-            }],
-        )
-    };
-    fixture.write_underived("small", vec![prompt("small", "one", 1)]);
-    pause.wait().unwrap();
-    fixture.write_underived("other", vec![prompt("other", "one", 2)]);
-    for name in ["large", "larger"] {
-        let leaf = prompt(name, "three", 5);
-        fixture.events.push(event(
-            &sid(name).to_string(),
-            "active_leaf",
-            6,
-            Some(&leaf.id.to_string()),
-        ));
-        fixture.write_underived(
-            name,
-            vec![prompt(name, "one", 3), prompt(name, "two", 4), leaf],
-        );
-    }
-
-    let archive = fixture.archive.clone();
-    let observing = archive.clone();
-    let offers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let count = Arc::clone(&offers);
-    let workers = FoldWorkers {
-        slots: 2,
-        submit: Arc::new(move |_| {
-            let read = observing.open_index_read().unwrap();
-            let settled = read
-                .scalar::<u64>(
-                    "SELECT count(*) FROM session
-                 WHERE id IN ('claude-code:large', 'claude-code:larger') AND message_count = 1",
-                    [],
-                )
-                .unwrap();
-            assert_eq!(settled, 2);
-            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            false
+/// Workers that run each job on a thread of its own, up to `slots` at once.
+fn threads(archive: &Archive, slots: usize) -> FoldWorkers {
+    FoldWorkers {
+        slots,
+        submit: Arc::new(|job| {
+            std::thread::spawn(job);
+            true
         }),
         path: archive.index_db(),
         archive: archive.clone(),
         cache_mib: 1,
         stop: archive.stop().clone(),
-    };
+    }
+}
+
+/// `count` sessions of one message each, all pending: the summary thread
+/// is held until the returned pause is released.
+fn pending_sessions(fixture: &mut WriterArchive, count: i64) -> DispatchPause {
+    let pause = fixture.writer.sender().pause_summary_for_test();
+    for n in 0..count {
+        let session = format!("s{n}");
+        fixture.write_underived(&session, prose(&session, 0, n + 1, "request"));
+        if n == 0 {
+            pause.wait().unwrap();
+        }
+    }
+    pause
+}
+
+#[test]
+fn a_long_fold_holds_up_no_other_session() {
+    let mut fixture = WriterArchive::new();
+    let sender = fixture.writer.sender();
+    let pause = pending_sessions(&mut fixture, 12);
+    let archive = fixture.archive.clone();
+    // The first job lent for a fold waits until every other session is
+    // written; a charge is read before any fold, so jobs alternate freely.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(Mutex::new(Some(released)));
+    let mut workers = threads(&archive, 3);
+    let jobs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&jobs);
+    workers.submit = Arc::new(move |job| {
+        // The third job on: by then a session's charge has been read.
+        let hold = (count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 3)
+            .then(|| held.locked().take())
+            .flatten();
+        std::thread::spawn(move || {
+            if let Some(hold) = hold {
+                hold.recv().ok();
+            }
+            job();
+        });
+        true
+    });
     let read = archive.open_index_read().unwrap();
-    let mut unordered = 0;
+    let mut written = 0;
+    let mut release = Some(release);
     let done = Pass::for_archive(&archive)
-        .with_work_kib(4)
         .with_fold_workers(Some(workers))
         .run(
             &read,
             &mut |step| {
-                if step.precedes_folds() {
-                    assert_eq!(step.session_rows().count(), 1);
-                    unordered += 1;
+                written += step.session_rows().count();
+                if written >= 11 {
+                    release.take();
                 }
                 send_step(&sender, step)
             },
@@ -395,8 +393,60 @@ fn a_large_fold_publishes_its_result_before_lending_another_session() {
             &mut || Ok(()),
         )
         .unwrap();
-    assert_eq!(unordered, 0);
-    assert_eq!(done, 4);
-    assert_eq!(offers.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(done, 12);
+    assert!(jobs.load(std::sync::atomic::Ordering::Relaxed) >= 12);
     pause.release();
+}
+
+#[test]
+fn a_session_over_the_allowance_is_folded_with_no_other() {
+    let mut fixture = WriterArchive::new();
+    let sender = fixture.writer.sender();
+    let pause = pending_sessions(&mut fixture, 6);
+    let archive = fixture.archive.clone();
+    let read = archive.open_index_read().unwrap();
+    // Every session is over an allowance of 1 KiB.
+    let mut most = 0;
+    let done = Pass::for_archive(&archive)
+        .with_work_kib(1)
+        .with_fold_workers(Some(threads(&archive, 4)))
+        .run(
+            &read,
+            &mut |step| {
+                most = most.max(step.session_rows().count());
+                send_step(&sender, step)
+            },
+            &|| false,
+            true,
+            &mut || Ok(()),
+        )
+        .unwrap();
+    assert_eq!((done, most), (6, 1));
+    pause.release();
+}
+
+#[test]
+fn a_pass_finishes_when_no_worker_takes_or_keeps_its_jobs() {
+    for keeps in [false, true] {
+        let mut fixture = WriterArchive::new();
+        let sender = fixture.writer.sender();
+        let pause = pending_sessions(&mut fixture, 5);
+        let archive = fixture.archive.clone();
+        let mut workers = threads(&archive, 2);
+        // Refused, or accepted by a pool that then drops what it queued.
+        workers.submit = Arc::new(move |_| keeps);
+        let read = archive.open_index_read().unwrap();
+        let done = Pass::for_archive(&archive)
+            .with_fold_workers(Some(workers))
+            .run(
+                &read,
+                &mut |step| send_step(&sender, step),
+                &|| false,
+                true,
+                &mut || Ok(()),
+            )
+            .unwrap();
+        assert_eq!(done, 5, "accepted: {keeps}");
+        pause.release();
+    }
 }

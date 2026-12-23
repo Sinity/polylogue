@@ -204,17 +204,17 @@ pub(crate) fn write_append(
     }
     let a = &p.counts;
     let groups = [
-        ("fault:", &a.field_faults, 0),
-        ("fault:attachment: ", &p.rows.attachment_faults, 0),
-        ("skipped:", &a.skipped, 1),
-        ("unreadable:", &a.unreadable, 0),
-        ("field:", &a.unread_fields, 0),
+        ("fault:", &a.field_faults),
+        ("fault:attachment: ", &p.rows.attachment_faults),
+        ("skipped:", &a.skipped),
+        ("unreadable:", &a.unreadable),
+        ("field:", &a.unread_fields),
     ];
-    for (prefix, map, counted_only) in groups {
+    for (prefix, map) in groups {
         for (what, count) in map {
             tx.prepare_cached(
-                "INSERT INTO parse_unused(input_pk, chain, origin, item, count, counted_only)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO parse_unused(input_pk, chain, origin, item, count)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(input_pk, chain, item) DO UPDATE SET count = count + excluded.count
                  WHERE excluded.count <> 0",
             )?
@@ -224,7 +224,6 @@ pub(crate) fn write_append(
                 b.input.format,
                 format!("{prefix}{what}"),
                 count,
-                counted_only,
             ])?;
         }
     }
@@ -317,6 +316,12 @@ impl Pending {
             counter,
             changes: &self.changes,
         };
+        if !crate::summary::unread_fill::composes(tx)? {
+            // The end of the fill composes every session.
+            parses::remove_released_texts(tx, &self.names.released_texts)?;
+            parses::remove_released_groups(tx, &self.names.released_groups)?;
+            return Ok(Default::default());
+        }
         *work = super::session_rows::compose(&context, self.names)?;
         finish_summaries(tx, &self.changes, counter)?;
         crate::summary::settle(

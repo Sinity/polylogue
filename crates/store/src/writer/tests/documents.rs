@@ -645,7 +645,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         "finish",
         Action::Fail,
         0,
-        crate::search::files::FILES as u32,
+        crate::search::files::FILES as u32 + 1,
     );
     assert!(w.writer.finish_search().is_err());
     assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
@@ -658,7 +658,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
 }
 
 fn search_matches(reader: &crate::Reader<'_>, word: &str) -> u64 {
-    let terms = crate::search::matching_texts(crate::search::SnippetIndex::Prose, "?1");
+    let terms = crate::search::matching_rows(crate::search::SnippetIndex::Prose, "?1");
     reader
         .conn()
         .unwrap()
@@ -759,7 +759,7 @@ fn superseded_search_entry(pause: &str) {
         "finish",
         Action::Hold,
         0,
-        crate::search::files::FILES as u32,
+        crate::search::files::FILES as u32 + 1,
     );
     w.writer
         .sender()
@@ -789,8 +789,10 @@ fn superseded_search_entry(pause: &str) {
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(search_matches(&reader, "walrus"), 0);
-    assert_eq!(search_matches(&reader, "porpoise"), 0);
-    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    // A request that had not read the document yet writes it as it now is.
+    let late = pause == "search.read_queue";
+    assert_eq!(search_matches(&reader, "porpoise"), u64::from(late));
+    assert_eq!(reader.status(&[]).unwrap().search_pending > 0, !late);
     drop(reader);
 
     w.writer.finish_search().unwrap();

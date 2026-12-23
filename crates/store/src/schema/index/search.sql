@@ -1,21 +1,25 @@
--- index/index.db, group `search`: what keeps the full-text files, the
+-- index/index.db, group `search`: what keeps the full-text files and the prose index, the
 -- trigram index and the alternate search current. Recomputed by refilling
--- from `text` (and `block`, `document_block`), `tool_call` and authored.db
+-- from `block` and `document_block`, `tool_call` and authored.db
 -- alternates. The full-text files themselves are search.sql.
 
--- One text whose entry in a full-text index (`role` 1: text_fts, 2:
--- output_fts) is still to be brought to `wanted`: 1 when a block in that
--- role names the text, 0 when the last one left. A prose or document block
--- puts its text in the prose index, a tool call or tool result block in the
--- tool-output index (`block.role`). No reference to `text`: a removal
--- outlives the text it removes. The search thread settles a row only while
--- it still asks for what was written (text_rows::settle_entries).
-CREATE TABLE search_pending (
-  text_id           INTEGER NOT NULL,
-  role              INTEGER NOT NULL CHECK (role IN (1, 2)),
-  wanted            INTEGER NOT NULL CHECK (wanted IN (0, 1)),
-  PRIMARY KEY (text_id, role)
-) STRICT, WITHOUT ROWID;
+-- One tool output text whose full-text entry is still to be brought to
+-- `wanted`: 1 when a tool call or tool result block names the text, 0 when
+-- the last one left. No reference to `text`: a removal outlives the text it
+-- removes. The search thread settles a row only while it still asks for
+-- what was written (text_rows::settle_entries).
+CREATE TABLE output_pending (
+  text_id           INTEGER PRIMARY KEY,
+  wanted            INTEGER NOT NULL CHECK (wanted IN (0, 1))
+) STRICT;
+
+-- One block or document whose entries in the prose index are to be written
+-- again from the rows as they then are (search/prose/queue.rs).
+CREATE TABLE prose_pending (
+  owner             INTEGER PRIMARY KEY,     -- block.pk * 2, or document.pk * 2 + 1
+  change            INTEGER NOT NULL,        -- how often it was queued; a settle names the one it answers
+  replaced          INTEGER NOT NULL CHECK (replaced IN (0, 1)) -- a text it held was removed: an entry may still hold it
+) STRICT;
 
 -- Substring search on tool call commands and paths (content from tool_call).
 -- For each sequence of three characters the index keeps only which calls
@@ -52,38 +56,60 @@ CREATE TRIGGER alternate_text_delete AFTER DELETE ON alternate_text BEGIN
   INSERT INTO alternate_fts(alternate_fts, rowid, body) VALUES ('delete', old.rowid, old.body);
 END;
 
--- Membership triggers: the first occurrence of a text in a role asks for
--- its entry, the last one leaving asks for its removal. Each probe seeks
--- one role of one text and stops at the second occurrence it finds
--- (block_text, document_block_text). A block's kind and text are never
--- updated in place: blocks are deleted and inserted.
-CREATE TRIGGER block_text_first AFTER INSERT ON block
-WHEN NEW.text_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = NEW.text_id AND role = NEW.role LIMIT 1 OFFSET 1)
-  AND (NEW.role = 2 OR NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = NEW.text_id)) BEGIN
-  INSERT INTO search_pending(text_id, role, wanted) VALUES (NEW.text_id, NEW.role, 1)
-    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1;
+-- Tool output membership: the first occurrence of a text asks for its entry,
+-- the last one leaving asks for its removal. Each probe seeks one role of
+-- one text and stops at the second occurrence it finds (block_text). A
+-- block's kind and text are never updated in place: blocks are deleted and
+-- inserted.
+CREATE TRIGGER output_text_first AFTER INSERT ON block
+WHEN NEW.role = 2 AND NEW.text_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = NEW.text_id AND role = 2 LIMIT 1 OFFSET 1) BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (NEW.text_id, 1)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 1;
 END;
-CREATE TRIGGER block_text_last AFTER DELETE ON block
-WHEN OLD.text_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = OLD.role)
-  AND (OLD.role = 2 OR NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id)) BEGIN
-  INSERT INTO search_pending(text_id, role, wanted) VALUES (OLD.text_id, OLD.role, 0)
-    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 0;
+CREATE TRIGGER output_text_last AFTER DELETE ON block
+WHEN OLD.role = 2 AND OLD.text_id IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = 2) BEGIN
+  INSERT INTO output_pending(text_id, wanted) VALUES (OLD.text_id, 0)
+    ON CONFLICT (text_id) DO UPDATE SET wanted = 0;
 END;
-CREATE TRIGGER document_block_text_first AFTER INSERT ON document_block
-WHEN NEW.text_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = NEW.text_id LIMIT 1 OFFSET 1)
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = NEW.text_id AND role = 1) BEGIN
-  INSERT INTO search_pending(text_id, role, wanted) VALUES (NEW.text_id, 1, 1)
-    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 1;
+
+-- What the prose index holds of a block: its text, and the fields of its
+-- message a search filters and orders by.
+CREATE TRIGGER prose_block_added AFTER INSERT ON block
+WHEN NEW.kind IN ('text', 'thinking') AND NEW.text_id IS NOT NULL BEGIN
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2, 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
-CREATE TRIGGER document_block_text_last AFTER DELETE ON document_block
-WHEN OLD.text_id IS NOT NULL
-  AND NOT EXISTS(SELECT 1 FROM document_block WHERE text_id = OLD.text_id)
-  AND NOT EXISTS(SELECT 1 FROM block WHERE text_id = OLD.text_id AND role = 1) BEGIN
-  INSERT INTO search_pending(text_id, role, wanted) VALUES (OLD.text_id, 1, 0)
-    ON CONFLICT (text_id, role) DO UPDATE SET wanted = 0;
+CREATE TRIGGER prose_block_removed AFTER DELETE ON block
+WHEN OLD.kind IN ('text', 'thinking') AND OLD.text_id IS NOT NULL BEGIN
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (OLD.pk * 2, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
+END;
+CREATE TRIGGER prose_message_changed
+AFTER UPDATE OF session_pk, at, at_until, on_active_path, duplicate_of, written_by, prompt_kind ON message
+WHEN OLD.session_pk IS NOT NEW.session_pk OR OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until
+  OR OLD.on_active_path IS NOT NEW.on_active_path OR OLD.duplicate_of IS NOT NEW.duplicate_of
+  OR OLD.written_by IS NOT NEW.written_by OR OLD.prompt_kind IS NOT NEW.prompt_kind BEGIN
+  INSERT INTO prose_pending(owner, change, replaced)
+    SELECT pk * 2, 1, 0 FROM block
+    WHERE message_pk = NEW.pk AND kind IN ('text', 'thinking') AND text_id IS NOT NULL
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+END;
+CREATE TRIGGER prose_document_block_added AFTER INSERT ON document_block
+WHEN NEW.kind = 'text' AND NEW.text_id IS NOT NULL BEGIN
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.document_pk * 2 + 1, 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
+END;
+CREATE TRIGGER prose_document_block_removed AFTER DELETE ON document_block
+WHEN OLD.kind = 'text' AND OLD.text_id IS NOT NULL BEGIN
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (OLD.document_pk * 2 + 1, 1, 1)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1, replaced = 1;
+END;
+CREATE TRIGGER prose_document_changed AFTER UPDATE OF at, at_until ON document
+WHEN OLD.at IS NOT NEW.at OR OLD.at_until IS NOT NEW.at_until BEGIN
+  INSERT INTO prose_pending(owner, change, replaced) VALUES (NEW.pk * 2 + 1, 1, 0)
+    ON CONFLICT (owner) DO UPDATE SET change = change + 1;
 END;
 CREATE TRIGGER tool_call_trigram_added AFTER INSERT ON tool_call BEGIN
   INSERT INTO tool_call_trigram(rowid, command, path) VALUES (NEW.pk, pl_lower(NEW.command), pl_lower(NEW.path));

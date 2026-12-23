@@ -80,7 +80,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                 r.query(
                     &format!(
                         "SELECT count(*) AS n FROM ({})",
-                        crate::search::matching_texts(
+                        crate::search::matching_rows(
                             crate::search::SnippetIndex::Output,
                             "'needle'"
                         )
@@ -94,7 +94,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
                 r.query(
                     &format!(
                         "SELECT count(*) AS n FROM ({})",
-                        crate::search::matching_texts(
+                        crate::search::matching_rows(
                             crate::search::SnippetIndex::Prose,
                             "'needle'"
                         )
@@ -167,7 +167,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
             r.query(
                 &format!(
                     "SELECT count(*) AS n FROM ({})",
-                    crate::search::matching_texts(crate::search::SnippetIndex::Output, "'needle'")
+                    crate::search::matching_rows(crate::search::SnippetIndex::Output, "'needle'")
                 ),
                 &[]
             )
@@ -178,7 +178,7 @@ fn written_tool_text_searches_output_and_snippets_and_retracts_without_losing_in
             r.query(
                 &format!(
                     "SELECT count(*) AS n FROM ({})",
-                    crate::search::matching_texts(crate::search::SnippetIndex::Prose, "'ordinary'")
+                    crate::search::matching_rows(crate::search::SnippetIndex::Prose, "'ordinary'")
                 ),
                 &[]
             )

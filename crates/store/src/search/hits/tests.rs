@@ -1,6 +1,6 @@
 use super::*;
-use crate::fixture::writer::{WriterArchive, message_in};
-use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind};
+use crate::fixture::writer::{WriterArchive, message_in, result_block};
+use polylogue_model::{Message, Role, Session, SessionId, SessionKind, ToolOutcome};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -10,19 +10,20 @@ fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
 
-/// The user's message `id` (a full ID) in `session` at `at` ms.
+/// A message `id` (a full ID) in `session` at `at` ms holding the tool output
+/// `text`.
 fn said(session: &str, id: &str, at: i64, text: &str) -> Message {
     message_in(
         session,
         id,
         Role::User,
         at,
-        vec![Block::Text { text: text.into() }],
+        vec![result_block(id, ToolOutcome::Ok, text)],
     )
 }
 
 fn scope_drives(reader: &Reader<'_>, fts: &str, wanted: &str) -> bool {
-    let scope = scope_ctes(SnippetIndex::Prose, false);
+    let scope = scope_ctes(false);
     reader
         .search_driver(
             &format!("WITH RECURSIVE {scope} SELECT DISTINCT block FROM eligible"),
@@ -30,7 +31,7 @@ fn scope_drives(reader: &Reader<'_>, fts: &str, wanted: &str) -> bool {
                 crate::SqlValue::Text(fts.into()),
                 crate::SqlValue::Text(wanted.into()),
             ],
-            SnippetIndex::Prose,
+            SnippetIndex::Output,
             fts,
             false,
         )
@@ -74,7 +75,7 @@ fn scoped_snippets_read_the_in_scope_blocks_once() {
         let session = fixture.session_pk(scoped);
         let terms = [polylogue_query::search::SnippetTerms::Word {
             text: "needle".into(),
-            index: SnippetIndex::Prose,
+            index: SnippetIndex::Output,
         }];
         let mut measured = Vec::new();
         for analyzed in [false, true] {
@@ -105,7 +106,7 @@ fn scoped_snippets_read_the_in_scope_blocks_once() {
             let snippets = reader
                 .snippets(
                     &[SnippetQuery {
-                        index: SnippetIndex::Prose,
+                        index: SnippetIndex::Output,
                         terms: &terms,
                     }],
                     &[HitScope::Session(session)],
@@ -179,7 +180,7 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
             conn.query_row(
                 &format!(
                     "SELECT count(*) FROM ({})",
-                    crate::search::matching_texts(SnippetIndex::Prose, "'needle'")
+                    crate::search::matching_texts("'needle'")
                 ),
                 [],
                 |r| r.get::<_, u64>(0)
@@ -197,12 +198,12 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
         assert!(!scope_drives(&reader, "actuallyrare", &wanted));
         let terms = [polylogue_query::search::SnippetTerms::Word {
             text: "needle".into(),
-            index: SnippetIndex::Prose,
+            index: SnippetIndex::Output,
         }];
         let snippets = reader
             .snippets(
                 &[SnippetQuery {
-                    index: SnippetIndex::Prose,
+                    index: SnippetIndex::Output,
                     terms: &terms,
                 }],
                 &[HitScope::Session(root)],

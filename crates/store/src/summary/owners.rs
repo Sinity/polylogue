@@ -54,6 +54,10 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
+    pub(super) fn pk(&self) -> i64 {
+        self.pk
+    }
+
     pub(crate) fn is_waited_for(&self) -> bool {
         self.owners.active.locked()[&self.pk]
             .iter()

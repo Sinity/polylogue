@@ -553,6 +553,7 @@ fn a_tail_between_sync_and_rename_leaves_routing_untouched_until_replay() {
     let mut candidate = fixture.writer.start_replacement().unwrap();
     let through = fixture.writer.archive_position();
     candidate.followed(through, None).unwrap();
+    candidate.index_filled();
     let old = fixture.archive.index_db().canonicalize().unwrap();
     let root = fixture.archive.root.to_string_lossy();
     crate::fault::arm(
@@ -637,6 +638,7 @@ fn cancellation_at_the_selector_preserves_the_old_generation_and_its_readers() {
     let mut candidate = serving.start_replacement().unwrap();
     let through = fixture.writer.archive_position();
     candidate.followed(through, None).unwrap();
+    candidate.index_filled();
     let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
     let request = fixture.archive.stop().child();
     let parent = crate::writer::ParentLifetime::capture(None, request.clone());
@@ -689,6 +691,7 @@ fn readiness_of_a_sibling_at_the_same_cut_cannot_switch_the_writer() {
     let candidate = serving.start_replacement().unwrap();
     let through = fixture.writer.archive_position();
     candidate.followed(through, None).unwrap();
+    candidate.index_filled();
     let ready = candidate.prepare_selection(through, 100).unwrap().unwrap();
     assert!(matches!(
         fixture

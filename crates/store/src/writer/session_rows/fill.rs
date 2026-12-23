@@ -1,0 +1,139 @@
+//! Composing everything the stored statements give, for the end of a fill
+//! that only stored them ([`crate::summary::unread_fill`]). The statements
+//! no longer change, so each range of them is resolved on any connection,
+//! and the writer writes what it gives as it writes an update's rows. A
+//! range composed before, or composed by an update since, writes nothing.
+
+use super::events::ResolvedEvent;
+use super::messages::ResolvedMessage;
+use super::*;
+
+/// Statements resolved together.
+const RANGE: i64 = if cfg!(test) { 3 } else { 2_048 };
+
+/// The ranges of the statement table `table` after the key `after`.
+pub(in crate::writer) fn ranges(
+    conn: &Connection,
+    table: &str,
+    after: i64,
+) -> Result<impl Iterator<Item = (i64, i64)> + use<>> {
+    let last: i64 = conn.scalar(&format!("SELECT coalesce(max(pk),0) FROM {table}"), [])?;
+    Ok((after..last)
+        .step_by(RANGE as usize)
+        .map(move |after| (after + 1, last.min(after + RANGE))))
+}
+
+/// What a range of statements gives, resolved and ready to write.
+pub(in crate::writer) struct Resolved<T> {
+    /// The last key of the range.
+    pub last: i64,
+    rows: Vec<T>,
+}
+
+pub(in crate::writer) fn resolve_messages(
+    conn: &Connection,
+    range: (i64, i64),
+) -> Result<Resolved<ResolvedMessage>> {
+    Ok(Resolved {
+        last: range.1,
+        rows: Reducer::new(conn, false).resolve_range(range)?,
+    })
+}
+
+/// Every message must be composed: an event is placed by the message it follows.
+pub(in crate::writer) fn resolve_events(
+    conn: &Connection,
+    range: (i64, i64),
+) -> Result<Resolved<ResolvedEvent>> {
+    Ok(Resolved {
+        last: range.1,
+        rows: Reducer::new(conn, false).resolve_event_range(range)?,
+    })
+}
+
+/// Names each event statement as its session's aliases have it shown, which
+/// an update does for the statements it brings.
+pub(in crate::writer) fn name_events(context: &Context<'_>) -> Result<()> {
+    let mut names = ChangedNames::default();
+    let mut bindings = context
+        .tx
+        .prepare("SELECT alias,session_id FROM session_binding")?;
+    let mut rows = bindings.query([])?;
+    while let Some(row) = rows.next()? {
+        names.whole.insert(row.get(0)?);
+        names.whole.insert(row.get(1)?);
+    }
+    CompositionWork::new(context).affected_event_sessions(&mut names)
+}
+
+/// One transaction's part of the composition.
+pub(in crate::writer) struct FillStep<'a, 'c>(CompositionWork<'a, 'c>);
+
+impl<'a, 'c> FillStep<'a, 'c> {
+    pub(in crate::writer) fn new(context: &'a Context<'c>) -> Self {
+        Self(CompositionWork::new(context))
+    }
+
+    pub(in crate::writer) fn messages(
+        &mut self,
+        resolved: Resolved<ResolvedMessage>,
+    ) -> Result<()> {
+        let work = &mut self.0;
+        let mut fresh = Vec::with_capacity(resolved.rows.len());
+        for message in resolved.rows {
+            match work.shown_rows(&message.shown)? {
+                Ok(rows) => {
+                    work.write_message(message, rows, &mut fresh)?;
+                }
+                Err(origin) => work.displaced.push(origin),
+            }
+        }
+        work.insert_page(&mut fresh)
+    }
+
+    pub(in crate::writer) fn events(&mut self, resolved: Resolved<ResolvedEvent>) -> Result<()> {
+        self.0.write_events(resolved.rows)
+    }
+
+    /// Composes what the step's rows reach: messages they displaced, the
+    /// calls they make or answer and the events that follow them.
+    pub(in crate::writer) fn finish(mut self) -> Result<super::super::record::MessageWork> {
+        let work = &mut self.0;
+        let displaced = std::mem::take(&mut work.displaced);
+        work.compose_messages(displaced)?;
+        work.pair_calls(BTreeSet::new())?;
+        work.compose_events(BTreeSet::new())?;
+        parses::remove_released_texts(work.context.tx, &work.released_texts)?;
+        Ok(self.0.counts)
+    }
+
+    /// Composes every link and document and settles every session, once
+    /// all messages and events are composed.
+    pub(in crate::writer) fn sessions(&mut self) -> Result<()> {
+        let work = &mut self.0;
+        let tx = work.tx();
+        let named = |sql: &str| -> Result<Vec<String>> {
+            Ok(tx
+                .prepare(sql)?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        work.compose_every_link()?;
+        for document in named("SELECT DISTINCT document_id FROM document_parse")? {
+            work.compose_document(&document)?;
+        }
+        let mut sessions = BTreeSet::new();
+        for stated in named(
+            "SELECT session_id FROM session_parse UNION SELECT session_id FROM message_parse
+             UNION SELECT session_id FROM event_parse WHERE session_id IS NOT NULL
+             UNION SELECT id FROM session",
+        )? {
+            sessions.insert(work.reducer.ids.session(&stated)?);
+            sessions.insert(stated);
+        }
+        for session in sessions {
+            work.settle_session(&session)?;
+        }
+        Ok(())
+    }
+}

@@ -388,7 +388,7 @@ fn status_counts_pending_search_text_up_to_a_bound() {
     for n in 0..5 {
         let text = crate::text_rows::intern(&conn, &format!("queued text {n}")).unwrap();
         conn.execute(
-            "INSERT INTO search_pending(text_id, role, wanted) VALUES (?1, 1, 1)",
+            "INSERT INTO output_pending(text_id, wanted) VALUES (?1, 1)",
             [text],
         )
         .unwrap();

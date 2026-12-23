@@ -186,11 +186,8 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
     debug_assert!(through <= newest);
     let (after, through, newest) = (after as i64, through as i64, newest as i64);
     tx.prepare_cached(&format!(
-        "INSERT INTO catch_up_order(input, format, chain, observed_at)
+        "INSERT INTO catch_up_order(input, format, observed_at)
          SELECT t.input, i.origin,
-                coalesce((SELECT r.chain FROM inputs.revision r
-                          WHERE r.input = t.input AND r.commit_number <= ?3
-                          ORDER BY r.number DESC LIMIT 1), 0),
                 coalesce({stated}, max(t.at))
          FROM (SELECT input, {ACTIVITY_AT} AS at FROM inputs.observation
                WHERE commit_number > ?1 AND commit_number <= ?2
@@ -200,7 +197,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
          JOIN inputs.input i ON i.id = t.input
          WHERE true
          GROUP BY t.input
-         ON CONFLICT(input) DO UPDATE SET chain = excluded.chain, format = excluded.format,
+         ON CONFLICT(input) DO UPDATE SET format = excluded.format,
              observed_at = CASE WHEN {stated_now} IS NOT NULL THEN excluded.observed_at
                                 WHEN excluded.observed_at IS NULL THEN observed_at
                                 WHEN observed_at IS NULL THEN excluded.observed_at
@@ -208,7 +205,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         stated = stated_activity("t.input"),
         stated_now = stated_activity("excluded.input"),
     ))?
-    .execute(params![after, through, newest])?;
+    .execute(params![after, through])?;
     // Side files: the newest path each touched input was observed at, as of
     // `newest`. An observation's ID starts with its commit number in
     // fixed-width hex (inputs.sql), so the IDs of commits up to `newest` sort

@@ -180,7 +180,6 @@ CREATE TABLE parse_unused (
   origin            TEXT NOT NULL,
   item              TEXT NOT NULL,
   count             INTEGER NOT NULL,
-  counted_only      INTEGER NOT NULL DEFAULT 0,
   diagnostic        TEXT AS (CASE WHEN count > 0 AND (item GLOB 'field:*'
                       OR item GLOB 'unreadable:*' OR item GLOB 'fault:*') THEN item END),
   PRIMARY KEY (input_pk, chain, item)
@@ -255,6 +254,11 @@ CREATE TABLE content_group_key (
 CREATE TABLE event_key (
   key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event.id
   id                INTEGER NOT NULL,        -- event.pk
+  PRIMARY KEY (key, id)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE event_parse_key (
+  key               INTEGER NOT NULL,        -- the first eight bytes of the hash of event_parse.event_id
+  id                INTEGER NOT NULL,        -- event_parse.pk
   PRIMARY KEY (key, id)
 ) STRICT, WITHOUT ROWID;
 

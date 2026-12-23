@@ -217,8 +217,8 @@ row! {
             FROM message m JOIN message_parse p ON p.pk=m.statement_pk
             WHERE m.id=?1 AND p.hash=?2";
         const OF_STATED_VERSION = "SELECT m.at_time, m.model
-            FROM message_parse p JOIN message m ON m.statement_pk=p.pk
-            WHERE pl_id_key(p.message_id)=pl_id_key(?1) AND p.message_id=?1 AND p.hash=?2
+            FROM message_parse p JOIN message m ON m.pk=p.message_pk AND m.statement_pk=p.pk
+            WHERE p.message_id=?1 AND p.hash=?2
             ORDER BY m.id LIMIT 1";
     }
 }
@@ -518,10 +518,11 @@ pub struct LatestChain {
 /// is a minimum, so a backfill's queue costs status a bounded scan.
 pub const SEARCH_PENDING_BOUND: u64 = 1_000_000;
 
-/// The pending search texts, counted up to `bound`, and whether there are
+/// The pending search entries, counted up to `bound`, and whether there are
 /// more: the scan reads at most `bound + 1` rows of the queue.
 pub(crate) const SEARCH_PENDING_COUNT: &str =
-    "SELECT count(*) FROM (SELECT 1 FROM main.search_pending LIMIT ?1)";
+    "SELECT count(*) FROM (SELECT 1 FROM main.output_pending
+     UNION ALL SELECT 1 FROM main.prose_pending LIMIT ?1)";
 
 fn search_pending(conn: &Connection, bound: u64) -> Result<(u64, bool)> {
     let limit = i64::try_from(bound).unwrap_or(i64::MAX - 1) + 1;
@@ -1057,6 +1058,7 @@ impl Drop for Reader<'_> {
                         .busy_timeout(std::time::Duration::from_secs(30))
                         .is_ok()
                     && conn.execute_batch("ROLLBACK").is_ok()
+                    && crate::search::publication::release(conn).is_ok()
             });
         let mut state = self.pool.state.locked();
         if let Some(held) = state.holders.get_mut(&self.holder) {
@@ -2100,6 +2102,25 @@ impl Reader<'_> {
     ) -> Result<Vec<u8>> {
         self.stored_chain_range(input, chain, start..end)?
             .read_range(store, start, end)
+    }
+
+    /// The length of the stored body `hash`, also of one no input names.
+    pub fn stored_body(&self, hash: &polylogue_model::BlobHash) -> Result<Option<u64>> {
+        self.conn()?.scalar(
+            "SELECT length FROM inputs.blob WHERE hash=?1",
+            [hash.0.as_slice()],
+        )
+    }
+
+    /// Reads a range of the stored body `hash`, with its integrity checks.
+    pub fn stored_body_range(
+        &self,
+        hash: &polylogue_model::BlobHash,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        self.blob_reader()?
+            .read_range(&hashed_blobs::Hash(hash.0), start, end - start)
     }
 
     fn current_attachment(

@@ -545,6 +545,9 @@ pub struct Resident {
 pub struct Vectors {
     pub key: String,
     pub vectors: usize,
+    /// This process's memory for them, without the pages of their search
+    /// file, which the kernel can drop.
+    pub memory_bytes: u64,
 }
 
 #[cfg(test)]

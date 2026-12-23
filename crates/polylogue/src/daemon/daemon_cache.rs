@@ -506,6 +506,7 @@ impl DaemonCache {
             vectors.sets.last().map(|loaded| Vectors {
                 key: loaded.key.clone(),
                 vectors: loaded.vectors(),
+                memory_bytes: loaded.memory_bytes() as u64,
             })
         });
         CacheSummary {

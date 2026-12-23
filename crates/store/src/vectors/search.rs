@@ -8,6 +8,10 @@
 //! appended rows copies only its last, partial block and the map from text
 //! to newest record. An earlier database snapshot sees a newer set's first
 //! records ([`LoadedVectors::until`]).
+//!
+//! A record's values are nine tenths of it. Those read from the search file
+//! stay pages of that file, which the kernel can drop and read again; only
+//! the values of records added since are memory of this process.
 
 use super::Vectors;
 use crate::read::Reader;
@@ -40,12 +44,39 @@ struct Block {
     /// The text hash, zero-padded, and its length.
     hashes: Vec<[u8; HASH_BYTES]>,
     hash_lens: Vec<u8>,
-    /// The factor a record's bytes are scaled by.
+    /// The factor a record's values are scaled by.
     scales: Vec<f32>,
     /// The record before this one whose text shares its map key, or
     /// `u32::MAX`.
     earlier: Vec<u32>,
-    values: Vec<i8>,
+    /// The values of the first records, where a search file holds them.
+    mapped: Option<MappedValues>,
+    /// The values of the records after those: signed bytes.
+    values: Vec<u8>,
+}
+
+/// The values of consecutive records in a search file.
+#[derive(Clone)]
+pub(super) struct MappedValues {
+    pub file: Arc<memmap2::Mmap>,
+    /// Where the first record's values start, and the bytes from one
+    /// record's to the next's.
+    pub start: usize,
+    pub stride: usize,
+    pub records: usize,
+}
+
+impl Block {
+    /// The values of the block's record `at`, `dims` signed bytes.
+    fn values(&self, at: usize, dims: usize) -> &[u8] {
+        let mapped = self.mapped.as_ref().map_or(0, |mapped| mapped.records);
+        match &self.mapped {
+            Some(mapped) if at < mapped.records => {
+                &mapped.file[mapped.start + at * mapped.stride..][..dims]
+            }
+            _ => &self.values[(at - mapped) * dims..][..dims],
+        }
+    }
 }
 
 /// One record as it is stored in a search file.
@@ -53,7 +84,8 @@ pub(super) struct Record<'a> {
     pub id: i64,
     pub hash: &'a [u8],
     pub scale: f32,
-    pub values: &'a [i8],
+    /// Signed bytes.
+    pub values: &'a [u8],
 }
 
 /// Every vector of one embedding space, as of one revision of its keys.
@@ -130,6 +162,25 @@ impl LoadedVectors {
 
     pub fn vectors(&self) -> usize {
         self.len
+    }
+
+    /// The bytes of this process's memory the set takes, pages of its
+    /// search file not counted.
+    pub fn memory_bytes(&self) -> usize {
+        let blocks: usize = self
+            .blocks
+            .iter()
+            .map(|block| {
+                block.ids.capacity() * size_of::<i64>()
+                    + block.hashes.capacity() * HASH_BYTES
+                    + block.hash_lens.capacity()
+                    + block.scales.capacity() * size_of::<f32>()
+                    + block.earlier.capacity() * size_of::<u32>()
+                    + block.values.capacity()
+            })
+            .sum();
+        // One control byte beside each entry.
+        blocks + self.newest.capacity() * (size_of::<(u64, u32)>() + 1)
     }
 
     /// This set as the set of `space`, whose keys it is brought to next. A
@@ -218,7 +269,7 @@ impl LoadedVectors {
             id: block.ids[at],
             hash: &block.hashes[at][..usize::from(block.hash_lens[at])],
             scale: block.scales[at],
-            values: &block.values[at * dims..(at + 1) * dims],
+            values: block.values(at, dims),
         }
     }
 
@@ -314,9 +365,9 @@ impl Extension {
             .iter()
             .fold(0f32, |most, value| most.max(value.abs()));
         let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
-        let bytes: Vec<i8> = leading
+        let bytes: Vec<u8> = leading
             .iter()
-            .map(|value| (value / scale).round().clamp(-127.0, 127.0) as i8)
+            .map(|value| ((value / scale).round().clamp(-127.0, 127.0) as i8).cast_unsigned())
             .collect();
         if self.set.dims == 0 {
             self.set.dims = values.len();
@@ -331,8 +382,32 @@ impl Extension {
         Ok(())
     }
 
-    /// Appends a record as a search file held it.
-    pub(super) fn push_record(&mut self, record: &Record<'_>) -> Result<()> {
+    /// Appends a record of a search file, whose values stay at `at` in it.
+    pub(super) fn push_mapped(
+        &mut self,
+        record: &Record<'_>,
+        file: &Arc<memmap2::Mmap>,
+        at: usize,
+        stride: usize,
+    ) -> Result<()> {
+        self.push_record(&Record {
+            values: &[],
+            ..*record
+        })?;
+        let block = Arc::make_mut(self.set.blocks.last_mut().expect("the record's block"));
+        block
+            .mapped
+            .get_or_insert_with(|| MappedValues {
+                file: Arc::clone(file),
+                start: at,
+                stride,
+                records: 0,
+            })
+            .records += 1;
+        Ok(())
+    }
+
+    fn push_record(&mut self, record: &Record<'_>) -> Result<()> {
         if record.hash.len() > HASH_BYTES {
             return Err(StoreError::stored_data(format!(
                 "a stored vector under {} names its text by {} bytes, more than a hash has",
@@ -542,7 +617,7 @@ impl Similarity {
             .values
             .iter()
             .zip(&self.leading)
-            .map(|(value, query)| i32::from(*value) * i32::from(*query))
+            .map(|(value, query)| i32::from(value.cast_signed()) * i32::from(*query))
             .sum();
         let score = dot as f32 * stored.scale * self.leading_scale;
         self.scores[record].store(score.to_bits(), Ordering::Relaxed);

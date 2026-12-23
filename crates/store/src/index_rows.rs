@@ -40,6 +40,7 @@ const SKIPPED_TABLES: &[&str] = &[
     "text_key",
     "content_group_key",
     "event_key",
+    "event_parse_key",
     "row_key_state",
     // One row per parsed part, with the inputs.db commit and observation ID
     // of the run.
@@ -252,6 +253,16 @@ impl Opened {
     /// of the search files' indexes: each with how many rows hold it and
     /// how often it occurs.
     fn terms(&self, index: &str, mut each: impl FnMut(&str)) -> Result<()> {
+        if index == "search prose" {
+            if let Some(prose) = crate::search::files::prose(&self.conn)? {
+                prose.snapshot()?.terms(|term, rows, occurrences| {
+                    each(&format!(
+                        "term={term:?} rows={rows} occurrences={occurrences}"
+                    ));
+                })?;
+            }
+            return Ok(());
+        }
         let schemas: Vec<String> = match index.strip_prefix("search ") {
             Some(_) if !crate::search::files::attached(&self.conn)? => return Ok(()),
             Some(_) => (0..crate::search::files::FILES)
@@ -291,6 +302,9 @@ impl Opened {
     fn search_rows(&self, table: &str, mut each: impl FnMut(&str)) -> Result<()> {
         if !crate::search::files::attached(&self.conn)? {
             return Ok(());
+        }
+        if table == "search prose" {
+            return self.prose_rows(each);
         }
         let schemas: Vec<String> = (0..crate::search::files::FILES)
             .map(crate::search::files::schema)
@@ -338,6 +352,32 @@ impl Opened {
         Ok(())
     }
 
+    /// The prose entries, each by the block that owns it as every index
+    /// names it.
+    fn prose_rows(&self, mut each: impl FnMut(&str)) -> Result<()> {
+        let Some(prose) = crate::search::files::prose(&self.conn)? else {
+            return Ok(());
+        };
+        crate::search::prose::table::attach(&self.conn, prose)?;
+        let mut statement = self.conn.prepare(
+            "SELECT p.kind, CASE WHEN p.kind = 3 THEN (SELECT id FROM document WHERE pk = p.message)
+                      ELSE (SELECT id FROM message WHERE pk = p.message) END,
+                    CASE WHEN p.kind = 3 THEN p.block
+                      ELSE (SELECT position FROM block WHERE pk = p.block) END,
+                    (SELECT id FROM session WHERE pk = p.session),
+                    p.at, p.at_until, p.own, p.eligible, p.length
+             FROM prose(NULL) p",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let values = (0..9)
+                .map(|at| Ok(format!("{:?}", row.get::<_, rusqlite::types::Value>(at)?)))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            each(&values.join(" "));
+        }
+        Ok(())
+    }
+
     fn all_tables(&self) -> Vec<String> {
         self.tables
             .iter()
@@ -350,10 +390,10 @@ impl Opened {
 /// What is compared beside the tables' rows, under names no table of the
 /// index has: the full-text entries and terms, and the transcripts' totals.
 const FULL_TEXT_AND_TOTALS: &[&str] = &[
-    "search text_fts",
+    "search prose",
     "search output_fts",
     "search totals",
-    "search text_fts terms",
+    "search prose terms",
     "search output_fts terms",
     "tool_call_trigram terms",
     "alternate_fts terms",
@@ -451,6 +491,15 @@ pub fn compare(first: &Path, second: &Path, examples: usize) -> Result<Compariso
     })
 }
 
+/// The rows of `table`, by a name [`Comparison::tables`] gives, of the index
+/// at `index_db`, sorted.
+pub fn rows(index_db: &Path, table: &str) -> Result<Vec<String>> {
+    let mut rows = Vec::new();
+    Opened::open(index_db)?.rows(table, |row| rows.push(row.to_owned()))?;
+    rows.sort_unstable();
+    Ok(rows)
+}
+
 /// The rows of each sorted list the other does not hold, with how many
 /// times more it holds each.
 fn unmatched(left: &[Digest], right: &[Digest]) -> (HashMap<Digest, u64>, HashMap<Digest, u64>) {
@@ -501,6 +550,6 @@ pub fn pending(index_db: &Path) -> Result<Queued> {
     };
     Ok(Queued {
         summaries: count("summary_pending")?,
-        search: count("search_pending")?,
+        search: count("output_pending")? + count("prose_pending")?,
     })
 }

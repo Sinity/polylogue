@@ -5,7 +5,7 @@
 -- group; file walks and the file census follow the daemon's runs, not the
 -- archive, and are kept outside the index (run_state.rs).
 
--- One input's current chain and activity time (the newest of its files'
+-- One input's activity time (the newest of its files'
 -- modification times, or for an import of an export the newest message time
 -- its scan found), for newest-first
 -- catch-up (was archive.db `replay_order`, kept by triggers there; now
@@ -13,10 +13,8 @@
 CREATE TABLE catch_up_order (
   input             TEXT PRIMARY KEY,
   format            TEXT NOT NULL,
-  chain             INTEGER NOT NULL,
   observed_at       INTEGER
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX catch_up_order_by_format ON catch_up_order(format, observed_at DESC, input, chain);
 -- The sweep's order (layout/ENGINE-LOOP.md): newest activity first, then input.
 CREATE INDEX catch_up_order_by_activity ON catch_up_order(observed_at DESC, input);
 

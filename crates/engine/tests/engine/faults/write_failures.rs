@@ -235,6 +235,15 @@ fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
         "watched.jsonl",
         &claude_user("one", "watched", "watched body"),
     );
+    // Tool output, which the full-text files hold; the prose index has the rest.
+    let result = serde_json::json!({
+        "type": "user", "uuid": "two", "parentUuid": "one", "sessionId": "watched",
+        "timestamp": "2026-03-01T10:00:01Z",
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call", "content": "watched output"}
+        ]}
+    });
+    w.append("watched.jsonl", &format!("{result}\n"));
     let export = w.dir.path().join("conversations.json");
     let conversations: Vec<_> = (0..6)
         .map(|n| {

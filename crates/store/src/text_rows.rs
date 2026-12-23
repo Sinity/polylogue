@@ -1,13 +1,14 @@
 //! Stored texts and their deferred full-text entries. A text row is found
 //! by its hash, or inserted under the next key AUTOINCREMENT gives, so a key a
 //! removed text had is never given to another text while an entry may still
-//! name it. Which search indexes a text belongs to follows the blocks that
-//! name it (`block.role`, document blocks are prose): the index schema's
-//! triggers (`schema/index/search.sql`) queue the wanted membership when the
-//! first block of a role arrives or the last one leaves. After the writer
+//! name it. Whether a text has an entry among tool output follows the blocks
+//! that name it (`block.role`): the index schema's triggers
+//! (`schema/index/search.sql`) queue the wanted membership when the first
+//! such block arrives or the last one leaves. After the writer
 //! commits, one search thread per full-text file computes the queued changes
 //! to its file's entries and writes them there on its own connection, and
-//! the writer settles the queue rows they answer ([`settle_entries`]). A
+//! the writer settles the queue rows they answer ([`settle_entries`]). The
+//! prose index has its own queue ([`crate::search::prose::queue`]). A
 //! text's statement holds (`parse_holds`) keep its row, not its entries.
 
 use crate::{Result, StoreError};
@@ -51,14 +52,15 @@ pub(crate) struct SearchEntries {
     entries: Vec<SearchEntry>,
 }
 
-pub(crate) type SearchKey = (i64, i64);
-pub(crate) const FIRST_SEARCH_KEY: SearchKey = (i64::MIN, i64::MIN);
-pub(crate) const LAST_SEARCH_KEY: SearchKey = (i64::MAX, i64::MAX);
+/// The key of a search queue row: a text's here, an owner's in the queue of
+/// prose ([`crate::search::prose::queue::Key`]).
+pub(crate) type SearchKey = i64;
+pub(crate) const FIRST_SEARCH_KEY: SearchKey = i64::MIN;
+pub(crate) const LAST_SEARCH_KEY: SearchKey = i64::MAX;
 
 #[derive(Debug)]
 struct SearchEntry {
     text_id: i64,
-    role: i64,
     /// What the entry becomes: `None` when the queue wants it removed.
     text: Option<EntryText>,
 }
@@ -79,7 +81,7 @@ impl SearchEntries {
 
     /// The last key read by this batch.
     pub(crate) fn last_key(&self) -> Option<SearchKey> {
-        self.entries.last().map(|last| (last.text_id, last.role))
+        self.entries.last().map(|last| last.text_id)
     }
 }
 
@@ -87,14 +89,13 @@ row! {
     /// A queued change to a text's full-text entry.
     struct PendingEntry {
         text_id: i64,
-        role: i64,
         wanted: bool,
     }
     statements {
-        const NEXT = "SELECT text_id, role, wanted FROM search_pending
-            WHERE (text_id, role) > (?1, ?2) AND (text_id, role) <= (?3, ?4)
-              AND (?6 IS NULL OR ((text_id % ?7) + ?7) % ?7 = ?6)
-            ORDER BY text_id, role LIMIT ?5";
+        const NEXT = "SELECT text_id, wanted FROM output_pending
+            WHERE text_id > ?1 AND text_id <= ?2
+              AND (?4 IS NULL OR ((text_id % ?5) + ?5) % ?5 = ?4)
+            ORDER BY text_id LIMIT ?3";
     }
 }
 
@@ -116,10 +117,8 @@ pub(crate) fn pending_entries(
     let pending = tx.all(
         &PendingEntry::NEXT,
         params![
-            after.0,
-            after.1,
-            through.0,
-            through.1,
+            after,
+            through,
             SEARCH_ROWS,
             file.map(|file| file as i64),
             crate::search::files::FILES as i64
@@ -127,12 +126,7 @@ pub(crate) fn pending_entries(
     )?;
     let mut entries = Vec::new();
     let mut bytes = 0;
-    for PendingEntry {
-        text_id,
-        role,
-        wanted,
-    } in pending
-    {
+    for PendingEntry { text_id, wanted } in pending {
         // A block naming the text keeps its row, so a wanted entry whose
         // text is gone was overtaken by the text's release. It is settled as
         // a removal ([`current`]) rather than stopping the search queue.
@@ -155,11 +149,7 @@ pub(crate) fn pending_entries(
             }
             None => None,
         };
-        entries.push(SearchEntry {
-            text_id,
-            role,
-            text,
-        });
+        entries.push(SearchEntry { text_id, text });
         if bytes >= byte_limit {
             break;
         }
@@ -169,38 +159,44 @@ pub(crate) fn pending_entries(
 }
 
 /// Whether a computed change still answers its queue row: the row for the
-/// text and role still wants what the change made of it, and an entry
+/// text still wants what the change made of it, and an entry
 /// written holds the text's current content. A change overtaken by a later
 /// write is left for the next read.
-fn current(conn: &Connection, text_id: i64, role: i64, hash: Option<&[u8]>) -> Result<bool> {
+fn current(conn: &Connection, text_id: i64, hash: Option<&[u8]>) -> Result<bool> {
     let current = match hash {
         Some(hash) => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2 AND wanted)
-             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND hash = ?3)",
-            params![text_id, role, hash],
+            "SELECT EXISTS(SELECT 1 FROM output_pending WHERE text_id = ?1 AND wanted)
+             AND EXISTS(SELECT 1 FROM text WHERE id = ?1 AND hash = ?2)",
+            params![text_id, hash],
         )?,
         // A removal answers a row that wants none, and also a wanted row
         // whose text no longer exists.
         None => conn.value(
-            "SELECT EXISTS(SELECT 1 FROM search_pending WHERE text_id = ?1 AND role = ?2
+            "SELECT EXISTS(SELECT 1 FROM output_pending WHERE text_id = ?1
                AND (NOT wanted OR NOT EXISTS(SELECT 1 FROM text WHERE id = ?1)))",
-            params![text_id, role],
+            [text_id],
         )?,
     };
     Ok(current == Some(true))
 }
 
-/// The entries a search thread wrote into its full-text file, for the index
-/// writer to settle ([`settle_entries`]): each text, index and the content
-/// hash its entry was written from (`None` for a removed entry).
-#[derive(Debug, Default)]
-pub(crate) struct WrittenEntries {
-    entries: Vec<(i64, i64, Option<Vec<u8>>)>,
+/// The entries a search thread has written and committed, for the index
+/// writer to settle ([`settle_entries`]).
+#[derive(Debug)]
+pub(crate) enum WrittenEntries {
+    /// Tool output: each text and the content hash its entry was written
+    /// from (`None` for a removed entry).
+    Output(Vec<(i64, Option<Vec<u8>>)>),
+    /// Prose: the queue rows as they were read.
+    Prose(Vec<(crate::search::prose::queue::Key, i64)>),
 }
 
 impl WrittenEntries {
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        match self {
+            Self::Output(entries) => entries.is_empty(),
+            Self::Prose(rows) => rows.is_empty(),
+        }
     }
 }
 
@@ -219,19 +215,19 @@ pub(crate) fn write_file_entries(
     computed: SearchEntries,
 ) -> Result<WrittenEntries> {
     if computed.is_empty() {
-        return Ok(WrittenEntries::default());
+        return Ok(WrittenEntries::Output(vec![]));
     }
     let snapshot = index.unchecked_transaction()?;
     let mut entries = Vec::with_capacity(computed.entries.len());
     for entry in computed.entries {
         let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&snapshot, entry.text_id, entry.role, hash)? {
+        if current(&snapshot, entry.text_id, hash)? {
             entries.push(entry);
         }
     }
     snapshot.finish()?;
     if entries.is_empty() {
-        return Ok(WrittenEntries::default());
+        return Ok(WrittenEntries::Output(vec![]));
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut written = Vec::with_capacity(entries.len());
@@ -239,22 +235,21 @@ pub(crate) fn write_file_entries(
         write_entry(
             &tx,
             "main",
-            crate::search::table_of_role(entry.role),
             entry.text_id,
             entry.text.as_ref().map(|text| text.folded.as_str()),
         )?;
-        written.push((entry.text_id, entry.role, entry.text.map(|text| text.hash)));
+        written.push((entry.text_id, entry.text.map(|text| text.hash)));
     }
     crate::search::publication::commit(tx, paths)?;
     if let Some(file) = conn.path().filter(|path| !path.is_empty()) {
         crate::snapshot_lock::sync_full_text(std::path::Path::new(file))?;
     }
-    Ok(WrittenEntries { entries: written })
+    Ok(WrittenEntries::Output(written))
 }
 
 /// Removes the queue rows the written entries answer, those still current
-/// ([`current`]), in one index transaction; returns how many. The full-text
-/// file committed and synced first, so a crash or power cut between the two
+/// ([`current`]), in one index transaction; returns how many. The entries
+/// were committed and synced first, so a crash or power cut between the two
 /// leaves the rows, and writing them again writes the same entries.
 pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Result<u64> {
     if written.is_empty() {
@@ -262,14 +257,20 @@ pub(crate) fn settle_entries(conn: &Connection, written: &WrittenEntries) -> Res
     }
     crate::fault::check("search.before_queue", conn.path().unwrap_or_default())?;
     let tx = crate::unit::Unit::begin(conn)?;
-    let mut settled = 0;
-    for (text_id, role, hash) in &written.entries {
-        if current(&tx, *text_id, *role, hash.as_deref())? {
-            tx.prepare_cached("DELETE FROM search_pending WHERE text_id = ?1 AND role = ?2")?
-                .execute(params![text_id, role])?;
-            settled += 1;
+    let settled = match written {
+        WrittenEntries::Prose(rows) => crate::search::prose::queue::settle(&tx, rows)?,
+        WrittenEntries::Output(entries) => {
+            let mut settled = 0;
+            for (text_id, hash) in entries {
+                if current(&tx, *text_id, hash.as_deref())? {
+                    tx.prepare_cached("DELETE FROM output_pending WHERE text_id = ?1")?
+                        .execute([text_id])?;
+                    settled += 1;
+                }
+            }
+            settled
         }
-    }
+    };
     if settled > 0 {
         crate::archive::bump_counter(&tx)?;
     }
@@ -290,24 +291,23 @@ pub(crate) fn apply_entries(conn: &Connection, computed: &SearchEntries) -> Resu
     let mut applied = Vec::new();
     for entry in &computed.entries {
         let hash = entry.text.as_ref().map(|text| text.hash.as_slice());
-        if current(&tx, entry.text_id, entry.role, hash)? {
+        if current(&tx, entry.text_id, hash)? {
             set_entry(
                 &tx,
                 entry.text_id,
-                entry.role,
                 entry.text.as_ref().map(|text| text.folded.as_str()),
             )?;
-            applied.push((entry.text_id, entry.role, hash.map(<[u8]>::to_vec)));
+            applied.push((entry.text_id, hash.map(<[u8]>::to_vec)));
         }
     }
     tx.commit()?;
-    settle_entries(conn, &WrittenEntries { entries: applied })
+    settle_entries(conn, &WrittenEntries::Output(applied))
 }
 
 /// Drains a test archive's committed search work without a running writer.
 #[cfg(test)]
 pub(crate) fn index_pending(conn: &Connection) -> Result<u64> {
-    let mut written = 0;
+    let mut written = crate::search::prose::queue::index_pending(conn)?;
     loop {
         let count = pending_batch(conn, SEARCH_BYTES)?;
         written += count;
@@ -334,14 +334,13 @@ fn folded_text(text: String) -> (String, usize) {
     (folded, length)
 }
 
-/// Makes text `id`'s entry in the index of `role` hold `folded`, or
+/// Makes text `id`'s entry hold `folded`, or
 /// removes it, in the file that holds the text's entries. Writing the same
 /// entry twice leaves one.
 #[cfg(test)]
-fn set_entry(conn: &Connection, id: i64, role: i64, folded: Option<&str>) -> Result<()> {
+fn set_entry(conn: &Connection, id: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
-    let table = crate::search::table_of_role(role);
-    write_entry(conn, &file, table, id, folded)
+    write_entry(conn, &file, id, folded)
 }
 
 /// [`set_entry`] in the file attached as `file` (`main` for a file opened
@@ -351,10 +350,10 @@ fn set_entry(conn: &Connection, id: i64, role: i64, folded: Option<&str>) -> Res
 pub(crate) fn write_entry(
     conn: &Connection,
     file: &str,
-    table: &str,
     id: i64,
     folded: Option<&str>,
 ) -> Result<()> {
+    let table = crate::search::OUTPUT_TABLE;
     let length = |conn: &Connection| -> Result<Option<i64>> {
         let size: Option<Vec<u8>> = conn.value(
             &format!("SELECT sz FROM {file}.{table}_docsize WHERE id = ?1"),

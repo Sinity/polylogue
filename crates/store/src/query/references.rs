@@ -149,7 +149,7 @@ pub(crate) fn message_sessions(message: &str) -> (&'static str, &str) {
     (
         "SELECT DISTINCT session.id FROM message_parse source
          JOIN session_name stated ON stated.stated_id=source.session_id JOIN session ON session.pk=stated.session_pk
-         WHERE (pl_id_key(source.message_id)=pl_id_key(?1) AND source.message_id=?1)
+         WHERE source.message_id=?1
             OR source.message_pk=(SELECT pk FROM message WHERE id=?1)
          ORDER BY session.id",
         message,

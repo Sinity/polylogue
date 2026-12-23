@@ -429,8 +429,7 @@ impl Owners {
              WHERE r.input_pk=?1 AND r.chain=?2 AND r.mode='listed'
                AND m.message_id >= 'chatgpt:' AND m.message_id < 'chatgpt;'
                AND EXISTS (SELECT 1 FROM message_parse p
-                           WHERE pl_id_key(p.message_id)=pl_id_key(m.message_id)
-                             AND p.message_id=m.message_id LIMIT 1 OFFSET 1)",
+                           WHERE p.message_id=m.message_id LIMIT 1 OFFSET 1)",
         )?;
         for member in members.query_map(params![input, chain], |row| <(_, _, _)>::try_from(row))? {
             owners.copies.insert(member?);

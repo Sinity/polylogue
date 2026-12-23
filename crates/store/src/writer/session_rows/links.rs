@@ -29,14 +29,14 @@ impl CompositionWork<'_, '_> {
                 Option<String>,
             ) = serde_json::from_slice(&statement)?;
             relations.insert((
-                self.ids.session(&parent)?,
-                self.ids.session(&child)?,
+                self.reducer.ids.session(&parent)?,
+                self.reducer.ids.session(&child)?,
                 kind,
                 reason,
             ));
         }
         for session in whole {
-            for stated in self.ids.stated(session)? {
+            for stated in self.reducer.ids.stated(session)? {
                 let named = self
                     .tx()
                     .prepare_cached(
@@ -47,8 +47,8 @@ impl CompositionWork<'_, '_> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 for (parent, child, kind, reason) in named {
                     relations.insert((
-                        self.ids.session(&parent)?,
-                        self.ids.session(&child)?,
+                        self.reducer.ids.session(&parent)?,
+                        self.reducer.ids.session(&child)?,
                         kind,
                         reason,
                     ));
@@ -73,19 +73,41 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
+    /// Composes every relation a statement names.
+    pub(super) fn compose_every_link(&mut self) -> Result<()> {
+        let stated = self
+            .tx()
+            .prepare("SELECT DISTINCT parent_id,child_id,kind,reason FROM link_parse")?
+            .query_map([], |row| <RelationKey>::try_from(row))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut relations = BTreeSet::<RelationKey>::new();
+        for (parent, child, kind, reason) in stated {
+            relations.insert((
+                self.reducer.ids.session(&parent)?,
+                self.reducer.ids.session(&child)?,
+                kind,
+                reason,
+            ));
+        }
+        for relation in relations {
+            self.compose_relation(relation)?;
+        }
+        Ok(())
+    }
+
     /// A stated link's coordinates as shown: its ends and branch point named
     /// as their sessions and messages are shown.
     fn shown_link(&mut self, mut link: Link) -> Result<Link> {
-        link.parent = SessionId::parse(&self.ids.session(&link.parent.to_string())?)
+        link.parent = SessionId::parse(&self.reducer.ids.session(&link.parent.to_string())?)
             .map_err(StoreError::invalid)?;
-        link.child = SessionId::parse(&self.ids.session(&link.child.to_string())?)
+        link.child = SessionId::parse(&self.reducer.ids.session(&link.child.to_string())?)
             .map_err(StoreError::invalid)?;
         // The branch point is a message of the parent.
         let parent = link.parent.to_string();
         link.branch_point = link
             .branch_point
             .map(|at| {
-                MessageId::parse(&self.ids.named_in(&parent, &at.to_string())?)
+                MessageId::parse(&self.reducer.ids.named_in(&parent, &at.to_string())?)
                     .map_err(StoreError::invalid)
             })
             .transpose()?;
@@ -175,7 +197,7 @@ impl CompositionWork<'_, '_> {
         }
         // The statements by their shown coordinates.
         let mut by_coordinates = BTreeMap::<Vec<u8>, Vec<Stated>>::new();
-        for stated_child in self.ids.stated(child)? {
+        for stated_child in self.reducer.ids.stated(child)? {
             let rows = self
                 .tx()
                 .prepare_cached(
@@ -216,7 +238,8 @@ impl CompositionWork<'_, '_> {
         // the evidence and copied-prefix observation of them all.
         let mut statements = Vec::new();
         for mut found in by_coordinates.into_values() {
-            self.facts
+            self.reducer
+                .facts
                 .keep_newest_chains(self.context.tx, &mut found, |r| (r.input_pk, r.chain))?;
             let Some((selected, _)) = found
                 .iter()

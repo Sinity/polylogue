@@ -98,7 +98,7 @@ pub(crate) struct EventFacts {
     pub after: Option<MessageId>,
     pub range: Option<(u64, u64)>,
     pub kind: String,
-    pub at: Option<Timestamp>,
+    pub time: crate::encoding::TimeColumns,
     pub imported: Option<polylogue_model::bundle::ImportedEventIdentity>,
     pub id: Option<String>,
 }
@@ -298,13 +298,14 @@ impl ParsePart {
         for row in output.events {
             let mut event = row.event;
             let packed = PreparedEvent::new(&mut event, &row.stored_fields, &mut content)?;
+            let time = crate::encoding::TimeColumns::of(event.at, event.time_accuracy());
             events.push((
                 EventFacts {
                     session: event.session,
                     after: event.after,
                     range: event.range,
                     kind: event.kind,
-                    at: event.at,
+                    time,
                     id: row.id,
                     imported: row.imported,
                 },

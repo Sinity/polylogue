@@ -849,8 +849,19 @@ impl Engine {
 
     /// Starts the writers on an archive the caller has locked.
     pub fn new(config: Config, archive: Archive) -> Result<Self, EngineError> {
-        let config = config.fit_workers_to_readers();
         let writer = Writer::start(&archive)?;
+        Self::on(config, archive, writer)
+    }
+
+    /// [`Engine::new`] for [`Engine::prepare_index`]: nothing reads the
+    /// index before it is prepared.
+    pub fn preparing(config: Config, archive: Archive) -> Result<Self, EngineError> {
+        let writer = Writer::start_preparing(&archive)?;
+        Self::on(config, archive, writer)
+    }
+
+    fn on(config: Config, archive: Archive, writer: Writer) -> Result<Self, EngineError> {
+        let config = config.fit_workers_to_readers();
         let engine = Self::with_writer(config, archive, writer)?;
         polylogue_store::log!(
             info,

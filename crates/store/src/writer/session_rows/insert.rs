@@ -9,6 +9,7 @@
 use super::*;
 use crate::content::ContentPiece;
 use crate::summary::Key;
+use polylogue_model::read::IndexEntry;
 
 /// One block of a message to write.
 #[derive(Debug)]
@@ -48,6 +49,7 @@ pub(in crate::writer) struct NewMessage {
     pub turn: Option<String>,
     pub pk: Option<i64>,
     pub id: String,
+    /// Its session's row, once it is placed ([`Self::place`]).
     pub session_pk: i64,
     pub parent: Option<String>,
     pub at: Option<i64>,
@@ -56,6 +58,17 @@ pub(in crate::writer) struct NewMessage {
     pub row: Vec<Value>,
     pub blocks: Vec<NewBlock>,
     pub markers: Vec<MarkerLocation>,
+    /// The entries of its transcript lines, where the transaction
+    /// publishes them.
+    pub entries: Option<Vec<IndexEntry>>,
+}
+
+impl NewMessage {
+    /// Places the message in the session of row `session_pk`.
+    pub(super) fn place(&mut self, session_pk: i64) {
+        self.session_pk = session_pk;
+        self.row[0] = Value::Integer(session_pk);
+    }
 }
 
 /// What else must be composed after messages are written.
@@ -371,7 +384,7 @@ pub(in crate::writer) fn write_messages(
         // Only an older parent can move the starting point farther back.
         let ids: HashSet<_> = messages.iter().map(|m| m.id.as_str()).collect();
         let mut parents = BTreeMap::<i64, BTreeSet<&str>>::new();
-        for message in messages.iter() {
+        for message in messages.iter().filter(|_| changes.records_rows()) {
             if let Some(parent) = message.parent.as_deref()
                 && !ids.contains(parent)
             {

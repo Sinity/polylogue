@@ -80,7 +80,8 @@ pub enum Search {
     Substring(&'static str),
 }
 
-/// The full-text hits of one search: the CTE of `(text_id, rank)` and the
+/// The full-text hits of one search: the CTE holding them, `(text_id, rank)`
+/// for tool output and [`crate::search::prose_hits`] for prose, and the
 /// index searched.
 pub struct Hits<'a> {
     pub cte: &'a str,
@@ -97,51 +98,96 @@ pub enum HitRank {
     Source,
 }
 
+/// The blocks a search hit: `from`, ending in a condition, and what each
+/// row's block, message, session and time are.
+struct HitBlocks {
+    ctes: Vec<String>,
+    from: String,
+    block: &'static str,
+    message: &'static str,
+    session: &'static str,
+    at: &'static str,
+}
+
+/// The condition that block alias `b` holds searched tool output.
+pub(crate) fn output_block(b: &str) -> String {
+    format!("{b}.kind IN ('tool_result','tool_call')")
+}
+
 impl Hits<'_> {
-    /// The condition that block alias `b` is of the index's kind.
-    pub fn block_kind(&self, b: &str) -> String {
-        let kinds = match self.index {
-            Index::Prose => "'text'",
-            Index::Thinking => "'thinking'",
-            Index::Output => "'tool_result','tool_call'",
-        };
-        format!("{b}.kind IN ({kinds})")
+    /// The kind of prose entry `unit` is searched by, and the conditions on
+    /// it: a session is found by the messages it shows, and plain words
+    /// find no harness prompt.
+    pub(crate) fn prose(
+        index: Index,
+        unit: Unit,
+    ) -> Option<(crate::search::prose::Kind, &'static str)> {
+        use crate::search::prose::Kind;
+        Some(match (index, unit) {
+            (Index::Output, _) => return None,
+            (Index::Prose, Unit::Documents) => (Kind::Document, ""),
+            (Index::Prose, Unit::Sessions) => {
+                (Kind::Text, " AND prose_hit.eligible=1 AND prose_hit.own=1")
+            }
+            (Index::Prose, Unit::Messages) => (Kind::Text, " AND prose_hit.eligible=1"),
+            (Index::Prose, _) => (Kind::Text, ""),
+            (Index::Thinking, Unit::Sessions) => (Kind::Thinking, " AND prose_hit.own=1"),
+            (Index::Thinking, _) => (Kind::Thinking, ""),
+        })
     }
 
-    /// The hit blocks: every block holding a matching text, or, when the
-    /// scope drives, only the in-scope candidate blocks, so a text shared
-    /// far outside the scope is never expanded.
-    fn blocks(&self) -> (Vec<String>, String) {
-        let Some(candidates) = self.scope else {
-            return (
+    /// The hit blocks; of tool output every block holding a matching text,
+    /// or, when the scope drives, only the in-scope candidate blocks, so a
+    /// text shared far outside the scope is never expanded. `own` keeps the
+    /// messages their sessions show.
+    fn blocks(&self, own: bool) -> HitBlocks {
+        if self.index != Index::Output {
+            return HitBlocks {
+                ctes: vec![],
+                from: format!("FROM {} h WHERE true", self.cte),
+                block: "h.block",
+                message: "h.message",
+                session: "h.session",
+                at: "h.at",
+            };
+        }
+        let (ctes, found) = match self.scope {
+            None => (
                 vec![],
                 format!(
                     "FROM {} h CROSS JOIN block xb ON xb.text_id=h.text_id",
                     self.cte
                 ),
-            );
-        };
-        let blocks = format!("{}_blocks", self.cte);
-        let cte = format!(
-            "{blocks} AS NOT MATERIALIZED (\
-             SELECT b.pk AS block,h.rank FROM {candidates} e CROSS JOIN block b ON b.pk=e.block \
-             CROSS JOIN {} h ON h.text_id=b.text_id)",
-            self.cte
-        );
-        (
-            vec![cte],
-            format!("FROM {blocks} h CROSS JOIN block xb ON xb.pk=h.block"),
-        )
-    }
-
-    /// Prose excludes harness prompts except summaries. Unknown authorship
-    /// keeps its text searchable. Empty for the other indexes.
-    pub fn writer(&self, m: &str) -> String {
-        match self.index {
-            Index::Prose => format!(
-                " AND ({m}.written_by IN ('human', 'model', 'unknown') OR {m}.prompt_kind IS 'compaction_summary')"
             ),
-            _ => String::new(),
+            Some(candidates) => {
+                let blocks = format!("{}_blocks", self.cte);
+                let cte = format!(
+                    "{blocks} AS NOT MATERIALIZED (\
+                     SELECT b.pk AS block,h.rank FROM {candidates} e CROSS JOIN block b ON b.pk=e.block \
+                     CROSS JOIN {} h ON h.text_id=b.text_id)",
+                    self.cte
+                );
+                (
+                    vec![cte],
+                    format!("FROM {blocks} h CROSS JOIN block xb ON xb.pk=h.block"),
+                )
+            }
+        };
+        let own = if own {
+            format!(" AND {}", fields::own_messages("xm", None))
+        } else {
+            String::new()
+        };
+        HitBlocks {
+            ctes,
+            from: format!(
+                "{found} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{own}",
+                output_block("xb")
+            ),
+            block: "xb.pk",
+            message: "xm.pk",
+            session: "xm.session_pk",
+            at: "xm.at",
         }
     }
 }
@@ -167,28 +213,27 @@ fn documents_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     if h.index != Index::Prose {
         return None;
     }
-    let from = format!(
-        "FROM {} h JOIN document_block db ON db.text_id=h.text_id WHERE db.document_pk={}.pk AND db.kind='text'",
-        h.cte, a.row
-    );
+    let (cte, pk) = (h.cte, format!("{}.pk", a.row));
     Some(HitRelation {
         ctes: vec![],
         matching: None,
-        condition: format!("EXISTS(SELECT 1 {from})"),
-        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
+        condition: format!("{pk} IN (SELECT message FROM {cte})"),
+        rank: (h.rank != HitRank::None)
+            .then(|| format!("(SELECT min(h.rank) FROM {cte} h WHERE h.message={pk})")),
         source: None,
     })
 }
 
 fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     let sessions = format!("{}_sessions", h.cte);
-    let (mut ctes, blocks) = h.blocks();
-    let eligible = format!(
-        "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{} AND {}",
-        h.block_kind("xb"),
-        h.writer("xm"),
-        fields::own_messages("xm", None),
-    );
+    let HitBlocks {
+        mut ctes,
+        from: eligible,
+        block,
+        message,
+        session,
+        at,
+    } = h.blocks(true);
     let parents = format!(
         "CROSS JOIN session cs ON cs.pk=child.hit_session \
          CROSS JOIN session_link l ON l.child_id=cs.id AND l.kind IN ({STRUCTURAL_KINDS}) \
@@ -197,7 +242,7 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     let matching = || {
         format!(
             "{sessions} AS (WITH RECURSIVE ancestors(hit_session) AS (\
-             SELECT xm.session_pk {eligible} UNION \
+             SELECT {session} {eligible} UNION \
              SELECT parent.pk FROM ancestors child {parents}) \
              SELECT hit_session AS session_pk FROM ancestors)"
         )
@@ -212,7 +257,7 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
         let inherited = crate::search::best_source("ancestors", "hit_session");
         format!(
             "{sessions} AS MATERIALIZED (WITH RECURSIVE \
-             candidates AS MATERIALIZED (SELECT xm.session_pk AS hit_session,xb.pk AS block,xm.at,xm.id AS message,h.rank \
+             candidates AS MATERIALIZED (SELECT {session} AS hit_session,{block} AS block,{at} AS at,{message} AS message,h.rank \
                {eligible}), \
              owned AS MATERIALIZED ({own}), \
              ancestors(hit_session,block,at,message,rank) AS (\
@@ -253,18 +298,20 @@ fn sessions_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
 
 fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     if h.rank == HitRank::Source {
-        let (mut ctes, blocks) = h.blocks();
+        let HitBlocks {
+            mut ctes,
+            from: eligible,
+            block,
+            message,
+            at,
+            ..
+        } = h.blocks(false);
         let found = format!("{}_messages", h.cte);
         let sources = format!("{found}_sources");
         let best = crate::search::best_source(&found, "hit_message");
-        let eligible = format!(
-            "{blocks} CROSS JOIN message xm ON xm.pk=xb.message_pk WHERE {}{}",
-            h.block_kind("xb"),
-            h.writer("xm"),
-        );
         let rows = format!(
             "{found} AS MATERIALIZED (\
-              SELECT xm.pk AS hit_message,xb.pk AS block,xm.at,xm.id AS message,h.rank \
+              SELECT {message} AS hit_message,{block} AS block,{at} AS at,{message} AS message,h.rank \
               {eligible})"
         );
         ctes.extend([rows, format!("{sources} AS MATERIALIZED ({best})")]);
@@ -273,7 +320,7 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             // the chosen statement window; SQLite can omit it from counts and set stages.
             ctes,
             matching: Some(format!(
-                "{found} AS (SELECT xm.pk AS hit_message {eligible})"
+                "{found} AS (SELECT {message} AS hit_message {eligible})"
             )),
             condition: format!("{}.pk IN (SELECT hit_message FROM {found})", a.m),
             rank: Some(format!(
@@ -292,46 +339,32 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             }),
         });
     }
-    let kind = h.block_kind("xb");
-    let writer = h.writer(&a.m);
-    let holding = format!(
-        "{m}.pk IN (SELECT xb.message_pk FROM {cte} h JOIN block xb ON xb.text_id = h.text_id \
-         WHERE {kind})",
-        cte = h.cte,
-        m = a.m
-    );
+    let HitBlocks { from, message, .. } = h.blocks(false);
+    let m = &a.m;
     Some(HitRelation {
         ctes: vec![],
         matching: None,
-        condition: format!("({holding}{writer})"),
-        rank: (h.rank == HitRank::Score).then(|| {
-            format!(
-                "(SELECT min(h.rank) FROM {cte} h JOIN block xb ON xb.text_id=h.text_id \
-                 WHERE xb.message_pk={m}.pk AND {kind}{writer})",
-                cte = h.cte,
-                m = a.m,
-            )
-        }),
+        condition: format!("{m}.pk IN (SELECT {message} {from})"),
+        rank: (h.rank == HitRank::Score)
+            .then(|| format!("(SELECT min(h.rank) {from} AND {message}={m}.pk)")),
         source: None,
     })
 }
 
 fn blocks_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
+    let (cte, b) = (h.cte, &a.b);
+    // A hit names the block, or the text that tool output blocks share.
+    let (condition, key, held) = if h.index == Index::Output {
+        (format!(" AND {}", output_block(b)), "text_id", "text_id")
+    } else {
+        (String::new(), "block", "pk")
+    };
     Some(HitRelation {
         ctes: vec![],
         matching: None,
-        condition: format!(
-            "({b}.text_id IN (SELECT text_id FROM {cte}) AND {})",
-            h.block_kind(&a.b),
-            b = a.b,
-            cte = h.cte
-        ),
-        rank: (h.rank != HitRank::None).then(|| {
-            format!(
-                "(SELECT h.rank FROM {} h WHERE h.text_id={}.text_id)",
-                h.cte, a.b
-            )
-        }),
+        condition: format!("({b}.{held} IN (SELECT {key} FROM {cte}){condition})"),
+        rank: (h.rank != HitRank::None)
+            .then(|| format!("(SELECT h.rank FROM {cte} h WHERE h.{key}={b}.{held})")),
         source: None,
     })
 }

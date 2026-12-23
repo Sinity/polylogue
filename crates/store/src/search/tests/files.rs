@@ -19,7 +19,6 @@ fn index(texts: &[String], removed: &[String], place: impl Fn(usize) -> usize) -
         crate::text_rows::write_entry(
             &conn,
             &crate::search::files::schema(place(n)),
-            "text_fts",
             n as i64 + 1,
             text.map(|text| polylogue_model::text::fold(text))
                 .as_deref(),
@@ -39,7 +38,7 @@ fn ranked(conn: &Connection, expression: &str, limit: Option<i64>) -> Vec<(i64, 
     let limit = limit.map(|limit| limit.to_string());
     conn.prepare(&format!(
         "SELECT text_id, rank FROM ({}) ORDER BY rank, text_id",
-        ranked_texts(SnippetIndex::Prose, "?1", None, limit.as_deref())
+        ranked_texts("?1", None, limit.as_deref())
     ))
     .unwrap()
     .query_map([expression], |row| Ok((row.get(0)?, row.get(1)?)))

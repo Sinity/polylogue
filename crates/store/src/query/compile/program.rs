@@ -27,6 +27,8 @@ struct SelectionSql<'s> {
     /// built once the rows are complete.
     similar: Option<(SemanticMatch, Unit)>,
     ranking: Option<Ranking>,
+    /// The ranked prose hits alone are the selected messages.
+    counted_by_hits: bool,
     /// The scope that can drive the ranked text search.
     search_scope: Option<super::search::SearchScope>,
 }
@@ -37,6 +39,8 @@ struct Population {
     from: String,
     condition: String,
     similarity: Option<String>,
+    /// The count read from the search hits alone, when they are the rows.
+    counted_by_hits: Option<String>,
 }
 
 impl<'a> Compiler<'a> {
@@ -202,7 +206,21 @@ impl<'a> Compiler<'a> {
                 why.push((clause.text.clone(), alone, clause_ctes, bound));
             }
         }
-        let ranking = top_level.take().map(Ranking::Text);
+        let mut ranking = top_level.take();
+        let counted_by_hits = match &mut ranking {
+            Some(text) if alternates.is_none() => {
+                let only_these = where_sql.len() == applied.len() + 1;
+                self.narrow_prose(
+                    selection,
+                    text,
+                    &applied,
+                    only_these,
+                    LoweringContext::plain(measured),
+                )?
+            }
+            _ => false,
+        };
+        let ranking = ranking.map(Ranking::Text);
         Ok(SelectionSql {
             scope,
             patterns,
@@ -218,6 +236,7 @@ impl<'a> Compiler<'a> {
             // A later stage orders the rows; no similarity is computed for them.
             similar: similar.filter(|_| selection.order != Order::Sorted),
             ranking,
+            counted_by_hits,
             search_scope: None,
         })
     }
@@ -425,6 +444,13 @@ impl<'a> Compiler<'a> {
                 ctes,
                 from: self.from(scope, None),
                 condition: and_all(&parts.where_sql),
+                counted_by_hits: match &parts.ranking {
+                    Some(Ranking::Text(text)) if parts.counted_by_hits => Some(format!(
+                        "SELECT count(DISTINCT message), 0 FROM ({})",
+                        text.leg.hits(&text.leg.shown, false, None)
+                    )),
+                    _ => None,
+                },
                 similarity: similarity.as_ref().map(|near| near.member_score.clone()),
             }
         });
@@ -527,10 +553,16 @@ impl<'a> Compiler<'a> {
         // `similar:` orders and never filters: the count reads the selected
         // rows without their similarity, and the rows without a vector by
         // whether any of their texts has one, so it scores nothing.
+        let by_hits = count_relation
+            .as_ref()
+            .and_then(|population| population.counted_by_hits.as_ref());
         let count = (keyed || self.counts).then(|| match ranking.and_then(Ranking::has_vector) {
             Some(has_vector) if count_relation.is_some() => format!(
                 "{count_ctes}SELECT count(*), count(*) FILTER (WHERE NOT {has_vector}) FROM {count_from} WHERE {count_where}"
             ),
+            _ if by_hits.is_some() => {
+                format!("{ctes}{}", by_hits.expect("just tested"))
+            }
             _ => format!(
                 "{count_ctes}SELECT count(*), {} FROM {count_from} WHERE {count_where}",
                 similarity.map_or_else(

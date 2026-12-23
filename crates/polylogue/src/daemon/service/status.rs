@@ -992,12 +992,19 @@ fn memory(
     let mut components = d.archive.memory();
     components.push(polylogue_store::memory::Component {
         name: "prepared sessions".into(),
-        limit_bytes: polylogue_store::memory::RESIDENT,
+        limit_bytes: Some(polylogue_store::memory::RESIDENT),
         used_bytes: cache
             .resident
             .as_ref()
             .map(|resident| resident.session_bytes + resident.group_bytes),
     });
+    if let Some(vectors) = &cache.vectors {
+        components.push(polylogue_store::memory::Component {
+            name: "embedding vectors".into(),
+            limit_bytes: None,
+            used_bytes: Some(vectors.memory_bytes),
+        });
+    }
     crate::protocol::status::Memory {
         components,
         process: polylogue_engine::resources::ProcessMemory::read(

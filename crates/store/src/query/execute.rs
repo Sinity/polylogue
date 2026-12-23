@@ -551,7 +551,7 @@ impl Reader<'_> {
                     && let Some(scope) = &search.scope
                 {
                     self.search_driver(
-                        &scope.blocks,
+                        &scope.units,
                         &values(&program.params),
                         search.index,
                         &search.expression,
@@ -774,10 +774,6 @@ impl Reader<'_> {
             false,
             PageColumns::All,
         );
-        let has_more = format!(
-            "SELECT 1 FROM ({}) LIMIT 1 OFFSET ?2",
-            crate::search::matching_texts(search.index, "?1")
-        );
         let mut prefix = limit.max(1);
         loop {
             let mut params = values(&program.params);
@@ -799,21 +795,16 @@ impl Reader<'_> {
                 {
                     return Ok(rows);
                 }
-            } else if self
-                .query(
-                    &has_more,
-                    &[
-                        SqlValue::Text(search.expression.clone()),
-                        SqlValue::Int(prefix),
-                    ],
-                )?
-                .is_empty()
-            {
-                return Ok(rows);
+            } else {
+                let mut inputs = values(&program.params);
+                inputs.push(SqlValue::Int(prefix));
+                if self.query(&search.more, &inputs)?.is_empty() {
+                    return Ok(rows);
+                }
             }
             // Overflow selects the complete index, rather than imposing a
             // correctness limit on a large valid result.
-            prefix = prefix.checked_mul(2).unwrap_or(-1);
+            prefix = prefix.checked_mul(4).unwrap_or(-1);
         }
     }
 

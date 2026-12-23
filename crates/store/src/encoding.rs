@@ -110,7 +110,7 @@ pub(crate) fn time_bytes(
 /// an instant, and its precision. A second or a minute ends one second or
 /// one minute after it starts; a calendar grain without a stated bound has
 /// no end the reader's zone may supply, so its end stays unknown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TimeColumns {
     pub at: Option<i64>,
     pub until: Option<i64>,

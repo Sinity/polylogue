@@ -29,7 +29,7 @@ use rusqlite::{Connection, params};
 use std::collections::HashMap;
 
 /// The format of browser captures (`input_key.origin`).
-const CAPTURE: &str = "browser-capture";
+pub(crate) const CAPTURE: &str = "browser-capture";
 /// The route of a capture's message read from the page text.
 const PAGE_TEXT: &str = "page_text";
 /// The route of an export's message.

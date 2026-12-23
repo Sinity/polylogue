@@ -1,9 +1,10 @@
 //! The search threads (docs/search.md, Index maintenance): one per full-text file
-//! ([`crate::search::files::FILES`]). Shortly after rows commit, each reads
-//! the queued changes to its file's entries (`search_pending`) on its own
+//! of tool output ([`crate::search::files::FILES`]) and one for the prose
+//! index ([`crate::search::prose`]). Shortly after rows commit, each reads
+//! the queued changes to its entries (`output_pending`, `prose_pending`) on its own
 //! read connection of the index, folds their text, and writes them into its
-//! file on a connection of its own, so full-text writes leave the writer
-//! thread and the files are written in parallel. It then asks the writer to
+//! file or index itself, so full-text writes leave the writer thread and
+//! are done in parallel. It then asks the writer to
 //! settle the queue rows its entries answer
 //! ([`crate::text_rows::settle_entries`]): the writer is the one connection
 //! that writes the index. It goes on to its next batch without waiting for
@@ -62,8 +63,15 @@ pub(super) fn answer_settle(
     }
 }
 
-/// A wait for the queue up to `through` to be settled in every file: the
-/// last file thread to finish answers.
+/// The last row of each queue when a wait began.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Boundaries {
+    pub output: SearchKey,
+    pub prose: SearchKey,
+}
+
+/// A wait for a thread's queue up to `through` to be settled: the last
+/// thread to finish answers.
 pub(super) struct SearchWait {
     through: SearchKey,
     /// Taken when the file thread answers; a wait its thread never
@@ -72,11 +80,10 @@ pub(super) struct SearchWait {
 }
 
 impl SearchWait {
-    /// One wait for each of `threads` file threads; the last to answer
-    /// replies, with the first failure.
+    /// One wait for each thread, by where its queue ends; the last to
+    /// answer replies, with the first failure.
     pub(super) fn for_threads(
-        through: SearchKey,
-        threads: usize,
+        through: Vec<SearchKey>,
         reply: SearchReply,
         active: Option<Arc<std::sync::atomic::AtomicUsize>>,
     ) -> impl Iterator<Item = SearchWait> {
@@ -84,11 +91,11 @@ impl SearchWait {
             active.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         let shared = Arc::new(SearchWaitReply {
-            left: Mutex::new((threads, None)),
+            left: Mutex::new((through.len(), None)),
             reply,
             active,
         });
-        (0..threads).map(move |_| SearchWait {
+        through.into_iter().map(move |through| SearchWait {
             through,
             shared: Some(Arc::clone(&shared)),
         })
@@ -110,7 +117,7 @@ impl Drop for SearchWait {
 }
 
 struct SearchWaitReply {
-    /// File threads still walking, and the first failure.
+    /// Threads still walking, and the first failure.
     left: Mutex<(usize, Option<StoreError>)>,
     reply: SearchReply,
     /// Active waits on [`Search`]; decremented when this wait ends.
@@ -155,8 +162,26 @@ impl SearchWaitReply {
 /// takes.
 pub(super) const SETTLES_IN_FLIGHT: usize = 4;
 
-/// One file thread's handle.
-struct FileThread {
+/// What a search thread writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Part {
+    /// The tool output entries of one full-text file.
+    Output(usize),
+    Prose,
+}
+
+impl std::fmt::Display for Part {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Output(file) => write!(f, "{file}"),
+            Self::Prose => f.write_str("prose"),
+        }
+    }
+}
+
+/// One search thread's handle.
+struct Thread {
+    part: Part,
     wake: Option<SyncSender<()>>,
     waits: Sender<SearchWait>,
     handle: Option<JoinHandle<()>>,
@@ -164,7 +189,7 @@ struct FileThread {
 
 /// The search threads' handle. Dropping it stops them.
 pub(super) struct Search {
-    files: Vec<FileThread>,
+    threads: Vec<Thread>,
     stop: crate::cancellation::Cancellation,
     /// Search waits handed to the file threads and not yet answered.
     waits: Arc<std::sync::atomic::AtomicUsize>,
@@ -177,12 +202,15 @@ impl Search {
         stop: crate::cancellation::Cancellation,
         cache_mib: i64,
     ) -> Result<Self> {
-        let mut files = Vec::with_capacity(crate::search::files::FILES);
-        for file in 0..crate::search::files::FILES {
+        let mut threads = Vec::with_capacity(crate::search::files::FILES + 1);
+        let parts = (0..crate::search::files::FILES)
+            .map(Part::Output)
+            .chain([Part::Prose]);
+        for part in parts {
             let (wake, rx) = sync_channel::<()>(1);
             let (waits, requests) = channel();
             let worker = Worker::new(
-                file,
+                part,
                 index_db.clone(),
                 queue.clone(),
                 stop.clone(),
@@ -190,17 +218,18 @@ impl Search {
                 crate::text_rows::SEARCH_BYTES,
             );
             let handle =
-                polylogue_model::spawn_named(format!("polylogue-search-{file}"), move || {
+                polylogue_model::spawn_named(format!("polylogue-search-{part}"), move || {
                     worker.run(rx, requests)
                 })?;
-            files.push(FileThread {
+            threads.push(Thread {
+                part,
                 wake: Some(wake),
                 waits,
                 handle: Some(handle),
             });
         }
         Ok(Self {
-            files,
+            threads,
             stop,
             waits: Arc::default(),
         })
@@ -211,25 +240,28 @@ impl Search {
     }
 
     pub(super) fn wake(&self) {
-        for file in &self.files {
-            if let Some(w) = &file.wake {
+        for thread in &self.threads {
+            if let Some(w) = &thread.wake {
                 // One wake covers all outstanding rows until the thread drains its queue.
                 w.try_send(()).ok();
             }
         }
     }
 
-    /// Answers `reply` once every file thread has settled the queue up to
+    /// Answers `reply` once every thread has settled its queue up to
     /// `through`.
-    pub(super) fn finish_through(&self, through: SearchKey, reply: SearchReply) {
-        let waits = SearchWait::for_threads(
-            through,
-            self.files.len(),
-            reply,
-            Some(Arc::clone(&self.waits)),
-        );
-        for (file, wait) in self.files.iter().zip(waits) {
-            if let Err(refused) = file.waits.send(wait) {
+    pub(super) fn finish_through(&self, through: Boundaries, reply: SearchReply) {
+        let through = self
+            .threads
+            .iter()
+            .map(|thread| match thread.part {
+                Part::Output(_) => through.output,
+                Part::Prose => through.prose,
+            })
+            .collect();
+        let waits = SearchWait::for_threads(through, reply, Some(Arc::clone(&self.waits)));
+        for (thread, wait) in self.threads.iter().zip(waits) {
+            if let Err(refused) = thread.waits.send(wait) {
                 refused.0.answer(Err(StoreError::WriterGone));
             }
         }
@@ -240,11 +272,11 @@ impl Search {
     /// a thread sends is refused rather than waiting.
     pub(super) fn stop(&mut self) {
         self.stop.cancel();
-        for file in &mut self.files {
-            file.wake.take();
+        for thread in &mut self.threads {
+            thread.wake.take();
         }
-        for file in &mut self.files {
-            if let Some(h) = file.handle.take()
+        for thread in &mut self.threads {
+            if let Some(h) = thread.handle.take()
                 && h.join().is_err()
             {
                 crate::log!(error, "search worker panicked during execution");
@@ -258,8 +290,8 @@ impl Drop for Search {
         // A writer unwinding from a panic may still hold a batch a thread
         // waits on; it ends on its own once the queue is gone.
         if std::thread::panicking() {
-            for file in &mut self.files {
-                file.wake.take();
+            for thread in &mut self.threads {
+                thread.wake.take();
             }
             return;
         }
@@ -267,26 +299,41 @@ impl Drop for Search {
     }
 }
 
-/// A file thread reads the index the writer writes on one connection and
-/// writes its full-text file on another.
+/// How many prose changes are written before a commit while more wait: a
+/// commit makes a segment and settles its rows, so a long queue commits
+/// seldom, and one that is short commits at its end.
+const PROSE_COMMIT_ROWS: usize = 64_000;
+
+/// Where a thread writes its entries.
+enum Target {
+    /// The write connection of a full-text file and its page size.
+    File(Connection, u64),
+    /// The writer of the prose index, and what it has not committed.
+    Prose(
+        Box<crate::search::prose::Writer>,
+        crate::search::prose::queue::Written,
+    ),
+}
+
+/// A search thread reads the index the writer writes on a connection of its
+/// own and writes its entries to its [`Target`].
 pub(super) struct Worker {
-    file: usize,
+    part: Part,
     index_db: std::path::PathBuf,
     queue: Arc<WriterQueue>,
     stop: crate::cancellation::Cancellation,
     cache_mib: i64,
     /// The text a batch reads before it stops (it reads at least one row).
     batch_bytes: usize,
-    /// The index read connection, the file's write connection and its
-    /// page size.
-    opened: Option<(Connection, Connection, u64)>,
+    /// The index read connection and where the entries go.
+    opened: Option<(Connection, Target)>,
     /// Answers to settle requests sent and not yet received, oldest first.
     settling: std::collections::VecDeque<Receiver<Result<u64>>>,
 }
 
 impl Worker {
     pub(super) fn new(
-        file: usize,
+        part: Part,
         index_db: std::path::PathBuf,
         queue: Arc<WriterQueue>,
         stop: crate::cancellation::Cancellation,
@@ -294,7 +341,7 @@ impl Worker {
         batch_bytes: usize,
     ) -> Self {
         Self {
-            file,
+            part,
             index_db,
             queue,
             stop,
@@ -312,9 +359,11 @@ impl Worker {
         let mut after = None;
         loop {
             if !more {
-                if was_busy && let Some((index, file, _)) = self.opened.as_ref() {
+                if was_busy && let Some((index, target)) = self.opened.as_ref() {
                     crate::archive::shrink_memory(index);
-                    crate::archive::shrink_memory(file);
+                    if let Target::File(file, _) = target {
+                        crate::archive::shrink_memory(file);
+                    }
                     was_busy = false;
                 }
                 match wake.recv_timeout(std::time::Duration::from_secs(1)) {
@@ -370,7 +419,7 @@ impl Worker {
             Err(error) => {
                 self.restart(after);
                 if !matches!(error, StoreError::WriterGone | StoreError::ScopeChanged) {
-                    crate::log!(warning, "search thread {}: {error}", self.file);
+                    crate::log!(warning, "search thread {}: {error}", self.part);
                 }
                 false
             }
@@ -386,7 +435,7 @@ impl Worker {
             Ok(()) => true,
             Err(error) => {
                 if !matches!(error, StoreError::WriterGone) {
-                    crate::log!(warning, "search thread {}: {error}", self.file);
+                    crate::log!(warning, "search thread {}: {error}", self.part);
                 }
                 false
             }
@@ -401,8 +450,18 @@ impl Worker {
         index.pragma_update(None, "cache_size", -(self.cache_mib * 1024))?;
         let stop = self.stop.clone();
         crate::cancellation::interrupt_on(&index, move || stop.check())?;
+        let number = match self.part {
+            Part::Output(number) => number,
+            Part::Prose => {
+                let prose = crate::search::files::prose(&index)?
+                    .ok_or_else(|| StoreError::internal("the index names no prose index"))?;
+                let writer = Box::new(crate::search::prose::Writer::new(prose)?);
+                self.opened = Some((index, Target::Prose(writer, Default::default())));
+                return Ok(());
+            }
+        };
         let path = crate::search::files::paths(&index)?
-            .and_then(|paths| paths.into_iter().nth(self.file))
+            .and_then(|paths| paths.into_iter().nth(number))
             .ok_or_else(|| StoreError::internal("the index names no full-text file on disk"))?;
         let file = crate::archive::open_write(&path, self.cache_mib)?;
         file.busy_timeout(crate::archive::BUSY_TIMEOUT)?;
@@ -412,7 +471,7 @@ impl Worker {
         file.pragma_update(None, "wal_autocheckpoint", 0)?;
         let page: u64 = file.query_row("PRAGMA main.page_size", [], |row| row.get(0))?;
         crate::archive::count_log_frames(&file);
-        self.opened = Some((index, file, page));
+        self.opened = Some((index, Target::File(file, page)));
         Ok(())
     }
 
@@ -472,24 +531,90 @@ impl Worker {
             .and_then(|settled| settled.map(|_| ()))
     }
 
+    /// Writes the entries of the next queue rows after `after`, up to
+    /// `through`, and asks the writer to settle what they answer. Returns
+    /// the last row read, or `None` at the end.
     fn batch(&mut self, after: SearchKey, through: SearchKey) -> Result<Option<SearchKey>> {
         self.stop.check()?;
         if self.settling.len() >= SETTLES_IN_FLIGHT {
             self.wait_oldest()?;
         }
-        let (index, file, page) = self.opened.as_ref().expect("search index was opened");
         let kind = if through == LAST_SEARCH_KEY {
             "background"
         } else {
             "finish"
         };
         crate::fault::check("search.read_queue", kind)?;
+        if after == FIRST_SEARCH_KEY {
+            self.settle_unfinished()?;
+        }
+        let written = match self.part {
+            Part::Output(number) => self.output_batch(number, after, through, kind),
+            Part::Prose => {
+                let written = self.prose_batch(after, through, kind);
+                if written.is_err() {
+                    // The writer still holds entries of the failed batch,
+                    // and one that failed takes no more. What it had not
+                    // committed is still queued.
+                    self.opened = None;
+                }
+                written
+            }
+        }?;
+        let Some((last, written)) = written else {
+            return Ok(None);
+        };
+        self.settle(written)?;
+        // A later commit that overtook this read leaves its queue row for
+        // ordinary catch-up. It cannot keep the older request here.
+        Ok(Some(last))
+    }
+
+    /// Asks the writer to settle the queue rows `written` answers.
+    fn settle(&mut self, written: crate::text_rows::WrittenEntries) -> Result<()> {
+        if !written.is_empty() {
+            let (reply, answer) = sync_channel(1);
+            self.queue
+                .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
+            self.settling.push_back(answer);
+        }
+        Ok(())
+    }
+
+    /// Commits and settles what a walk that stopped early wrote, before
+    /// another starts from the first row. Read again, a row would have two
+    /// settles, and the second could answer a change queued after the first.
+    fn settle_unfinished(&mut self) -> Result<()> {
+        let Some((_, Target::Prose(writer, written))) = self.opened.as_mut() else {
+            return Ok(());
+        };
+        if written.rows.is_empty() {
+            return Ok(());
+        }
+        let paths = Some(self.queue.location.paths());
+        let rows = crate::search::prose::queue::commit(writer, written, paths)
+            // The writer that failed takes no more.
+            .inspect_err(|_| self.opened = None)?;
+        self.settle(crate::text_rows::WrittenEntries::Prose(rows))?;
+        self.settled()
+    }
+
+    fn output_batch(
+        &mut self,
+        number: usize,
+        after: SearchKey,
+        through: SearchKey,
+        kind: &str,
+    ) -> Result<Option<(SearchKey, crate::text_rows::WrittenEntries)>> {
+        let Some((index, Target::File(file, page))) = self.opened.as_ref() else {
+            return Err(StoreError::internal("a search file was not opened"));
+        };
         let entries = crate::text_rows::pending_entries(
             index,
             self.batch_bytes,
             after,
             through,
-            Some(self.file),
+            Some(number),
         )?;
         let Some(last) = entries.last_key() else {
             return Ok(None);
@@ -510,18 +635,38 @@ impl Worker {
             )
         {
             // A failed copy loses nothing: the log stays for the next one.
-            crate::log!(
-                warning,
-                "search thread {}: copying its log: {error}",
-                self.file
-            );
+            crate::log!(warning, "search thread {number}: copying its log: {error}");
         }
-        let (reply, answer) = sync_channel(1);
-        self.queue
-            .send(IndexWriterMessage::SearchSettle(Box::new(written), reply))?;
-        self.settling.push_back(answer);
-        // A later commit that overtook this read leaves its queue row for
-        // ordinary catch-up. It cannot keep the older request here.
-        Ok(Some(last))
+        Ok(Some((last, written)))
+    }
+
+    fn prose_batch(
+        &mut self,
+        after: SearchKey,
+        through: SearchKey,
+        kind: &str,
+    ) -> Result<Option<(SearchKey, crate::text_rows::WrittenEntries)>> {
+        use crate::search::prose::queue;
+        let Some((index, Target::Prose(writer, written))) = self.opened.as_mut() else {
+            return Err(StoreError::internal("the prose index was not opened"));
+        };
+        let changes = queue::pending(index, self.batch_bytes, after, through)?;
+        let end = changes.last;
+        let last = changes.changes.last().map(|change| change.key);
+        if last.is_none() && written.rows.is_empty() {
+            return Ok(None);
+        }
+        crate::fault::check("search.before_apply", kind)?;
+        self.stop.check()?;
+        queue::write(writer, changes, written)?;
+        let rows = if end || written.rows.len() >= PROSE_COMMIT_ROWS {
+            queue::commit(writer, written, Some(self.queue.location.paths()))?
+        } else {
+            vec![]
+        };
+        Ok(Some((
+            last.unwrap_or(after),
+            crate::text_rows::WrittenEntries::Prose(rows),
+        )))
     }
 }
