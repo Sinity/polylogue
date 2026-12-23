@@ -1,6 +1,8 @@
 //! Where each model response worked, from the directories tool calls name
 //! ([`polylogue_model::place`]). A response takes the first that applies:
-//! the directories of its own calls (`stated`); the nearest later, then the
+//! the directories its own calls work in or read with a file tool
+//! (`stated`); the absolute paths among its commands' arguments
+//! (`command`); the nearest later, then the
 //! nearest earlier statement in the same turn (`same_turn`); the last
 //! statement of an earlier turn (`carried`); and otherwise `start`, which a
 //! reader resolves to the session's first directory: that comes from the
@@ -26,6 +28,7 @@ type Places = BTreeSet<String>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Basis {
     Stated,
+    Command,
     SameTurn,
     Carried,
     Start,
@@ -35,6 +38,7 @@ impl Basis {
     fn as_str(self) -> &'static str {
         match self {
             Self::Stated => "stated",
+            Self::Command => "command",
             Self::SameTurn => "same_turn",
             Self::Carried => "carried",
             Self::Start => "start",
@@ -115,11 +119,17 @@ impl State {
         }
     }
 
-    /// The directories the message's calls name, counted.
-    fn count(&mut self, message: &MessageRow) -> Places {
-        let mut named = Places::new();
+    /// The directories the message's calls name, counted, and how: those
+    /// only among a command's arguments answer where the calls state none.
+    fn count(&mut self, message: &MessageRow) -> (Places, Basis) {
+        let mut stated = Places::new();
+        let mut in_arguments = Places::new();
         for call in &message.calls {
-            let CallDirectories { worked, mentioned } = call_directories(
+            let CallDirectories {
+                worked,
+                mentioned,
+                arguments,
+            } = call_directories(
                 call.action
                     .as_deref()
                     .and_then(ToolAction::from_name)
@@ -128,7 +138,11 @@ impl State {
                 call.path.as_deref(),
                 call.command.as_deref(),
             );
-            for (directories, ran) in [(worked, true), (mentioned, false)] {
+            for (directories, ran, named) in [
+                (worked, true, &mut stated),
+                (mentioned, false, &mut stated),
+                (arguments, false, &mut in_arguments),
+            ] {
                 for directory in directories {
                     let used = self.used.entry(directory.clone()).or_default();
                     if ran {
@@ -144,7 +158,11 @@ impl State {
                 }
             }
         }
-        named
+        if stated.is_empty() {
+            (in_arguments, Basis::Command)
+        } else {
+            (stated, Basis::Stated)
+        }
     }
 }
 
@@ -180,12 +198,12 @@ impl OrderedSummary for Work {
             "model" if m.own => state.after_prompt = false,
             _ => {}
         }
-        let named = state.count(m);
+        let (named, basis) = state.count(m);
         if !named.is_empty() {
             if let Some(open) = state.open.take() {
                 state.say(open, &named, Basis::SameTurn, found);
             }
-            state.say(m.order.clone(), &named, Basis::Stated, found);
+            state.say(m.order.clone(), &named, basis, found);
             state.turn = named;
         } else if m.written_by == "model" && state.open.is_none() {
             state.open = Some(m.order.clone());

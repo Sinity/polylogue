@@ -4,7 +4,7 @@ fn shell(command: &str) -> (Vec<String>, Vec<String>) {
     let found = call_directories(ToolAction::Shell, None, None, Some(command));
     (
         found.worked.into_iter().collect(),
-        found.mentioned.into_iter().collect(),
+        found.arguments.into_iter().collect(),
     )
 }
 

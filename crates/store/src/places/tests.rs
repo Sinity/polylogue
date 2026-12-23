@@ -582,6 +582,60 @@ fn responses_take_the_nearest_evidence_and_shared_work_stays_whole() {
     );
 }
 
+/// A path among a command's arguments says less than where a call ran: it
+/// answers under its own basis, and only where nothing else is stated.
+#[test]
+fn paths_in_commands_have_a_basis_of_their_own() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/w/api", Some("https://example.org/acme/api"), &[]),
+            checkout("/w/web", Some("https://example.org/acme/web"), &[]),
+        ],
+    );
+    let shell = |call: &str, command: &str| vec![shell_block(call, command)];
+    let mut messages = vec![
+        asks("p1", "s", 1),
+        says("m1", "s", 1, shell("c1", "cat /w/api/a.rs")),
+        says(
+            "m2",
+            "s",
+            1,
+            shell("c2", "cd /w/web && diff a.ts /w/api/a.ts"),
+        ),
+        says(
+            "m3",
+            "s",
+            1,
+            vec![
+                file("c3", ToolAction::FileRead, "/w/web/a.ts"),
+                shell_block("c4", "wc /w/api/a.rs"),
+            ],
+        ),
+        says("m4", "s", 1, shell("c5", "diff /w/api/a.rs /w/web/a.ts")),
+    ];
+    for (n, m) in messages.iter_mut().enumerate() {
+        m.at = Timestamp::from_unix_ms(YEAR + DAY + n as i64 * 1000);
+    }
+    w.write_session(session("s", "/w/web", 1), messages);
+    let answers: Vec<Json> = rows(
+        &w,
+        "messages where written_by:model | sort by at",
+        &["worked_in", "work_basis"],
+    );
+    let expected = [
+        ("api", "command"),
+        ("web", "stated"),
+        ("web", "stated"),
+        ("api + web", "command"),
+    ]
+    .map(|(place, basis)| serde_json::json!({"worked_in": place, "work_basis": basis}));
+    assert_eq!(answers, expected);
+    // A call still answers for every directory it names.
+    assert_eq!(rows(&w, "tool_calls where repo:api", &["tool"]).len(), 4);
+}
+
 /// A temporary directory says nothing, not even as the start.
 #[test]
 fn work_with_no_evidence_is_unknown() {

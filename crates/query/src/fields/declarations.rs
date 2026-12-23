@@ -934,8 +934,8 @@ macro_rules! polylogue_field_declarations {
             MessagesWorkBasis = v(
                     Messages,
                     "work_basis",
-                    &["stated", "same_turn", "carried", "start", "unknown"],
-                    "how worked_in is known: its own calls, the turn's, an earlier turn's, or the starting directory",
+                    &["stated", "command", "same_turn", "carried", "start", "unknown"],
+                    "how worked_in is known: its own calls, paths in its commands, the turn's, an earlier turn's, or the starting directory",
                 )
                 .stored_unknown("unknown")
                 => Rule::NONE.sql_fn(|a| places::response_basis(&a.m, &a.s)),

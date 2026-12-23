@@ -206,7 +206,8 @@ The nearest directory at or above a path that these cover gives its repository a
 
 | `work_basis` | from |
 |---|---|
-| `stated` | the directories its own calls name |
+| `stated` | its own calls: a working directory, `cd DIR`, `git -C DIR`, a file tool's path |
+| `command` | absolute paths among its commands' arguments, where its calls state nothing else |
 | `same_turn` | the nearest later statement in the turn, else the nearest earlier one |
 | `carried` | the last statement of an earlier turn |
 | `start` | the session's first directory |

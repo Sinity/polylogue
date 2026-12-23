@@ -114,14 +114,18 @@ pub struct CallDirectories {
     /// Where the call ran or what it changed: its own working directory, a
     /// `cd` or `git -C`, the directory of a file it wrote.
     pub worked: BTreeSet<String>,
-    /// Directories it only read, searched or named as an argument.
+    /// Directories whose files a file tool only read or searched.
     pub mentioned: BTreeSet<String>,
+    /// Directories of absolute paths among a command's arguments: what the
+    /// command did there is not known.
+    pub arguments: BTreeSet<String>,
 }
 
 impl CallDirectories {
     pub fn all(self) -> BTreeSet<String> {
         let mut all = self.worked;
         all.extend(self.mentioned);
+        all.extend(self.arguments);
         all
     }
 }
@@ -194,6 +198,7 @@ pub fn call_directories(
         add(&mut found.worked, base.as_deref());
     }
     found.mentioned = &found.mentioned - &found.worked;
+    found.arguments = &(&found.arguments - &found.worked) - &found.mentioned;
     found
 }
 
@@ -244,7 +249,7 @@ fn mention(found: &mut CallDirectories, arg: &str) {
         && !named.contains(['\n', '|', '<', '>', '(', ')', '"', '\'', ',', '\\'])
         && let Some(path) = resolve(None, named)
     {
-        add(&mut found.mentioned, file_or_directory(&path));
+        add(&mut found.arguments, file_or_directory(&path));
     }
 }
 
