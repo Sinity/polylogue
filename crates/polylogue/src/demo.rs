@@ -157,6 +157,12 @@ fn run(directory: &Path, startup: &crate::config::Startup) -> Result<Tour, Strin
         ]}),
         polylogue_store::user_writes::new_request_id(),
     ))?;
+    // An import answers when its files are read; their text enters the search
+    // index a moment later.
+    let written = runtime.daemon.writer().flush().map_err(|e| e.to_string())?;
+    if let Some(failure) = polylogue_model::Failure::joined(&written.errors) {
+        return Err(failure.message);
+    }
     let preparation_seconds = preparing.elapsed().as_secs_f64();
     let mut steps = Vec::new();
     for (title, description, request) in walkthrough() {
