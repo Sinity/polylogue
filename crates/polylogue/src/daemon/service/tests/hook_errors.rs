@@ -126,7 +126,7 @@ fn hook_failures_reach_mcp_reads_and_budgeted_pages() {
         } else {
             root = Some(target);
         }
-        let [crate::protocol::line::Step::Read(step)] = arguments.steps.as_slice() else {
+        let [crate::protocol::verbs::Step::Read(step)] = arguments.steps.as_slice() else {
             panic!("one read")
         };
         assert!(

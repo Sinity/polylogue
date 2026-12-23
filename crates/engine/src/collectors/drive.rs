@@ -18,10 +18,11 @@
 
 use polylogue_model::{JsonExt, Timestamp};
 use polylogue_sources::ai_studio::drive_attachments::decode;
+use reqwest::blocking::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -150,10 +151,23 @@ fn check_stop(stop: &AtomicBool) -> Result<(), DriveError> {
     Ok(())
 }
 
+/// Why a request failed, down to its first cause. The address is left out: a
+/// caller that names one names the address it asked for.
+pub fn http_reason(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut reason = error.to_string();
+    let mut cause = std::error::Error::source(&error);
+    while let Some(error) = cause {
+        reason = format!("{reason}: {error}");
+        cause = error.source();
+    }
+    reason
+}
+
 /// Drive's API with one access token.
 struct Api<'a> {
     stop: &'a AtomicBool,
-    agent: ureq::Agent,
+    client: Client,
     token: String,
     base: String,
 }
@@ -163,36 +177,22 @@ impl Api<'_> {
         format!("{}{path}", self.base)
     }
 
-    fn response(
-        &self,
-        path: &str,
-        query: &[(&str, &str)],
-    ) -> Result<ureq::http::Response<ureq::Body>, DriveError> {
+    fn response(&self, path: &str, query: &[(&str, &str)]) -> Result<Response, DriveError> {
         check_stop(self.stop)?;
         let url = self.url(path);
-        let mut request = self
-            .agent
+        let response = self
+            .client
             .get(&url)
-            .header("Authorization", &format!("Bearer {}", self.token));
-        for (key, value) in query {
-            request = request.query(*key, *value);
-        }
-        let mut response = request
-            .config()
-            .http_status_as_error(false)
-            .build()
-            .call()
-            .map_err(|error| DriveError::Http(url.clone(), error.to_string()))?;
+            .bearer_auth(&self.token)
+            .query(query)
+            .send()
+            .map_err(|error| DriveError::Http(url.clone(), http_reason(error)))?;
         let status = response.status();
         if status.is_client_error() || status.is_server_error() {
+            let mut body = Vec::new();
             let revision_download_denied = status.as_u16() == 403
-                && response
-                    .body_mut()
-                    .with_config()
-                    .limit(16 * 1024)
-                    .read_to_vec()
-                    .ok()
-                    .is_some_and(|body| is_revision_download_denial(&body));
+                && response.take(16 * 1024).read_to_end(&mut body).is_ok()
+                && is_revision_download_denial(&body);
             return Err(DriveError::Status {
                 url,
                 code: status.as_u16(),
@@ -204,11 +204,9 @@ impl Api<'_> {
 
     fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, DriveError> {
         self.response(path, query)?
-            .body_mut()
-            .with_config()
-            .limit(u64::MAX)
-            .read_to_vec()
-            .map_err(|e| DriveError::Http(self.url(path), e.to_string()))
+            .bytes()
+            .map(Vec::from)
+            .map_err(|error| DriveError::Http(self.url(path), http_reason(error)))
     }
 
     fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Json, DriveError> {
@@ -438,14 +436,14 @@ fn is_prompt(entry: &Json) -> bool {
 impl Drive {
     pub fn sync(&self, stop: &AtomicBool) -> Result<SyncReport, DriveError> {
         check_stop(stop)?;
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
             .build()
-            .into();
-        let token = self.access_token(&agent)?;
+            .map_err(|error| DriveError::Http(self.endpoints.api.clone(), http_reason(error)))?;
+        let token = self.access_token(&client)?;
         let api = Api {
             stop,
-            agent,
+            client,
             token,
             base: self.endpoints.api.clone(),
         };
@@ -636,7 +634,7 @@ impl Drive {
             .collect())
     }
 
-    fn access_token(&self, agent: &ureq::Agent) -> Result<String, DriveError> {
+    fn access_token(&self, client: &Client) -> Result<String, DriveError> {
         let err = |m: String| DriveError::Token(self.token_path.clone(), m);
         let raw = std::fs::read(&self.token_path).map_err(|error| {
             err(if error.kind() == std::io::ErrorKind::NotFound {
@@ -654,14 +652,15 @@ impl Drive {
         if let Some(secret) = user.client_secret.as_deref() {
             form.push(("client_secret", secret));
         }
-        let mut resp = agent
+        let reply = client
             .post(&self.endpoints.token)
-            .send_form(form)
-            .map_err(|e| err(format!("refresh failed: {e}")))?;
-        let v: serde_json::Value = resp
-            .body_mut()
-            .read_json()
-            .map_err(|e| err(format!("refresh reply: {e}")))?;
+            .form(&form)
+            .send()
+            .and_then(Response::error_for_status)
+            .map_err(|error| err(format!("refresh failed: {}", http_reason(error))))?;
+        let v: serde_json::Value = reply
+            .json()
+            .map_err(|error| err(format!("refresh reply: {}", http_reason(error))))?;
         v.str("access_token")
             .map(str::to_owned)
             .ok_or_else(|| err("refresh reply has no access_token".into()))

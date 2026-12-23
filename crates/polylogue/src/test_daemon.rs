@@ -509,7 +509,7 @@ pub(crate) fn read_call(request: polylogue_reading::ReadRequest) -> Call {
             .iter()
             .map(ToString::to_string)
             .collect(),
-        steps: vec![crate::protocol::line::Step::Read(Box::new(step))],
+        steps: vec![crate::protocol::verbs::Step::Read(Box::new(step))],
         ..Default::default()
     };
     Call::new(

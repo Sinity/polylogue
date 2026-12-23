@@ -25,7 +25,7 @@ fn first_page(daemon: &Daemon) -> String {
     serde_json::to_string(&crate::test_answers::read(answer).document).unwrap()
 }
 
-fn resident(daemon: &Daemon) -> crate::protocol::status::Resident {
+fn resident(daemon: &Daemon) -> polylogue_store::ResidentSummary {
     daemon.warm.summary().resident.expect("a preparation ran")
 }
 

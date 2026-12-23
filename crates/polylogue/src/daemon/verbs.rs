@@ -1,8 +1,7 @@
-//! The verbs of a line. Each verb is a [`Verb`]: its step type, which rows
-//! it accepts, the smallest tool that may run it, what it does on the
-//! selection the line resolved once, and what it would do under a dry run.
-//! [`verbs!`] declares the line's [`Step`] from the list of verbs, so a verb
-//! is added in one place.
+//! What the verbs of a line do. Each verb is a [`Verb`]: its step type,
+//! which rows it accepts, what it does on the selection the line resolved
+//! once, and what it would do under a dry run. The protocol declares the
+//! verbs themselves ([`Step`]).
 pub(crate) mod act;
 pub(crate) mod annotate;
 pub(crate) mod brief;
@@ -13,153 +12,86 @@ pub(crate) mod read;
 pub(crate) mod resume;
 pub(crate) mod save;
 
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::*;
-use command_surface::{Answer, JsonSchema, Outcome, StepDeclarations};
+use crate::protocol::verbs::{LineVerb, Step};
+use command_surface::{Answer, Outcome};
 use polylogue_model::{Reason, Reference};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// One verb of a line.
 pub(crate) trait Verb {
-    type Step;
-    const NAME: &'static str;
+    type Step: LineVerb;
     const ROWS: RowRule;
-    /// The smallest tool that may run the step.
-    const ACCESS: ToolAccess;
-    /// It needs a person at a terminal, so no MCP tool offers it.
-    const NEEDS_A_PERSON: bool = false;
-    /// Lines `help VERB` shows as examples.
-    const EXAMPLES: &'static [&'static str] = &[];
     fn run(step: Self::Step, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure>;
     /// What the step would do on these rows; the dry run writes and sends nothing.
     fn would(step: &Self::Step, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
         let _ = (step, call);
-        Ok(format!("would {} {}", Self::NAME, selection.described()))
+        Ok(format!(
+            "would {} {}",
+            Self::Step::NAME,
+            selection.described()
+        ))
     }
 }
 
-/// Declares the line's [`Step`] from its verbs, in the order of the verb
-/// table: each variant's step type and the [`Verb`] that runs it. A boxed
-/// step is marked `boxed`.
+/// Which verb runs each step.
 macro_rules! verbs {
-    ($($variant:ident($step:ty $(, $boxed:ident)?) => $verb:ty;)+) => {
-        /// One verb of a line with its options.
-        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-        #[serde(tag = "verb", rename_all = "kebab-case")]
-        pub enum Step {
-            $($variant(verbs!(@type $step $(, $boxed)?)),)+
-        }
-
-        impl Step {
-            /// The verb as written on every surface.
-            pub fn verb(&self) -> &'static str {
-                match self {
-                    $(Self::$variant(_) => <$verb as Verb>::NAME,)+
-                }
-            }
-
-            /// The smallest tool that may run this step.
-            pub fn access(&self) -> ToolAccess {
-                if crate::daemon::service::line::sends::acts(self) {
-                    return ToolAccess::Act;
-                }
-                match self {
-                    $(Self::$variant(_) => <$verb as Verb>::ACCESS,)+
-                }
-            }
-
-            /// Which rows the step's verb acts on.
-            pub(crate) fn rows(&self) -> RowRule {
-                match self {
-                    $(Self::$variant(_) => <$verb as Verb>::ROWS,)+
-                }
-            }
-
-            /// Runs the step; an answer that failed is the step's failure.
-            pub(crate) fn run(
-                self,
-                selection: &Selection,
-                call: &Call<'_>,
-            ) -> Result<StepDone, Failure> {
-                match self {
-                    $(Self::$variant(step) => {
-                        <$verb as Verb>::run(verbs!(@own step $(, $boxed)?), selection, call)
-                    })+
-                }
-                .and_then(StepDone::checked)
-            }
-
-            /// What the step would do, or the refusal it would meet.
-            pub(crate) fn would(
-                &self,
-                selection: &Selection,
-                call: &Call<'_>,
-            ) -> Result<String, Failure> {
-                match self {
-                    $(Self::$variant(step) => <$verb as Verb>::would(step, selection, call),)+
-                }
+    ($($variant:ident $(($boxed:ident))? => $verb:ty;)+) => {
+        /// Which rows the step's verb acts on.
+        pub(crate) fn rows(step: &Step) -> RowRule {
+            match step {
+                $(Step::$variant(_) => <$verb as Verb>::ROWS,)+
             }
         }
 
-        /// The examples `help VERB` shows for `verb`.
-        pub fn examples(verb: &str) -> &'static [&'static str] {
-            $(if verb == <$verb as Verb>::NAME {
-                return <$verb as Verb>::EXAMPLES;
-            })+
-            &[]
+        /// Runs the step; an answer that failed is the step's failure.
+        pub(crate) fn run(
+            step: Step,
+            selection: &Selection,
+            call: &Call<'_>,
+        ) -> Result<StepDone, Failure> {
+            match step {
+                $(Step::$variant(step) => <$verb as Verb>::run(
+                    verbs!(@own step $(, $boxed)?),
+                    selection,
+                    call,
+                ),)+
+            }
+            .and_then(StepDone::checked)
         }
 
-        /// Every verb's declaration, in the order of the verb table: its
-        /// fields, the access a line holding it needs, and whether an
-        /// agent's tool offers it.
-        pub fn declarations() -> StepDeclarations {
-            fn declare<A: DeserializeOwned + JsonSchema>(
-                steps: &mut StepDeclarations,
-                verb: &str,
-                access: ToolAccess,
-                needs_a_person: bool,
-            ) {
-                command_surface::arguments_from_schema(schemars::schema_for!(A).as_value(), false)
-                    .and_then(|arguments| steps.declare::<A>(verb, access.surface(), arguments))
-                    .and_then(|()| if needs_a_person { steps.person_only(verb) } else { Ok(()) })
-                    .unwrap_or_else(|failure| panic!("{verb}: {}", failure.message));
+        /// What the step would do, or the refusal it would meet.
+        pub(crate) fn would(
+            step: &Step,
+            selection: &Selection,
+            call: &Call<'_>,
+        ) -> Result<String, Failure> {
+            match step {
+                $(Step::$variant(step) => <$verb as Verb>::would(step, selection, call),)+
             }
-            let mut steps = StepDeclarations::default();
-            $(declare::<$step>(
-                &mut steps,
-                <$verb as Verb>::NAME,
-                <$verb as Verb>::ACCESS,
-                <$verb as Verb>::NEEDS_A_PERSON,
-            );)+
-            steps
-                .cli_selection("selection", "references")
-                .line_options(&[command_surface::LineOption::All, command_surface::LineOption::DryRun])
         }
     };
-    (@type $step:ty, boxed) => { Box<$step> };
-    (@type $step:ty) => { $step };
     (@own $value:ident, boxed) => { *$value };
     (@own $value:ident) => { $value };
 }
 
 verbs! {
-    Read(ReadStep, boxed) => read::Read;
-    Pick(PickStep) => Pick;
-    Brief(BriefStep) => brief::Brief;
-    Note(NoteStep, boxed) => annotate::Note;
-    ImportLines(ImportLinesStep) => annotate::ImportLines;
-    Tag(TagStep) => annotate::Tag;
-    Edit(EditStep) => annotate::Edit;
-    Withdraw(WithdrawStep) => annotate::Withdraw;
-    Judge(JudgeStep) => annotate::Judge;
-    Save(SaveStep, boxed) => save::Save;
-    Send(SendStep) => act::Send;
-    Answer(AnswerStep) => act::Answer;
-    Interrupt(InterruptStep) => act::Interrupt;
-    Resume(ResumeStep) => resume::Resume;
+    Read(boxed) => read::Read;
+    Pick => Pick;
+    Brief => brief::Brief;
+    Note(boxed) => annotate::Note;
+    ImportLines => annotate::ImportLines;
+    Tag => annotate::Tag;
+    Edit => annotate::Edit;
+    Withdraw => annotate::Withdraw;
+    Judge => annotate::Judge;
+    Save(boxed) => save::Save;
+    Send => act::Send;
+    Answer => act::Answer;
+    Interrupt => act::Interrupt;
+    Resume => resume::Resume;
 }
 
 /// Which rows a verb acts on.
@@ -397,11 +329,7 @@ pub(crate) fn sessions(
 pub(crate) struct Pick;
 impl Verb for Pick {
     type Step = PickStep;
-    const NAME: &'static str = "pick";
-    const EXAMPLES: &'static [&'static str] = &["polylogue 'repo:morrow' pick read"];
     const ROWS: RowRule = RowRule::Any;
-    const ACCESS: ToolAccess = ToolAccess::Read;
-    const NEEDS_A_PERSON: bool = true;
     fn run(_: Self::Step, _: &Selection, _: &Call<'_>) -> Result<StepDone, Failure> {
         Err(refused_pick())
     }

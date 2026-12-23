@@ -305,6 +305,18 @@ fn chain_counts_follow_formats_lengths_and_states() {
             ),
         ]
     );
+    // The other readers of a chain's length take the same revision's.
+    assert_eq!(
+        reader.stored_input("chains", Some(1)).unwrap(),
+        Some((1, 7))
+    );
+    assert_eq!(
+        reader.stored_input("chains", Some(3)).unwrap(),
+        Some((3, 11))
+    );
+    let range = |end| crate::staging::require_range(reader.conn().unwrap(), "chains", 1, 0..end);
+    assert!(range(7).is_ok());
+    assert!(matches!(range(8), Err(crate::StoreError::NotFound(_))));
     for id in ["preferred", "commit", "tie"] {
         assert_eq!(for_input(id)[0].1, "declared");
     }

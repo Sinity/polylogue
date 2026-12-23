@@ -7,12 +7,10 @@ pub(crate) mod calling_process;
 pub mod changes;
 pub(crate) mod completion;
 pub(crate) mod follow;
-pub(crate) mod invocation;
 pub(crate) mod line;
 pub mod local;
 mod paged;
 pub mod picker;
-pub mod print;
 pub(crate) mod run_line;
 pub(crate) mod schema;
 pub(crate) mod staged_file;
@@ -44,7 +42,7 @@ pub fn command() -> clap::Command {
         .styles(clap::builder::Styles::plain())
         .version(version())
         .about("Search, read and measure your AI sessions");
-    for option in &invocation::GLOBAL_OPTIONS {
+    for option in &crate::invocation::GLOBAL_OPTIONS {
         root = root.arg(option.clap_arg());
     }
     for c in COMMANDS.iter() {
@@ -436,7 +434,7 @@ fn admit_ready(
 }
 
 pub(crate) fn run_ready(
-    ready: &invocation::Ready,
+    ready: &crate::invocation::Ready,
     json: bool,
     output: crate::config::OutputConfig,
     client: impl FnOnce() -> Result<crate::config::Client, ExitCode>,
@@ -655,7 +653,7 @@ fn show(
                     };
                     eprint!(
                         "{}",
-                        print::diagnostic(&next.label, &line, None, policy.stderr_color())
+                        crate::print::diagnostic(&next.label, &line, None, policy.stderr_color())
                     );
                 }
             }
@@ -669,7 +667,7 @@ fn notes(notes: &[String], output: crate::config::OutputConfig) {
     for note in notes {
         eprint!(
             "{}",
-            print::diagnostic("note", note, None, output.stderr_color())
+            crate::print::diagnostic("note", note, None, output.stderr_color())
         );
     }
 }
@@ -726,7 +724,10 @@ pub fn status_output(
         let verification = status.verification.take();
         print!("{}", status_view(&status, client, &arguments));
         if let Some(found) = verification {
-            print!("{}", print::verification(&found, style(client.output)));
+            print!(
+                "{}",
+                crate::print::verification(&found, style(client.output))
+            );
         }
         return ExitCode::from(answer.exit_code());
     }
@@ -829,7 +830,7 @@ fn watch_status(
     loop {
         let frame = match &answer.outcome {
             command_surface::Outcome::Error(error) => {
-                print::diagnostic("", &error.message, None, client.output.stdout_color())
+                crate::print::diagnostic("", &error.message, None, client.output.stdout_color())
             }
             _ => match status_answer(&answer) {
                 Ok(status) => status_view(&status, client, arguments),
@@ -872,7 +873,7 @@ fn run_plan(plan: &crate::resume::Plan, output: crate::config::OutputConfig, rep
     let refused = |reason: &str| {
         let message = format!(
             "{reason}; continue with context instead: {}",
-            print::command_line(&plan.context_assisted)
+            crate::print::command_line(&plan.context_assisted)
         );
         failure_status(output, polylogue_model::Code::Refused, &message)
     };
@@ -963,7 +964,7 @@ pub(crate) fn fail_answer(
     if json {
         return json_answer(answer, output);
     }
-    eprint!("{}", print::failure(answer, output.stderr_color()));
+    eprint!("{}", crate::print::failure(answer, output.stderr_color()));
     ExitCode::from(answer.exit_code())
 }
 

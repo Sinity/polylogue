@@ -2,70 +2,16 @@
 //! source material and rendering a quotation never enter this path.
 use super::*;
 use crate::protocol::steps::SendStep;
+use crate::protocol::verbs::{Marker, markers};
 use polylogue_model::Author;
 
-struct Marker {
-    address: String,
-    message: String,
-    occurrence: usize,
-}
-
-fn markers(text: &str) -> Vec<Marker> {
-    let mut result = Vec::new();
-    for line in polylogue_model::markdown::marker_lines(text) {
-        let Some((address, body)) = line.head.strip_prefix("@[").and_then(|s| s.split_once(']'))
-        else {
-            continue;
-        };
-        if !body.is_empty() && !body.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let mut message = body.trim_start().to_owned();
-        if !line.continuation.is_empty() {
-            if !message.is_empty() {
-                message.push('\n');
-            }
-            message.push_str(&line.continuation);
-        }
-        result.push(Marker {
-            address: address.trim().into(),
-            message,
-            occurrence: line.occurrence,
-        });
-    }
-    result
-}
-
-fn authored(step: &Step) -> Option<&str> {
-    match step {
-        Step::Note(step) if !matches!(step.kind.as_deref(), Some("prompt" | "member")) => {
-            Some(&step.text)
-        }
-        Step::Edit(step) => step.text.as_deref(),
-        Step::Send(step) => Some(&step.text),
-        _ => None,
-    }
-}
-
-pub(crate) fn acts(step: &Step) -> bool {
-    authored(step).is_some_and(|text| !markers(text).is_empty())
-}
-
-pub(crate) fn needs_act(steps: &serde_json::Value) -> bool {
-    steps.as_array().is_some_and(|steps| {
-        steps
-            .iter()
-            .any(|raw| serde_json::from_value::<Step>(raw.clone()).is_ok_and(|step| acts(&step)))
-    })
-}
-
 pub(super) fn run(step: Step, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-    let Some(text) = authored(&step) else {
-        return step.run(selection, call);
+    let Some(text) = step.authored() else {
+        return verbs::run(step, selection, call);
     };
     let sends = markers(text);
     if sends.is_empty() {
-        return step.run(selection, call);
+        return verbs::run(step, selection, call);
     }
     let author = &call.invocation.authorship;
     if !matches!(
@@ -79,7 +25,7 @@ pub(super) fn run(step: Step, selection: &Selection, call: &Call<'_>) -> Result<
             "a bracketed send requires text authored by the operator or an agent",
         ));
     }
-    let mut done = step.run(selection, call)?;
+    let mut done = verbs::run(step, selection, call)?;
     let call = &Call {
         after_write: done.position.or(call.after_write),
         ..*call
@@ -173,7 +119,7 @@ fn send_new(
                     done.answer
                         .envelope
                         .notes
-                        .push(crate::cli::print::sent(report, TextStyle::Plain));
+                        .push(crate::print::sent(report, TextStyle::Plain));
                 }
                 if let Outcome::Degraded { missing, .. } = &reply.outcome {
                     problems.extend_from_slice(missing);

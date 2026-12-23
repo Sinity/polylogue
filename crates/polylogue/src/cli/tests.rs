@@ -251,7 +251,7 @@ fn captured_output_policy_reaches_query_and_error_renderers_per_sink() {
             "archived ANSI must remain inert"
         );
         assert!(text.contains("\\x1b[31m"));
-        let error = print::diagnostic(
+        let error = crate::print::diagnostic(
             "invalid_query",
             "stored \x1b[31m λ",
             Some("query λ"),
@@ -265,7 +265,7 @@ fn captured_output_policy_reaches_query_and_error_renderers_per_sink() {
         assert!(!error.contains("\x1b[31m"));
         assert!(error.contains("\\x1b[31m"));
         assert!(error.ends_with("polylogue: try: query λ\n"));
-        let json = print::json(data, style);
+        let json = crate::print::json(data, style);
         assert!(!json.contains('\x1b'));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&json).unwrap(),

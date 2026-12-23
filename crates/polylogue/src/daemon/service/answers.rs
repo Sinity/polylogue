@@ -2,6 +2,7 @@
 use super::Daemon;
 use crate::brief::{self, BriefRequest};
 use crate::daemon::Failure;
+use crate::protocol::ProductCode as _;
 use command_surface::{Answer, Outcome};
 use polylogue_model::user::{Delivery, StepWrite, UserWrite};
 use polylogue_model::{Cause, Code};
@@ -323,8 +324,8 @@ pub(crate) fn context(
                     .is_some_and(|limit| limit.check().is_err())
                     || answer.failure().is_some_and(|failure| {
                         matches!(
-                            failure.code.as_deref(),
-                            Some("deadline_exceeded" | "cancelled" | "scope_changed")
+                            failure.product_code(),
+                            Some(Code::DeadlineExceeded | Code::Cancelled | Code::ScopeChanged)
                         )
                     })) =>
         {
@@ -607,8 +608,7 @@ pub(crate) fn browser_refusal<T>(refused: crate::browser::actions::ChatActionRef
     error(refused.0, refused.message())
 }
 
-/// The immutable accepted intent, whether confirmed locally or pending in
-/// primary mode. The same ID with another intent remains a conflict.
+/// The accepted write of this request ID, when there is one. The same ID with another intent remains a conflict.
 pub(crate) fn accepted_write(
     intended: &UserWrite,
     call: &crate::daemon::handler::Call<'_>,

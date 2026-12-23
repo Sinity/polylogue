@@ -5,7 +5,7 @@ use crate::{AlternateRelation, Reference};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TextAlignment {
     pub source: Source,
@@ -13,7 +13,7 @@ pub struct TextAlignment {
     pub end: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlternateText {
     pub mark: AlternateMark,
@@ -30,15 +30,13 @@ pub struct AlternateText {
     pub alignment: Vec<TextAlignment>,
 }
 
-/// PresentationMapVisitor construction rejects ambiguity. The private index is derived from
+/// Construction rejects ambiguity. The private index is derived from
 /// the one public reference map, so a record with N bodies needs N body lookups.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(transparent)]
 pub struct PresentationMap(
     BTreeMap<Reference, AlternateText>,
-    #[serde(skip)]
-    #[schemars(skip)]
-    BTreeMap<BodyKey, Vec<Patch>>,
+    #[serde(skip)] BTreeMap<BodyKey, Vec<Patch>>,
 );
 type BodyKey = (String, Option<u64>);
 #[derive(Debug, Clone, PartialEq, Eq)]

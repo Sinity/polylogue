@@ -274,7 +274,7 @@ fn an_omitted_read_deadline_stays_default_in_the_next_call() {
         "the read step owns its continuation"
     );
     let rows: crate::protocol::line::Rows = serde_json::from_value(child.arguments).unwrap();
-    let [crate::protocol::line::Step::Read(read)] = rows.steps.as_slice() else {
+    let [crate::protocol::verbs::Step::Read(read)] = rows.steps.as_slice() else {
         panic!("one continued read")
     };
     assert!(read.cursor.is_some());

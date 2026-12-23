@@ -305,7 +305,7 @@ impl StatusSnapshot {
     }
 
     /// How long the pending work will take, from the samples so far.
-    pub(crate) fn time_left(&self) -> super::time_left::TimeLeft {
+    pub(crate) fn time_left(&self) -> crate::protocol::status::time_left::TimeLeft {
         self.progress.locked().time_left(std::time::Instant::now())
     }
 
@@ -386,9 +386,9 @@ struct StatusParts {
 pub(crate) fn with_time_left(
     missing: &mut [Missing],
     stages: &[Stage],
-    left: &super::time_left::TimeLeft,
+    left: &crate::protocol::status::time_left::TimeLeft,
 ) {
-    use super::time_left::WorkKind;
+    use crate::protocol::status::time_left::WorkKind;
     use polylogue_model::missing::MissingKind;
     for item in missing.iter_mut() {
         let estimate = match item.kind {
