@@ -193,7 +193,7 @@ The archive files, each written by exactly one writer
 |---|---|---|
 | `segments/NNNNNNNN.seg` | the bytes of every input revision, as content-addressed blobs in seekable zstd frames; a new segment starts after about 4 GiB | the inputs writer |
 | `inputs.db` | the capture record: segments and blobs, inputs, revisions, chains, extents, observations, container members, machines | the inputs writer |
-| `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices, chat actions and import jobs | the authored writer |
+| `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
 | `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
 

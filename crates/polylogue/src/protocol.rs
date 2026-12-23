@@ -331,7 +331,6 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         | Code::SubmissionConversationMismatch
         | Code::SinceIsADateOrTime
         | Code::UnknownOutcome
-        | Code::UnknownAttachment
         | Code::UnknownReport
         | Code::NotAVerb
         | Code::NeedsAll
@@ -356,7 +355,6 @@ pub fn kind(code: polylogue_model::Code) -> FailureKind {
         | Code::Stale
         | Code::ScopeChanged
         | Code::ResyncRequired
-        | Code::IdempotencyKeyReused
         | Code::ActionFinished
         | Code::NotTheClaimant
         | Code::StageOnlyActionCannotSubmit

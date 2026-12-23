@@ -2,7 +2,7 @@
 //! extension asks the archive about the conversations it sees.
 use crate::browser::actions::ActionSummary;
 use crate::browser::import_job::JobSummary;
-use polylogue_model::user::{ChatBinding, ChatClaim as Claim, ChatUpdate};
+use polylogue_model::chat::{ChatBinding, ChatClaim as Claim, ChatUpdate};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ pub struct HeldTurnAnswer {
 pub struct ChatAttachment {
     /// The chat action
     pub id: String,
-    /// The attachment's ID within the action
+    /// The attachment's `id` in the action: its position, from 0
     pub attachment: String,
     pub claim: Claim,
 }

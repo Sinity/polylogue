@@ -444,6 +444,7 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         };
         let request = crate::fixture::authored::operator_request(
             format!("delivery-{advice}"),

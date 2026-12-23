@@ -182,6 +182,7 @@ fn deliveries_show_their_recipient_event_sender_and_outcome() {
                 read_position: None,
                 channel: None,
                 control: None,
+                chat: None,
             }),
         );
         submit(

@@ -131,6 +131,7 @@ pub(super) fn start_session(
             read_position: None,
             channel: Some(Channel::Protocol),
             control: None,
+            chat: None,
         }),
     );
     if let Err(failure) = accepted {

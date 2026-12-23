@@ -436,6 +436,7 @@ fn delivery_filters_read_string_refs_and_structured_omissions_without_reparsing_
                     read_position: None,
                     channel: None,
                     control: None,
+                    chat: None,
                 }),
             ))
             .unwrap();
@@ -706,6 +707,7 @@ fn a_deliverys_outcome_is_its_furthest_event_not_its_latest() {
                 read_position: None,
                 channel: None,
                 control: None,
+                chat: None,
             }),
         );
     }

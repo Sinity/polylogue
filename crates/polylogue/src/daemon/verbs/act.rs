@@ -116,6 +116,7 @@ fn channel_words(way: Channel, session: &SessionId) -> &'static str {
         Channel::Inbox => {
             "the session's inbox socket, which wakes an idle session and acknowledges nothing"
         }
+        Channel::Browser => "the browser extension",
     }
 }
 

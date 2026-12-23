@@ -261,6 +261,7 @@ pub(crate) fn send(
                 read_position: None,
                 channel: chosen.as_ref().ok().copied(),
                 control: None,
+                chat: None,
             }),
         )?;
         if prepared.repeat {
@@ -280,6 +281,11 @@ pub(crate) fn send(
         };
         let waiting = match chosen {
             Err(reason) => not_sent(reason, None)?,
+            Ok(Channel::Browser) => {
+                return Err(Failure::internal(
+                    "a message to a session never goes through the browser extension",
+                ));
+            }
             Ok(Channel::Hook) => {
                 d.acts.hand_to_hook(session).map_err(Failure::io)?;
                 Waiting::Mailbox

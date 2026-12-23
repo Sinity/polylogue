@@ -1,12 +1,9 @@
-//! The units `import_jobs` and `chat_actions` list what the browser
-//! extension was asked to do, each row standing where its events leave it at
-//! the query's instant (docs/query.md, units and fields).
+//! What the browser extension was asked to do: the unit `import_jobs`, and
+//! the web-chat turns among `deliveries`, each row standing where its events
+//! leave it at the query's instant (docs/query.md, units and fields).
 use super::*;
-use polylogue_model::BlobHash;
-use polylogue_model::user::{
-    ChatBinding, ChatClaim, ChatUpdate, ImportJobCounts, ImportJobReport, NewChatAction,
-    NewImportJob, UserWrite,
-};
+use polylogue_model::chat::{ChatBinding, ChatClaim, ChatStepKind, ChatTurn, ChatUpdate};
+use polylogue_model::user::{Delivery, ImportJobCounts, ImportJobReport, NewImportJob, UserWrite};
 use polylogue_store::fixture::writer::WriterArchive;
 use serde_json::{Value, json};
 
@@ -177,23 +174,39 @@ fn import_jobs_unit_lists_provider_imports() {
     assert_eq!(ids("import_jobs where claimed_by:ext-3"), ["job-running"]);
 }
 
-fn action(id: &str, conversation: Option<&str>, submit: bool) -> UserWrite {
-    let needs_approval = submit && conversation.is_some();
-    UserWrite::ChatEnqueue(NewChatAction {
-        id: id.into(),
-        request_key: id.into(),
-        request_hash: BlobHash::of(id.as_bytes()),
-        request: json!({
-            "provider": "chatgpt",
-            "conversation": conversation,
-            "text": format!("turn {id}"),
-            "model": "synthetic-model",
-            "submit": submit,
-        }),
-        stage_only: !submit,
-        needs_approval,
-        attachments: vec![],
-    })
+/// Queues a turn and gives its delivery's ID.
+fn queue(
+    f: &mut WriterArchive,
+    before: i64,
+    text: &str,
+    conversation: Option<&str>,
+    submit: bool,
+) -> String {
+    let turn = UserWrite::Deliver(Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: conversation.map(|id| format!("chatgpt:{id}")),
+        sender: polylogue_model::DeliverySender::Act,
+        event: polylogue_model::DeliveryEvent::Message,
+        cwd: None,
+        text: text.into(),
+        refs: Vec::new(),
+        left_out: Vec::new(),
+        read_position: None,
+        channel: Some(polylogue_model::live::channel::Channel::Browser),
+        control: None,
+        chat: Some(Box::new(ChatTurn {
+            provider: "chatgpt".into(),
+            conversation: conversation.map(str::to_owned),
+            project: None,
+            model: Some("synthetic-model".into()),
+            effort: None,
+            submit,
+            needs_approval: submit && conversation.is_some(),
+            attachments: Vec::new(),
+        })),
+    });
+    let at = polylogue_model::Timestamp::from_unix_ms(NOW - before).unwrap();
+    f.user_at(turn, at).unwrap()
 }
 
 fn claim_action(by: &str) -> UserWrite {
@@ -201,38 +214,40 @@ fn claim_action(by: &str) -> UserWrite {
 }
 
 fn report_action(f: &WriterArchive, id: &str, by: &str, update: ChatUpdate) -> UserWrite {
-    let generation = f
-        .reads()
-        .unwrap()
-        .reader()
-        .unwrap()
-        .chat_action(id)
-        .unwrap()
-        .unwrap()
-        .events
-        .into_iter()
-        .find(|event| event.kind == "claimed")
-        .unwrap()
-        .request;
+    let reads = f.reads().unwrap();
+    let turn = reads.reader().unwrap().chat_turn(id).unwrap().unwrap();
+    let (claimed, _) = turn
+        .chat_steps()
+        .find(|(_, step)| step.step == ChatStepKind::Claimed)
+        .unwrap();
     UserWrite::ChatUpdate {
-        action: id.into(),
+        delivery: id.into(),
         claim: ChatClaim {
             by: by.into(),
-            generation,
+            generation: claimed.request.clone(),
         },
         update: Box::new(update),
     }
 }
 
+/// The `chat` object of each row `text` selects, with these parts of it.
+fn turns(f: &WriterArchive, text: &str, parts: &[&str]) -> Vec<Vec<Value>> {
+    let chats: Vec<Value> = rows(f, text)
+        .iter()
+        .map(|row| row["chat"].clone())
+        .collect();
+    table(&chats, parts)
+}
+
 #[test]
-fn chat_actions_unit_lists_turns() {
+fn deliveries_list_web_chat_turns_where_they_stand() {
     let mut f = WriterArchive::new();
     f.setting("browser.actions", "on");
-    at(&mut f, 950_000, action("drafted", None, false));
+    let drafted = queue(&mut f, 950_000, "drafted", None, false);
     at(&mut f, 940_000, claim_action("tab-a"));
-    let drafted = report_action(
+    let report = report_action(
         &f,
-        "drafted",
+        &drafted,
         "tab-a",
         ChatUpdate::Drafted {
             url: "https://chatgpt.com/".into(),
@@ -242,15 +257,15 @@ fn chat_actions_unit_lists_turns() {
             attachment_count: 0,
         },
     );
-    at(&mut f, 930_000, drafted);
+    at(&mut f, 930_000, report);
     // A submit into an existing conversation waits for the operator.
-    at(&mut f, 900_000, action("held", Some("conv-9"), true));
+    queue(&mut f, 900_000, "held", Some("conv-9"), true);
     // Sending began after the clock stepped back, then the claim expired.
-    at(&mut f, 800_000, action("sent", None, true));
+    let sent = queue(&mut f, 800_000, "sent", None, true);
     at(&mut f, 790_000, claim_action("tab-b"));
     let begin = report_action(
         &f,
-        "sent",
+        &sent,
         "tab-b",
         ChatUpdate::BeginSubmit {
             binding: ChatBinding {
@@ -262,92 +277,100 @@ fn chat_actions_unit_lists_turns() {
     );
     at(&mut f, 790_001, begin);
     // Claimed once the sending claim lapsed, before sending, and quiet
-    // since: back in the queue. One action is out at a time, so a held claim
+    // since: back in the queue. One turn is out at a time, so a held claim
     // is its own fixture below.
-    at(&mut f, 590_000, action("returned", None, false));
+    queue(&mut f, 590_000, "returned", None, false);
     at(&mut f, 580_000, claim_action("tab-d"));
-    let columns = [
-        "id",
-        "kind",
-        "state",
-        "phase",
-        "conversation",
-        "needs_approval",
-        "claimed_by",
-    ];
+    // Another delivery is no turn.
+    at(
+        &mut f,
+        570_000,
+        UserWrite::Delivered(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("codex:one".into()),
+            sender: polylogue_model::DeliverySender::Hook,
+            event: polylogue_model::DeliveryEvent::SessionStart,
+            cwd: None,
+            text: "a brief".into(),
+            refs: Vec::new(),
+            left_out: Vec::new(),
+            read_position: None,
+            channel: None,
+            control: None,
+            chat: None,
+        }),
+    );
+    let listed = rows(&f, "deliveries");
+    let outcomes: Vec<_> = table(&listed, &["outcome", "recipient"]);
     assert_eq!(
-        table(&rows(&f, "chat_actions"), &columns),
+        outcomes,
         [
-            vec![
-                json!("returned"),
-                json!("draft"),
-                json!("queued"),
-                json!("claimed"),
-                Value::Null,
+            [json!("delivered"), Value::Null],
+            [json!("prepared"), json!("chatgpt:conv-9")],
+            [json!("unknown"), Value::Null],
+            [json!("prepared"), Value::Null],
+            [json!("delivered"), json!("codex:one")],
+        ]
+    );
+    assert_eq!(listed[4]["chat"], Value::Null);
+    let parts = ["text", "submit", "state", "conversation", "claimed_by"];
+    let null = Value::Null;
+    assert_eq!(
+        turns(&f, "deliveries where NOT chat_state:unknown", &parts),
+        [
+            [
+                json!("drafted"),
                 json!(false),
-                Value::Null
+                json!("drafted"),
+                null.clone(),
+                null.clone()
             ],
-            vec![
-                json!("sent"),
-                json!("submit"),
-                json!("outcome_unknown"),
-                json!("sending"),
-                Value::Null,
-                json!(false),
-                Value::Null
-            ],
-            vec![
+            [
                 json!("held"),
-                json!("submit"),
-                json!("awaiting_approval"),
+                json!(true),
                 json!("awaiting_approval"),
                 json!("conv-9"),
-                json!(true),
-                Value::Null
+                null.clone()
             ],
-            vec![
-                json!("drafted"),
-                json!("draft"),
-                json!("drafted"),
-                json!("drafted"),
-                Value::Null,
+            [
+                json!("sent"),
+                json!(true),
+                json!("outcome_unknown"),
+                null.clone(),
+                null.clone()
+            ],
+            [
+                json!("returned"),
                 json!(false),
-                Value::Null
+                json!("queued"),
+                null.clone(),
+                null
             ],
         ]
     );
-    let ids = |text: &str| {
-        rows(&f, text)
-            .iter()
-            .map(|row| row["id"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(ids("chat_actions where state:awaiting_approval"), ["held"]);
-    assert_eq!(ids("chat_actions where state:queued"), ["returned"]);
-    assert_eq!(ids("chat_actions where \"turn sent\""), ["sent"]);
+    assert_eq!(
+        turns(
+            &f,
+            "deliveries where chat_state:(awaiting_approval|blocked)",
+            &["text"]
+        ),
+        [[json!("held")]]
+    );
 }
 
 #[test]
-fn a_renewed_chat_action_claim_names_its_holder() {
+fn a_renewed_claim_on_a_turn_names_its_holder() {
     let mut f = WriterArchive::new();
     f.setting("browser.actions", "on");
-    at(&mut f, 650_000, action("claimed", None, false));
+    let claimed = queue(&mut f, 650_000, "claimed", None, false);
     at(&mut f, 640_000, claim_action("tab-c"));
     // Each renewal falls within the lifetime of the claim before it.
     for before in [500_000, 350_000, 200_000, 60_000] {
-        let renew = report_action(&f, "claimed", "tab-c", ChatUpdate::Renew {});
+        let renew = report_action(&f, &claimed, "tab-c", ChatUpdate::Renew {});
         at(&mut f, before, renew);
     }
     assert_eq!(
-        table(
-            &rows(&f, "chat_actions"),
-            &["id", "state", "phase", "claimed_by"]
-        ),
-        [vec![
-            json!("claimed"),
-            json!("claimed"),
-            json!("preparing"),
-            json!("tab-c")
-        ]]
+        turns(&f, "deliveries", &["state", "claimed_by"]),
+        [[json!("claimed"), json!("tab-c")]]
     );
 }

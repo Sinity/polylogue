@@ -23,7 +23,6 @@ fn sessionless_units_keep_explicit_association_or_independence() {
                     | Unit::Results
                     | Unit::Prices
                     | Unit::ImportJobs
-                    | Unit::ChatActions
                     | Unit::Pages
                     | Unit::Slots
                     | Unit::Links

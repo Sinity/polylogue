@@ -26,6 +26,7 @@ fn pending_notices_are_selected_by_directory_scope_and_acknowledgement() {
                     read_position: None,
                     channel: None,
                     control: None,
+                    chat: None,
                 }),
             ))
             .unwrap();
@@ -191,6 +192,7 @@ fn delivery_sender_and_event_refuse_unknown_values() {
                 read_position: None,
                 channel: None,
                 control: None,
+                chat: None,
             }),
         ))
         .unwrap();
@@ -258,6 +260,7 @@ fn a_delivery_keeps_the_read_position_it_was_prepared_at() {
                     read_position,
                     channel: None,
                     control: None,
+                    chat: None,
                 }),
             ))
             .unwrap();
@@ -417,6 +420,7 @@ fn reads_that_feed_acts_and_briefs_see_only_deliveries_accepted_here() {
                             input: serde_json::json!({}),
                         }
                     }),
+                    chat: None,
                 }),
             ))
             .unwrap();
@@ -506,6 +510,7 @@ fn earlier_answer_uses_the_deciding_outcome_of_live_deliveries() {
                         tool: None,
                         input: serde_json::Value::Null,
                     }),
+                    chat: None,
                 }),
             ))
             .unwrap();
@@ -755,6 +760,7 @@ fn mailbox_rollback_close_and_replayed_claim() {
                 read_position: None,
                 channel,
                 control: None,
+                chat: None,
             }),
         );
         request.at = polylogue_model::Timestamp::from_unix_ms(10).unwrap();

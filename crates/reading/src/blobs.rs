@@ -102,8 +102,8 @@ impl<'reader, 'pool> Blobs<'reader, 'pool> {
         stream: &mut Stream<'_>,
         check: &dyn Fn() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        for change in &effect.chats {
-            for attachment in &change.action.attachments {
+        for change in &effect.deliveries {
+            for attachment in (change.delivery.prepared.chat.iter()).flat_map(|c| &c.attachments) {
                 self.blob(attachment.blob, Some(attachment.size), stream, check)?;
             }
         }

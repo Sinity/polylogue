@@ -23,108 +23,57 @@ fn request(conversation: Option<&str>, submit: bool) -> ChatRequest {
     }
 }
 
+fn turn(
+    request: ChatRequest,
+    files: Vec<ChatAttachment>,
+    author: &Authorship,
+) -> Result<ChatTurn, ChatActionRefusal> {
+    new_turn(request, files, author).map(|delivery| *delivery.chat.unwrap())
+}
+
 #[test]
-fn a_request_is_checked_and_shaped_into_an_action_row() {
-    let new = new_action("k1", &request(None, false), vec![], &operator()).unwrap();
-    assert!(new.stage_only && !new.needs_approval);
-    assert_eq!(new.request_key, "k1");
-    let held = new_action("k2", &request(Some("c1"), true), vec![], &operator()).unwrap();
-    assert!(held.needs_approval && !held.stage_only);
-    let started = new_action("k3", &request(None, true), vec![], &operator()).unwrap();
+fn a_request_is_checked_and_held_by_its_destination_and_author() {
+    let draft = turn(request(None, false), vec![], &operator()).unwrap();
+    assert!(!draft.submit && !draft.needs_approval);
+    let reply = new_turn(request(Some("c1"), true), vec![], &operator()).unwrap();
+    assert_eq!(reply.recipient_id.as_deref(), Some("chatgpt:c1"));
+    assert_eq!(reply.text, "summarize this");
+    let reply = reply.chat.unwrap();
+    assert!(reply.needs_approval && reply.submit);
+    let started = turn(request(None, true), vec![], &operator()).unwrap();
     assert!(!started.needs_approval);
-    let agent = new_action(
-        "k4",
-        &request(None, true),
-        vec![],
-        &Authorship {
-            author: Author::Agent(None),
-            via: Channel::Cli,
-        },
-    )
-    .unwrap();
-    assert!(agent.needs_approval && !agent.stage_only);
+    let agent = Authorship {
+        author: Author::Agent(None),
+        via: Channel::Cli,
+    };
+    let agent = turn(request(None, true), vec![], &agent).unwrap();
+    assert!(agent.needs_approval && agent.submit);
 
     let mut other = request(None, false);
     other.provider = "grok".into();
     assert_eq!(
-        new_action("k", &other, vec![], &operator()).unwrap_err(),
+        turn(other, vec![], &operator()).unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::UnsupportedProvider)
     );
     // The page keeps its selected model, but an effort is chosen in the
     // model's menu.
     let mut unnamed = request(None, false);
     unnamed.model = None;
-    assert!(new_action("k", &unnamed, vec![], &operator()).is_ok());
+    assert!(turn(unnamed.clone(), vec![], &operator()).is_ok());
     unnamed.effort = Some("Standard".into());
     assert_eq!(
-        new_action("k", &unnamed, vec![], &operator()).unwrap_err(),
+        turn(unnamed, vec![], &operator()).unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::ModelRequired)
     );
 
-    let file = ChatFile {
+    let file = ChatAttachment {
+        blob: polylogue_model::BlobHash::of(b"bytes"),
         name: "../escape".into(),
         media_type: "text/plain".into(),
-        bytes: b"bytes".to_vec(),
+        size: 5,
     };
-    let blob = BlobHash::of(&file.bytes);
     assert_eq!(
-        new_action(
-            "k",
-            &request(None, false),
-            vec![attachment(&file, blob)],
-            &operator()
-        )
-        .unwrap_err(),
+        turn(request(None, false), vec![file], &operator()).unwrap_err(),
         ChatActionRefusal(polylogue_model::Code::AttachmentNameNotABasename)
     );
-    let file = ChatFile {
-        name: "notes.txt".into(),
-        ..file
-    };
-    let attached = new_action(
-        "k",
-        &request(None, false),
-        vec![attachment(&file, blob)],
-        &operator(),
-    )
-    .unwrap();
-    assert_eq!(attached.attachments[0].size, 5);
-    // The same request with other files is other content under the same key.
-    assert_ne!(
-        attached.request_hash,
-        new_action("k", &request(None, false), vec![], &operator())
-            .unwrap()
-            .request_hash
-    );
-}
-
-#[test]
-fn files_with_equal_bytes_and_another_name_or_media_type_are_another_request() {
-    let file = ChatFile {
-        name: "notes.txt".into(),
-        media_type: "text/plain".into(),
-        bytes: b"same bytes".to_vec(),
-    };
-    let blob = BlobHash::of(&file.bytes);
-    let hash = |file: &ChatFile| {
-        new_action(
-            "same-key",
-            &request(None, false),
-            vec![attachment(file, blob)],
-            &operator(),
-        )
-        .unwrap()
-        .request_hash
-    };
-    let renamed = ChatFile {
-        name: "other.txt".into(),
-        ..file.clone()
-    };
-    let retyped = ChatFile {
-        media_type: "application/octet-stream".into(),
-        ..file.clone()
-    };
-    assert_eq!(hash(&file), hash(&file.clone()));
-    assert_ne!(hash(&file), hash(&renamed));
-    assert_ne!(hash(&file), hash(&retyped));
 }

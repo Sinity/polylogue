@@ -364,7 +364,8 @@ pub(super) fn act_state(record: &DeliveryRecord, waiting: Waiting) -> Result<Act
             DeliveryOutcome::Used
             | DeliveryOutcome::Routed
             | DeliveryOutcome::Tracking
-            | DeliveryOutcome::Closed,
+            | DeliveryOutcome::Closed
+            | DeliveryOutcome::Progress,
         ) => match waiting {
             Waiting::Mailbox => {
                 out.outcome = ActOutcome::Prepared;

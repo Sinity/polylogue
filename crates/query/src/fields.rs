@@ -8,7 +8,8 @@ use polylogue_model::{
     SessionKind, WrittenBy,
     annotation::LinkRole,
     annotation::values::{Brief, Layout, Outcome, SlotForm, SlotMode},
-    user::{ChatStatus, ImportJobStatus},
+    chat::ChatStatus,
+    user::ImportJobStatus,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]

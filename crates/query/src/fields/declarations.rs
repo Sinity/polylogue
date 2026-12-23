@@ -236,37 +236,6 @@ macro_rules! polylogue_field_declarations {
             ImportJobsUntil = sp(ImportJobs,"until","Time of this row") => Rule::NONE.custom(custom::until),
             ImportJobsMonthDay = f(ImportJobs,"month_day",Match,MONTH_DAY_HELP)
                 => Rule::NONE.sql("pl_month_day({r}.created_at)"),
-            ChatActionsId = f(ChatActions,"id",Prefix,"chat action ID") => Rule::NONE.sql("{r}.id"),
-            ChatActionsProvider = f(ChatActions,"provider",Match,"the web chat, by the extension's name for it")
-                => Rule::NONE.sql("json_extract({r}.request_json,'$.provider')"),
-            ChatActionsConversation = f(ChatActions,"conversation",Match,"the provider's conversation it replies in; unknown for a new one")
-                => Rule::NONE.sql("json_extract({r}.request_json,'$.conversation')"),
-            ChatActionsModel = f(ChatActions,"model",Match,"the model as the provider's menu names it")
-                => Rule::NONE.sql("json_extract({r}.request_json,'$.model')"),
-            ChatActionsText = f(ChatActions,"text",Substring,"the turn's text")
-                => Rule::NONE.sql("json_extract({r}.request_json,'$.text')"),
-            ChatActionsKind = v(ChatActions,"kind",&["draft","submit"],"draft fills the composer and stops; submit sends the turn")
-                => Rule::NONE.sql(super::units::CHAT_ACTION_KIND),
-            ChatActionsState = v(ChatActions,"state",ChatStatus::NAMES,"where the action stands now; a claim held past its lifetime reads as queued, or outcome_unknown once sending began")
-                => Rule::NONE.sql_clock(super::units::chat_action_state),
-            ChatActionsPhase = f(ChatActions,"phase",Match,"the extension's latest reported step")
-                => Rule::NONE.sql(super::units::CHAT_ACTION_PHASE),
-            ChatActionsNeedsApproval = f(ChatActions,"needs_approval",Bool,"a submit into an existing conversation, which waits for the operator")
-                => Rule::NONE.sql("{r}.needs_approval"),
-            ChatActionsCreatedAt = f(ChatActions,"created_at",Time,"when the action was queued")
-                => Rule::NONE.sql("{r}.created_at"),
-            ChatActionsUpdatedAt = f(ChatActions,"updated_at",Time,"when its latest event was recorded")
-                => Rule::NONE.sql(super::units::CHAT_ACTION_UPDATED),
-            ChatActionsClaimedBy = f(ChatActions,"claimed_by",Match,"the extension instance holding an unexpired claim")
-                => Rule::NONE.sql_clock(super::units::chat_action_holder),
-            ChatActionsDetail = f(ChatActions,"detail",Substring,"the latest event's detail")
-                => Rule::NONE.sql(super::units::CHAT_ACTION_DETAIL),
-            ChatActionsAttachments = f(ChatActions,"attachments",Substring,"the files the turn sends before its text: name, media type and size of each").json()
-                => Rule::NONE.sql(super::units::CHAT_ACTION_ATTACHMENTS),
-            ChatActionsSince = sp(ChatActions,"since","Time of this row") => Rule::NONE.custom(custom::since),
-            ChatActionsUntil = sp(ChatActions,"until","Time of this row") => Rule::NONE.custom(custom::until),
-            ChatActionsMonthDay = f(ChatActions,"month_day",Match,MONTH_DAY_HELP)
-                => Rule::NONE.sql("pl_month_day({r}.created_at)"),
             MessagesAtTimeQuality = v(
                     Messages,
                     "at.time_quality",
@@ -1379,6 +1348,10 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::left_out),
             DeliveriesAt = f(Deliveries, "at", Time, "") => Rule::NONE.sql("{r}.at"),
             DeliveriesBytes = f(Deliveries, "bytes", Number, "") => Rule::NONE.sql("{r}.bytes"),
+            DeliveriesChat = f(Deliveries,"chat",Substring,"a web-chat turn as the browser extension has it: provider, conversation, model, whether to submit it, state, text, files, the last step's detail and who holds it").json()
+                => Rule::NONE.sql_clock(super::units::chat_turn),
+            DeliveriesChatState = v(Deliveries,"chat_state",ChatStatus::NAMES,"where a web-chat turn stands now; a claim held past its lifetime reads as queued, or outcome_unknown once sending began")
+                => Rule::NONE.sql_clock(super::units::chat_turn_state),
             LiveIntervalsSession = sp(
                     LiveIntervals,
                     "session",

@@ -1,9 +1,9 @@
 //! Web chats as recipients of the acts: `send` into a web-chat session (or a
 //! pasted conversation URL not yet archived), `start --in chatgpt` for a new
 //! conversation, and the operator's `answer allow|deny` on a held turn,
-//! which the popup's Allow and Deny also give. Each turn is a chat action
-//! row that the browser extension claims and carries out
-//! ([`polylogue_store::chat_actions`]); its reply comes back as a capture.
+//! which the popup's Allow and Deny also give. Each turn is a delivery that
+//! the browser extension claims and carries out
+//! ([`polylogue_store::chat_turns`]); its reply comes back as a capture.
 use super::super::browser as chat;
 use super::Failure;
 use crate::browser::actions::{self, ChatFile, ChatRequest};
@@ -97,8 +97,9 @@ pub(crate) fn start(
     )
 }
 
-/// Stores the attached files and queues the chat action; the request ID is
-/// its idempotency key. The answer is the action as the extension sees it.
+/// Stores the attached files and records the turn as the delivery the
+/// request ID names, so a repeat finds it and changed content is a conflict.
+/// The answer is the turn as the extension sees it.
 fn queue(
     call: &Call<'_>,
     request: ChatRequest,
@@ -107,17 +108,12 @@ fn queue(
     let files = check_queue(call, &request, attach)?;
     let stored = chat::store_files(call.daemon, &files)?;
     Ok(
-        match actions::new_action(
-            call.request_id,
-            &request,
-            stored,
-            &call.invocation.authorship,
-        ) {
-            Ok(new) => chat::chat_then_view(
+        match actions::new_turn(request, stored, &call.invocation.authorship) {
+            Ok(turn) => chat::chat_then_view(
                 call.daemon,
                 call.invocation,
-                UserWrite::ChatEnqueue(new),
-                None,
+                UserWrite::Deliver(turn),
+                call.request_id,
             ),
             Err(refusal) => super::super::browser_refusal(refusal),
         },
@@ -189,19 +185,18 @@ pub(crate) fn answer(
     value: &str,
     reason: Option<String>,
 ) -> Result<Answer<ChatAnswer>, Failure> {
-    let (provider, _) = chat_address(session)?;
+    chat_address(session)?;
     let approve = check_answer(call, value)?;
     Ok(chat::chat_then_view(
         call.daemon,
         call.invocation,
         UserWrite::ChatDecideConversation {
             session: session.clone(),
-            provider: provider.to_owned(),
             approve,
             by: call.invocation.authorship.author.to_string(),
             detail: reason,
         },
-        Some(call.request_id),
+        call.request_id,
     ))
 }
 
@@ -210,10 +205,10 @@ pub(crate) fn preview_answer(
     session: &SessionId,
     value: &str,
 ) -> Result<(), Failure> {
-    let (provider, _) = chat_address(session)?;
+    chat_address(session)?;
     check_answer(call, value)?;
     call.reader()?
-        .held_chat_turn(session, provider, call.invocation.at.unix_ms())?;
+        .held_chat_turn(session, call.invocation.at.unix_ms())?;
     Ok(())
 }
 
@@ -252,11 +247,11 @@ pub(crate) fn answer_action(
         call.daemon,
         call.invocation,
         UserWrite::ChatDecide {
-            action: id.to_owned(),
+            delivery: id.to_owned(),
             approve,
             by: call.invocation.authorship.author.to_string(),
             detail: reason,
         },
-        Some(call.request_id),
+        call.request_id,
     ))
 }

@@ -69,7 +69,7 @@ pub(crate) fn require_independent(conn: &Connection, request: &UserRequest) -> R
         && let Some(parent) = stored_request(conn, &step.line)?
         && let Some(declared) = declared_step(&parent.request.write, step.ordinal)
     {
-        // A live act can own the step ID through its delivery or chat journal.
+        // A live act can own the step ID through its delivery.
         use polylogue_model::delivery::{Control, DeliveryEvent, DeliverySender};
         let verb = declared["verb"].as_str();
         let owns_effect = match &request.write {
@@ -87,6 +87,7 @@ pub(crate) fn require_independent(conn: &Connection, request: &UserRequest) -> R
                             .refs
                             .first()
                             .is_some_and(|target| target.starts_with("role:")),
+                        (Some("send"), DeliveryEvent::Message, None) => delivery.chat.is_some(),
                         _ => false,
                     }
             }

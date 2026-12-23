@@ -635,14 +635,14 @@ fn the_operator_queues_chat_actions_only_while_switched_on() {
         changed["text"] = "Different draft".into();
         let (s, _, raw) = send(&r, web_start(&changed)).await;
         assert_eq!(s, StatusCode::CONFLICT);
-        assert!(raw.contains("idempotency_key_reused"));
+        assert!(raw.contains("conflict"), "{raw}");
     });
     assert_eq!(
         r.w.daemon
             .reads
             .reader()
             .unwrap()
-            .chat_actions()
+            .chat_turns()
             .unwrap()
             .len(),
         1
@@ -681,9 +681,9 @@ fn web_start_answer_preserves_draft_credentials_as_data() {
         let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
         assert_eq!(shown["action"]["text"], text);
     });
-    let queued = r.w.daemon.reads.reader().unwrap().chat_actions().unwrap();
+    let queued = r.w.daemon.reads.reader().unwrap().chat_turns().unwrap();
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].request["text"], text.as_str());
+    assert_eq!(queued[0].prepared.text, text);
 }
 
 #[test]

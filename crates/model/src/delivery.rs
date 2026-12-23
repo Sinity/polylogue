@@ -68,6 +68,9 @@ stored_names! {
         Tracking => "tracking",
         /// Observation ended without proof of inclusion.
         Closed => "closed",
+        /// A step before the hand-over: a held web-chat turn was allowed,
+        /// the extension took it, or it stopped before submitting.
+        Progress => "progress",
     }
 }
 
@@ -89,7 +92,7 @@ impl DeliveryOutcome {
             Self::Delivered => Some(3),
             Self::InConversation => Some(4),
             Self::Failed => Some(5),
-            Self::Used | Self::Routed | Self::Tracking | Self::Closed => None,
+            Self::Used | Self::Routed | Self::Tracking | Self::Closed | Self::Progress => None,
         }
     }
 }
@@ -142,6 +145,9 @@ pub enum NotSentReason {
     /// the harness offered (their kinds), so the request was cancelled.
     #[error("cancelled: no option matched among {}", options.join(", "))]
     Cancelled { options: Vec<String> },
+    /// The operator denied a held web-chat turn.
+    #[error("declined")]
+    Declined,
     /// An earlier answer to the same request counts: that delivery won.
     #[error("already_answered by delivery:{delivery}")]
     AlreadyAnswered { delivery: String },

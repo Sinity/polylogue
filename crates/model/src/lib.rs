@@ -27,6 +27,7 @@ pub mod bundle;
 pub mod capture;
 pub mod capture_log;
 pub mod chain;
+pub mod chat;
 pub mod clock;
 pub mod missing;
 mod read_position;

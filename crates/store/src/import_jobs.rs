@@ -56,11 +56,11 @@ row! {
     }
     statements {
         const OF_JOB = concat!("SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", ""));
+            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::authored_records::event_order!("?2", "ev", ""));
         const OF_JOB_AT = "SELECT at, kind, by, provider_position, listed, captured, unchanged, failed, detail, request
             FROM authored.import_job_event WHERE job = ?1 AND commit_number = ?2 ORDER BY at, request";
         const LATEST_OF_JOB = concat!("SELECT at, kind, by, NULL AS provider_position, listed, captured, unchanged, failed, detail, request
-            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::chat_actions::event_order!("?2", "ev", " DESC"), " LIMIT 1");
+            FROM authored.import_job_event ev WHERE job = ?1 ORDER BY ", crate::authored_records::event_order!("?2", "ev", " DESC"), " LIMIT 1");
 
     }
 }
@@ -69,17 +69,17 @@ row! {
 // read its whole history.
 const LATEST_CLAIM: &str = concat!(
     "SELECT request FROM authored.import_job_event ev WHERE job = ?1 AND kind = 'claimed' ORDER BY ",
-    crate::chat_actions::event_order!("?2", "ev", " DESC"),
+    crate::authored_records::event_order!("?2", "ev", " DESC"),
     " LIMIT 1"
 );
 const LATEST_CLAIM_OR_VERIFIED: &str = concat!(
     "SELECT kind FROM authored.import_job_event ev WHERE job = ?1 AND kind IN ('claimed', 'verified') ORDER BY ",
-    crate::chat_actions::event_order!("?2", "ev", " DESC"),
+    crate::authored_records::event_order!("?2", "ev", " DESC"),
     " LIMIT 1"
 );
 const FIRST_VERIFIED: &str = concat!(
     "SELECT request FROM authored.import_job_event ev WHERE job = ?1 AND kind = 'verified' ORDER BY ",
-    crate::chat_actions::event_order!("?2", "ev", ""),
+    crate::authored_records::event_order!("?2", "ev", ""),
     " LIMIT 1"
 );
 const ANY_TRAVERSAL: &str = "SELECT 1 FROM authored.import_job_event WHERE job = ?1

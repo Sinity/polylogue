@@ -1,6 +1,6 @@
 //! An export imported into a fresh archive gives the same sessions and IDs,
 //! and the same user state: notes with their revisions, withdrawals and
-//! judgments, settings, saved results, deliveries, chat actions, import_job
+//! judgments, settings, saved results, deliveries, import
 //! jobs, restored as recorded historical effects through the bundle.
 use super::*;
 use polylogue_model::annotation::{
@@ -10,7 +10,6 @@ use polylogue_model::bundle::{
     AuthoredRecord, CopyDeclaration, Counts, Flags, Format, LinkRecord, Manifest, MessageRecord,
     ReadSnapshot, Record, SessionRecord,
 };
-use polylogue_model::user::NewChatAction;
 use polylogue_model::user::{Delivery, UserRequest, UserWrite};
 use polylogue_model::user::{ImportJobCounts, ImportJobReport, NewImportJob};
 use polylogue_model::{Author, CopyMode, CopyRun, DeliveryOutcome, Reference, Timestamp};
@@ -18,7 +17,7 @@ use std::io::Write;
 
 /// The user-state tables, row by row, without commit numbers, which
 /// count this archive's own transactions. Whether an action may run here is
-/// checked separately: imported chat and import job histories are historical.
+/// checked separately: imported deliveries and import jobs are historical.
 const USER_STATE: &[(&str, &str)] = &[
     (
         "request",
@@ -37,20 +36,11 @@ const USER_STATE: &[(&str, &str)] = &[
     ("saved_result_row", "*"),
     (
         "delivery",
-        "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json, channel, control",
+        "id, recipient_kind, recipient_id, sender, event, cwd, at, content_hash, bytes, body, refs_json, left_out_json, channel, control, chat",
     ),
     (
         "delivery_event",
-        "delivery, outcome, at, detail, channel, reason",
-    ),
-    (
-        "chat_action",
-        "id, request_key, request_hash, request_json, stage_only, needs_approval, created_at",
-    ),
-    ("chat_action_attachment", "*"),
-    (
-        "chat_action_event",
-        "action, at, kind, phase, detail, by, receipt_json",
+        "delivery, outcome, at, detail, channel, reason, chat",
     ),
     ("import_job", "id, provider, since, created_at"),
     (
@@ -356,6 +346,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         read_position: None,
         channel: None,
         control: None,
+        chat: None,
     }));
     write(UserWrite::DeliveryEvent {
         delivery,
@@ -364,26 +355,39 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         reason: None,
         detail: None,
     });
-    let chat_request = serde_json::json!({"provider": "chatgpt", "text": "synthetic"});
-    write(UserWrite::ChatEnqueue(NewChatAction {
-        id: "0199d8a0-0000-7000-8000-00000000c001".into(),
-        request_key: "synthetic-key".into(),
-        request_hash: polylogue_model::BlobHash::of(chat_request.to_string().as_bytes()),
-        request: chat_request,
-        stage_only: true,
-        needs_approval: false,
-        attachments: vec![],
+    write(UserWrite::Deliver(Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: None,
+        sender: polylogue_model::DeliverySender::Act,
+        event: polylogue_model::DeliveryEvent::FirstTurn,
+        cwd: None,
+        text: "synthetic".into(),
+        refs: vec![],
+        left_out: vec![],
+        read_position: None,
+        channel: Some(polylogue_model::live::channel::Channel::Browser),
+        control: None,
+        chat: Some(Box::new(polylogue_model::chat::ChatTurn {
+            provider: "chatgpt".into(),
+            conversation: None,
+            project: None,
+            model: None,
+            effort: None,
+            submit: false,
+            needs_approval: false,
+            attachments: vec![],
+        })),
     }));
-    let action = write(UserWrite::ChatClaim {
+    let turn = write(UserWrite::ChatClaim {
         by: "extension-1".into(),
     });
     write(UserWrite::ChatUpdate {
-        action,
-        claim: polylogue_model::user::ChatClaim {
+        delivery: turn,
+        claim: polylogue_model::chat::ChatClaim {
             by: "extension-1".into(),
             generation: format!("0199d8a0-0000-7000-8000-{:012}", n.get()),
         },
-        update: Box::new(polylogue_model::user::ChatUpdate::Drafted {
+        update: Box::new(polylogue_model::chat::ChatUpdate::Drafted {
             url: "https://chatgpt.com/".into(),
             model: None,
             effort: None,
@@ -444,7 +448,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
     assert_eq!(user_state(&fresh), source_state);
     assert_eq!(stored_authored(&fresh), source_authored);
     assert_eq!(
-        fresh.count("SELECT count(*) AS n FROM authored.chat_action WHERE execution='historical'"),
+        fresh.count("SELECT count(*) AS n FROM authored.delivery WHERE chat IS NOT NULL AND execution='historical'"),
         1
     );
     assert_eq!(

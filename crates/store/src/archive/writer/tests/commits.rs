@@ -219,6 +219,7 @@ fn accepted_deliveries_are_pending_until_their_commit() {
             }),
             channel: None,
             control: None,
+            chat: None,
         }),
         ..setting("delivery-one", "on")
     };
