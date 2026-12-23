@@ -100,6 +100,11 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
             "(SELECT json_array(i.id,p.chain,p.event_id)
                FROM event_parse p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
         ),
+        (_, "prefix_pk") => named(
+            "(SELECT json_array(i.id,p.chain,p.parent_id,p.child_id,p.mode,
+                       p.source_input,p.source_chain,p.source_version)
+               FROM shared_prefix p JOIN input_key i ON i.pk=p.input_pk WHERE p.pk=t.{c})",
+        ),
         (_, "input_pk") => named("(SELECT id FROM input_key WHERE pk = t.{c})"),
         (_, "session_pk") => named("(SELECT id FROM session WHERE pk = t.{c})"),
         (_, "message_pk") => named("(SELECT id FROM message WHERE pk = t.{c})"),
