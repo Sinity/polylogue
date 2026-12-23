@@ -16,6 +16,7 @@
 use super::parses::{ChangedNames, touch_copy};
 use crate::Result;
 use crate::change_summary::ChangeSummary;
+use crate::helpers::ConnExt;
 use polylogue_model::{Session, SessionKind, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
@@ -543,7 +544,17 @@ impl Scope {
                 StatementKind::Link => {
                     for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
-                            touched.origin_links.insert(statement.clone());
+                            // A link that another chain still states stays,
+                            // and with it the origin it decides.
+                            let stays = matches!(self, Scope::ReplacedChain(..))
+                                && tx.exists(
+                                    "SELECT EXISTS(SELECT 1 FROM link_parse
+                                     WHERE statement=?1 AND (input_pk,chain) IS NOT (?2,?3))",
+                                    params![statement, input_pk, chain],
+                                )?;
+                            if !stays {
+                                touched.origin_links.insert(statement.clone());
+                            }
                             touched.links.insert(statement);
                         }
                     }

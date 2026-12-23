@@ -2030,7 +2030,7 @@ fn short_references_name_their_sessions_and_cost_the_same_at_any_size() {
                 .unwrap()
                 .into_iter()
                 .map(Value::String)
-                .collect()
+                .collect::<Vec<_>>()
         });
         let mut expected: Vec<String> = (0..17).map(|n| format!("test:{n:08x}")).collect();
         expected

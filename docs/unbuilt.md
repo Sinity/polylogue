@@ -988,6 +988,10 @@ The footer says `searched the word "chrono"` and names the ranking. When pages m
 
 - When a term matches fewer than three prose messages, `notes` give counts and runnable queries for the same words in commands, tool output and thinking (`also in 14 tool commands: tool_calls where command ~ "nextest --partition"`).
 
+### Fragments of prose
+
+`text ~ "…"` is a substring match on prose, through a trigram index over prose texts, for fragments a word tokenizer destroys (`7/10`, `v2.3.1`, `C++`, `--no-verify`). It filters; it does not rank.
+
 ### Lists of a search brief
 
 Recall is the brief of a search: `polylogue 'WORDS' brief`, where the query holds only search words or quoted phrases (no field, unit or transform), a single plain word included. It replies to "what do I already know that bears on this", across every repository, ranked toward `--cwd DIR` (default the current directory). Over MCP it is the `brief` step with that selection: `polylogue_read {"arguments": {"selection": "retry after rate limit", "steps": [{"verb": "brief"}]}}`. What the brief contains, its budget and `--for` are [agent-context.md](agent-context.md#brief); this section owns the search under it. It is one plain query the daemon builds and shows in the reply, paged by its cursor, fusing five lists:

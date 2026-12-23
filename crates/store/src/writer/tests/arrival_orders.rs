@@ -2970,6 +2970,86 @@ fn a_message_two_conversations_state_differently_shows_each_its_own_source() {
     assert!(names[0].as_str().unwrap().starts_with("claude-code:b~"));
 }
 
+/// Two conversations state one message with different content, and a link
+/// says which is its origin. Two files state that link. It decides the
+/// origin until the last of them no longer states it, as in an archive
+/// that never read the statement.
+#[test]
+fn a_link_decides_the_origin_until_its_last_statement_is_withdrawn() {
+    let conversations = || {
+        [("zebra", "the first text"), ("apple", "another text")].map(|(session, text)| {
+            batch(
+                &format!("{session}-file"),
+                Route::Live,
+                0,
+                vec![row(0, text_message("m", session, Role::User, text, None))],
+                &[session],
+            )
+        })
+    };
+    let link_file = |name: &str, stated: bool| {
+        let own = format!("{name}-session");
+        let id = format!("{name}-message");
+        let mut file = batch(
+            name,
+            Route::Live,
+            0,
+            vec![row(0, text_message(&id, &own, Role::User, name, None))],
+            &[&own, "zebra", "apple"],
+        );
+        if stated {
+            file.parse[0].output.links = vec![Link {
+                parent: sid("zebra"),
+                child: sid("apple"),
+                kind: LinkKind::Continuation,
+                copies_prefix: false,
+                reason: None,
+                branch_point: None,
+                call_id: None,
+                evidence: "synthetic explicit marker".into(),
+            }];
+        }
+        file
+    };
+    let shown = |w: &TestArchive| {
+        query(
+            w,
+            "SELECT s.id AS session, m.id, m.copy_of, m.session_order
+             FROM message m JOIN session s ON s.pk=m.session_pk ORDER BY s.id, m.id",
+        )
+    };
+    let built = |stated: [bool; 2]| {
+        let w = test_archive();
+        let mut chains = Vec::new();
+        for file in conversations() {
+            w.store_reading(file, Some(&SOURCE_RECORD)).unwrap();
+        }
+        for (name, stated) in ["one", "two"].into_iter().zip(stated) {
+            let stored = w
+                .store_reading(link_file(name, stated), Some(&SOURCE_RECORD))
+                .unwrap();
+            chains.push(stored.chain);
+        }
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        (w, chains)
+    };
+
+    let (w, chains) = built([true, true]);
+    let linked = shown(&w);
+    let unlinked = shown(&built([false, false]).0);
+    assert_ne!(linked, unlinked, "the link decides something");
+    for (name, chain, expected) in [("one", chains[0], &linked), ("two", chains[1], &unlinked)] {
+        let file = link_file(name, false);
+        let mut replacement = Replacement::new().unwrap();
+        replacement.push(file.parse[0].clone()).unwrap();
+        w.writer
+            .replace_chain(file.input.clone(), chain, file.length, replacement)
+            .unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        assert_eq!(&shown(&w), expected, "after {name} no longer states it");
+    }
+}
+
 /// Two captures state the same message, each with a generated title of the
 /// session. The later statement joins the shown message without changing
 /// its row; the title still counts its input's times.

@@ -439,6 +439,25 @@ impl Binder<'_> {
             } if !matches!(op, Op::Contains | Op::Prefix) && compares_as_field(unit, name) => {
                 (name, Comparison::Compare(*op, text.clone()))
             }
+            // The field's own condition is this comparison, and has an index.
+            ConditionKind::Compare {
+                left: Expression::Field { name },
+                op: Op::Contains,
+                right:
+                    Expression::Value {
+                        value: Value::Scalar { text, .. },
+                    },
+            } if matches!(
+                fields::lookup_with_session(unit, &name.to_ascii_lowercase()),
+                Some(FieldId::ToolCallsCommand | FieldId::ToolCallsPath)
+            ) =>
+            {
+                let literal = Value::Scalar {
+                    text: text.clone(),
+                    quoted: true,
+                };
+                (name, Comparison::Match(literal))
+            }
             ConditionKind::Between {
                 left: Expression::Field { name },
                 from,

@@ -525,7 +525,7 @@ fn unavailable_rankings_and_empty_reads_explain_themselves_on_morrow() {
     assert_eq!(error.code.as_deref(), Some("unknown_field"));
     assert_eq!(
         error.hint.as_deref(),
-        Some("use quoted words for full-text search, or text ~ \"fragment\" for a substring")
+        Some("use quoted words for full-text search")
     );
     let measure = answer("sessions | measure nosuch", false);
     assert_eq!(measure.exit_code(), 2, "{measure:?}");

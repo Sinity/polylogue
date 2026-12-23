@@ -570,7 +570,9 @@ impl Reader<'_> {
                         reverse,
                         PageColumns::All,
                     ),
-                    _ => page,
+                    _ => self
+                        .start_from_few_candidates(program, page)
+                        .map_err(E::from)?,
                 };
                 let selected = search.filter(|search| {
                     driver == SearchDriver::Recency
@@ -673,6 +675,29 @@ impl Reader<'_> {
             Err(StreamError::Consumer(e)) => Err(e),
             Err(StreamError::Selection(e)) => Err(E::from(e)),
         }
+    }
+
+    /// `page` starting from the rows an index names for a condition when
+    /// they are few; otherwise it reads in its order until it is full.
+    fn start_from_few_candidates(
+        &self,
+        program: &Program,
+        mut page: String,
+    ) -> Result<String, StoreError> {
+        for candidates in &program.statements.candidates {
+            let probe = format!(
+                "SELECT count(*) AS n, ?{} FROM (SELECT 1 FROM ({}) LIMIT {})",
+                // Every bound parameter needs a place up to the last.
+                program.params.len(),
+                candidates.named,
+                FEW_CANDIDATES + 1
+            );
+            let rows = self.query(&probe, &values(&program.params))?;
+            if rows[0]["n"].as_i64().is_some_and(|n| n <= FEW_CANDIDATES) {
+                page = candidates.drive(&page);
+            }
+        }
+        Ok(page)
     }
 
     /// One candidate cursor stays open while bounded batches of row keys are tested.
@@ -1444,6 +1469,9 @@ const CANDIDATE_BATCH: usize = 256;
 
 /// A selection with more rows than this is ranked from its best texts.
 const BEST_TEXTS_FROM: usize = 4096;
+
+/// Up to this many candidate rows are read and sorted for one page.
+const FEW_CANDIDATES: i64 = 4096;
 
 fn best_texts_from() -> usize {
     #[cfg(test)]

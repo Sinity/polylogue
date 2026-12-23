@@ -579,6 +579,23 @@ impl<'a> Compiler<'a> {
         let members = format!(
             "{count_ctes}SELECT {pk} AS _pk,{member_score} AS _near FROM {count_from} WHERE {count_where}"
         );
+        // Only a page can stop early. What reads every row starts from the
+        // rows an index names, unless ranked hits already lead to them.
+        let candidates: Vec<_> = if ranking.is_none() {
+            self.candidates
+                .iter()
+                .filter(|candidates| wh.contains(&candidates.testing))
+                .cloned()
+                .collect()
+        } else {
+            vec![]
+        };
+        let whole = |statement: String| {
+            candidates.iter().fold(statement, |statement, candidates| {
+                candidates.drive(&statement)
+            })
+        };
+        let (count, members) = (count.map(whole), whole(members));
         let (hidden, mut keys) = self.selection_order(&order, ranking);
         // A unit whose rows are computed (an aggregate, a relation over
         // other rows) is computed whole, so its page is not read as two
@@ -681,6 +698,7 @@ impl<'a> Compiler<'a> {
                     hydration: Some(rows),
                     search,
                     similar,
+                    candidates,
                 })),
                 None,
                 None,
@@ -696,7 +714,7 @@ impl<'a> Compiler<'a> {
                 select.join(", "),
                 order_by(&keys)
             );
-            (RowSql::Derived(sql), count, Some(members))
+            (RowSql::Derived(whole(sql)), count, Some(members))
         };
         let unit = scope.unit;
         let row_kind = RowKind::UnitRows {
