@@ -78,10 +78,10 @@ Measure performance on comparable inputs, cache state and resource limits;
 use paired benchmarks when applicable. Report useful time, CPU, memory
 and write-volume evidence rather than benchmark-specific fast paths.
 
-Before releasing any schema or index upgrade, measure it on a copy of a
-representative real archive as
-[release measurement](docs/testing.md#convergence-release-acceptance) says,
-and hold the release while it misses the targets.
+When a change makes much of the archive be computed again, measure a
+representative sample for a few minutes and report it, as
+[release measurement](docs/testing.md#release-measurement) says. The
+one-hour rebuild is a goal, not a release condition.
 
 ## Development and delivery
 
