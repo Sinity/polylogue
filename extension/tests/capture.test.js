@@ -650,12 +650,12 @@ describe("the background worker's own messages", () => {
     ];
     const rows = {
       import_jobs: jobs,
-      "deliveries where chat_state:(awaiting_approval|blocked)": [{ id: "a1", state: "awaiting_approval" }, { id: "a3", state: "blocked" }],
+      "deliveries where chat_state:(awaiting_approval|blocked)": [{ id: "a1", chat: { state: "awaiting_approval" } }, { id: "a3", chat: { state: "blocked" } }],
     };
     const { extension } = worker({ "rows": ({ selection }) => ({ json: { reply: { rows: rows[selection] } } }) });
     const shown = await extension.popup(null);
     expect(shown.importJob.map((job) => job.id)).toEqual(["r1", "e4", "e3", "e2"]);
-    expect(shown.approvals.map((action) => action.id)).toEqual(["a1", "a3"]);
+    expect(shown.approvals).toEqual([{ id: "a1", state: "awaiting_approval" }, { id: "a3", state: "blocked" }]);
     expect(shown.version).toBe("9.9.9");
   });
 

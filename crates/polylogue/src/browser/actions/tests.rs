@@ -67,7 +67,7 @@ fn a_request_is_checked_and_held_by_its_destination_and_author() {
     );
 
     let file = ChatAttachment {
-        blob: BlobHash::of(b"bytes"),
+        blob: polylogue_model::BlobHash::of(b"bytes"),
         name: "../escape".into(),
         media_type: "text/plain".into(),
         size: 5,

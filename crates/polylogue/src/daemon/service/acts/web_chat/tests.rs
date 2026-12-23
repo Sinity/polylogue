@@ -130,9 +130,9 @@ fn answer_allow_releases_held_turn() {
     assert_eq!(allowed[0]["action"]["id"], id.as_str(), "{allowed}");
     assert_eq!(allowed[0]["action"]["status"], "queued");
     let decided = action(&d, &id);
-    let (_, step) = decided.chat_steps().next().unwrap();
-    assert_eq!(step.step, polylogue_model::chat::ChatStepKind::Approved);
-    assert_eq!(step.by, "operator");
+    let (_, first) = decided.chat_steps().next().unwrap();
+    assert_eq!(first.step, polylogue_model::chat::ChatStepKind::Approved);
+    assert_eq!(first.by, "operator");
     // Released: the extension takes it.
     assert_eq!(claim(&d, "ext-1")["id"], id.as_str());
 

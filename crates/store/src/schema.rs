@@ -183,7 +183,7 @@ DROP TABLE chat_action;",
 /// Web-chat turns stored before they were deliveries have no reader: the
 /// file stays at its format, whole, for the build that wrote them.
 fn refuse_separate_chat_turns(conn: &Connection, schema: &str) -> Result<()> {
-    use crate::row::Rows as _;
+    use crate::helpers::ConnExt as _;
     let turn: Option<String> = conn.scalar_optional(
         &format!("SELECT id FROM {schema}.chat_action ORDER BY created_at, id LIMIT 1"),
         [],

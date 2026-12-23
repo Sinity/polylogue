@@ -82,6 +82,7 @@ fn prepare(
             read_position: None,
             channel: None,
             control: None,
+            chat: None,
         },
         metadata: Metadata {
             delivery,

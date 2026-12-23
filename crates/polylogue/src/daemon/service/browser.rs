@@ -14,7 +14,7 @@ use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};
 use polylogue_model::authored::RunsHere;
-use polylogue_model::chat::{ChatAttachment, ChatClaim as Claim, ChatUpdate};
+use polylogue_model::chat::{self, ChatClaim as Claim, ChatUpdate};
 use polylogue_model::user::{ImportJobStatus, UserOutcome, UserWrite};
 use polylogue_model::{MessageId, Reference};
 use polylogue_reading::operation::Invocation;
@@ -389,7 +389,7 @@ fn import_job_answer(
 pub(super) fn store_files(
     d: &Daemon,
     files: &[actions::ChatFile],
-) -> Result<Vec<ChatAttachment>, Failure> {
+) -> Result<Vec<chat::ChatAttachment>, Failure> {
     let mut attachments = Vec::with_capacity(files.len());
     let mut bodies = Vec::with_capacity(files.len());
     for file in files {
@@ -397,7 +397,7 @@ pub(super) fn store_files(
             .archive
             .prepare_bytes(file.bytes.as_slice())
             .map_err(Failure::from)?;
-        attachments.push(ChatAttachment {
+        attachments.push(chat::ChatAttachment {
             blob: body.hash(),
             name: file.name.clone(),
             media_type: file.media_type.clone(),

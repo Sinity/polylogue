@@ -304,7 +304,12 @@ impl DeliveryRecord {
         let needs_approval = (self.prepared.chat.as_ref()).is_some_and(|turn| turn.needs_approval);
         let mut state = ChatState::new(needs_approval);
         for (event, step) in self.chat_steps() {
-            state.observe(step.step, step.failure, &step.by, event.at.unix_ms());
+            state.observe(
+                step.step,
+                step.failure,
+                step.by.as_str(),
+                event.at.unix_ms(),
+            );
         }
         state
     }

@@ -252,14 +252,6 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
             |e| &e.request,
         )?;
     }
-    for change in &prepared.effect.chats {
-        events(
-            &change.action.events,
-            &change.added_events,
-            &prepared.request.id,
-            |e| &e.request,
-        )?;
-    }
     for change in &prepared.effect.import_jobs {
         events(
             &change.job.events,

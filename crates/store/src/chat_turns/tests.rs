@@ -240,7 +240,7 @@ fn one_turn_is_out_at_a_time_and_a_resent_request_is_the_same_turn() {
     );
     let r = reads.reader().unwrap();
     let a1 = r.chat_turn("a1").unwrap().unwrap();
-    assert_eq!(a1.status(i64::MAX / 2).0, ChatStatus::Drafted);
+    assert_eq!(a1.chat_status(i64::MAX / 2).0, ChatStatus::Drafted);
 }
 
 #[test]

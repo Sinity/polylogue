@@ -11,7 +11,6 @@
 //! an expired claim has an unknown outcome and is not queued again. Replies
 //! come back only through the usual capture.
 
-use polylogue_model::BlobHash;
 use polylogue_model::authored::DeliveryRecord;
 use polylogue_model::chat::{CHAT_CLAIM_MS, ChatAttachment, ChatStatus, ChatStepKind, ChatTurn};
 use polylogue_model::live::channel::Channel;
