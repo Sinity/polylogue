@@ -47,6 +47,20 @@ pub(crate) fn tracked_change(before: &str, after: &str) -> String {
     )
 }
 
+/// The text a text slot shows: a proposal over an accepted text as the change
+/// it makes. `None` above the pieces of a slot cut along its text.
+pub(crate) fn slot_text<'a>(
+    text: &'a str,
+    review: Option<PageReview>,
+    accepted: Option<&AcceptedText>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match accepted.filter(|_| review != Some(PageReview::Rejected)) {
+        Some(prior) => (!text.is_empty() || !prior.text.is_empty())
+            .then(|| tracked_change(&prior.text, text).into()),
+        None => (!text.is_empty()).then_some(text.into()),
+    }
+}
+
 /// The slot's own line: its annotation, who placed it, and what the linear
 /// layout does not draw (a fixed revision, its place on the board).
 fn slot_line(slot: &SlotItem) -> String {
@@ -294,9 +308,11 @@ impl<W: Write> Encoder<'_, W> {
                 }
                 if let Some(prior) = accepted {
                     self.line(&format!("Accepted text · {}", prior.annotation))?;
-                    self.line(&tracked_change(&prior.text, text))?;
-                } else {
-                    writeln!(self.out, "{}", terminal::escape(text))?;
+                }
+                match slot_text(text, *review, accepted.as_deref()) {
+                    Some(text) if accepted.is_some() => self.line(&text)?,
+                    Some(text) => writeln!(self.out, "{}", terminal::escape(&text))?,
+                    None => {}
                 }
                 self.line(&format!("— {annotation_kind} by {author} · {annotation}"))?;
                 for line in citation_lines(citations) {
@@ -310,7 +326,7 @@ impl<W: Write> Encoder<'_, W> {
                 time,
                 state,
             } => {
-                for line in text.split('\n') {
+                for line in text.split('\n').filter(|_| !text.is_empty()) {
                     let line = if md {
                         markdown_escape(line)
                     } else {

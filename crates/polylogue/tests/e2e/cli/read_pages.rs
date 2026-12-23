@@ -125,7 +125,7 @@ const SMALL_PAGE: &[&str] = &[
 ];
 
 /// The continue command a piped read printed on standard error.
-fn continue_command(out: &std::process::Output) -> Option<String> {
+pub(super) fn continue_command(out: &std::process::Output) -> Option<String> {
     let stderr = String::from_utf8(out.stderr.clone()).unwrap();
     let command = stderr
         .lines()
@@ -211,6 +211,36 @@ fn read_without_json_on_pipe_prints_continue_command_on_stderr() {
         "the continued page is text: {text}"
     );
     assert!(text.contains("session:claude-code:pager"), "{text}");
+
+    // The cursor's place is one in the pages a terminal shows, so JSON pages
+    // do not continue it: the answer is a refusal and holds no page.
+    let refused = printed_cli(&env, &next.replacen("polylogue ", "polylogue --json ", 1));
+    assert!(!refused.status.success(), "{refused:?}");
+    let answer: command_surface::Answer<serde_json::Value> =
+        serde_json::from_slice(&refused.stdout).unwrap();
+    let failure = answer.failure().expect("a refused cursor");
+    assert_eq!(failure.code.as_deref(), Some("invalid_query"));
+    assert_eq!(
+        failure.message,
+        "the read cursor belongs to another reading: its options or format differ; repeat those of its first page, or read again without the cursor"
+    );
+    // Naming the page's own format gives the same page as data.
+    let named = next.replacen("polylogue ", "polylogue --json ", 1) + " --format terminal";
+    let named = printed_cli(&env, &named);
+    assert!(named.status.success(), "{named:?}");
+    let page = read_page(json(&named));
+    let mut shown = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        polylogue_render::Format::Terminal,
+        polylogue_render::EncodeOptions {
+            commands: None,
+            ..Default::default()
+        },
+        &mut shown,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(shown).unwrap(), text);
 }
 
 /// Runs a read on a terminal of `rows` rows and answers its result with

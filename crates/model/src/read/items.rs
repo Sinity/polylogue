@@ -299,12 +299,14 @@ pub enum ItemKind {
         until: u64,
         total: u64,
     },
-    /// A piece of a text item that a session page cut at one of its bounds.
-    /// The source is the text item's own; `position` names the item
+    /// A piece of an item cut along its text at one of a page's bounds: a
+    /// transcript's text item in every format, and in the formats a person
+    /// reads any item with a text of its own, under `heading`.
+    /// The source is the item's own; `position` names the item
     /// (`item_hash` digests its complete encoding) and the piece's first
     /// character; `position.character`, `until` and `total` count the
     /// text's Unicode characters. Joining a text's pieces gives back the
-    /// text, and the item is that source with that text. A piece ends
+    /// text; without a `heading`, the item is that source with that text. A piece ends
     /// before a line that starts a block where the page has one in its
     /// second half, else before a line.
     TextPiece {
@@ -318,6 +320,12 @@ pub enum ItemKind {
         /// that it shows as it did in the whole text.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         opens_inside: Option<String>,
+        /// What the item shows besides the text: all of it above the first
+        /// piece, its own line above a later one. The text then prints
+        /// literally, but for a page's authored text, which is Markdown as
+        /// a text item is; that has no heading.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heading: Option<Box<ItemKind>>,
     },
 }
 
@@ -429,7 +437,8 @@ pub enum SlotContent {
         open: Box<ReadyCall>,
     },
     /// The target cannot be shown: it is not stored yet (for a page, a red
-    /// link), it was withdrawn, or reading it failed for the stated reason.
+    /// link), it was withdrawn, it is too large for a page, or reading it
+    /// failed for the stated reason.
     Absent {
         state: crate::annotation::TargetState,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -846,7 +846,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             assert_eq!(error.code.as_deref(), Some("invalid_query"));
             assert_eq!(
                 error.message,
-                "the read cursor belongs to another reading: the reading options differ"
+                "the read cursor belongs to another reading: its options or format differ; repeat those of its first page, or read again without the cursor"
             );
         }
         crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:context-note","steps":[{"verb":"edit","text":"a later context note"}]})).at(now).answer(&d.daemon));

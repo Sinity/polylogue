@@ -190,7 +190,7 @@ fn mcp_read_pages_execute_the_generated_continuation_without_losing_unicode() {
     assert_eq!(error.code.as_deref(), Some("invalid_query"));
     assert_eq!(
         error.message,
-        "the read cursor belongs to another reading: the reading options differ"
+        "the read cursor belongs to another reading: its options or format differ; repeat those of its first page, or read again without the cursor"
     );
     let (items, pages) = collect(&mut peer, first, Some(512), false);
     assert!(pages > 1);
@@ -319,4 +319,45 @@ fn a_text_page_ends_with_its_runnable_continuation() {
     let second = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert_ne!(second, text);
     assert!(second.contains("synthetic continued prompt"), "{second}");
+}
+
+/// A model reads a long note on a page in full, across its text pages.
+#[test]
+fn a_long_page_slot_is_read_whole_in_text() {
+    let daemon = test_daemon::start("seed");
+    let note: String = (0..1_500)
+        .map(|n| format!("row {n:05} of a synthetic note.\n"))
+        .collect();
+    for step in [
+        json!({"verb": "note", "text": "Triage", "as": "page"}),
+        json!({"verb": "note", "text": note, "section": "Evidence"}),
+    ] {
+        let write =
+            test_daemon::Call::new("rows", json!({"selection":"page:triage", "steps":[step]}));
+        crate::test_answers::step(write.answer(&daemon.daemon));
+    }
+    let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
+    let mut peer = Peer::initialized(&archive);
+    let mut arguments = json!({"operation":"rows", "arguments":{"selection":"page:triage", "steps":[{"verb":"read"}]}, "deadline":null});
+    let mut read = String::new();
+    for id in 1.. {
+        assert!(id < 50, "the page ends");
+        let reply = peer.request(json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params": {"name": "polylogue_read", "arguments": arguments}
+        }));
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        read.push_str(text);
+        let Some(next) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("next: next page: polylogue_read "))
+        else {
+            break;
+        };
+        arguments = serde_json::from_str(next).unwrap();
+    }
+    for line in note.lines() {
+        assert_eq!(read.matches(line).count(), 1, "{line}");
+    }
 }

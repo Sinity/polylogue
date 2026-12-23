@@ -367,6 +367,7 @@ fn a_piece_that_starts_inside_a_fence_or_a_table_reads_as_it_did_whole() {
             until: 60,
             total: 60,
             opens_inside: opens_inside.map(str::to_owned),
+            heading: None,
         },
     };
     let before = "<p class=\"fragment-position\">… 40 characters of this text came before</p>";

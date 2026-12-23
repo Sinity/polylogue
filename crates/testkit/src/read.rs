@@ -16,25 +16,34 @@ struct Partial {
     next: u64,
     total: u64,
     source: Option<Source>,
+    heading: Option<Box<ItemKind>>,
     body: String,
 }
 
 impl Items {
     pub fn push(&mut self, item: &ReadItem) {
-        let (text, position, until, total, source) = match &item.kind {
+        let (text, position, until, total, source, heading) = match &item.kind {
             ItemKind::Fragment {
                 text,
                 position,
                 until,
                 total,
-            } => (text, position, *until, *total, None),
+            } => (text, position, *until, *total, None, None),
             ItemKind::TextPiece {
                 text,
                 position,
                 until,
                 total,
+                heading,
                 ..
-            } => (text, position, *until, *total, Some(&item.source)),
+            } => (
+                text,
+                position,
+                *until,
+                *total,
+                Some(&item.source),
+                heading.clone(),
+            ),
             _ => {
                 assert!(self.is_complete(), "whole item interrupted a fragment");
                 self.items.push(item.clone());
@@ -46,6 +55,7 @@ impl Items {
             next: 0,
             total,
             source: source.cloned(),
+            heading,
             body: String::new(),
         });
         // The row number is local to a delivered page. The in-row record,
@@ -67,12 +77,28 @@ impl Items {
         partial.body.push_str(text);
         partial.next = until;
         if until == total {
-            let Partial { body, source, .. } = self.open.take().unwrap();
+            let Partial {
+                start,
+                body,
+                source,
+                heading,
+                ..
+            } = self.open.take().unwrap();
             self.items.push(if let Some(source) = source {
-                ReadItem {
-                    source,
-                    kind: ItemKind::Text { text: body },
-                }
+                let kind = match heading {
+                    None => ItemKind::Text { text: body },
+                    // An item cut along its text, with what its first piece
+                    // showed above the text.
+                    heading => ItemKind::TextPiece {
+                        text: body,
+                        position: start,
+                        until: total,
+                        total,
+                        opens_inside: None,
+                        heading,
+                    },
+                };
+                ReadItem { source, kind }
             } else {
                 assert_eq!(BlobHash::of(body.as_bytes()), position.item_hash);
                 let decoded: ReadItem = serde_json::from_str(&body).unwrap();
