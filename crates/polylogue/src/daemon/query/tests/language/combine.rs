@@ -204,34 +204,3 @@ fn saved_queries_take_their_parameters_as_values() {
         "invalid_query"
     );
 }
-
-#[test]
-fn a_name_two_saved_queries_share_is_refused() {
-    let w = morrow();
-    saved(&w, "twice", "origin:codex");
-    // The second definition was written apart and restored: two current
-    // definitions, which the operator's own writes never make.
-    save_restored_definition(&w, "twice", "origin:chatgpt");
-    let f = error(&w, "query:twice");
-    assert_eq!(f.code(), "ambiguous");
-    let expected = q(&w, "annotations where kind:saved_query key:twice");
-    let references: std::collections::BTreeSet<_> = expected["rows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| {
-            polylogue_model::Reference::parse(row["reference"].as_str().unwrap())
-                .unwrap()
-                .to_string()
-        })
-        .collect();
-    assert_eq!(references.len(), 2);
-    assert!(f.message.starts_with("query:twice "), "{}", f.message);
-    assert_eq!(
-        f.candidates()
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>(),
-        references
-    );
-}

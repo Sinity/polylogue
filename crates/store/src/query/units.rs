@@ -34,9 +34,9 @@ pub struct UnitSpec {
     /// Rows at the same time keep session order: the ordering input, the
     /// record's offset in it, then the message ID.
     pub session_order: bool,
-    /// The default order's terms when it is not the unit's time: the unit
-    /// has no time of its own, so a key its rows hold for good orders it.
-    pub order: Option<&'static [&'static str]>,
+    /// The default order is the identity alone: the unit has no time of its
+    /// own, so a key its rows hold for good orders it.
+    pub order_by_identity: bool,
     /// `since:` and `until:`: a condition on `{v}`, the resolved instant.
     pub since: Option<&'static str>,
     pub until: Option<&'static str>,
@@ -498,13 +498,19 @@ macro_rules! unit_specs {
             UnitSpec {
                 identity: IDENTITY,
                 columns: &[$(($column, $expression, ColKind::$kind),)*],
-                order: if $by_identity { Some(IDENTITY) } else { None },
+                order_by_identity: $by_identity,
                 search: search!($words $(($($search)*))?),
                 relations: &[$(rel($prefix, Unit::$target, $via),)*],
                 $($member: $value,)*
             }
         },)*];
     };
+}
+
+/// Whether `unit`'s rows are read from the query archive (queries.db). No
+/// other unit, field or relation names that archive.
+pub(crate) fn in_query_archive(unit: Unit) -> bool {
+    matches!(unit, Unit::Queries | Unit::Runs)
 }
 
 pub fn spec(unit: Unit) -> &'static UnitSpec {

@@ -11,7 +11,7 @@ fn count(fixture: &WriterArchive, text: &str) -> usize {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
-        .query_rows(&compile(text, &opts(&[])).unwrap())
+        .query_rows(&compile(text, &opts()).unwrap())
         .unwrap()
         .len()
 }
@@ -67,7 +67,7 @@ fn two_titles_written_apart_show_conflict_until_one_write_names_every_head() {
     assert_eq!(count(&fixture, "annotations where kind:title"), 1);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let program = compile("annotations where kind:title | fields value", &opts(&[])).unwrap();
+    let program = compile("annotations where kind:title | fields value", &opts()).unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     for row in &mut rows {
         polylogue_store::query::execute::present(&program, row).unwrap();

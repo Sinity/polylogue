@@ -172,7 +172,11 @@ pub(crate) fn prefetch_ranking(call: &super::handler::Call<'_>, query: &str) {
 /// is prepared and validated as its run prepares it.
 fn ranking_text(reader: &Reader<'_>, ask: &QueryRequest<'_>) -> Result<Option<String>, Failure> {
     let opts = execution_options(reader, ask, 0)?;
-    let prepared = reader.prepare_query_selection(ask.text, &opts)?;
+    let plan = reader.prepare_query_plan(ask.text, &opts)?;
+    if !plan.may_rank_by_similarity() {
+        return Ok(None);
+    }
+    let prepared = reader.prepare_plan_selection(plan, &opts)?;
     Ok(prepared
         .program()
         .near
@@ -180,21 +184,7 @@ fn ranking_text(reader: &Reader<'_>, ask: &QueryRequest<'_>) -> Result<Option<St
         .map(|near| near.text.clone()))
 }
 
-/// Options for the compiler entry points that take text and definitions
-/// separately. Prepared Store queries load their own definitions.
-pub(crate) fn options(
-    reader: &Reader<'_>,
-    ask: &QueryRequest<'_>,
-    seed: u64,
-) -> Result<Options, Failure> {
-    let mut options = execution_options(reader, ask, seed)?;
-    let named = reader.selection_definitions(ask.text, &options.origins)?;
-    options.saved = named.saved;
-    options.saved_results = named.saved_results;
-    Ok(options)
-}
-
-/// Invocation settings for a query whose names are bound by the Store.
+/// The invocation settings `ask` runs under.
 pub(crate) fn execution_options(
     reader: &Reader<'_>,
     ask: &QueryRequest<'_>,
@@ -222,8 +212,6 @@ pub(crate) fn execution_options(
             .map(|cwd| super::here::scope(cwd, reader))
             .transpose()?,
         seen_marks_of: Some(ask.context.invocation().authorship.author.to_string()),
-        saved: Default::default(),
-        saved_results: Default::default(),
         fields: ask.fields.to_vec(),
         conversation_session: Some(polylogue_sources::origin::conversation_query_session),
     })
@@ -1859,8 +1847,8 @@ mod tests;
 
 /// Compile with the same archive settings and calling session as execution.
 pub fn explain(reader: &Reader<'_>, ask: QueryRequest<'_>) -> Result<Value, Failure> {
-    let options = options(reader, &ask, uuid::Uuid::now_v7().as_u128() as u64)?;
-    Ok(
-        json!({"subject": "query", "explanation": polylogue_store::query::explain::query(ask.text, &options)?}),
-    )
+    let options = execution_options(reader, &ask, uuid::Uuid::now_v7().as_u128() as u64)?;
+    let bindings = reader.selection_definitions(ask.text, &options.origins)?;
+    let explanation = polylogue_store::query::explain::query(ask.text, &bindings, &options)?;
+    Ok(json!({"subject": "query", "explanation": explanation}))
 }

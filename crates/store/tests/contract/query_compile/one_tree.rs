@@ -120,11 +120,13 @@ fn alike(
         live,
         "{text}: re-run"
     );
-    let mut saved = opts(&[]);
-    saved.saved = polylogue_query::plan::saved_query_bindings(&object).unwrap();
-    let spliced = polylogue_query::compile(&format!("query:{}", object.id), &saved).unwrap();
+    let mut saved = opts().bindings();
+    saved.saved = polylogue_query::plan::CheckedQuery::check(object.clone())
+        .and_then(|checked| checked.saved_queries())
+        .unwrap();
+    let spliced = polylogue_query::plan::prepare(&format!("query:{}", object.id), &saved).unwrap();
     assert_eq!(
-        outcome(fixture, &lower(&spliced, &saved).unwrap()),
+        outcome(fixture, &lower(&spliced, &opts()).unwrap()),
         live,
         "{text}: splice"
     );
@@ -149,7 +151,7 @@ fn sessions(text: &str, answer: &serde_json::Value) -> Vec<&'static str> {
 #[test]
 fn a_live_run_its_rerun_and_its_splice_answer_alike() {
     let fixture = fixture();
-    let options = opts(&[]);
+    let options = opts();
     let shipped = polylogue_model::saved_queries::SHIPPED_QUERIES
         .iter()
         .map(|shipped| shipped.text);
@@ -198,7 +200,7 @@ fn a_live_run_its_rerun_and_its_splice_answer_alike() {
 #[test]
 fn a_saved_parameter_answers_alike_live_and_rerun() {
     let fixture = fixture();
-    let options = opts(&[("by-title", "sessions where title:$title")]);
+    let definitions = named(&[("by-title", "sessions where title:$title")]);
     for (text, expected) in [
         ("query:by-title(title=Unknown)", "claude-code:titled"),
         (
@@ -212,10 +214,10 @@ fn a_saved_parameter_answers_alike_live_and_rerun() {
             "claude-code:untitled",
         ),
     ] {
-        let plan = polylogue_query::compile(text, &options)
+        let plan = polylogue_query::plan::prepare(text, &definitions)
             .unwrap_or_else(|error| panic!("{text}: {error:?}"));
-        let program = lower(&plan, &options).unwrap();
-        let live = alike(&fixture, text, &plan, &program, &options);
+        let program = lower(&plan, &opts()).unwrap();
+        let live = alike(&fixture, text, &plan, &program, &opts());
         assert_eq!(sessions(text, &live), [expected], "{text}");
     }
 }
@@ -243,12 +245,12 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
     );
     // The saved phrase and the caller's role filter are both bytes 15..24
     // of their own source. Only the ranked term leaves the scope.
-    let options = opts(&[("by-reply", r#"messages where "a reply""#)]);
-    let plan = polylogue_query::compile("query:by-reply role:user", &options).unwrap();
+    let definitions = named(&[("by-reply", r#"messages where "a reply""#)]);
+    let plan = polylogue_query::plan::prepare("query:by-reply role:user", &definitions).unwrap();
     let object = plan.query_object().unwrap();
     let frozen = polylogue_query::plan::rerun(&object).unwrap();
     for plan in [plan, frozen] {
-        let mut program = lower(&plan, &options).unwrap();
+        let mut program = lower(&plan, &opts()).unwrap();
         let rows = &program.statements;
         assert!(rows.hydration.is_some(), "ranked search should page by key");
         // The whole ranking, and the plan that reads the best hits first.
@@ -263,9 +265,9 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
 
 #[test]
 fn a_spliced_body_error_keeps_its_own_unicode_source() {
-    let options = opts(&[("by-repo", r#"sessions where repo:"é" "-""#)]);
+    let definitions = named(&[("by-repo", r#"sessions where repo:"é" "-""#)]);
     let text = r#"query:by-repo title:"猫""#;
-    let error = compile(text, &options).unwrap_err();
+    let error = compile_named(text, &definitions).unwrap_err();
     let QueryError::Invalid { message, position } = error else {
         panic!("{error:?}");
     };

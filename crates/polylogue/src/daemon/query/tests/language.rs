@@ -100,6 +100,6 @@ pub fn save_restored_definition(archive: &WriterArchive, name: &str, text: &str)
 fn definition(archive: &WriterArchive, text: &str) -> polylogue_query::plan::Plan {
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let options = crate::daemon::query::options(&reader, &ask(text), 7).unwrap();
+    let options = crate::daemon::query::execution_options(&reader, &ask(text), 7).unwrap();
     reader.prepare_query_plan(text, &options).unwrap()
 }

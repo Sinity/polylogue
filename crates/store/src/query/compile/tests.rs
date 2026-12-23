@@ -11,20 +11,31 @@ fn session_of(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
 
-fn opts(saved: &[(&str, &str)]) -> Options {
-    Options {
+fn opts() -> Options {
+    // 1_790_000_000_000 milliseconds, as `tests/extension_units.rs` `NOW`.
+    crate::fixture::options::query_options(
+        "2026-09-21T14:13:20Z",
+        "Europe/Warsaw",
+        4,
+        &["claude-code", "codex"],
+    )
+}
+
+/// The saved queries `name → text` that a test's queries name.
+fn named(saved: &[(&str, &str)]) -> Bindings {
+    Bindings {
         saved: crate::fixture::options::saved_bindings(saved),
-        ..crate::fixture::options::query_options(
-            "2026-09-21T14:13:20Z",
-            "Europe/Warsaw",
-            4,
-            &["claude-code", "codex"],
-        )
+        ..opts().bindings()
     }
 }
 
+/// Compiles `text` with the definitions it names.
+fn compile_named(text: &str, bindings: &Bindings) -> Result<Program, QueryError> {
+    lower(&polylogue_query::plan::prepare(text, bindings)?, &opts())
+}
+
 fn c(text: &str) -> Program {
-    compile(text, &opts(&[])).unwrap_or_else(|e| panic!("{text}: {e}"))
+    compile(text, &opts()).unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
 mod combine;

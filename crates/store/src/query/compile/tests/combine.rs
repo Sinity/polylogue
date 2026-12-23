@@ -30,7 +30,7 @@ fn fixture() -> WriterArchive {
 }
 
 fn read(reader: &crate::Reader<'_>, text: &str) -> Vec<Value> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let program = compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     let mut rows = reader
         .query_rows(&program)
         .unwrap_or_else(|error| panic!("{text}: {error}"));
@@ -201,7 +201,7 @@ fn measurements_share_the_scoped_combination_selection() {
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     use crate::measure::{Access, Grain, Page, Paging};
-    let options = opts(&[(
+    let definitions = named(&[(
         "east",
         "sessions where repo:east | sort by input_tokens desc | first 1",
     )]);
@@ -212,7 +212,7 @@ fn measurements_share_the_scoped_combination_selection() {
         ),
         ("query:east | measure facets:origins", 1),
     ] {
-        let program = compile(query, &options).unwrap();
+        let program = compile_named(query, &definitions).unwrap();
         let summary = reader
             .with_measure(
                 &program,
@@ -232,8 +232,8 @@ fn measurements_share_the_scoped_combination_selection() {
 
 #[test]
 fn snapshot_operands_refuse_rebuilding_current_rows() {
-    let mut options = opts(&[]);
-    options.saved_results.insert(
+    let mut definitions = opts().bindings();
+    definitions.saved_results.insert(
         "captured".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -248,7 +248,7 @@ fn snapshot_operands_refuse_rebuilding_current_rows() {
         "sessions | fuse (result:captured)",
         "result:captured | fuse (sessions)",
     ] {
-        let error = compile(text, &options).unwrap_err();
+        let error = compile_named(text, &definitions).unwrap_err();
         assert_eq!(
             error.kind(),
             polylogue_model::Code::NotBuilt,
@@ -259,7 +259,7 @@ fn snapshot_operands_refuse_rebuilding_current_rows() {
 
 #[test]
 fn projected_set_operands_refuse_reference_text_and_reference_target_mismatches() {
-    let options = opts(&[]);
+    let options = opts();
     for (left, right) in [
         (
             "sessions where origin:claude-code | fields id",
@@ -304,7 +304,7 @@ fn compatible_projected_sets_keep_plain_text_and_matching_reference_metadata() {
     let fixture = fixture();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
-    let options = opts(&[]);
+    let options = opts();
     let text = "sessions where repo:east | fields text(id) as id | union (sessions where repo:west | fields text(id) as id) | fields id";
     let plan = polylogue_query::compile(text, &options).unwrap();
     let program = lower(&plan, &options).unwrap();
@@ -377,8 +377,8 @@ fn compatible_duration_operands_normalize_real_values_in_both_directions() {
         (distance, reported, ColKind::DurationSeconds, [2.5, 3.0]),
     ] {
         let text = format!("{left} | union ({right}) | sort by d");
-        let plan = polylogue_query::compile(&text, &opts(&[])).unwrap();
-        let program = lower(&plan, &opts(&[])).unwrap();
+        let plan = polylogue_query::compile(&text, &opts()).unwrap();
+        let program = lower(&plan, &opts()).unwrap();
         assert_eq!(program.columns[0].kind, kind);
         let schema = program.output_schema();
         assert_eq!(
@@ -434,8 +434,8 @@ fn equivalent_message_targets_bind_and_keep_their_reference_metadata() {
     let reads = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = reads.reader().unwrap();
     let text = "tool_calls | fields message as ref | union (tool_calls | fields message.id as ref) | fields ref";
-    let plan = polylogue_query::compile(text, &opts(&[])).unwrap();
-    let program = lower(&plan, &opts(&[])).unwrap();
+    let plan = polylogue_query::compile(text, &opts()).unwrap();
+    let program = lower(&plan, &opts()).unwrap();
     assert_eq!(program.columns[0].reference, Some(ColumnReference::Message));
     let schema = program.output_schema();
     assert_eq!(
@@ -486,7 +486,7 @@ fn diff_normalizes_removed_duration_values_without_changing_identity_rank_or_tim
             let text = format!(
                 "{after} | diff ({before}) | sort by change | fields {alias},at,change,old_rank,new_rank"
             );
-            let program = compile(&text, &opts(&[])).unwrap();
+            let program = compile(&text, &opts()).unwrap();
             assert_eq!(program.columns[0].kind, kind);
             assert!(
                 !program
@@ -541,7 +541,7 @@ fn fused_count_and_membership_keep_rank_dependent_operand_selections() {
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let text = "sessions | sort by input_tokens desc | limit 1 | union (sessions | sort by input_tokens | limit 1) | fuse (sessions | sort by input_tokens desc)";
-    let program = compile(text, &opts(&[])).unwrap();
+    let program = compile(text, &opts()).unwrap();
     let parameters = crate::selection::values(&program.params);
     assert_eq!(
         reader
@@ -579,7 +579,7 @@ fn nested_queries_lower_once_for_the_filter_and_its_clause() {
         for _ in 0..depth {
             text = format!("sessions where repo:x id in ({text}) | group by id");
         }
-        compile(&text, &opts(&[])).unwrap().params.len()
+        compile(&text, &opts()).unwrap().params.len()
     };
     let per_level = parameters(2) - parameters(1);
     assert_eq!(parameters(64) - parameters(63), per_level);

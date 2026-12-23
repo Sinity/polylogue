@@ -2,8 +2,9 @@ use super::*;
 
 #[test]
 fn output_schema_uses_shared_bucket_names_types_and_closed_values() {
-    let options = opts(&[]);
+    let options = opts();
     let schema = options
+        .bindings()
         .output_schema("tool_calls | group by day(at),outcome | count")
         .unwrap();
     let field = |name: &str| {
@@ -40,8 +41,8 @@ fn matches_declarations_follow_the_producer_columns() {
         "sessions where exists tool_calls() | fields id as source, started as began | matches",
         "sessions where exists tool_calls() | fields repo as source.repo | matches",
     ] {
-        let options = opts(&[]);
-        let schema = options.output_schema(text).unwrap();
+        let options = opts();
+        let schema = options.bindings().output_schema(text).unwrap();
         let program = compile(text, &options).unwrap();
         assert_eq!(
             schema
@@ -68,8 +69,8 @@ fn matches_declarations_follow_the_producer_columns() {
             "query:matching | matches | sort by step.command",
         ),
     ] {
-        let options = opts(&[("matching", definition)]);
-        let plan = polylogue_query::plan::prepare(text, &options.bindings()).unwrap();
+        let options = named(&[("matching", definition)]);
+        let plan = polylogue_query::plan::prepare(text, &options).unwrap();
         let object = plan.query_object().unwrap();
         let bytes = serde_json::to_vec(&object).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("match_patterns"));
@@ -78,8 +79,8 @@ fn matches_declarations_follow_the_producer_columns() {
         let replay = polylogue_query::plan::rerun(&restored).unwrap();
         assert_eq!(replay.query_id(), plan.query_id());
         assert_eq!(
-            lower(&replay, &options).unwrap().columns,
-            lower(&plan, &options).unwrap().columns,
+            lower(&replay, &opts()).unwrap().columns,
+            lower(&plan, &opts()).unwrap().columns,
             "{text}"
         );
         let schema = options.output_schema(text).unwrap();
@@ -94,7 +95,7 @@ fn matches_declarations_follow_the_producer_columns() {
         );
     }
     let text = "sessions where seq all(action:shell -> action:shell) | matches";
-    let error = compile(text, &opts(&[])).unwrap_err();
+    let error = compile(text, &opts()).unwrap_err();
     assert_eq!(
         error.kind(),
         polylogue_model::Code::NotBuilt,
@@ -120,7 +121,7 @@ fn matches_declarations_follow_the_producer_columns() {
         let text = format!(
             "sessions where exists tool_calls() | {selection} | matches | fields step.command as command | sort by command"
         );
-        let program = compile(&text, &opts(&[])).unwrap();
+        let program = compile(&text, &opts()).unwrap();
         let mut rows = reader.query_rows(&program).unwrap();
         for row in &mut rows {
             polylogue_store::query::execute::present(&program, row).unwrap();
@@ -137,7 +138,7 @@ fn matches_declarations_follow_the_producer_columns() {
 
 #[test]
 fn saved_scope_keeps_fields_and_refuses_forgery() {
-    let mut options = opts(&[
+    let mut definitions = named(&[
         ("failing", "tool_calls where outcome:error"),
         ("grouped", "tool_calls | group by action | count"),
         ("selected", "tool_calls | fields command"),
@@ -145,7 +146,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
     ]);
     let plan = polylogue_query::plan::prepare(
         "query:failing session.repo:morrow | sort by command",
-        &options.bindings(),
+        &definitions,
     )
     .unwrap();
     let object = plan.query_object().unwrap();
@@ -180,19 +181,19 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             ..Default::default()
         });
     assert!(polylogue_query::plan::rerun(&forged).is_err());
-    let expected = lower(&replay, &options).unwrap();
+    let expected = lower(&replay, &opts()).unwrap();
     let changed = polylogue_query::plan::prepare(
         "sessions where repo:other",
         &polylogue_query::Bindings::default(),
     )
     .unwrap();
-    let mut current = options.bindings();
+    let mut current = definitions.clone();
     current.saved.remove("failing");
     current
         .add_saved("failing", &changed, "changed-revision", "changed-root")
         .unwrap();
-    options.saved = current.saved;
-    let actual = lower(&replay, &options).unwrap();
+    definitions = current;
+    let actual = lower(&plan, &opts()).unwrap();
     assert_eq!(actual.statements, expected.statements);
     assert_eq!(actual.params, expected.params);
     for text in [
@@ -200,16 +201,14 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
         "query:selected | where session.repo:morrow",
     ] {
         assert_eq!(
-            compile(text, &options).unwrap_err().kind(),
+            compile_named(text, &definitions).unwrap_err().kind(),
             polylogue_model::Code::UnknownField,
             "{text}"
         );
     }
-    let scoped = polylogue_query::plan::prepare(
-        "query:scoped | where session.repo:morrow",
-        &options.bindings(),
-    )
-    .unwrap();
+    let scoped =
+        polylogue_query::plan::prepare("query:scoped | where session.repo:morrow", &definitions)
+            .unwrap();
     let scoped_object = scoped.query_object().unwrap();
     assert_eq!(
         scoped_object.source_outputs[0].schema.unit.as_deref(),
@@ -223,7 +222,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             .any(|field| field.name == "codex")
     );
     polylogue_query::plan::rerun(&scoped_object).unwrap();
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         "artifact".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -238,8 +237,8 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             match_columns: vec![],
         },
     );
-    let artifact = polylogue_query::plan::prepare("result:artifact", &options.bindings()).unwrap();
-    let mut current = options.bindings();
+    let artifact = polylogue_query::plan::prepare("result:artifact", &definitions).unwrap();
+    let mut current = definitions.clone();
     current
         .add_saved(
             "artifact-alias",
@@ -248,14 +247,17 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
             "artifact-root",
         )
         .unwrap();
-    options.saved = current.saved;
+    definitions = current;
     assert_eq!(
-        compile("query:artifact-alias | where session.repo:morrow", &options)
-            .unwrap_err()
-            .kind(),
+        compile_named(
+            "query:artifact-alias | where session.repo:morrow",
+            &definitions
+        )
+        .unwrap_err()
+        .kind(),
         polylogue_model::Code::UnknownField
     );
-    let schema = options
+    let schema = definitions
         .output_schema("tool_calls | group by action | agg sum(exit_code)")
         .unwrap();
     assert!(schema.fields.iter().any(|field| field.name == "count"));
@@ -263,7 +265,7 @@ fn saved_scope_keeps_fields_and_refuses_forgery() {
 
 #[test]
 fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
-    let options = opts(&[
+    let definitions = named(&[
         ("pick", "$id"),
         ("forward", "query:pick(id=$id)"),
         ("nested", "query:forward(id=$id) origin:claude-code"),
@@ -278,14 +280,18 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
     same(
         &format!("sessions where query:nested(id={id})"),
         &format!("sessions where {id} origin:claude-code"),
-        &options,
+        &definitions,
     );
     for text in [
         "sessions where query:wrong-unit",
         "sessions where query:forward-shaped",
+        "query:shaped repo:east",
     ] {
         assert!(
-            matches!(compile(text, &options), Err(QueryError::Invalid { .. })),
+            matches!(
+                compile_named(text, &definitions),
+                Err(QueryError::Invalid { .. })
+            ),
             "{text}"
         );
     }
@@ -301,7 +307,7 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
         ),
     ] {
         assert_eq!(
-            compile(text, &options).unwrap_err().to_string(),
+            compile_named(text, &definitions).unwrap_err().to_string(),
             chain,
             "{text}"
         );
@@ -312,12 +318,12 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
 /// name it wrote and names the position in the saved text.
 #[test]
 fn an_error_inside_an_expanded_saved_query_names_its_position_in_the_saved_text() {
-    let options = opts(&[("by-kind", "sessions where repo:x kind:$kind")]);
+    let definitions = named(&[("by-kind", "sessions where repo:x kind:$kind")]);
     let text = "repo:y OR query:by-kind(kind=bogus)";
     // Positions are in the queries as binding writes them out.
-    let written = polylogue_query::compile(text, &options).unwrap();
-    let saved = options.saved["by-kind"][0].executable_text().unwrap();
-    match compile(text, &options) {
+    let written = polylogue_query::plan::prepare(text, &definitions).unwrap();
+    let saved = definitions.saved["by-kind"][0].executable_text().unwrap();
+    match compile_named(text, &definitions) {
         Err(QueryError::BadValue {
             field,
             value,
@@ -344,7 +350,7 @@ fn an_error_inside_an_expanded_saved_query_names_its_position_in_the_saved_text(
 #[test]
 fn replay_recovers_kept_declarations_and_lowers_matching() {
     use polylogue_model::saved_result::OutputMetadata;
-    let mut options = opts(&[]);
+    let mut definitions = opts().bindings();
     let columns = vec![
         Column {
             name: "body".into(),
@@ -358,7 +364,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
         },
     ];
     let schema = polylogue_query::compile::columns_schema("sessions", &columns);
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         "kept".into(),
         SavedResultSource {
             output_metadata: OutputMetadata::captured(schema, None),
@@ -369,28 +375,26 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
             row_identity: false,
         },
     );
-    let base = polylogue_query::plan::prepare("result:kept", &options.bindings()).unwrap();
-    let mut bindings = options.bindings();
+    let base = polylogue_query::plan::prepare("result:kept", &definitions).unwrap();
+    let mut bindings = definitions.clone();
     bindings
         .add_saved("kept", &base, "kept-revision", "kept-root")
         .unwrap();
-    options.saved = bindings.saved;
+    definitions = bindings;
     for source in ["result:kept", "query:kept"] {
         for field in ["body", "payload"] {
             let text = format!("{source} | where {field}:needle");
-            let plan = polylogue_query::plan::prepare(&text, &options.bindings()).unwrap();
+            let plan = polylogue_query::plan::prepare(&text, &definitions).unwrap();
             let encoded = serde_json::to_vec(&plan.query_object().unwrap()).unwrap();
             let object = serde_json::from_slice(&encoded).unwrap();
             let replay = polylogue_query::plan::rerun(&object).unwrap();
             assert_eq!(
                 replay.bindings().saved_results,
-                options.saved_results,
+                definitions.saved_results,
                 "{text}"
             );
-            // Lower using only the recovered immutable declaration.
-            let mut recovered = options.clone();
-            recovered.saved_results = replay.bindings().saved_results.clone();
-            assert!(lower(&replay, &recovered).is_ok(), "{text}");
+            // Lowers using only the recovered immutable declaration.
+            assert!(lower(&replay, &opts()).is_ok(), "{text}");
         }
     }
 }
@@ -398,7 +402,7 @@ fn replay_recovers_kept_declarations_and_lowers_matching() {
 #[test]
 fn match_parent_text_alias_keeps_explicit_absence_of_reference_metadata() {
     let text = "sessions where exists tool_calls() | fields text(id) as source | matches | fields parent.source";
-    let options = opts(&[]);
+    let options = opts();
     let plan = polylogue_query::compile(text, &options).unwrap();
     let program = lower(&plan, &options).unwrap();
     assert_eq!(program.columns.len(), 1);
@@ -416,8 +420,8 @@ fn match_parent_text_alias_keeps_explicit_absence_of_reference_metadata() {
 #[test]
 fn catalog_and_compiled_reference_targets_agree() {
     use query_language::catalog::FieldKind;
-    let options = opts(&[]);
-    let catalog = options.catalog();
+    let options = opts();
+    let catalog = options.bindings().catalog();
     for (unit, name, reference, default_column) in [
         ("sessions", "id", ColumnReference::Session, true),
         ("documents", "id", ColumnReference::Document, true),
@@ -519,8 +523,8 @@ fn catalog_and_compiled_reference_targets_agree() {
 #[test]
 fn reference_containers_and_free_ids_keep_their_stored_shapes() {
     use query_language::catalog::FieldKind;
-    let options = opts(&[]);
-    let catalog = options.catalog();
+    let options = opts();
+    let catalog = options.bindings().catalog();
     for (name, target) in [("sessions", "sessions"), ("messages", "messages")] {
         let field = catalog.field("feed", name).unwrap();
         assert_eq!(field.kind, FieldKind::List(Box::new(FieldKind::Reference)));

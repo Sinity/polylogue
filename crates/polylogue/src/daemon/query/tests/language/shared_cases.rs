@@ -46,9 +46,7 @@ fn options(fields: Vec<String>) -> Options {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
         fields,
-        saved_results: Default::default(),
         conversation_session: None,
     }
 }

@@ -25,9 +25,7 @@ fn options() -> Options {
         self_session: None,
         here: None,
         seen_marks_of: Some(polylogue_model::Author::Operator.to_string()),
-        saved: Default::default(),
         fields: vec![],
-        saved_results: Default::default(),
         conversation_session: None,
     }
 }

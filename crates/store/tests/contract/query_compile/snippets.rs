@@ -36,7 +36,7 @@ fn fixture() -> WriterArchive {
 
 /// Each row's snippet text and its marked words.
 fn snippets(fixture: &WriterArchive, text: &str) -> Vec<(String, Vec<String>)> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let program = compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut rows = reader
@@ -97,7 +97,7 @@ fn prefix_term_is_highlighted() {
 #[test]
 fn highlight_offsets_are_characters() {
     let fixture = fixture();
-    let program = compile("messages where quartz", &opts(&[])).unwrap();
+    let program = compile("messages where quartz", &opts()).unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
@@ -111,7 +111,7 @@ fn highlight_offsets_are_characters() {
 #[test]
 fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     let fixture = fixture();
-    let program = compile("alpha", &opts(&[])).unwrap();
+    let program = compile("alpha", &opts()).unwrap();
     let keyed = &program.statements;
     assert!(
         keyed.hydration.is_some(),
@@ -142,7 +142,7 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
     assert_eq!(rows[0]["id"], "claude-code:snippets");
     assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
     // Empty-result explanation query for the clause remains executable.
-    let options = opts(&[]);
+    let options = opts();
     let plan = reader
         .prepare_query_plan("alpha nonexistentwordxyz", &options)
         .unwrap();
@@ -180,7 +180,7 @@ fn word_search_isolates_why_ctes_and_hydrates_without_search_ctes() {
 #[test]
 fn session_since_uses_last_active_index_with_period_bound() {
     let fixture = fixture();
-    let program = compile("since:1970-01-01T00:00:01Z", &opts(&[])).unwrap();
+    let program = compile("since:1970-01-01T00:00:01Z", &opts()).unwrap();
     let keyed = &program.statements;
     assert!(
         keyed.hydration.is_some(),
@@ -202,7 +202,7 @@ fn session_since_uses_last_active_index_with_period_bound() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], "claude-code:snippets");
 
-    let later = compile("since:1970-01-01T00:00:10Z", &opts(&[])).unwrap();
+    let later = compile("since:1970-01-01T00:00:10Z", &opts()).unwrap();
     let rows = reader.query_rows(&later).unwrap();
     assert!(rows.is_empty());
 }
@@ -212,7 +212,7 @@ fn session_since_uses_last_active_index_with_period_bound() {
 #[test]
 fn explanations_the_deadline_stops_are_absent() {
     let fixture = WriterArchive::new();
-    let options = opts(&[]);
+    let options = opts();
     let pool = fixture.reads().unwrap();
     let limit = polylogue_store::read::limit::ReadLimit::new(
         std::time::Duration::from_secs(60),

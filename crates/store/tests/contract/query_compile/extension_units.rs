@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 const NOW: i64 = 1_790_000_000_000;
 
 fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let program = compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();

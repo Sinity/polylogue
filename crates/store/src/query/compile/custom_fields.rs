@@ -165,7 +165,7 @@ impl Compiler<'_> {
         where_sql: &[String],
     ) -> ranking::Similarity {
         let a = &scope.a;
-        let base = base_from(scope.unit, a);
+        let base = self.base_from(scope.unit, a);
         let wh = and_all(where_sql);
         let selected = format!("{base} WHERE {wh}");
         // A message's similarity is its best text's.
@@ -967,7 +967,7 @@ pub(crate) fn tool_call_text(
     // from starting at the named calls, or from sorting every call because
     // it takes them to be few.
     let testing = format!("(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)");
-    if x.cx.requires_match() {
+    if x.cx.answer().is_some() {
         c.candidates.push(Candidates {
             named,
             testing: testing.clone(),

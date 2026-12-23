@@ -135,12 +135,15 @@ impl<'a> Compiler<'a> {
         out
     }
 
+    /// One aggregate's columns: its value, then what qualifies it.
+    /// `rows_count` counts the rows entering the grouping.
     pub(super) fn agg_with<F>(
         &mut self,
         f: &Aggregate,
         at: usize,
         field: &mut F,
         evidence: Option<(&RowContext, &str)>,
+        rows_count: &str,
     ) -> Result<Vec<(String, String, ColKind)>, QueryError>
     where
         F: FnMut(&mut Self, &str, usize) -> Result<(String, ColKind), QueryError>,
@@ -156,7 +159,7 @@ impl<'a> Compiler<'a> {
             });
         }
         if f.arguments.is_empty() {
-            return Ok(vec![(col, "count(*)".into(), ColKind::Number)]);
+            return Ok(vec![(col, rows_count.into(), ColKind::Number)]);
         }
         let inputs = f
             .arguments
@@ -349,18 +352,14 @@ impl<'a> Compiler<'a> {
                 format!("_ordinal <= {first} AND _ordinal > min(_sibling_count, {first}) - {last}")
             }
         };
-        let order = self.default_order(&sc, None).join(", ");
+        let order = order_terms(&self.default_order(&sc, None));
         let n = self.parameter_count() + 1;
         if child.fields.is_empty() {
             // No field list attaches the unit's own columns.
             let (_, own) = row_columns(unit, &sc.a, self.opts.clock.now.as_millisecond());
-            for (name, expression, kind, reference, _) in own {
-                select.push(format!("{expression} AS {}", column_sql(&name)));
-                columns.push(Column {
-                    name,
-                    kind,
-                    reference,
-                });
+            for row in own {
+                select.push(format!("{} AS {}", row.sql, column_sql(&row.column.name)));
+                columns.push(row.column);
             }
         }
         let select = select.join(", ");
@@ -376,7 +375,7 @@ impl<'a> Compiler<'a> {
              row_number() OVER (PARTITION BY _parents.value ORDER BY {order}) AS _ordinal, \
              count(*) OVER (PARTITION BY _parents.value) AS _sibling_count \
              FROM json_each(?{n}) _parents CROSS JOIN {} WHERE {}) WHERE {kept} ORDER BY _parent, _ordinal",
-            base_from(unit, &sc.a),
+            self.base_from(unit, &sc.a),
             and_all(&w),
         );
         Ok(AttachedRowsPlan {

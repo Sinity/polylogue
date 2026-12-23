@@ -335,14 +335,7 @@ impl Compiler<'_> {
             select_list.push(format!("{distance} AS {}", column_sql(&slot)));
             let name = "match.distance";
             columns.retain(|column| column.name != name);
-            columns.push(RelationColumn::new(
-                Column {
-                    name: name.into(),
-                    kind,
-                    reference: None,
-                },
-                slot,
-            ));
+            columns.push(RelationColumn::plain(name, kind, slot));
         }
         MatchColumns { columns, sources }
     }
@@ -478,7 +471,7 @@ impl Compiler<'_> {
             format!(
                 "(SELECT {} FROM {} WHERE {key} = {alias}.{})",
                 time.bytes,
-                base_from(source.unit, &context.a),
+                self.base_from(source.unit, &context.a),
                 column_sql(&source.key)
             ),
             time.storage.as_str(),
@@ -523,7 +516,7 @@ impl Compiler<'_> {
         let key = a.expand(spec.key);
         let rows = format!(
             "SELECT {key} AS timeline_key, {session} AS parent, row_number() OVER (PARTITION BY {session} ORDER BY {terms}) AS position FROM {} WHERE {included}",
-            base_from(source.unit, &a)
+            self.base_from(source.unit, &a)
         );
         if ctes.is_empty() {
             ctes.push(format!("{timeline} AS MATERIALIZED ({rows})"));

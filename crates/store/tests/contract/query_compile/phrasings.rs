@@ -18,7 +18,7 @@ fn plan(text: &str, options: &Options) -> (String, Vec<String>) {
 
 /// Every spelling in `spellings` has the plan of the first.
 fn one_plan(spellings: &[&str]) {
-    let options = opts(&[]);
+    let options = opts();
     let first = plan(spellings[0], &options);
     for other in &spellings[1..] {
         assert_eq!(plan(other, &options), first, "{} / {other}", spellings[0]);

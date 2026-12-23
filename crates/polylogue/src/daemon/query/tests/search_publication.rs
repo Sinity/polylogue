@@ -22,7 +22,7 @@ fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
     let non_search = pinned
         .prepare_query_selection(
             "messages | sort by id",
-            &options(&pinned, &ask(text), 0).unwrap(),
+            &execution_options(&pinned, &ask(text), 0).unwrap(),
         )
         .unwrap();
     assert_eq!(

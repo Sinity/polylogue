@@ -37,7 +37,7 @@ fn fixture() -> WriterArchive {
     fixture
 }
 fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
-    let mut options = opts(&[]);
+    let mut options = opts();
     options.fields = vec!["id".into()];
     let program = compile(text, &options).unwrap_or_else(|error| panic!("{text}: {error}"));
     let pool = fixture.reads().unwrap();
@@ -176,8 +176,9 @@ fn sum_with_unknown_member_stays_unknown() {
 #[test]
 fn conditional_is_lazy_and_keeps_the_value_kind() {
     let fixture = fixture();
-    let options = opts(&[]);
-    let mut compiler = Compiler::new("", &options);
+    let options = opts();
+    let bindings = options.bindings();
+    let mut compiler = Compiler::new("", &options, &bindings);
     let expression = Expression::Function {
         name: "case_eq".into(),
         arguments: vec![
@@ -219,7 +220,7 @@ fn conditional_is_lazy_and_keeps_the_value_kind() {
             },
         ],
     };
-    let mut compiler = Compiler::new("", &options);
+    let mut compiler = Compiler::new("", &options, &bindings);
     let (sql, kind) = compiler
         .sql_expression_with(&guarded, 0, &mut |compiler, field, at| {
             compiler.expr(field, &scope, at)
@@ -285,11 +286,11 @@ fn text_cast_returns_plain_strings_without_reference_lineage() {
     let fixture = fixture();
     let text =
         "sessions where id = claude-code:b | fields text(id) as parent_id, text(unknown) as absent";
-    let options = opts(&[]);
+    let options = opts();
     let program = compile(text, &options).unwrap();
     assert_eq!(program.columns[0].kind, ColKind::Text);
     assert_eq!(program.columns[0].reference, None);
-    let schema = options.output_schema(text).unwrap();
+    let schema = options.bindings().output_schema(text).unwrap();
     assert_eq!(
         schema.fields[0].kind,
         query_language::catalog::FieldKind::Text
@@ -327,7 +328,7 @@ fn text_cast_refuses_a_json_object_value() {
         },
         1,
     );
-    let program = compile("events | fields text(data) as value", &opts(&[])).unwrap();
+    let program = compile("events | fields text(data) as value", &opts()).unwrap();
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let error = reader.query_rows(&program).unwrap_err();
@@ -375,7 +376,7 @@ fn money_average_can_fit_when_its_total_overflows() {
         })]
     );
 
-    let sum = compile(&format!("{amounts} | agg sum(n)"), &opts(&[])).unwrap();
+    let sum = compile(&format!("{amounts} | agg sum(n)"), &opts()).unwrap();
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let error = reader.query_rows(&sum).unwrap_err();

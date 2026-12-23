@@ -204,11 +204,11 @@ fn a_saved_self_is_each_callers_own_session() {
     let caller = |session: Option<&str>| {
         let mut caller = options();
         caller.self_session = session.map(str::to_owned);
-        caller.saved = bindings.saved.clone();
         caller
     };
+    let named = polylogue_query::plan::prepare("query:mine", &bindings).unwrap();
     let ids = |session: Option<&str>| {
-        let program = crate::query::compile("query:mine", &caller(session))?;
+        let program = crate::query::lower(&named, &caller(session))?;
         Ok::<_, crate::query::QueryError>(
             reader
                 .query_page(&program, None)
@@ -695,7 +695,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .collect();
     assert_eq!(saved_ids, ["message:test:a"]);
     let object = explicit.query_object().unwrap();
-    polylogue_query::plan::validate_object(&object).unwrap();
+    polylogue_query::plan::CheckedQuery::check(object.clone()).unwrap();
     let event = address(&reader, &format!("event:{event_id}"), &options);
     assert_eq!(
         event.direct_target(),

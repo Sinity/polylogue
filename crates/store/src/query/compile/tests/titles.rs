@@ -37,11 +37,11 @@ fn fixture() -> WriterArchive {
 fn shown_titles(fixture: &WriterArchive) -> [String; 4] {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let program = compile("sessions", &opts(&[])).unwrap();
+    let program = compile("sessions", &opts()).unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     crate::query::execute::present(&program, &mut rows[0]).unwrap();
     let listed = rows[0]["title"].as_str().unwrap().to_owned();
-    let program = compile("sessions | fields id, title", &opts(&[])).unwrap();
+    let program = compile("sessions | fields id, title", &opts()).unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
     crate::query::execute::present(&program, &mut rows[0]).unwrap();
     let field = rows[0]["title"].as_str().unwrap().to_owned();
@@ -61,7 +61,7 @@ fn matches(fixture: &WriterArchive, text: &str) -> usize {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     reader
-        .query_rows(&compile(text, &opts(&[])).unwrap())
+        .query_rows(&compile(text, &opts()).unwrap())
         .unwrap()
         .len()
 }

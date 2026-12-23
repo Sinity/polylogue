@@ -125,7 +125,6 @@ fn parents_set_lineage_matches_morrow_facts() {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
         fields: [
             "id",
             "messages",
@@ -136,7 +135,6 @@ fn parents_set_lineage_matches_morrow_facts() {
         ]
         .map(str::to_owned)
         .to_vec(),
-        saved_results: Default::default(),
         conversation_session: None,
     };
     let program = compile("sessions where physical:true | sort by id", &options).unwrap();

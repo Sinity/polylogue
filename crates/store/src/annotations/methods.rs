@@ -71,14 +71,13 @@ impl Reader<'_> {
         let plan = self
             .prepare_query_plan(&check.query, &opts)
             .map_err(|error| error.to_string())?;
-        opts.saved_results = plan.bindings().saved_results.clone();
-        let program = lower_with_methods(&plan, None, &opts, Methods::Condition(target))
+        let saved_results = &plan.bindings().saved_results;
+        let methods = Methods::Condition(target);
+        let program = lower_with_methods(&plan, None, &opts, saved_results, methods)
             .map_err(|error| error.to_string())?;
         if !program.incomplete.is_empty() {
             return Err(program.incomplete.join(", "));
         }
-        self.validate_selection(&program)
-            .map_err(|error| error.to_string())?;
         let mut page = self
             .query_page(&program, None)
             .map_err(|error| error.to_string())?;

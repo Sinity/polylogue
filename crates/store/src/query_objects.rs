@@ -6,70 +6,15 @@ use crate::{Reader, Result, StoreError};
 use polylogue_model::query_objects::{
     ExecutionBinding, QueryEdge, QueryObject, QueryRun, QueryRunOutcome, RunBinding,
 };
-use query_language::identity::{QueryId, query_id_from_normal_form};
+use polylogue_query::plan::CheckedQuery;
+use query_language::identity::QueryId;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-fn query_id(
-    normal_form: &serde_json::Value,
-    parameters: &BTreeMap<String, String>,
-) -> Result<QueryId> {
-    query_id_from_normal_form(normal_form, parameters)
-        .map_err(|error| crate::StoreError::internal(error.to_string()))
-}
-
-pub(crate) fn validate_object(object: &QueryObject) -> Result<()> {
-    polylogue_query::plan::validate_object(object)
-        .map_err(|error| crate::StoreError::internal(error.to_string()))?;
-    validate_integrity(object)
-}
-
-pub(crate) fn validate_integrity(object: &QueryObject) -> Result<()> {
-    if query_id(&object.normal_form, &object.parameters)? != object.id {
-        return Err(crate::StoreError::internal(
-            "query hash does not identify its normal form",
-        ));
-    }
-    let mut definitions = BTreeMap::new();
-    for definition in &object.definitions {
-        if query_id(&definition.normal_form, &definition.parameters)? != definition.query_id {
-            return Err(crate::StoreError::internal(
-                "query definition hash does not identify its normal form",
-            ));
-        }
-        if let Some(prior) = definitions.insert(definition.query_id.to_string(), definition)
-            && prior != definition
-        {
-            return Err(crate::StoreError::internal(
-                "one query definition has conflicting saved bodies",
-            ));
-        }
-    }
-    for dependency in &object.dependencies {
-        if !definitions.contains_key(&dependency.to_string()) {
-            return Err(crate::StoreError::internal(
-                "a query dependency has no saved definition",
-            ));
-        }
-    }
-    for edge in &object.edges {
-        match edge {
-            QueryEdge::Saved { query } | QueryEdge::Combine { query } | QueryEdge::In { query }
-                if !object.dependencies.contains(query) =>
-            {
-                return Err(crate::StoreError::internal(
-                    "a composition edge has no saved query dependency",
-                ));
-            }
-            QueryEdge::Result { result } if result.is_empty() => {
-                return Err(crate::StoreError::internal(
-                    "a query composition edge has an empty result identity",
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+/// Checks an object the writer is about to keep, or keeps already.
+pub(crate) fn check_object(object: QueryObject) -> Result<Arc<CheckedQuery>> {
+    CheckedQuery::check(object).map_err(|error| StoreError::internal(error.to_string()))
 }
 
 /// Saved result schemas must agree with the column metadata readers bind.
@@ -259,14 +204,14 @@ fn pack(value: &impl serde::Serialize) -> Result<Vec<u8>> {
     Ok(crate::encoding::pack_bytes(&serde_json::to_vec(value)?)?)
 }
 
-/// Stores a query and its dependencies in the caller's queries.db transaction.
+/// Stores a checked query and its dependencies in the caller's queries.db
+/// transaction.
 /// Return a different selected body so the authored writer can check its own view.
 pub(crate) fn apply_object(
     conn: &Connection,
     object: &QueryObject,
     commit_number: i64,
 ) -> Result<Option<QueryObject>> {
-    validate_integrity(object)?;
     if commit_number <= 0 {
         return Err(StoreError::internal(
             "query commit position must be positive",
@@ -288,9 +233,9 @@ pub(crate) fn apply_object(
             // asked; this build runs the question with its own.
             return Ok(None);
         }
-        validate_object(&existing)?;
-        validate_result_bindings(conn, &existing)?;
-        return Ok(Some(existing));
+        let existing = check_object(existing)?;
+        validate_result_bindings(conn, existing.object())?;
+        return Ok(Some(existing.object().clone()));
     }
     conn.execute(
         "INSERT INTO queries.query(hash,normal_form,definition,commit_number) VALUES (?1,?2,?3,?4)",

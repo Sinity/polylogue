@@ -21,8 +21,8 @@ pub mod transform_spans;
 pub mod units;
 
 pub use compile::{
-    Bindings, ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedQueryBody,
-    SavedResultSource, Shape, compile,
+    Bindings, ColKind, Column, ColumnReference, Definition, Definitions, Options, SavedQuery,
+    SavedQueryBody, SavedResultSource, Shape, compile,
 };
 pub use parse::parse;
 pub use time::Clock;
