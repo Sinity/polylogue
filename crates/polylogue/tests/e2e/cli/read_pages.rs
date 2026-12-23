@@ -125,7 +125,7 @@ const SMALL_PAGE: &[&str] = &[
 ];
 
 /// The continue command a piped read printed on standard error.
-fn continue_command(out: &std::process::Output) -> Option<String> {
+pub(super) fn continue_command(out: &std::process::Output) -> Option<String> {
     let stderr = String::from_utf8(out.stderr.clone()).unwrap();
     let command = stderr
         .lines()

@@ -264,6 +264,10 @@ async fn run(
 ) -> Result<Reply, String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
+    let request = match request.format {
+        command_surface::Format::Json => request,
+        _ => crate::protocol::printing(&request, polylogue_render::Format::Markdown),
+    };
     let mut caller = crate::client::this_process();
     if tool_call_id.is_some() {
         caller.tool_call_id = tool_call_id;

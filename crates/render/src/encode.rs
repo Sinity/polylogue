@@ -495,10 +495,7 @@ impl<'a, W: Write> Encoder<'a, W> {
             ItemKind::Card { card } => self.card(card)?,
             ItemKind::Slot { slot } => self.slot(item, slot)?,
             ItemKind::Raw { record } => {
-                self.line(&format!(
-                    "{} · {} · {}",
-                    record.reference, record.input, record.media_type
-                ))?;
+                self.line(&raw_line(record))?;
                 match std::str::from_utf8(&record.bytes) {
                     Ok(text) => self.literal(text, "")?,
                     Err(_) => {
@@ -516,12 +513,23 @@ impl<'a, W: Write> Encoder<'a, W> {
                 position,
                 until,
                 total,
+                heading,
                 ..
             } => {
+                if let Some(heading) = heading {
+                    self.prose(&ReadItem {
+                        source: item.source.clone(),
+                        kind: (**heading).clone(),
+                    })?;
+                }
                 if position.character > 0 {
                     self.line(&text_came_before(position.character))?;
                 }
-                self.line(text)?;
+                if heading.is_some() {
+                    self.literal(text, "")?;
+                } else {
+                    self.line(text)?;
+                }
                 if until < total {
                     self.line(&format!(
                         "{} (characters {}..{until} of {total} shown)",
@@ -531,14 +539,11 @@ impl<'a, W: Write> Encoder<'a, W> {
                 }
             }
             ItemKind::Fragment {
-                text,
                 position,
                 until,
                 total,
-            } => {
-                self.line(&fragment_heading(position, *until, *total))?;
-                self.literal(&fragment_text(text, position.character == 0), "text")?;
-            }
+                ..
+            } => self.line(&fragment_heading(position, *until, *total))?,
         }
         Ok(())
     }
@@ -1283,187 +1288,21 @@ pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
     format!("… {lines} lines / {characters} characters skipped")
 }
 
-/// The line above a fragment in a person's format: which part of the
-/// item's encoding it holds, and where the exact form is.
+/// The line of a stored record as captured: what it is and where it is from.
+pub(crate) fn raw_line(record: &RawRecord) -> String {
+    format!(
+        "{} · {} · {}",
+        record.reference, record.input, record.media_type
+    )
+}
+
+/// The line that stands for a fragment in a person's format: which part of
+/// the item's encoding it holds, and where the exact form is.
 pub(crate) fn fragment_heading(position: &ItemPlace, until: u64, total: u64) -> String {
     format!(
         "Part of an item too large for one page: characters {}..{until} of its {total}; the json format gives it exactly",
         position.character
     )
-}
-
-/// The text a fragment of an item's JSON encoding holds, for a reader: the
-/// string values in it, unescaped, one per line, without the keys and
-/// punctuation around them. A fragment that does not start the encoding may
-/// start inside a string, so both readings are lexed against the grammar of
-/// compact JSON (a string or a word only where a value or key may begin,
-/// followed only by `,`, `:`, `}`, `]` or the fragment's end; words only
-/// `true`, `false`, `null` or numbers, cut only at the fragment's edges) and
-/// the reading that follows it is taken; when both do, the one that starts
-/// outside a string. Text that follows it neither way is shown as it is.
-pub(crate) fn fragment_text(text: &str, starts_encoding: bool) -> String {
-    let values = fragment_values(text, false).or_else(|| {
-        (!starts_encoding)
-            .then(|| fragment_values(text, true))
-            .flatten()
-    });
-    match values {
-        Some(values) => values.join("\n"),
-        None => text.to_owned(),
-    }
-}
-
-/// What came last outside strings, for the grammar check in
-/// [`fragment_values`].
-#[derive(Clone, Copy, PartialEq)]
-enum JsonLast {
-    /// The fragment's start: anything may precede it.
-    Start,
-    /// `{`, `[`, `,` or `:`: a value or key begins next.
-    Opening,
-    /// A complete string, word or closing bracket.
-    Value,
-}
-
-/// The string values of a piece of compact JSON, starting inside a string
-/// when `in_string`; `None` when the piece cannot be that part of a compact
-/// JSON encoding. A string followed by `:` is a key and left out; a string
-/// the piece cuts is kept as far as it goes.
-fn fragment_values(text: &str, mut in_string: bool) -> Option<Vec<String>> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut values = Vec::new();
-    let mut current = String::new();
-    let mut last = JsonLast::Start;
-    let mut index = 0;
-    while index < chars.len() {
-        let c = chars[index];
-        index += 1;
-        if !in_string {
-            match c {
-                '"' if last != JsonLast::Value => {
-                    in_string = true;
-                    current.clear();
-                }
-                '{' | '[' if last != JsonLast::Value => last = JsonLast::Opening,
-                ',' | ':' if last != JsonLast::Opening => last = JsonLast::Opening,
-                '}' | ']'
-                    if last != JsonLast::Opening
-                        || matches!(chars.get(index.wrapping_sub(2)), Some('{' | '[')) =>
-                {
-                    last = JsonLast::Value
-                }
-                c if c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.') => {
-                    if last == JsonLast::Value {
-                        return None;
-                    }
-                    let begin = index - 1;
-                    while chars
-                        .get(index)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '.'))
-                    {
-                        index += 1;
-                    }
-                    let word: String = chars[begin..index].iter().collect();
-                    if !json_word(&word, begin == 0, index == chars.len()) {
-                        return None;
-                    }
-                    last = JsonLast::Value;
-                }
-                _ => return None,
-            }
-            continue;
-        }
-        match c {
-            '\\' => {
-                let Some(&escaped) = chars.get(index) else {
-                    break;
-                };
-                index += 1;
-                match escaped {
-                    'n' => current.push('\n'),
-                    't' => current.push('\t'),
-                    'r' => current.push('\r'),
-                    'b' => current.push('\u{8}'),
-                    'f' => current.push('\u{c}'),
-                    'u' => {
-                        let (unit, used) = utf16_unit(&chars[index..]);
-                        index += used;
-                        let Some(unit) = unit else { continue };
-                        let decoded = if (0xD800..0xDC00).contains(&unit) {
-                            // A high surrogate pairs with the escape after it.
-                            let low = chars[index..]
-                                .starts_with(&['\\', 'u'])
-                                .then(|| utf16_unit(&chars[index + 2..]))
-                                .filter(|(low, _)| {
-                                    low.is_some_and(|low| (0xDC00..0xE000).contains(&low))
-                                });
-                            match low {
-                                Some((Some(low), used)) => {
-                                    index += 2 + used;
-                                    char::from_u32(
-                                        0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00),
-                                    )
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            char::from_u32(unit)
-                        };
-                        current.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
-                    }
-                    other => current.push(other),
-                }
-            }
-            '"' => {
-                in_string = false;
-                last = JsonLast::Value;
-                if !matches!(chars.get(index), None | Some(',' | ':' | '}' | ']')) {
-                    return None;
-                }
-                if chars.get(index) != Some(&':') && !current.is_empty() {
-                    values.push(std::mem::take(&mut current));
-                }
-                current.clear();
-            }
-            other => current.push(other),
-        }
-    }
-    if in_string && !current.is_empty() {
-        values.push(current);
-    }
-    Some(values)
-}
-
-/// The UTF-16 code unit a `\u` escape's four hex digits name, and how many
-/// characters were read; `None` when the fragment cuts the escape.
-fn utf16_unit(chars: &[char]) -> (Option<u32>, usize) {
-    let hex: String = chars.iter().take(4).collect();
-    let used = hex.chars().count();
-    let unit = (used == 4)
-        .then(|| u32::from_str_radix(&hex, 16).ok())
-        .flatten();
-    (unit, used)
-}
-
-/// Whether a bare word outside strings can be in compact JSON: `true`,
-/// `false`, `null` or a number, or a piece of one where the fragment cuts it.
-fn json_word(word: &str, at_start: bool, at_end: bool) -> bool {
-    let number = |word: &str| {
-        word.chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'))
-            && (at_start || word.starts_with(|c: char| c.is_ascii_digit() || c == '-'))
-    };
-    if number(word) {
-        return true;
-    }
-    ["true", "false", "null"]
-        .iter()
-        .any(|literal| match (at_start, at_end) {
-            (false, false) => *literal == word,
-            (true, false) => literal.ends_with(word),
-            (false, true) => literal.starts_with(word),
-            (true, true) => literal.contains(word),
-        })
 }
 
 /// A session card's heading: its reference and title.

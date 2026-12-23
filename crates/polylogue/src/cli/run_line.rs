@@ -786,10 +786,17 @@ fn deliver(
             output_state,
         ));
     }
+    let printed;
+    let sent = if json {
+        request
+    } else {
+        printed = crate::protocol::printing(request, polylogue_render::Format::Terminal);
+        &printed
+    };
     let send = |connection: &crate::client::Connection| {
         let exchange = crate::client::Exchange {
             connection: Some(connection),
-            ..crate::client::Exchange::new(request)
+            ..crate::client::Exchange::new(sent)
         };
         match socket {
             Some(path) => crate::client::answer_with_deadline(exchange.call(path)),

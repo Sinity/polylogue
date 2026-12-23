@@ -1,4 +1,5 @@
 use super::*;
+mod split;
 use command_surface::{OperationDeclarations, OperationSpec, RunnableRequest, ToolFamily};
 use polylogue_model::{
     Block, Message, MessageId, Role, SessionId, TimeQuality, Usage,
@@ -2623,86 +2624,6 @@ fn resumed_item_digest_rejects_late_layout_changes() {
         missing.finish_with(|_| Ok::<_, pager::PageError>(ReadFooter::default())),
         Err(pager::PageError::InvalidPosition)
     ));
-}
-
-#[test]
-fn prose_encoders_show_a_fragment_as_the_text_it_holds() {
-    let original = r#"{"source":{"ref":"block:test:session:message#3","inherited":false},"kind":{"kind":"text","text":"λ"}}"#;
-    let fragment = |text: &str, character: u64| {
-        document(vec![ReadItem {
-            source: Source::record("run:018f0000-0000-7000-8000-000000000001"),
-            kind: ItemKind::Fragment {
-                text: text.into(),
-                position: ItemPlace {
-                    selection: selection(),
-                    item: 0,
-                    character,
-                    item_hash: polylogue_model::BlobHash::of(original.as_bytes()),
-                },
-                until: 140,
-                total: 300,
-            },
-        }])
-    };
-    // A piece that starts inside a string value, with escapes in it.
-    let inside = fragment(r#"ne one\nline \"two\"","outcome":"ok"}}"#, 89);
-    let heading = "Part of an item too large for one page: characters 89..140 of its 300; the json format gives it exactly";
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            format!(
-                "session:test:session\nsession:test:session · transcript\n\n{heading}\nne one\nline \"two\"\nok\n"
-            ),
-        ),
-        (
-            Format::Markdown,
-            format!(
-                "# session:test:session\nsession:test:session · transcript\n\n{heading}\n```text\nne one\nline \"two\"\nok\n```\n\n"
-            ),
-        ),
-        (
-            Format::Html,
-            format!(
-                "{}{}{}<p class=\"fragment-position\">{heading}</p><pre class=\"archived-text\">ne one\nline &quot;two&quot;\nok</pre></section></article>",
-                "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
-            ),
-        ),
-    ] {
-        assert_eq!(encode(&inside, format), expected, "{format:?}");
-    }
-    // A piece that starts between values keeps only the values, keys left out.
-    let between = fragment(r#","text":"λ","more":[1,true,null]"#, 89);
-    assert!(
-        encode(&between, Format::Terminal).ends_with("exactly\nλ\n"),
-        "{}",
-        encode(&between, Format::Terminal)
-    );
-}
-
-#[test]
-fn fragment_text_takes_the_reading_compact_json_allows() {
-    use crate::encode::fragment_text;
-    // Starts inside the string `"...is true"`: read from outside a string it
-    // lexes as words and punctuation, but a string cannot follow `true`.
-    assert_eq!(fragment_text(r#"true","a":"real"}"#, false), "true\nreal");
-    assert_eq!(fragment_text(r#"use","a":"null"}"#, false), "use\nnull");
-    // Starts between values: the outside reading is the only one.
-    assert_eq!(fragment_text(r#","a":"x","b":[1,true,null]}"#, false), "x");
-    // A UTF-16 pair decodes to its character; a lone half is shown as U+FFFD.
-    assert_eq!(
-        fragment_text(r#"{"text":"a \uD83D\uDE00 b"}"#, true),
-        "a \u{1F600} b"
-    );
-    assert_eq!(
-        fragment_text(r#"{"text":"a \uD83D b \uDE00"}"#, true),
-        "a \u{FFFD} b \u{FFFD}"
-    );
-    // An escape the fragment cuts is left out.
-    assert_eq!(fragment_text(r#"{"text":"a \u00"#, true), "a ");
-    // Text that is no part of compact JSON is shown as it is.
-    assert_eq!(fragment_text("plain prose", true), "plain prose");
 }
 
 #[test]

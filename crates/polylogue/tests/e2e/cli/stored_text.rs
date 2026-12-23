@@ -318,8 +318,69 @@ fn indexed_tool_result_pages_reconstruct_the_pair_once() {
                 !cursors.is_empty(),
                 "large paired output must produce fragments"
             );
+            person_reads_the_output_once(fixture);
         },
     );
+}
+
+/// The command line's pages and a model's, neither naming a format, show the
+/// output as it was printed, each line once, under the call it belongs to.
+fn person_reads_the_output_once(fixture: &crate::Fixture) {
+    let line = "λ🙂 exact remote result\n";
+    let mut shown = cli(
+        fixture,
+        &[
+            "--deadline",
+            "none",
+            "block:claude-code:a1#0",
+            "read",
+            "--show",
+            "tools:full",
+            "--budget",
+            "1000",
+        ],
+    );
+    let (mut lines, mut pages) = (0, 0);
+    loop {
+        assert!(shown.status.success(), "{shown:?}");
+        pages += 1;
+        assert!(pages < 100, "finite source must advance");
+        let text = String::from_utf8(shown.stdout.clone()).unwrap();
+        assert!(text.contains("▸ Bash  synthetic command"), "{text}");
+        lines += text.matches(line).count();
+        let Some(next) = super::read_pages::continue_command(&shown) else {
+            break;
+        };
+        shown = printed_cli(fixture, &next);
+    }
+    assert!(pages > 2);
+    assert_eq!(lines, 1500);
+
+    let mut mcp = super::query_surfaces::Mcp::start(fixture);
+    let mut arguments = json!({
+        "operation":"rows",
+        "arguments":{"selection":"block:claude-code:a1#0", "steps":[{"verb":"read", "show":["tools:full"]}]},
+        "deadline":null
+    });
+    lines = 0;
+    for _ in 0..100 {
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name":"polylogue_read", "arguments":arguments}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("▸ Bash  synthetic command"), "{text}");
+        lines += text.matches(line).count();
+        let Some(next) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("next: next page: polylogue_read "))
+        else {
+            break;
+        };
+        arguments = serde_json::from_str(next).unwrap();
+    }
+    assert_eq!(lines, 1500);
 }
 
 #[test]

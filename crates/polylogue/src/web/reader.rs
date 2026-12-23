@@ -28,7 +28,7 @@ pub(super) async fn render(
     let root = &web.daemon.archive.root;
     // Keep the original for execution. The browser copy supplies all
     // rendered text, form values and alternate calls.
-    let original = request.clone();
+    let original = crate::protocol::printing(&request, polylogue_render::Format::Html);
     access::scrub_value(&mut request.arguments, root);
     request.request_id = access::scrub(&request.request_id, root);
     request.cursor = request.cursor.map(|cursor| access::scrub(&cursor, root));
