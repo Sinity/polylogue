@@ -285,6 +285,7 @@ fn forwarded_saved_conditions_keep_suffixes_defaults_and_reject_cycles() {
     for text in [
         "sessions where query:wrong-unit",
         "sessions where query:forward-shaped",
+        "query:shaped repo:east",
     ] {
         assert!(
             matches!(

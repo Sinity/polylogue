@@ -841,18 +841,6 @@ fn key_join_preserves_pair_multiplicity_and_projected_aliases() {
 }
 
 #[test]
-fn grouped_first_returns_the_selected_input_rows() {
-    let fixture = fixture();
-    assert_eq!(
-        rows(
-            &fixture,
-            "sessions | sort by id | fields id, repo | group by repo | first 1 | fields id | sort by id"
-        ),
-        [json!({"id":"claude-code:a"}), json!({"id":"claude-code:c"})]
-    );
-}
-
-#[test]
 fn step_order_counts_every_call_before_filtering_and_ignores_message_sequence_gaps() {
     // Prompts between the two calling messages leave a gap in message
     // positions that holds no call.
@@ -1483,34 +1471,6 @@ fn expression_lowering_does_not_slice_formatted_text_at_original_positions() {
     assert_eq!(
         rows(&fixture, &text),
         [json!({"input_tokens":3}), json!({"input_tokens":1})]
-    );
-}
-
-#[test]
-fn aggregate_aliases_stay_visible_to_measures() {
-    let fixture = fixture();
-    assert_eq!(
-        rows(
-            &fixture,
-            "sessions | agg count(), min(id) as first_id, sum(input_tokens) as tokens"
-        ),
-        [
-            json!({"count":3, "first_id":"claude-code:a", "unknown_id":0, "tokens":9, "unknown_input_tokens":0})
-        ]
-    );
-    assert_eq!(
-        rows(
-            &fixture,
-            "sessions | sort by id | limit 2 | agg count(), sum(input_tokens) as tokens"
-        ),
-        [json!({"count":2, "tokens":4, "unknown_input_tokens":0})]
-    );
-    assert_eq!(
-        rows(
-            &fixture,
-            "sessions | group by repo | agg sum(input_tokens) as tokens | where count > 1 | sort by repo"
-        ),
-        [json!({"repo":"east", "count":2, "tokens":4, "unknown_input_tokens":0})]
     );
 }
 

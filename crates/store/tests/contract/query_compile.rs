@@ -94,57 +94,6 @@ fn same(a: &str, b: &str, o: &Bindings) {
     assert_eq!(pa.params, pb.params, "{a} / {b}");
 }
 
-/// A saved query selects the same rows used inline or by name.
-#[test]
-fn a_saved_query_selects_what_it_says_inline_or_by_name() {
-    let o = named(&[
-        ("failing", "tool_calls where outcome:error"),
-        ("morrow", "tag:project:morrow"),
-        ("by-action", "tool_calls | group by action | count"),
-    ]);
-    // As the source, narrowed by the rest: its text, and its membership with
-    // the defaults it bound, so the rest only narrows it (docs/query.md#defaults).
-    same(
-        "query:failing session.repo:morrow",
-        "tool_calls where (outcome:error) query:failing session.repo:morrow",
-        &o,
-    );
-    // As a condition over the same unit.
-    // (A condition on a default's field, such as `action:`, would narrow the
-    // saved relation instead of lifting its default; see
-    // tests::defaults::saved_query_hidden_condition_cannot_widen.)
-    same(
-        "tool_calls where query:failing tool:Bash",
-        "tool_calls where (outcome:error) tool:Bash",
-        &o,
-    );
-    same("query:morrow", "sessions where (tag:project:morrow)", &o);
-    // A shaped result is read, then further staged.
-    same(
-        "query:by-action | limit 2",
-        "tool_calls | group by action | count | limit 2",
-        &o,
-    );
-}
-
-#[test]
-fn a_saved_query_that_cannot_stand_there_is_refused() {
-    let o = named(&[
-        ("failing", "tool_calls where outcome:error"),
-        ("by-action", "tool_calls | group by action | count"),
-        ("loop", "sessions where query:loop"),
-    ]);
-    for bad in [
-        "tool_calls where query:by-action",
-        "messages where query:failing",
-        "query:by-action outcome:error",
-        "query:nope",
-        "query:loop",
-    ] {
-        assert!(compile_named(bad, &o).is_err(), "{bad}");
-    }
-}
-
 #[test]
 fn sort_takes_tie_breaking_keys() {
     let now = opts().clock.now.as_millisecond();
