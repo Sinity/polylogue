@@ -296,6 +296,8 @@ fn write_reading_bundle(env: &crate::Fixture, selection: &str, output: &Path) ->
         .collect()
 }
 
+/// Imports `bundle` and waits until it can be read. An import answers after
+/// two seconds whether or not the index holds all of it yet.
 fn import_reading_bundle(env: &crate::Fixture, bundle: &Path) {
     let out = cli(
         env,
@@ -307,7 +309,12 @@ fn import_reading_bundle(env: &crate::Fixture, bundle: &Path) {
             bundle.to_str().unwrap(),
         ],
     );
-    assert!(out.status.success(), "{out:?}");
+    let answer = json(&out);
+    assert_eq!(answer["refused"], json!([]), "{out:?}");
+    if !out.status.success() {
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert_eq!(answer["readable"]["failed"], json!([]), "{out:?}");
+    }
     wait_caught_up(env);
 }
 
@@ -650,17 +657,7 @@ fn cli_reads_deep_parents_and_reports_incomplete_parent_prefixes() {
     ));
     let path = dir.path().join("synthetic-bundle.jsonl");
     let original = write_bundle(&path, sessions);
-    let imported = cli(
-        &env,
-        &[
-            "--deadline",
-            "none",
-            "--json",
-            "import",
-            path.to_str().unwrap(),
-        ],
-    );
-    assert!(imported.status.success(), "{imported:?}");
+    import_reading_bundle(&env, &path);
     assert_eq!(
         wait_caught_up(&env)["store"]["messages"],
         CHAIN_SESSIONS + 7
