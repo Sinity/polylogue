@@ -1342,7 +1342,7 @@ fn instruction_files_are_documents_of_the_directory_they_apply_to() {
     let local =
         std::collections::BTreeSet::from([repository.join("AGENTS.md"), nested.join("AGENTS.md")]);
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
-    let mut read = |engine: &mut crate::Engine| {
+    let read = |engine: &mut crate::Engine| {
         engine.capture.instructions(local.clone());
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         native_documents(engine)
