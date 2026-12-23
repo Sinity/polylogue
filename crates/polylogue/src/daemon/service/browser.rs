@@ -7,9 +7,9 @@
 
 use super::{Daemon, browser_refusal, store_error};
 use crate::browser::{actions, import_job};
-use crate::cli::print;
 use crate::daemon::Failure;
 use crate::daemon::handler::{Call, Operation, Policy};
+use crate::print;
 use crate::protocol::browser as protocol;
 use base64::Engine as _;
 use command_surface::{Answer, TextStyle};

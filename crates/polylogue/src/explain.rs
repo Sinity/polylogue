@@ -19,7 +19,7 @@ pub fn card() -> &'static str {
 /// with its signature.
 pub fn text() -> String {
     let mut text = format!("{}\n{}", card(), include_str!("explain/guide.md"));
-    let verbs = crate::daemon::verbs::declarations();
+    let verbs = crate::protocol::verbs::declarations();
     for &tool in crate::commands::ToolAccess::ALL {
         writeln!(text, "\n### `{}`\n", tool.name()).expect("writing to a String cannot fail");
         for verb in verbs.verbs() {
@@ -154,7 +154,7 @@ pub(crate) fn page(
             );
         }
         _ => {
-            let steps = crate::daemon::verbs::declarations();
+            let steps = crate::protocol::verbs::declarations();
             if let Some(verb) = steps.verbs().iter().find(|verb| verb.verb() == topic) {
                 return Ok(verb_help(verb));
             }
@@ -183,7 +183,7 @@ fn verb_help(verb: &command_surface::StepDeclaration) -> HelpPage {
         signature: verb.signature(),
         arguments: verb.arguments().to_vec(),
         fields: verb.input_schema()["properties"].clone(),
-        examples: crate::daemon::verbs::examples(verb.verb())
+        examples: crate::protocol::verbs::examples(verb.verb())
             .iter()
             .map(|e| e.to_string())
             .collect(),
@@ -289,7 +289,7 @@ fn summary() -> String {
     // The cheatsheet of docs/terminal.md#help: one screen, the verbs grouped
     // by what they do (a verb only a person runs, `pick`, looks), the
     // commands and built-in saved queries from their tables.
-    let verbs = crate::daemon::verbs::declarations();
+    let verbs = crate::protocol::verbs::declarations();
     let group = |access: ToolAccess| {
         verbs
             .verbs()
@@ -403,7 +403,7 @@ pub(crate) fn print(value: &HelpPage, style: command_surface::TextStyle) -> Stri
                 ));
             }
         }
-        HelpPage::Catalog { .. } => return crate::cli::print::json(value, style),
+        HelpPage::Catalog { .. } => return crate::print::json(value, style),
     }
     polylogue_render::terminal::escape(&text)
 }
@@ -564,7 +564,7 @@ fn entries(subject: &str, unit: Option<Unit>) -> Result<Vec<Value>, String> {
                     })
                 })
                 .collect();
-            entries.extend(crate::daemon::verbs::declarations().verbs().iter().map(|verb| {
+            entries.extend(crate::protocol::verbs::declarations().verbs().iter().map(|verb| {
                 json!({
                     "kind": "verb", "name": verb.verb(), "signature": verb.signature(),
                     "arguments": verb.input_schema(), "unlisted": unlisted(verb.arguments()),

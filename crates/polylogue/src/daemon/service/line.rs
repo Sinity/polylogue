@@ -8,6 +8,7 @@ use super::{Failure, answers};
 use crate::commands::ToolAccess;
 use crate::daemon::handler::{Call, Operation, Policy, ReadTimeLimit};
 use crate::daemon::verbs::{self, LineSubject, RowRule, Selection, StepDone, refused_pick};
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::{
     Candidate, LineAnswer, LineExplanation, ResolvedRows, Rows, SelectionForm, Step, StepAnswer,
     StepExplanation, StepOutcome, StepReport, StepsAnswer,
@@ -30,7 +31,7 @@ pub(crate) struct Line;
 impl Operation for Line {
     type Arguments = Rows;
     type Reply = LineAnswer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::line;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::line;
     /// Each read pages instead of streaming or following.
     fn without_stream(rows: &Rows) -> Option<Rows> {
         if !streams(rows) || picking(rows) {
@@ -149,7 +150,7 @@ impl Operation for Line {
         }
         let limit = ReadLimit::current();
         let (selection, accepted_line) = match prepare(&rows, given, exact_send, call) {
-            Err(failure) if failure.error.code.as_deref() == Some(Code::NeedsAll.as_str()) => {
+            Err(failure) if failure.is(Code::NeedsAll) => {
                 let mut answer = failure.answer();
                 if let Some(command_surface::Suggestion::Request(next)) =
                     answer.failure().and_then(|error| error.suggestion())
@@ -207,7 +208,7 @@ impl Operation for Line {
                 .map(|(index, step)| {
                     let request_id = step_request(call.request_id, index);
                     let step_call = call.for_step(index, &request_id);
-                    let outcome = match step.would(&selection, &step_call) {
+                    let outcome = match verbs::would(step, &selection, &step_call) {
                         Ok(would) => StepOutcome::WouldDo {
                             would,
                             refusal: None,
@@ -1031,7 +1032,7 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         || steps.iter().any(|step| {
             (step.access() > ToolAccess::Read
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
-                || step.rows() == RowRule::One
+                || verbs::rows(step) == RowRule::One
         });
     let fixed = match &given {
         LineSubject::Reference(Reference::Result { .. }) if capture => None,
@@ -1096,7 +1097,7 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
                 "pick needs archive rows with native identities",
             ));
         }
-        if let Some(step) = steps.iter().find(|step| step.rows() != RowRule::Any) {
+        if let Some(step) = steps.iter().find(|step| verbs::rows(step) != RowRule::Any) {
             return Err(Failure::bad_request(format!(
                 "{} needs archive rows; the selection is grouped or measured",
                 step.verb()
@@ -1339,9 +1340,7 @@ fn execute_steps(
                 StepOutcome::Done { reply, undo }
             }
             Err(failure) => {
-                let error = if access == ToolAccess::Read
-                    && failure.code() == Code::DeadlineExceeded.as_str()
-                {
+                let error = if access == ToolAccess::Read && failure.is(Code::DeadlineExceeded) {
                     let (error, notes) = crate::daemon::execution::describe_stop(
                         failure.error,
                         verb,
@@ -1649,10 +1648,10 @@ fn explain(
             let plain = || format!("would {} {}", step.verb(), selection.described());
             // A step that acts on rows one by one cannot look at a query's
             // rows here, which are not resolved.
-            let would = if selection.query.is_some() && step.rows() != RowRule::Any {
+            let would = if selection.query.is_some() && verbs::rows(step) != RowRule::Any {
                 plain()
             } else {
-                step.would(&selection, &step_call)
+                verbs::would(step, &selection, &step_call)
                     .unwrap_or_else(|failure| format!("{}; refused: {}", plain(), failure.message))
             };
             StepExplanation {

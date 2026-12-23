@@ -290,15 +290,9 @@ fn followed_returns_once_the_index_holds_the_alternate_text() {
     archive.writer.followed(committed.position, None).unwrap();
     assert!(archive.writer.followed_position() >= committed.position);
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    let mut found = 0;
-    pool.reader()
-        .unwrap()
-        .visit_alternate_search("pierwszy", Some("pl"), |_| {
-            found += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(found, 1);
+    let found =
+        crate::fixture::options::alternates_holding(&pool.reader().unwrap(), "pierwszy", "pl");
+    assert_eq!(found.len(), 1);
 }
 
 #[test]

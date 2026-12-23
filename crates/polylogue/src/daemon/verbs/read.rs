@@ -3,7 +3,6 @@
 //! step with the next cursor, so a reading continues in the grammar it
 //! started in.
 use super::{LineSubject, RowRule, Selection, StepDone, Verb};
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::Daemon;
@@ -20,13 +19,7 @@ pub(crate) mod views;
 pub(crate) struct Read;
 impl Verb for Read {
     type Step = ReadStep;
-    const NAME: &'static str = "read";
-    const EXAMPLES: &'static [&'static str] = &[
-        "polylogue latest read --view dialogue",
-        "polylogue 'tool_calls where outcome:error since:1d' read --around 2",
-    ];
     const ROWS: RowRule = RowRule::Any;
-    const ACCESS: ToolAccess = ToolAccess::Read;
     fn run(
         mut step: ReadStep,
         selection: &Selection,

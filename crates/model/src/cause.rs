@@ -40,13 +40,6 @@ impl Cause {
         matches!(self, Self::Transient | Self::Stopping)
     }
 
-    /// Whether the same work on the same input fails the same way again:
-    /// the input's content, the request or a bug caused it. Any other
-    /// failure is one a later attempt can get past.
-    pub fn recurs(self) -> bool {
-        matches!(self, Self::Content | Self::Request | Self::Bug)
-    }
-
     /// The cause of an operating-system I/O failure, from its kind. A
     /// failure the system does not classify (`EIO` among them) is taken to
     /// pass: the same bytes are written or read again.
@@ -224,9 +217,7 @@ stored_names! {
 /// stands until either changes. Built only from a parser's own error, a
 /// count mismatch, a hash mismatch or a caught parser panic, so a store or
 /// I/O error can never be recorded against a chain.
-#[derive(
-    Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChainFailure {
     pub kind: ChainFailureKind,
     /// The parser's own sentence, for people.

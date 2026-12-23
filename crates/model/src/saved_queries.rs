@@ -60,7 +60,7 @@ pub const SHIPPED_QUERIES: &[ShippedQuery] = &[
 ];
 
 /// A named query's authored history and its immutable saved results.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedQueryRecord {
     pub name: String,
     pub revisions: Vec<SavedRevision>,

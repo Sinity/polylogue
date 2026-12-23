@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 /// The commit that confirmed the parse's source. Sequence is the inputs.db
 /// commit order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParseCommit {
     pub sequence: i64,
     pub id: Option<String>,
@@ -201,7 +201,7 @@ pub struct Report {
     pub coverage: Vec<ParseTotals>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ChainParse {
     input: String,
     parsed_to: u64,

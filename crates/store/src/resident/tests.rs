@@ -117,10 +117,7 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
         ("title", 600, &words),
     ] {
         let mut begin = run(object, label, at, position.clone());
-        begin
-            .binding
-            .original_mut()
-            .unwrap()
+        crate::query_objects::tests::original_mut(&mut begin.binding)
             .query_options
             .self_session = Some(SessionId::parse(incidental).unwrap());
         writer
@@ -128,7 +125,7 @@ fn named_sessions_follow_actual_populations_and_question_fields_by_start_time() 
             .unwrap();
     }
     let mut accepted = run(&words, "accepted", 300, position.clone());
-    let inputs = accepted.binding.original_mut().unwrap();
+    let inputs = crate::query_objects::tests::original_mut(&mut accepted.binding);
     inputs.presentation = ExecutionPresentation::Read {
         options: Box::default(),
         delivery: ReadDelivery::Page,

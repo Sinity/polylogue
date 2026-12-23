@@ -12,6 +12,7 @@ mod resources;
 
 use crate::client::{Connection, Target};
 use crate::commands::{COMMANDS, Command, ToolAccess};
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::LineAnswer;
 use command_surface::Answer;
 use polylogue_model::LockExt as _;
@@ -60,10 +61,10 @@ fn error_text(failure: &command_surface::Failure) -> String {
 }
 
 fn agent_diagnostics(answer: &Answer<Value>) -> String {
-    crate::cli::print::answer_diagnostics(
+    crate::print::answer_diagnostics(
         answer,
         command_surface::Via::Mcp,
-        crate::cli::print::DiagnosticStyle::Agent,
+        crate::print::DiagnosticStyle::Agent,
     )
     .trim_end_matches('\n')
     .to_owned()
@@ -106,7 +107,7 @@ fn format_answer(
 fn value_text(command: &Command, arguments: &Value, value: &Value) -> String {
     match command.name {
         "rows" => match LineAnswer::deserialize(value) {
-            Ok(line) => crate::cli::print::line_for(
+            Ok(line) => crate::print::line_for(
                 &line,
                 command_surface::TextStyle::Plain,
                 command_surface::Via::Mcp,
@@ -444,10 +445,7 @@ impl ServerHandler for Server {
         let mismatch = answer.as_ref().ok().and_then(|(_, answer)| {
             answer
                 .failure()
-                .filter(|failure| {
-                    failure.code.as_deref()
-                        == Some(polylogue_model::Code::DaemonProtocolMismatch.as_str())
-                })
+                .filter(|failure| failure.is(polylogue_model::Code::DaemonProtocolMismatch))
                 .cloned()
         });
         let answer = match &mismatch {

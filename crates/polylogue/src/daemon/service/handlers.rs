@@ -7,11 +7,12 @@ use super::{
     status, store_error, write, write_from_read,
 };
 use crate::brief::BriefRequest;
-use crate::cli::print;
 use crate::daemon::handler::{
     Call, ConnectionClass, DeadlineAnswer, Operation, Policy, ReadTimeLimit,
 };
+use crate::print;
 use crate::protocol;
+use crate::protocol::ProductCode as _;
 use command_surface::{Answer, JsonSchema, TextStyle};
 use polylogue_model::authorship::Channel;
 use polylogue_model::user::UserWrite;
@@ -27,7 +28,7 @@ fn loop_stopped<T>() -> Answer<T> {
 
 pub(crate) struct RebuildIndex;
 impl Operation for RebuildIndex {
-    type Arguments = crate::cli::local::arguments::NoArguments;
+    type Arguments = crate::protocol::NoArguments;
     type Reply = polylogue_store::archive::writer::Position;
 
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
@@ -539,7 +540,7 @@ pub(crate) struct Import;
 impl Operation for Import {
     type Arguments = protocol::import::Arguments;
     type Reply = protocol::import::Answer;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::import;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::import;
     /// Files are imported at idle priority. Waiting for a provider job is
     /// bounded by the caller's deadline and cancellation after acceptance.
     fn policy(arguments: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
@@ -927,8 +928,14 @@ pub(crate) fn prepare_context(
         Err(error)
             if advisory
                 && matches!(
-                    error.code(),
-                    "cancelled" | "deadline_exceeded" | "scope_changed" | "busy" | "index_building"
+                    error.product_code(),
+                    Some(
+                        polylogue_model::Code::Cancelled
+                            | polylogue_model::Code::DeadlineExceeded
+                            | polylogue_model::Code::ScopeChanged
+                            | polylogue_model::Code::Busy
+                            | polylogue_model::Code::IndexBuilding
+                    )
                 ) =>
         {
             Ok(advisory_silence())
@@ -1156,8 +1163,12 @@ fn again_stage(
         Ok(done) => ("finished", done),
         Err(failure)
             if matches!(
-                failure.code(),
-                "shutting_down" | "deadline_exceeded" | "cancelled"
+                failure.product_code(),
+                Some(
+                    polylogue_model::Code::ShuttingDown
+                        | polylogue_model::Code::DeadlineExceeded
+                        | polylogue_model::Code::Cancelled
+                )
             ) =>
         {
             ("stopped", 0)

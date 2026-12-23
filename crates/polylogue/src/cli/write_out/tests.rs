@@ -349,7 +349,7 @@ fn streamed_line_with_failed_delivery_exits_nonzero() {
             verb: "read".into(),
             request_id: None,
             outcome: StepOutcome::Done {
-                reply: StepAnswer::Attachment(Box::new(crate::daemon::attachment::BytePage {
+                reply: StepAnswer::Attachment(Box::new(crate::protocol::line::BytePage {
                     descriptor: None,
                     input: None,
                     blob: polylogue_model::BlobHash::of(b"synthetic attachment"),

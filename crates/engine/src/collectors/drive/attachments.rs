@@ -120,21 +120,16 @@ impl Drive {
         let Some(size) = metadata.str("size").and_then(|s| s.parse::<u64>().ok()) else {
             return Err(api.unreadable(&path, "attachment has no byte count"));
         };
-        let mut response = match api.response(&path, &[("alt", "media")]) {
+        let response = match api.response(&path, &[("alt", "media")]) {
             Err(DriveError::Status { code: 404, .. }) => return Ok(()),
             result => result?,
         };
         let mut staged = tempfile::NamedTempFile::new_in(&self.spool)?;
         let mut hash = blake3::Hasher::new();
-        let mut reader = response
-            .body_mut()
-            .with_config()
-            .limit(size.saturating_add(1))
-            .reader();
+        let mut reader = response.take(size.saturating_add(1));
         let mut buffer = [0u8; 64 * 1024];
         let mut copied = 0u64;
         loop {
-            use std::io::Read as _;
             check_stop(api.stop)?;
             let read = reader.read(&mut buffer)?;
             if read == 0 {

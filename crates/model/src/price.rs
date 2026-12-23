@@ -146,7 +146,7 @@ impl schemars::JsonSchema for Effective {
 }
 
 /// List prices in USD per million tokens.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Price {
     /// Where this row was selected, independent of the rate itself.
@@ -178,7 +178,7 @@ pub struct Price {
 }
 
 /// The long-context rates of a model whose price rises with prompt size.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LongContext {
     /// Prompt tokens (every kind of input together) above which these apply.

@@ -32,6 +32,7 @@ fn a_turn_with_a_tool_call_and_its_result() {
                               "displayName": "Shell", "description": "d", "renderOutputAsMarkdown": false}]}),
         json!({"id": "i1", "timestamp": "2026-03-14T18:02:00Z", "type": "info",
                "content": "Request cancelled."}),
+        json!({"id": "e1", "type": "error", "content": "Synthetic API error."}),
     ]);
     let step =
         crate::export::fixture::parse(&mut Parse::Export(Box::new(GeminiCli::default())), &bytes)
@@ -80,6 +81,18 @@ fn a_turn_with_a_tool_call_and_its_result() {
         .unwrap();
     assert_eq!(notice.event.after.as_ref().unwrap().native().as_str(), "g1");
     assert_eq!(notice.event.data, json!("Request cancelled."));
+    let error = &step
+        .output
+        .events
+        .iter()
+        .find(|e| e.event.kind == "api_error")
+        .unwrap()
+        .event;
+    assert_eq!(error.after, notice.event.after);
+    assert_eq!(error.at, None);
+    let (start, end) = error.range.unwrap();
+    let raw: Json = serde_json::from_slice(&bytes[start as usize..end as usize]).unwrap();
+    assert_eq!(raw["id"], "e1");
     assert_eq!(
         step.counts.unread_fields,
         std::collections::BTreeMap::from([
@@ -92,7 +105,7 @@ fn a_turn_with_a_tool_call_and_its_result() {
             ("gemini.toolCalls[].timestamp".into(), 1),
         ])
     );
-    assert_eq!(step.counts.records, 4);
+    assert_eq!(step.counts.records, 5);
 }
 
 #[test]

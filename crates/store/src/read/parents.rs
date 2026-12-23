@@ -408,7 +408,7 @@ fn parent_keys(
 }
 
 /// A session's own message keys and IDs in reading order.
-pub(super) fn own_keys(conn: &Connection, session: SessionPk) -> Result<Vec<OwnKey>> {
+fn own_keys(conn: &Connection, session: SessionPk) -> Result<Vec<OwnKey>> {
     conn.all(&OwnKey::OF_SESSION, [session])
 }
 
@@ -733,21 +733,6 @@ impl MessageSelection<'_, '_> {
             )?;
         }
         Ok(last)
-    }
-
-    pub(super) fn keys(&self) -> Result<Vec<MessagePk>> {
-        match &self.with_parents {
-            Some(keys) => Ok(keys.iter().map(|key| key.message_pk).collect()),
-            None => match &self.own {
-                Some((pk, _)) => Ok(self
-                    .reader
-                    .own_keys(*pk)?
-                    .into_iter()
-                    .map(|own| own.pk)
-                    .collect()),
-                None => Ok(Vec::new()),
-            },
-        }
     }
 }
 

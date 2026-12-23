@@ -9,7 +9,7 @@
 //! with five or fewer no interval reaches 95%, and the coverage reached is
 //! stated. Work figures come first, then times; times are compared only
 //! when every run was quiet (nothing else used the machine, by the rule in
-//! `daemon::quiet`).
+//! `unit::quiet`).
 use super::results::{self, BenchResults, Kind};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
