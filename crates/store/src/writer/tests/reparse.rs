@@ -563,6 +563,8 @@ fn a_comparison_with_rows_since_replaced_is_refused() {
     other.push(first.parse.remove(0)).unwrap();
     other.end().unwrap();
     done.recv().unwrap().unwrap();
+    // The live state follows with the summaries.
+    write(&w, []);
     let stands = natural_rows(&w);
     replacement.end().unwrap();
     assert!(matches!(
