@@ -107,10 +107,6 @@ mod rank;
 /// The full-text table of tool output in each file.
 pub(crate) const OUTPUT_TABLE: &str = "output_fts";
 
-/// How a statement names the prose hits it reads, and their relevance.
-const PROSE_CALL: &str = "AS prose_hit";
-const PROSE_RANK: &str = "prose_hit.rank";
-
 /// A statement of the prose entries of `kind` matching the expression bound
 /// at `expression`, as `(block, message, session, at, own)` and, when
 /// `ranked`, their relevance `rank`, lower first. `narrowed` adds
@@ -128,9 +124,9 @@ pub(crate) fn prose_hits(
     limit: Option<&str>,
 ) -> String {
     let rank = if ranked {
-        format!(",{PROSE_RANK} AS rank")
+        ",prose_hit.rank AS rank"
     } else {
-        String::new()
+        ""
     };
     let current = match kind {
         prose::Kind::Document => {
@@ -151,11 +147,11 @@ pub(crate) fn prose_hits(
         ),
     };
     let limit = limit.map_or_else(String::new, |limit| {
-        format!(" ORDER BY {PROSE_RANK},prose_hit.block LIMIT {limit}")
+        format!(" ORDER BY prose_hit.rank,prose_hit.block LIMIT {limit}")
     });
     format!(
         "SELECT prose_hit.block,prose_hit.message,prose_hit.session,prose_hit.at,prose_hit.own{rank} \
-         FROM {}({expression}) {PROSE_CALL} WHERE prose_hit.kind={} AND {current}{narrowed}{limit}",
+         FROM {}({expression}) AS prose_hit WHERE prose_hit.kind={} AND {current}{narrowed}{limit}",
         prose::table::NAME,
         kind as i64
     )

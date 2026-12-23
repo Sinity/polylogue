@@ -167,7 +167,7 @@ impl Compiler<'_> {
         scope: &RowContext,
         ranking: Option<&Ranking>,
         defaults: &[String],
-        recent_order: Option<&[String]>,
+        recent_order: Option<&[OrderTerm]>,
         measured: bool,
     ) -> Result<Option<SearchScope>, QueryError> {
         let Some(leg) = ranking
@@ -389,4 +389,9 @@ pub(super) fn with(ctes: &[String]) -> String {
     } else {
         format!("WITH {} ", ctes.join(", "))
     }
+}
+
+/// [`with`] where one of the CTEs reads itself.
+pub(super) fn with_recursive(ctes: &[String]) -> String {
+    format!("WITH RECURSIVE {} ", ctes.join(", "))
 }

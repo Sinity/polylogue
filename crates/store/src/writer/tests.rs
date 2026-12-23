@@ -35,7 +35,6 @@ mod scoped;
 mod session_order;
 mod session_summaries;
 mod sparse_block_selection;
-mod status_totals;
 mod stopping;
 mod storage_failures;
 mod stored_replay;

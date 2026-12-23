@@ -1166,24 +1166,12 @@ pub fn turn(name: &str, at: Option<i64>, body: Body) -> Turn {
         content_named: name.starts_with("user-"),
         at,
         body,
-        stop: false,
-        model: None,
-        output_tokens: None,
-        parent: None,
-        call_elsewhere: false,
-        id_elsewhere: false,
-        native_call: false,
-        order: 0,
+        ..Turn::default()
     }
 }
 
 pub fn header() -> Option<Header> {
-    Some(Header {
-        subagent: false,
-        title: None,
-        records_copy: false,
-        in_directory: false,
-    })
+    Some(Header::default())
 }
 
 pub fn stating(turns: Vec<Turn>) -> Part {
@@ -1195,28 +1183,16 @@ pub fn stating(turns: Vec<Turn>) -> Part {
 }
 
 pub fn input(name: &'static str, route: Route, parts: Vec<Part>) -> Input {
-    Input {
-        name,
-        format: "claude-code",
-        route,
-        session: "s",
-        repeats: false,
-        parts,
-        older: None,
-        reparsed: false,
-        delivered: false,
-        fails: false,
-    }
+    chain(name, route, "s", parts)
 }
 
 pub fn event_after(after: Option<&str>, ranged: bool, at: Option<i64>, kind: u8) -> StatedEvent {
     StatedEvent {
         after: after.map(str::to_owned),
-        after_elsewhere: false,
         ranged,
         at,
         kind,
-        of_input: false,
+        ..StatedEvent::default()
     }
 }
 

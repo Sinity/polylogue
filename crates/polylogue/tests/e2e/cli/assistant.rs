@@ -24,11 +24,7 @@ fn submit_body(env: &crate::Fixture, options: &[&str], body: &[u8]) -> Output {
 #[test]
 fn assistant_event_requires_one_bounded_stdin_frame() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let frame = r#"{"version":1,"session":"shell-example","turn":"turn-1","attempt":"attempt-1","sequence":0,"event":{"kind":"request","prompt":"Synthetic question","provider":"example","raw_base64":"eA=="}}"#;
     let argv = cli(&env, &["--json", "assistant-event", "--request", frame]);
     assert!(!argv.status.success(), "{argv:?}");
@@ -71,7 +67,7 @@ fn native_assistant_attempt_receipts_and_transcript_survive_restart() {
     let root = dir.path().join("archive");
     let home = dir.path().join("home");
     std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(&root, &home, &dir.path().join("config"));
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     let frame = |attempt: &str, sequence, at: &str, event| {
         json!({ "version": 1, "session": "shell-example", "turn": "turn-1",

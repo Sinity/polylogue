@@ -520,8 +520,6 @@ fn an_append_is_read(chunk: u64, between: bool) {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
-        saved_results: Default::default(),
         fields: vec!["id".into()],
         conversation_session: None,
     };

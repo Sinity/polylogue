@@ -993,30 +993,25 @@ mod saved_cases {
     fn a_call_then_a_part_holding_only_a_header() {
         same_rows_in_any_order((
             World {
-                inputs: vec![chain(
+                inputs: vec![input(
                     "a",
                     Route::Live,
-                    "s",
                     vec![
                         Part {
-                            turns: vec![Turn {
-                                name: "t3".into(),
-                                body: Body::Call,
-                                ..Default::default()
-                            }],
+                            turns: vec![turn("t3", None, Body::Call)],
                             ..Default::default()
                         },
                         Part {
-                            header: Some(Header::default()),
+                            header: header(),
                             ..Default::default()
                         },
                     ],
                 )],
                 ..Default::default()
             },
-            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            vec![false, false, false, false, false, false, false, false],
-            vec![false, false, false, false, false, false, false, false],
+            vec![0; 16],
+            vec![false; 8],
+            vec![false; 8],
             None,
         ))
         .unwrap();
@@ -1028,29 +1023,21 @@ mod saved_cases {
         same_rows_in_any_order((
             World {
                 inputs: vec![
-                    chain(
+                    input(
                         "b2",
                         Route::Capture,
-                        "s",
                         vec![Part {
-                            turns: vec![Turn {
-                                name: "t2".into(),
-                                body: Body::Text(0),
-                                ..Default::default()
-                            }],
+                            turns: vec![turn("t2", None, Body::Text(0))],
                             ..Default::default()
                         }],
                     ),
-                    chain(
+                    input(
                         "x",
                         Route::Export,
-                        "s",
                         vec![Part {
                             turns: vec![Turn {
-                                name: "t2".into(),
-                                body: Body::Text(0),
                                 parent: Some(true),
-                                ..Default::default()
+                                ..turn("t2", None, Body::Text(0))
                             }],
                             ..Default::default()
                         }],
@@ -1070,9 +1057,9 @@ mod saved_cases {
                 ],
                 ..Default::default()
             },
-            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            vec![false, false, false, false, false, false, false, false],
-            vec![false, false, false, false, false, false, false, false],
+            vec![0; 16],
+            vec![false; 8],
+            vec![false; 8],
             None,
         ))
         .unwrap();
@@ -1086,25 +1073,18 @@ mod saved_cases {
                 inputs: vec![
                     Input {
                         reparsed: true,
-                        ..chain(
+                        ..input(
                             "b3",
                             Route::Capture,
-                            "s",
                             vec![Part {
                                 turns: vec![Turn {
-                                    name: "t2".into(),
-                                    body: Body::Call,
                                     stop: true,
                                     output_tokens: Some(2),
                                     parent: Some(false),
                                     order: 2,
-                                    ..Default::default()
+                                    ..turn("t2", None, Body::Call)
                                 }],
-                                events: vec![StatedEvent {
-                                    after: Some("t0".into()),
-                                    ranged: true,
-                                    ..Default::default()
-                                }],
+                                events: vec![event_after(Some("t0"), true, None, 0)],
                                 documents: vec![Doc::default()],
                                 link: Some((LinkKind::Continuation, false)),
                                 repository: Some(1),
@@ -1116,29 +1096,21 @@ mod saved_cases {
                         older: Some(vec![Part {
                             turns: vec![
                                 Turn {
-                                    name: "t0".into(),
-                                    at: Some(1000),
-                                    body: Body::Text(0),
                                     stop: true,
                                     model: Some(1),
                                     native_call: true,
                                     order: 2,
-                                    ..Default::default()
+                                    ..turn("t0", Some(1000), Body::Text(0))
                                 },
                                 Turn {
-                                    name: "t1".into(),
-                                    body: Body::Text(0),
                                     parent: Some(true),
                                     id_elsewhere: true,
-                                    ..Default::default()
+                                    ..turn("t1", None, Body::Text(0))
                                 },
                                 Turn {
-                                    name: "t3".into(),
-                                    at: Some(2000),
-                                    body: Body::Result,
                                     stop: true,
                                     order: 7,
-                                    ..Default::default()
+                                    ..turn("t3", Some(2000), Body::Result)
                                 },
                             ],
                             header: Some(Header {
@@ -1146,18 +1118,10 @@ mod saved_cases {
                                 ..Default::default()
                             }),
                             events: vec![
+                                event_after(Some("t3"), true, Some(2500), 0),
                                 StatedEvent {
-                                    after: Some("t3".into()),
-                                    ranged: true,
-                                    at: Some(2500),
-                                    ..Default::default()
-                                },
-                                StatedEvent {
-                                    after: Some("stated-by-nothing".into()),
-                                    ranged: true,
-                                    at: Some(2500),
                                     of_input: true,
-                                    ..Default::default()
+                                    ..event_after(Some("stated-by-nothing"), true, Some(2500), 0)
                                 },
                             ],
                             documents: vec![Doc {
@@ -1174,18 +1138,15 @@ mod saved_cases {
                             "c",
                             vec![Part {
                                 turns: vec![Turn {
-                                    name: "t1".into(),
-                                    at: Some(1000),
-                                    body: Body::Text(0),
                                     stop: true,
                                     model: Some(0),
                                     output_tokens: Some(1),
                                     parent: Some(false),
                                     id_elsewhere: true,
                                     order: 4,
-                                    ..Default::default()
+                                    ..turn("t1", Some(1000), Body::Text(0))
                                 }],
-                                header: Some(Header::default()),
+                                header: header(),
                                 documents: vec![Doc {
                                     time: Some(2000),
                                     ..Default::default()
@@ -1200,15 +1161,10 @@ mod saved_cases {
                     contents: vec![
                         Part {
                             events: vec![
+                                event_after(Some("t1"), false, Some(1500), 0),
                                 StatedEvent {
-                                    after: Some("t1".into()),
-                                    at: Some(1500),
-                                    ..Default::default()
-                                },
-                                StatedEvent {
-                                    after: Some("t1".into()),
                                     after_elsewhere: true,
-                                    ..Default::default()
+                                    ..event_after(Some("t1"), false, None, 0)
                                 },
                             ],
                             ordered: true,
@@ -1217,20 +1173,14 @@ mod saved_cases {
                         Part {
                             turns: vec![
                                 Turn {
-                                    name: "user-00-0".into(),
-                                    content_named: true,
-                                    body: Body::Result,
                                     parent: Some(true),
                                     order: 7,
-                                    ..Default::default()
+                                    ..turn("user-00-0", None, Body::Result)
                                 },
                                 Turn {
-                                    name: "t0".into(),
-                                    at: Some(3000),
-                                    body: Body::Text(0),
                                     parent: Some(true),
                                     order: 2,
-                                    ..Default::default()
+                                    ..turn("t0", Some(3000), Body::Text(0))
                                 },
                             ],
                             header: Some(Header {
@@ -1240,18 +1190,10 @@ mod saved_cases {
                             }),
                             events: vec![
                                 StatedEvent {
-                                    after: Some("t1".into()),
                                     after_elsewhere: true,
-                                    ranged: true,
-                                    at: Some(1500),
-                                    kind: 1,
-                                    ..Default::default()
+                                    ..event_after(Some("t1"), true, Some(1500), 1)
                                 },
-                                StatedEvent {
-                                    after: Some("t0".into()),
-                                    kind: 1,
-                                    ..Default::default()
-                                },
+                                event_after(Some("t0"), false, None, 1),
                             ],
                             documents: vec![Doc {
                                 id: 1,
@@ -1267,18 +1209,10 @@ mod saved_cases {
                             }),
                             events: vec![
                                 StatedEvent {
-                                    after: Some("t1".into()),
-                                    at: Some(1500),
-                                    kind: 2,
                                     of_input: true,
-                                    ..Default::default()
+                                    ..event_after(Some("t1"), false, Some(1500), 2)
                                 },
-                                StatedEvent {
-                                    after: Some("user-00-0".into()),
-                                    ranged: true,
-                                    at: Some(2500),
-                                    ..Default::default()
-                                },
+                                event_after(Some("user-00-0"), true, Some(2500), 0),
                             ],
                             documents: vec![Doc::default()],
                             link: Some((LinkKind::Continuation, false)),
@@ -1309,40 +1243,33 @@ mod saved_cases {
                 inputs: vec![
                     Input {
                         fails: true,
-                        ..chain("a", Route::Live, "s", vec![Part::default()])
+                        ..input("a", Route::Live, vec![Part::default()])
                     },
-                    chain(
+                    input(
                         "b",
                         Route::Capture,
-                        "s",
                         vec![
                             Part {
                                 turns: vec![
                                     Turn {
-                                        name: "t1".into(),
-                                        body: Body::Text(1),
                                         stop: true,
                                         parent: Some(false),
                                         order: 6,
-                                        ..Default::default()
+                                        ..turn("t1", None, Body::Text(1))
                                     },
                                     Turn {
-                                        name: "t2".into(),
-                                        body: Body::Call,
                                         parent: Some(false),
                                         order: 6,
-                                        ..Default::default()
+                                        ..turn("t2", None, Body::Call)
                                     },
                                     Turn {
-                                        name: "t3".into(),
-                                        body: Body::Text(0),
                                         stop: true,
                                         output_tokens: Some(1),
                                         parent: Some(true),
                                         call_elsewhere: true,
                                         id_elsewhere: true,
                                         order: 5,
-                                        ..Default::default()
+                                        ..turn("t3", None, Body::Text(0))
                                     },
                                 ],
                                 header: Some(Header {
@@ -1351,18 +1278,10 @@ mod saved_cases {
                                     ..Default::default()
                                 }),
                                 events: vec![
+                                    event_after(Some("t3"), false, None, 2),
                                     StatedEvent {
-                                        after: Some("t3".into()),
-                                        kind: 2,
-                                        ..Default::default()
-                                    },
-                                    StatedEvent {
-                                        after: Some("t3".into()),
-                                        ranged: true,
-                                        at: Some(2500),
-                                        kind: 1,
                                         of_input: true,
-                                        ..Default::default()
+                                        ..event_after(Some("t3"), true, Some(2500), 1)
                                     },
                                 ],
                                 outcomes: vec![
@@ -1384,21 +1303,16 @@ mod saved_cases {
                             Part {
                                 turns: vec![
                                     Turn {
-                                        name: "t0".into(),
-                                        at: Some(3000),
-                                        body: Body::Text(1),
                                         stop: true,
                                         call_elsewhere: true,
                                         order: 5,
-                                        ..Default::default()
+                                        ..turn("t0", Some(3000), Body::Text(1))
                                     },
                                     Turn {
-                                        name: "t3".into(),
-                                        body: Body::Text(1),
                                         stop: true,
                                         parent: Some(true),
                                         order: 1,
-                                        ..Default::default()
+                                        ..turn("t3", None, Body::Text(1))
                                     },
                                 ],
                                 header: Some(Header {
@@ -1407,20 +1321,19 @@ mod saved_cases {
                                 }),
                                 events: vec![
                                     StatedEvent {
-                                        after: Some("t3".into()),
                                         after_elsewhere: true,
-                                        ranged: true,
-                                        kind: 2,
                                         of_input: true,
-                                        ..Default::default()
+                                        ..event_after(Some("t3"), true, None, 2)
                                     },
                                     StatedEvent {
-                                        after: Some("stated-by-nothing".into()),
                                         after_elsewhere: true,
-                                        at: Some(2500),
-                                        kind: 2,
                                         of_input: true,
-                                        ..Default::default()
+                                        ..event_after(
+                                            Some("stated-by-nothing"),
+                                            false,
+                                            Some(2500),
+                                            2,
+                                        )
                                     },
                                 ],
                                 documents: vec![Doc {
@@ -1440,31 +1353,24 @@ mod saved_cases {
                         vec![Part {
                             turns: vec![
                                 Turn {
-                                    name: "t0".into(),
-                                    at: Some(3000),
                                     stop: true,
                                     model: Some(0),
                                     parent: Some(true),
-                                    ..Default::default()
+                                    ..turn("t0", Some(3000), Body::Nothing)
                                 },
                                 Turn {
-                                    name: "t1".into(),
-                                    body: Body::Call,
                                     parent: Some(false),
                                     order: 6,
-                                    ..Default::default()
+                                    ..turn("t1", None, Body::Call)
                                 },
                                 Turn {
-                                    name: "t2".into(),
-                                    at: Some(3000),
-                                    body: Body::Text(0),
                                     model: Some(0),
                                     parent: Some(false),
                                     order: 3,
-                                    ..Default::default()
+                                    ..turn("t2", Some(3000), Body::Text(0))
                                 },
                             ],
-                            header: Some(Header::default()),
+                            header: header(),
                             documents: vec![Doc {
                                 time: Some(2000),
                                 ..Default::default()
@@ -1481,10 +1387,9 @@ mod saved_cases {
                             "c",
                             vec![Part {
                                 turns: vec![Turn {
-                                    name: "t2".into(),
                                     parent: Some(false),
                                     order: 4,
-                                    ..Default::default()
+                                    ..turn("t2", None, Body::Nothing)
                                 }],
                                 header: Some(Header {
                                     in_directory: true,
@@ -1517,55 +1422,40 @@ mod saved_cases {
                     contents: vec![
                         Part {
                             turns: vec![Turn {
-                                name: "t0".into(),
-                                at: Some(3000),
-                                body: Body::Text(0),
                                 parent: Some(false),
                                 order: 1,
-                                ..Default::default()
+                                ..turn("t0", Some(3000), Body::Text(0))
                             }],
                             header: Some(Header {
                                 title: Some(1),
                                 in_directory: true,
                                 ..Default::default()
                             }),
-                            events: vec![StatedEvent {
-                                after: Some("user-01-0".into()),
-                                at: Some(1500),
-                                kind: 2,
-                                ..Default::default()
-                            }],
+                            events: vec![event_after(Some("user-01-0"), false, Some(1500), 2)],
                             documents: vec![Doc::default()],
                             ..Default::default()
                         },
                         Part {
                             turns: vec![
                                 Turn {
-                                    name: "user-01-0".into(),
-                                    content_named: true,
                                     stop: true,
                                     parent: Some(false),
                                     order: 6,
-                                    ..Default::default()
+                                    ..turn("user-01-0", None, Body::Nothing)
                                 },
                                 Turn {
-                                    name: "t0".into(),
-                                    at: Some(3000),
-                                    body: Body::Text(0),
                                     output_tokens: Some(2),
                                     parent: Some(false),
                                     id_elsewhere: true,
                                     native_call: true,
                                     order: 1,
-                                    ..Default::default()
+                                    ..turn("t0", Some(3000), Body::Text(0))
                                 },
                             ],
-                            header: Some(Header::default()),
+                            header: header(),
                             events: vec![StatedEvent {
-                                after: Some("stated-by-nothing".into()),
                                 after_elsewhere: true,
-                                ranged: true,
-                                ..Default::default()
+                                ..event_after(Some("stated-by-nothing"), true, None, 0)
                             }],
                             outcomes: vec![
                                 Outcome {
@@ -1585,16 +1475,13 @@ mod saved_cases {
                         },
                         Part {
                             turns: vec![Turn {
-                                name: "user-01-0".into(),
-                                content_named: true,
-                                body: Body::Text(0),
                                 stop: true,
                                 model: Some(0),
                                 output_tokens: Some(2),
                                 parent: Some(false),
                                 call_elsewhere: true,
                                 order: 1,
-                                ..Default::default()
+                                ..turn("user-01-0", None, Body::Text(0))
                             }],
                             header: Some(Header {
                                 in_directory: true,
@@ -1628,17 +1515,12 @@ mod saved_cases {
         same_rows_in_any_order((
             World {
                 inputs: vec![
-                    chain(
+                    input(
                         "a",
                         Route::Live,
-                        "s",
                         vec![
                             Part {
-                                turns: vec![Turn {
-                                    name: "t0".into(),
-                                    body: Body::Text(0),
-                                    ..Default::default()
-                                }],
+                                turns: vec![turn("t0", None, Body::Text(0))],
                                 ..Default::default()
                             },
                             Part {
@@ -1654,22 +1536,17 @@ mod saved_cases {
                         older: Some(vec![Part {
                             turns: vec![
                                 Turn {
-                                    name: "t1".into(),
-                                    body: Body::Blocks(vec![1]),
                                     parent: Some(true),
                                     call_elsewhere: true,
                                     order: 1,
-                                    ..Default::default()
+                                    ..turn("t1", None, Body::Blocks(vec![1]))
                                 },
                                 Turn {
-                                    name: "t3".into(),
-                                    at: Some(3000),
-                                    body: Body::Text(0),
                                     stop: true,
                                     output_tokens: Some(1),
                                     parent: Some(true),
                                     order: 4,
-                                    ..Default::default()
+                                    ..turn("t3", Some(3000), Body::Text(0))
                                 },
                             ],
                             header: Some(Header {
@@ -1685,36 +1562,27 @@ mod saved_cases {
                             vec![Part {
                                 turns: vec![
                                     Turn {
-                                        name: "t0".into(),
-                                        at: Some(1000),
-                                        body: Body::Text(1),
                                         output_tokens: Some(2),
                                         parent: Some(true),
                                         call_elsewhere: true,
                                         order: 4,
-                                        ..Default::default()
+                                        ..turn("t0", Some(1000), Body::Text(1))
                                     },
                                     Turn {
-                                        name: "t1".into(),
-                                        at: Some(2000),
-                                        body: Body::Call,
                                         stop: true,
                                         output_tokens: Some(2),
                                         parent: Some(false),
                                         call_elsewhere: true,
                                         order: 7,
-                                        ..Default::default()
+                                        ..turn("t1", Some(2000), Body::Call)
                                     },
                                     Turn {
-                                        name: "t2".into(),
-                                        at: Some(1000),
-                                        body: Body::Text(0),
                                         stop: true,
                                         parent: Some(false),
                                         call_elsewhere: true,
                                         native_call: true,
                                         order: 3,
-                                        ..Default::default()
+                                        ..turn("t2", Some(1000), Body::Text(0))
                                     },
                                 ],
                                 header: Some(Header {
@@ -1723,12 +1591,8 @@ mod saved_cases {
                                     ..Default::default()
                                 }),
                                 events: vec![StatedEvent {
-                                    after: Some("t0".into()),
                                     after_elsewhere: true,
-                                    ranged: true,
-                                    at: Some(2500),
-                                    kind: 2,
-                                    ..Default::default()
+                                    ..event_after(Some("t0"), true, Some(2500), 2)
                                 }],
                                 documents: vec![Doc {
                                     id: 1,
@@ -1748,14 +1612,11 @@ mod saved_cases {
                             "c",
                             vec![Part {
                                 turns: vec![Turn {
-                                    name: "t2".into(),
-                                    at: Some(3000),
-                                    body: Body::Text(0),
                                     stop: true,
                                     model: Some(0),
                                     parent: Some(true),
                                     id_elsewhere: true,
-                                    ..Default::default()
+                                    ..turn("t2", Some(3000), Body::Text(0))
                                 }],
                                 header: Some(Header {
                                     subagent: true,

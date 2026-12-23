@@ -1,6 +1,6 @@
 //! One page of a reading, built within a budget of bytes, tokens and items.
-//! An item that cannot fit whole is cut into a fragment of its JSON encoding
-//! at a character position, and the page records where the next one resumes.
+//! An item that cannot fit whole is cut at a character position, in its text
+//! or in its JSON encoding, and the page records where the next one resumes.
 //! A page is built forward from a position, or backward from the items before
 //! one. The store finds the items for a position; the service seals positions
 //! into the cursors callers hold.
@@ -32,8 +32,9 @@ pub enum PagerPush {
 }
 
 mod markdown;
+mod split;
 
-use crate::encode::{json_bytes, json_size};
+use crate::encode::{json_bytes, json_size, piece_is_markdown};
 
 pub struct Frame {
     pub format: Format,
@@ -70,23 +71,35 @@ struct Slice {
     body: String,
     source: Source,
     text: bool,
+    headings: Option<Headings>,
     tokens_before: u64,
 }
 
+/// What stands above a text piece that is not the item's whole content.
+struct Headings {
+    first: Box<ItemKind>,
+    later: Box<ItemKind>,
+}
+
+/// The text of an item that is cut along it.
+type Cut = (String, Option<Headings>);
+
 impl Slice {
     fn new(
-        item: ReadItem,
+        source: Source,
+        cut: Option<Cut>,
         encoded: Vec<u8>,
         mut lower: ItemPlace,
         pager: &PageBuilder,
         tokens_before: u64,
     ) -> Result<Self, PageError> {
-        let (body, source, text) = match item.kind {
-            ItemKind::Text { text } if pager.transcript => (text, item.source, true),
-            _ => (
+        let text = cut.is_some();
+        let (body, headings, source) = match cut {
+            Some((text, headings)) => (text, headings, source),
+            None => (
                 String::from_utf8(encoded).expect("JSON is UTF-8"),
+                None,
                 pager.framing.source(),
-                false,
             ),
         };
         let total = body.chars().count();
@@ -114,6 +127,7 @@ impl Slice {
             body,
             source,
             text,
+            headings,
             tokens_before,
         })
     }
@@ -214,7 +228,10 @@ impl Window<'_> {
         let until = (low + keep) as u64;
         let total = s.total as u64;
         let kind = if let Some(lines) = &self.lines {
-            let opening = lines.opening(&s.body, range.start);
+            let above = s.headings.as_ref().map(|headings| &*headings.first);
+            let opening = piece_is_markdown(above)
+                .then(|| lines.opening(&s.body, range.start))
+                .flatten();
             if opening.is_some_and(|opener| opener.len() > self.bytes - range.len()) {
                 return None;
             }
@@ -225,6 +242,13 @@ impl Window<'_> {
                 until,
                 total,
                 opens_inside,
+                heading: s.headings.as_ref().map(|headings| {
+                    if low == 0 {
+                        headings.first.clone()
+                    } else {
+                        headings.later.clone()
+                    }
+                }),
             }
         } else {
             ItemKind::Fragment {
@@ -289,6 +313,40 @@ impl PageBuilder {
             more: None,
             ended_by: None,
         })
+    }
+
+    /// Whether a person reads the page, and not a JSON reader that joins the
+    /// pieces of an item back into its encoding.
+    fn prose(&self) -> bool {
+        matches!(
+            self.frame.format,
+            Format::Terminal | Format::Markdown | Format::Html
+        )
+    }
+
+    /// The text `item` is cut along; `None` when its encoding is cut. What
+    /// stands above a first piece must leave most of a page for the text.
+    /// The byte bound is the same on every page, so a position in the text
+    /// keeps its meaning.
+    fn cut(&self, item: &ReadItem) -> Result<Option<Cut>, PageError> {
+        if let ItemKind::Text { text } = &item.kind {
+            return Ok((self.transcript || self.prose()).then(|| (text.clone(), None)));
+        }
+        let Some(split) = self
+            .prose()
+            .then(|| split::split(&item.kind, self.frame.format))
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let above = json_size(&split.first).map_err(serialization)?;
+        Ok((above <= self.budget.bytes.get() / 3).then(|| {
+            let headings = Headings {
+                first: Box::new(split.first),
+                later: Box::new(split.later),
+            };
+            (split.text, Some(headings))
+        }))
     }
 
     /// Rows and slots defer an oversized item until it has a page of its own.
@@ -426,7 +484,15 @@ impl PageBuilder {
         };
         let partial = place.character != 0;
         let oversized = self.bytes + encoded.len() > self.budget.bytes.get();
-        if limited || (!empty && (exceeds || (oversized && (!self.transcript || empty_text)))) {
+        let cut = if partial || oversized || exceeds {
+            self.cut(&item)?
+        } else {
+            None
+        };
+        // Cutting an encoding shows a person nothing of the item, so it waits
+        // for a page that may hold it whole.
+        let waits = !self.transcript || empty_text || (self.prose() && cut.is_none());
+        if limited || (!empty && (exceeds || (oversized && waits))) {
             self.ended_by = Some(if limited {
                 PageEnd::Items {
                     limit: self.budget.items.get() as u64,
@@ -439,10 +505,22 @@ impl PageBuilder {
             self.more = Some(place);
             return Ok(PagerPush::Full);
         }
-        let (item, resumed, charge, bytes) = if partial || oversized || exceeds {
-            let slice = Slice::new(item, encoded, place, self, prior)?;
+        // Any item but a text cut to fit shows a person nothing, so the first
+        // on a page is placed whole over the token budget.
+        let uncut = self.prose() && cut.is_none() && !partial;
+        let not_shown = (uncut && oversized)
+            .then(|| split::not_shown(&item))
+            .flatten();
+        let (item, resumed, charge, bytes) = if let Some(item) = not_shown {
+            let encoded = json_bytes(&item).map_err(serialization)?;
+            let charge = item_cost(&item, &encoded);
+            (item, None, charge, encoded.len())
+        } else if partial || oversized || (exceeds && !uncut) {
+            let slice = Slice::new(item.source, cut, encoded, place, self, prior)?;
             self.start = None;
-            if (partial || slice.len() == 1)
+            // An item's text can fit where the item, which may hold the same
+            // text twice, does not.
+            if (partial || slice.headings.is_some() || slice.len() == 1)
                 && slice.len() <= self.budget.bytes.get()
                 && let Some(piece) = slice
                     .window(self.backwards, self.budget.bytes.get())
@@ -610,24 +688,41 @@ impl PageBuilder {
             if let Some(result) = self.trial(None, self.more, self.ended_by, &mut footer)? {
                 return Ok(result);
             }
-            self.ended_by = Some(self.byte_end());
-            let Some(last) = self.placed.pop() else {
+            let Some(mut last) = self.placed.pop() else {
                 return Err(PageError::MetadataTooLarge.into());
             };
+            // The signed calls can leave too little room for a slot alone on
+            // its page.
+            if self.placed.is_empty()
+                && self.prose()
+                && last.resumed.is_none()
+                && let Some(item) = split::not_shown(&last.item)
+                && item != last.item
+                && self.cut(&last.item)?.is_none()
+            {
+                last.item = item;
+                self.placed.push(last);
+                continue;
+            }
+            self.ended_by = Some(self.byte_end());
             self.more = Some(last.lower);
             if self.transcript || self.placed.is_empty() {
                 if let Some(slice) = last.resumed {
                     self.pending = Some(slice);
                 } else if !matches!(&last.item.kind,ItemKind::Text{text} if text.is_empty() && self.transcript)
                 {
-                    let bytes = json_bytes(&last.item).map_err(serialization)?;
-                    self.pending = Some(Slice::new(
-                        last.item,
-                        bytes,
-                        last.lower,
-                        &self,
-                        last.tokens_before,
-                    )?);
+                    let cut = self.cut(&last.item)?;
+                    if cut.is_some() || self.placed.is_empty() || !self.prose() {
+                        let bytes = json_bytes(&last.item).map_err(serialization)?;
+                        self.pending = Some(Slice::new(
+                            last.item.source,
+                            cut,
+                            bytes,
+                            last.lower,
+                            &self,
+                            last.tokens_before,
+                        )?);
+                    }
                 }
             }
             if self.pending.is_none() && self.placed.is_empty() {
@@ -696,7 +791,9 @@ impl PageBuilder {
                 && let Some(first) = first
             {
                 for item in &mut items {
-                    if let ItemKind::Fragment { position, .. } = &mut item.kind {
+                    if let ItemKind::Fragment { position, .. }
+                    | ItemKind::TextPiece { position, .. } = &mut item.kind
+                    {
                         position.selection.row = first
                             .selection
                             .row
@@ -741,11 +838,20 @@ fn item_cost(item: &ReadItem, encoded: &[u8]) -> u64 {
 }
 
 fn payload_cost(item: &ReadItem) -> Result<u64, PageError> {
-    let text = match &item.kind {
-        ItemKind::TextPiece { text, .. } | ItemKind::Fragment { text, .. } => text,
-        _ => unreachable!("only fragments are charged by payload"),
-    };
-    text_cost(text)
+    match &item.kind {
+        ItemKind::TextPiece {
+            text,
+            position,
+            heading: Some(heading),
+            ..
+        } if position.character == 0 => {
+            let heading = json_bytes(heading).map_err(serialization)?;
+            let heading = std::str::from_utf8(&heading).expect("JSON is UTF-8");
+            Ok(text_cost(text)? + estimate_tokens(heading) as u64)
+        }
+        ItemKind::TextPiece { text, .. } | ItemKind::Fragment { text, .. } => text_cost(text),
+        _ => unreachable!("only pieces are charged by payload"),
+    }
 }
 fn text_cost(text: &str) -> Result<u64, PageError> {
     let bytes = json_bytes(&text).map_err(serialization)?;
