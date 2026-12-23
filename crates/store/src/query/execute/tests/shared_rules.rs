@@ -49,6 +49,62 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     );
 }
 
+#[test]
+fn waiting_finds_live_processes_and_recent_hook_events() {
+    let mut f = WriterArchive::new();
+    let now = options().clock.now.as_millisecond();
+    let window = live::LIVE_WINDOW_MS;
+    // The last event's time, and the harness process when one was observed.
+    for (n, (id, at, process)) in [
+        ("test:process", now - 2 * live::STALE_FOR_MS, true),
+        ("test:at-window", now - window, false),
+        ("test:past-window", now - window - 1, false),
+        ("test:ended", now - 1000, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut asked = hook(
+            id,
+            "permission_request",
+            at,
+            serde_json::json!({"tool_name": "Bash"}),
+        );
+        let data = asked.data.as_object_mut().unwrap();
+        if process {
+            data.insert("harness_pid".into(), (n + 1).into());
+        } else {
+            for key in ["boot_id", "harness_pid", "harness_start"] {
+                data.remove(key);
+            }
+        }
+        f.events.push(asked);
+        if id == "test:ended" {
+            f.events
+                .push(hook(id, "session_end", now, serde_json::json!({})));
+        }
+        let session = Session::new(SessionId::parse(id).unwrap(), SessionKind::Main);
+        f.write_session(session, vec![prompt(id, &format!("{id}-prompt"), at)]);
+    }
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let ids = |query: &str| {
+        let mut ids: Vec<String> = group_rows(&r, query)
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let waiting = ["test:at-window", "test:process"];
+    assert_eq!(ids("sessions where waiting:true"), waiting);
+    assert_eq!(ids("sessions where live:waiting"), waiting);
+    assert_eq!(
+        ids("sessions where waiting:false"),
+        ["test:ended", "test:past-window"]
+    );
+}
+
 /// A response of `codex:cost` after `parent`, by `model`, with `input` and
 /// `output` tokens.
 fn response(id: &str, parent: &str, model: &str, input: u64, output: u64) -> Message {

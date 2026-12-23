@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::read::FileState;
 
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
@@ -89,11 +90,61 @@ fn status_says_what_it_answers_from() {
 }
 
 #[test]
+fn after_a_start_status_shows_figures_before_it_has_counted_the_files() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    daemon.wait_for(|status| status["caught_up"] == true);
+    let d = &daemon.daemon;
+    let reader = d.reads.reader().unwrap();
+    let commits = d.writer().commits_made();
+    let counted = reader
+        .file_counts(&polylogue_engine::parser_contracts())
+        .unwrap();
+    // The daemon's own snapshot stored its counts, as the run before a
+    // restart did.
+    daemon.wait_for(|_| {
+        reader
+            .stored_file_counts()
+            .is_ok_and(|stored| stored.total(FileState::Read) == counted.total(FileState::Read))
+    });
+
+    let started = StatusSnapshot::default();
+    started.show_before_counting(d, &reader, commits);
+    let LatestSnapshot::Read(earlier) = started.latest() else {
+        panic!("status has no figures while the files are counted");
+    };
+    let files = earlier.files.as_ref().unwrap();
+    assert!(files.from_previous_run);
+    assert_eq!(files.total(FileState::Read), 1);
+    assert_eq!(earlier.store.as_ref().unwrap().messages, 1);
+    // Planning still takes the archive as catching up until the count is in.
+    assert!(started.catching_up());
+
+    started.refresh(d, &reader, commits);
+    let LatestSnapshot::Read(now) = started.latest() else {
+        panic!("the count was not published");
+    };
+    assert_eq!(now.files, Ok(counted));
+    assert!(!started.catching_up());
+
+    // The stored counts stand in only until the first count.
+    started.show_before_counting(d, &reader, commits);
+    let LatestSnapshot::Read(kept) = started.latest() else {
+        panic!("the count was dropped");
+    };
+    assert!(std::sync::Arc::ptr_eq(&now, &kept));
+}
+
+#[test]
 fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     let daemon = crate::test_daemon::start("synthetic source");
     daemon.wait_for(|status| status["caught_up"] == true);
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
+    let mut snapshot = Snapshot::read(
+        d,
+        &d.reads.reader().unwrap(),
+        d.writer().commits_made(),
+        None,
+    );
     snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
     let reply = compose(
         d,
@@ -129,7 +180,7 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
     let made = d.writer().commits_made();
     assert!(made > 0);
     let compose_from = |commits_read| {
-        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
+        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read, None);
         let mut reply = compose(
             d,
             crate::protocol::status::FiguresFrom::Snapshot {
@@ -183,7 +234,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     // wait before the index changes, so it is settled first.
     daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
-    let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
+    let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0, None);
     old.store.as_mut().unwrap().messages = 42;
     let old = std::sync::Arc::new(old);
     d.status_snapshot.clear(d);
@@ -993,7 +1044,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
 fn status_names_update_errors_and_failed_snapshot_parts() {
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0, None);
     snapshot.notices = Err("synthetic notices read failed".into());
     snapshot.source_walks = Ok([d.config.identity.machine.clone(), "other-machine".into()]
         .into_iter()

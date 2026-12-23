@@ -57,6 +57,11 @@ impl StatusWorker {
                         }
                         polylogue_store::fault::check("status_snapshot.refresh", "")?;
                         let result = daemon.reads.reader().map(|reader| {
+                            daemon.status_snapshot.show_before_counting(
+                                &daemon,
+                                &reader,
+                                commits_read,
+                            );
                             daemon
                                 .status_snapshot
                                 .refresh(&daemon, &reader, commits_read);
