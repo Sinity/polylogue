@@ -122,7 +122,8 @@ fn a_one_turn_session_costs_what_its_turn_costs() {
         assert_eq!(session[0]["unpriced_responses"], 1);
         for unit in ["turns", "sessions", "messages where active:*"] {
             let total = &group_rows(&r, &format!("{unit} | agg sum(cost)"))[0];
-            assert_eq!(total["sum_cost"], 9_500, "{unit}");
+            // A total is in dollars.
+            assert_eq!(total["sum_cost"], 9_500.0 / 1e9, "{unit}");
             assert_eq!(total["unpriced_cost"], 1, "{unit}");
         }
         assert_eq!(
