@@ -795,3 +795,43 @@ fn a_sandbox_link_that_extends_another_has_its_own_slot() {
         ]
     );
 }
+
+/// The first bytes a file receives stay; a receipt that reaches no
+/// attachment is counted with the reason.
+#[test]
+fn a_receipt_that_fills_no_attachment_is_counted() {
+    let receipt = |message: Option<&str>, bytes: &str| {
+        json!({"provider_attachment_id": "file-7", "message_provider_id": message,
+               "content_base64": bytes})
+    };
+    let bytes = capture(
+        chatgpt_files_payload(&["file-7"]),
+        json!({"provider": "chatgpt", "provider_session_id": "c1", "turns": [],
+               "attachments": [
+                   receipt(Some("m1"), "aGVsbG8="),
+                   receipt(Some("m1"), "aGVsbG8="),
+                   receipt(Some("m1"), "b3RoZXI="),
+                   receipt(Some("elsewhere"), "aGVsbG8="),
+                   receipt(None, "aGVsbG8=")]}),
+    );
+    let step = run_document(&Capture, &bytes).unwrap();
+    assert_eq!(
+        file_blobs(&step),
+        vec![(Some("file-7".into()), Some(BlobHash::of(b"hello")))]
+    );
+    assert_eq!(
+        step.counts
+            .skipped
+            .iter()
+            .map(|(reason, n)| (reason.as_str(), *n))
+            .collect::<Vec<_>>(),
+        [
+            ("attachment: the attachment already holds other bytes", 1),
+            (
+                "attachment: the receipt names a message this capture does not hold",
+                1
+            ),
+            ("attachment: the receipt names no message", 1),
+        ]
+    );
+}

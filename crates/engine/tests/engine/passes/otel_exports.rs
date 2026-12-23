@@ -69,3 +69,32 @@ fn otlp_disk_ordering_and_refused_prefix_stays_out_after_index_deletion() {
     assert!(messages_of(&w.root, "otel-genai:case-999").is_empty());
     assert_eq!(e.run_until_idle().unwrap().bytes_read, 0);
 }
+
+/// A tool call names its conversation through its parent span. When the
+/// parent arrives only in a later version of the file, the call moves from
+/// the session named by its trace to the parent's conversation.
+#[test]
+fn a_parent_span_in_a_later_version_of_the_file_places_its_tool_call() {
+    let w = ClaudeHome::new();
+    let path = w.dir.path().join("traces.json");
+    let tool = json!({"traceId":"synthetic", "spanId":"tool", "parentSpanId":"span-1",
+    "startTimeUnixNano":"1700000000000000005",
+    "attributes":[
+        {"key":"gen_ai.operation.name","value":{"stringValue":"execute_tool"}},
+        {"key":"gen_ai.tool.name","value":{"stringValue":"search"}},
+        {"key":"gen_ai.tool.call.result","value":{"stringValue":"Rain"}},
+    ]});
+    let (mut e, _lock) = w.engine(64);
+    let mut import = |spans| {
+        fs::write(&path, wrap(spans).to_string()).unwrap();
+        let report = e.import(std::slice::from_ref(&path)).unwrap();
+        assert!(report.refused.is_empty(), "{report:?}");
+        assert!(e.run_until_idle().unwrap().errors.is_empty());
+    };
+    import(vec![tool.clone()]);
+    assert_eq!(messages_of(&w.root, "otel-genai:synthetic").len(), 2);
+    // The later version also holds a newer call, so it is the newer export.
+    import(vec![tool, span(1, "ask"), span(2_000_000_000, "next")]);
+    assert_eq!(messages_of(&w.root, "otel-genai:case-1").len(), 3);
+    assert!(messages_of(&w.root, "otel-genai:synthetic").is_empty());
+}
