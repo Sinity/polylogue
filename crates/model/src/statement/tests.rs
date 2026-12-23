@@ -427,6 +427,50 @@ fn unknown_ranks_with_finished_and_the_later_observed_parse_breaks_a_tie() {
     assert_eq!(newer.main, 1);
 }
 
+/// A call and its result, stated by two exports of one newest time that place
+/// them in different sessions: the hashes alone would split the pair.
+#[test]
+fn tied_exports_keep_the_messages_of_a_conversation_together() {
+    let text = source_message("m", "s", Role::Assistant, 0, vec![]);
+    let blocks: &[u8] = &[1; 32];
+    let shown = |hashes: [&[u8]; 2], reversed: bool| {
+        let mut parses = ["aa", "bb"].map(|input| {
+            let session = if input == "aa" { "s:trace" } else { "s:chat" };
+            parse(
+                input,
+                Route::Export,
+                session,
+                Some(1),
+                FinishState::Unknown,
+                Some(blocks),
+                &text,
+            )
+        });
+        parses[0].hash = hashes[0];
+        parses[1].hash = hashes[1];
+        if reversed {
+            parses.reverse();
+        }
+        let main = message::<&str>(
+            &parses,
+            None,
+            |_, _| Ok(false),
+            |_| Ok(true),
+            |_, _| Ok(false),
+            |_, _| Ok(vec![]),
+        )
+        .unwrap()
+        .unwrap()
+        .main;
+        parses[main].session.to_owned()
+    };
+    for reversed in [false, true] {
+        let call = shown([&[9; 32], &[2; 32]], reversed);
+        let result = shown([&[5; 32], &[5; 32]], reversed);
+        assert_eq!([call.as_str(), result.as_str()], ["s:trace", "s:trace"]);
+    }
+}
+
 /// A route that never records a model or a stop reason (a claude.ai export)
 /// takes them from a finished statement of the same message in the same
 /// session, whatever its blocks (the browser capture of the conversation).

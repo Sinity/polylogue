@@ -2130,3 +2130,78 @@ fn late_output_does_not_inherit_another_turns_status() {
         [(Some("first"), None), (Some("second"), Some(51))]
     );
 }
+
+#[test]
+fn a_scripts_command_that_ends_in_a_later_turn_keeps_its_command_and_output() {
+    let call = |second, turn: &str, id: &str| {
+        env(
+            second,
+            "response_item",
+            json!({"type":"function_call","name":"exec_command","arguments":"{}",
+                "turn_id":turn,"call_id":id}),
+        )
+    };
+    let ended = |second, turn: &str, id: &str, output: &str| {
+        env(
+            second,
+            "event_msg",
+            json!({"type":"item_completed","turn_id":turn,"item":{"type":"CommandExecution",
+                "id":id,"command":["sh","-c","make orchard"],"status":"completed","exit_code":0,
+                "aggregated_output":output,"durationMs":70}}),
+        )
+    };
+    let records = [
+        meta(json!({})),
+        env(
+            2,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"first"}),
+        ),
+        call(3, "first", "call_open"),
+        env(
+            4,
+            "event_msg",
+            json!({"type":"turn_aborted","turn_id":"first"}),
+        ),
+        env(
+            5,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"second"}),
+        ),
+        // A script of the first turn started this one: no call item names it.
+        ended(6, "first", "exec-inner", "apples"),
+        // This one has its call above.
+        ended(7, "first", "call_open", "pears"),
+    ];
+    let bytes = jsonl(&records);
+    let whole = run(&rollout(), &mut ParserState::default(), &bytes, 0).unwrap();
+    let cut = jsonl(&records[..5]).len();
+    let mut parser_state = ParserState::default();
+    let first = run(&rollout(), &mut parser_state, &bytes[..cut], 0).unwrap();
+    let rest = run(&rollout(), &mut parser_state, &bytes[cut..], cut as u64).unwrap();
+    for steps in [vec![whole], vec![first, rest]] {
+        let ends: Vec<_> = steps
+            .iter()
+            .flat_map(|step| &step.output.background)
+            .map(|end| (end.task_id.clone(), end.turn_id.clone()))
+            .collect();
+        assert_eq!(ends, [("call_open".to_owned(), Some("first".to_owned()))]);
+        let messages = final_messages(&steps);
+        let commands: Vec<_> = messages
+            .iter()
+            .filter(|message| message.id.native().as_str() == "exec-inner")
+            .collect();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].attrs["turn_id"], "first");
+        assert_eq!(commands[0].duration_ms, Some(70));
+        assert!(matches!(&commands[0].blocks[0],
+            Block::ToolCall { command: Some(command), .. } if command == "make orchard"));
+        assert!(matches!(&commands[0].blocks[1],
+            Block::ToolResult { outcome: ToolOutcome::Ok, output: Some(output), .. } if output == "apples"));
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message.id.native().as_str() == "call_open")
+        );
+    }
+}
