@@ -8,16 +8,22 @@ use crate::row::Columns;
 use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
 use rusqlite::{Connection, Row, params};
 
-/// The session facts a header and a full session record share.
-pub(crate) const HEADER_COLUMNS: &str = "kind, title, title_source, cwd_json, branch, record_repo, harness_version, started_time, mode, git_commit, model_provider";
+/// The session facts a header and a full session record share, of a row of
+/// `session`; its repository is the one it mostly worked in.
+pub(crate) fn header_columns() -> String {
+    format!(
+        "kind, title, title_source, cwd_json, branch, {}, harness_version, started_time, mode, git_commit, model_provider",
+        crate::places::attribution::session("session", "repo")
+    )
+}
 
 /// Writes `s`'s facts into the row `pk`; `cwd` is the last directory.
 pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
     let started = crate::encoding::TimeColumns::of(s.started, s.time_accuracy());
     conn.prepare_cached(
         "UPDATE session SET kind = ?2, title = ?3, title_source = ?4, cwd_json = ?5, cwd = ?6,
-             branch = ?7, record_repo = ?8, harness_version = ?9, started_at = ?10, mode = ?11, git_commit = ?12, model_provider = ?13, instructions = ?14, started_time = ?15,
-             started_until = ?16, started_precision = ?17
+             branch = ?7, harness_version = ?8, started_at = ?9, mode = ?10, git_commit = ?11, model_provider = ?12, instructions = ?13, started_time = ?14,
+             started_until = ?15, started_precision = ?16
          WHERE pk = ?1",
     )?
     .execute(params![
@@ -28,7 +34,6 @@ pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
         serde_json::to_string(&s.cwd)?,
         s.cwd.last(),
         s.git_branch,
-        s.repo,
         s.tool_version,
         started.at,
         s.mode,
@@ -42,7 +47,7 @@ pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
     Ok(())
 }
 
-/// The full session record adds the archived instructions after [`HEADER_COLUMNS`].
+/// The full session record adds the archived instructions after [`header_columns`].
 pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     let mut s = read_header(id, r)?;
     s.instructions = r.get(11)?;

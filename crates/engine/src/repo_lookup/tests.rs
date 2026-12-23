@@ -442,7 +442,6 @@ fn repository_discovery_follows_new_and_removed_nested_repositories() {
     fs::create_dir_all(&cwd).unwrap();
     let mut cache = Cache::default();
     let out = temp.path().join("lookups");
-    assert_eq!(refresh([cwd.clone()], &out, &mut cache, "t1").unwrap(), 0);
     repository(&outer);
     assert_eq!(refresh([cwd.clone()], &out, &mut cache, "t2").unwrap(), 1);
     repository(&inner);
@@ -589,7 +588,10 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     engine.capture.collected_at = None;
     let collected = engine.run_until_idle().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");
-    assert_eq!(home.count("SELECT count(*) AS n FROM repository"), 1);
+    assert_eq!(
+        home.count("SELECT count(*) AS n FROM directory_statement WHERE was='checkout'"),
+        1
+    );
 }
 
 #[test]
@@ -607,4 +609,36 @@ fn a_remote_git_refuses_leaves_the_roots_and_no_remote() {
     let lookup = read(&repo, &mut Cache::default()).unwrap();
     assert_eq!(lookup.root_commits, [root]);
     assert_eq!(lookup.remote, None);
+}
+
+#[test]
+fn an_unchanged_lookup_is_confirmed_weekly_and_keeps_its_start() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    repository(&repo);
+    let out = t.path().join("lookups");
+    let mut cache = Cache::default();
+    let mut at = |time: &str| refresh([repo.clone()], &out, &mut cache, time).unwrap();
+    assert_eq!(at("2026-01-01T00:00:00Z"), 1);
+    assert_eq!(at("2026-01-07T23:59:59Z"), 0);
+    assert_eq!(at("2026-01-08T00:00:00Z"), 1);
+    assert_eq!(at("2026-01-09T00:00:00Z"), 0);
+    let file = fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(doc["read_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(doc["confirmed_at"], "2026-01-08T00:00:00Z");
+}
+
+#[test]
+fn a_linked_worktree_names_its_main_checkout() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let (repo, linked) = (root.join("repo"), root.join("fix"));
+    repository(&repo);
+    git(
+        &repo,
+        &["worktree", "add", "-b", "fix", linked.to_str().unwrap()],
+    );
+    assert_eq!(main_checkout(&repo), None);
+    assert_eq!(main_checkout(&linked), Some(repo));
 }

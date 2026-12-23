@@ -1,0 +1,570 @@
+//! The hand-worked directories of docs/measures.md: which repository and
+//! project a session, a call and a response belong to, in any arrival order.
+
+use crate::fixture::query_archives::{HAIKU, priced};
+use crate::fixture::writer::{WriterArchive, checkout, message, result_block, shell_block, sid};
+use polylogue_model::{
+    Block, DirectoryStatement, DirectoryWas, Json, Message, RepositoryIdentity, Role, Session,
+    SessionKind, TimeQuality, Timestamp, ToolAction, ToolOutcome,
+};
+
+const DAY: i64 = 86_400_000;
+/// 2026-01-01T00:00:00Z.
+const YEAR: i64 = 1_767_225_600_000;
+
+fn session(id: &str, cwd: &str, day: i64) -> Session {
+    let mut s = Session::new(sid(id), SessionKind::Main);
+    s.offer_cwd(cwd);
+    s.started = Timestamp::from_unix_ms(YEAR + day * DAY);
+    s.started_quality = TimeQuality::Intrinsic;
+    s.started_precision = Some(polylogue_model::Precision::Instant);
+    s
+}
+
+/// A Codex session: its records name the repository of its directory.
+fn codex(id: &str, cwd: &str, day: i64, remote: &str) -> Session {
+    Session {
+        repo: Some(remote.into()),
+        ..session(id, cwd, day)
+    }
+}
+
+fn says(id: &str, session: &str, day: i64, blocks: Vec<Block>) -> Message {
+    message(
+        id,
+        session,
+        Role::Assistant,
+        YEAR + day * DAY + 60_000,
+        blocks,
+    )
+}
+
+fn asks(id: &str, session: &str, day: i64) -> Message {
+    let block = Block::Text {
+        text: "a prompt".into(),
+    };
+    message(id, session, Role::User, YEAR + day * DAY, vec![block])
+}
+
+fn file(call: &str, action: ToolAction, path: &str) -> Block {
+    Block::ToolCall {
+        written_text: None,
+        run_by_script: false,
+        call_id: Some(call.into()),
+        tool: Some("File".into()),
+        action,
+        input: Json::Null,
+        command: None,
+        path: Some(path.into()),
+    }
+}
+
+fn dated(path: &str, day: i64, was: DirectoryWas) -> DirectoryStatement {
+    DirectoryStatement {
+        path: path.into(),
+        at: Timestamp::from_unix_ms(YEAR + day * DAY),
+        until: None,
+        was,
+    }
+}
+
+fn holds(remote: &str, main: Option<&str>) -> DirectoryWas {
+    DirectoryWas::Checkout {
+        repository: RepositoryIdentity {
+            remote: Some(remote.into()),
+            root_commits: vec![],
+        },
+        main: main.map(Into::into),
+    }
+}
+
+/// The native IDs `text` selects, sorted.
+fn ids(w: &WriterArchive, text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = rows(w, text, &["id"])
+        .iter()
+        .map(|row| {
+            let id = row["id"].as_str().unwrap();
+            id.trim_start_matches("claude-code:").to_owned()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn rows(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Json> {
+    let opts = crate::query::Options {
+        page_size: Some(100),
+        fields: fields.iter().map(|f| (*f).into()).collect(),
+        ..crate::fixture::options::query_options("2026-12-29T12:00:00Z", "Etc/UTC", 0, &["test"])
+    };
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let plan = crate::query::compile(text, &opts).unwrap_or_else(|e| panic!("{text}: {e}"));
+    reader.query_rows(&plan).unwrap()
+}
+
+fn lookups(w: &mut WriterArchive, statements: Vec<DirectoryStatement>) {
+    w.directories = statements;
+    w.write("lookups", vec![]);
+}
+
+/// A project directory above its checkout: what worked in the checkout is
+/// in its repository wherever it started, and everything is in the project.
+#[test]
+fn a_project_directory_holds_its_checkout_and_the_notes_beside_it() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![checkout(
+            "/home/op/morrow/code",
+            Some("https://example.org/op/morrow.git"),
+            &[],
+        )],
+    );
+    w.write_session(
+        session("workdir", "/home/op/morrow", 1),
+        vec![
+            asks("p1", "workdir", 1),
+            says(
+                "a1",
+                "workdir",
+                1,
+                vec![Block::ToolCall {
+                    written_text: None,
+                    run_by_script: false,
+                    call_id: Some("w1".into()),
+                    tool: Some("exec_command".into()),
+                    action: ToolAction::Shell,
+                    input: serde_json::json!({"cmd": "cargo test", "workdir": "/home/op/morrow/code"}),
+                    command: Some("cargo test".into()),
+                    path: None,
+                }],
+            ),
+        ],
+    );
+    w.write_session(
+        session("edits", "/home/op/morrow", 2),
+        vec![says(
+            "a2",
+            "edits",
+            2,
+            vec![file(
+                "e1",
+                ToolAction::FileEdit,
+                "/home/op/morrow/code/x.rs",
+            )],
+        )],
+    );
+    w.write_session(
+        session("inside", "/home/op/morrow/code", 3),
+        vec![asks("p3", "inside", 3)],
+    );
+    w.write_session(
+        session("notes", "/home/op/morrow", 4),
+        vec![says(
+            "a4",
+            "notes",
+            4,
+            vec![file("e2", ToolAction::FileEdit, "/home/op/morrow/notes.md")],
+        )],
+    );
+    assert_eq!(ids(&w, "repo:morrow"), ["edits", "inside", "workdir"]);
+    assert_eq!(ids(&w, "repo:op/morrow"), ["edits", "inside", "workdir"]);
+    assert_eq!(
+        ids(&w, "project:morrow"),
+        ["edits", "inside", "notes", "workdir"]
+    );
+    assert_eq!(
+        ids(&w, "project:/home/op/morrow"),
+        ["edits", "inside", "notes", "workdir"]
+    );
+    assert_eq!(ids(&w, "cwd:/home/op/morrow/code"), ["inside"]);
+    // Work here is found from either directory (the brief's selection).
+    let pool = w.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let under = |directory: &str| {
+        let mut ids: Vec<String> = reader
+            .sessions_under(&[directory.into()], None, None)
+            .unwrap()
+            .iter()
+            .map(|s| s.session.id.native().as_str().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        under("/home/op/morrow/code"),
+        ["edits", "inside", "workdir"]
+    );
+    assert_eq!(
+        under("/home/op/morrow"),
+        ["edits", "inside", "notes", "workdir"]
+    );
+}
+
+#[test]
+fn a_session_in_two_repositories_is_in_both_and_mostly_in_one() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout(
+                "/home/op/acme/api",
+                Some("https://example.org/acme/api"),
+                &[],
+            ),
+            checkout(
+                "/home/op/acme/web",
+                Some("https://example.org/acme/web"),
+                &[],
+            ),
+        ],
+    );
+    w.write_session(
+        session("both", "/home/op/acme", 1),
+        vec![
+            says(
+                "a1",
+                "both",
+                1,
+                vec![
+                    file("e1", ToolAction::FileEdit, "/home/op/acme/web/a.ts"),
+                    file("e2", ToolAction::FileEdit, "/home/op/acme/web/b.ts"),
+                ],
+            ),
+            says(
+                "a2",
+                "both",
+                1,
+                vec![file("e3", ToolAction::FileEdit, "/home/op/acme/api/a.rs")],
+            ),
+        ],
+    );
+    w.write_session(
+        session("reads", "/home/op/acme/api", 2),
+        vec![says(
+            "a3",
+            "reads",
+            2,
+            vec![file("r1", ToolAction::FileRead, "/home/op/acme/web/a.ts")],
+        )],
+    );
+    assert_eq!(ids(&w, "repo:api"), ["both", "reads"]);
+    // Reading a repository's file is not working in it for the session, but
+    // the call that read it names it.
+    assert_eq!(ids(&w, "repo:web"), ["both"]);
+    assert_eq!(rows(&w, "tool_calls where repo:web", &["tool"]).len(), 3);
+    assert_eq!(ids(&w, "project:acme"), ["both", "reads"]);
+    assert_eq!(ids(&w, "NOT repo:web"), ["reads"]);
+    assert_eq!(
+        rows(&w, "sessions | sort by id", &["repo", "project"]),
+        [
+            serde_json::json!({"repo": "example.org/acme/web", "project": "web"}),
+            serde_json::json!({"repo": "example.org/acme/api", "project": "api"}),
+            serde_json::json!({"repo": null, "project": null}),
+        ]
+    );
+}
+
+#[test]
+fn a_linked_worktree_is_in_its_repository_and_project_but_not_in_its_directory() {
+    let mut w = WriterArchive::new();
+    let remote = "https://example.org/op/tool";
+    lookups(
+        &mut w,
+        vec![
+            dated("/home/op/morrow/code", 0, holds(remote, None)),
+            dated(
+                "/home/op/worktrees/morrow-fix",
+                0,
+                holds(remote, Some("/home/op/morrow/code")),
+            ),
+        ],
+    );
+    w.write_session(
+        session("fix", "/home/op/worktrees/morrow-fix", 1),
+        vec![asks("p", "fix", 1)],
+    );
+    assert_eq!(ids(&w, "repo:tool"), ["fix"]);
+    assert_eq!(ids(&w, "project:morrow"), ["fix"]);
+    assert!(ids(&w, "cwd:/home/op/morrow").is_empty());
+}
+
+/// The checkout moved from `lantern` to `lantern/src` between two records,
+/// and its remote's form changed.
+fn moved(order: &[usize]) -> Vec<(String, Json)> {
+    let mut w = WriterArchive::new();
+    let ssh = "git@example.org:op/lantern.git";
+    let sessions = [
+        codex("jan-a", "/home/op/lantern", 5, ssh),
+        codex("jan-b", "/home/op/lantern", 20, ssh),
+        session("between", "/home/op/lantern", 10),
+        session("before", "/home/op/lantern", 1),
+        session("gap", "/home/op/lantern", 60),
+        session("after", "/home/op/lantern/src", 170),
+    ];
+    for &n in order {
+        if n == sessions.len() {
+            lookups(
+                &mut w,
+                vec![
+                    dated("/home/op/lantern", 160, DirectoryWas::Outside),
+                    dated(
+                        "/home/op/lantern/src",
+                        160,
+                        holds("https://example.org/op/lantern", None),
+                    ),
+                ],
+            );
+        } else {
+            let s = sessions[n].clone();
+            let id = s.id.native().as_str().to_owned();
+            w.write_session(s, vec![asks("p", &id, 1)]);
+        }
+    }
+    assert_eq!(
+        ids(&w, "repo:lantern"),
+        ["after", "before", "between", "jan-a", "jan-b"]
+    );
+    // Two records of January cover what lies between them; before the
+    // first the nearest answers. The June lookup reads the inner checkout
+    // before the session there started.
+    assert_eq!(
+        ids(&w, "repo:lantern repo_basis:record"),
+        ["between", "jan-a", "jan-b"]
+    );
+    assert_eq!(
+        ids(&w, "repo:lantern repo_basis:nearest"),
+        ["after", "before"]
+    );
+    // Between a checkout and nothing, nothing is known.
+    assert_eq!(
+        ids(&w, "repo:unknown"),
+        if order.contains(&sessions.len()) {
+            vec!["gap", "lookups"]
+        } else {
+            vec![]
+        }
+    );
+    assert_eq!(
+        ids(&w, "project:lantern"),
+        ["after", "before", "between", "gap", "jan-a", "jan-b"]
+    );
+    w.rows("SELECT * FROM checkout ORDER BY path, ordinal")
+        .into_iter()
+        .map(|row| (row["path"].as_str().unwrap().to_owned(), row))
+        .collect()
+}
+
+#[test]
+fn a_moved_checkout_is_one_repository_in_every_arrival_order() {
+    let first = moved(&[0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(moved(&[6, 5, 4, 3, 2, 1, 0]), first);
+    assert_eq!(moved(&[3, 6, 1, 4, 0, 5, 2]), first);
+}
+
+/// A recreated group composes what the writer composed as rows arrived.
+#[test]
+fn composing_every_directory_again_changes_nothing() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            dated("/w/a", 0, holds("https://example.org/op/a", None)),
+            dated("/w/a", 30, holds("https://example.org/op/b", None)),
+            dated("/w/a/inner", 50, DirectoryWas::Outside),
+        ],
+    );
+    let sql = "SELECT * FROM checkout ORDER BY path, ordinal";
+    let before = w.rows(sql);
+    // a, the gap to b, b, the gap to outside, outside.
+    assert_eq!(before.len(), 5);
+    w.writer.stop();
+    let index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    super::compose_all(&index).unwrap();
+    drop(index);
+    assert_eq!(w.rows(sql), before);
+}
+
+#[test]
+fn a_repository_without_remote_or_commits_and_an_unrecorded_one_are_unknown() {
+    let mut w = WriterArchive::new();
+    lookups(&mut w, vec![checkout("/w/empty", None, &[])]);
+    let mut gone = session("gone", "/w/removed-worktree", 1);
+    gone.git_branch = Some("fix".into());
+    let mut detached = session("outside", "/w", 1);
+    detached.git_branch = Some("HEAD".into());
+    for s in [gone, detached, session("empty", "/w/empty", 1)] {
+        w.write_session(s, vec![]);
+    }
+    assert_eq!(
+        ids(&w, "repo:unknown"),
+        ["empty", "gone", "lookups", "outside"]
+    );
+    assert!(ids(&w, "repo:empty").is_empty());
+}
+
+/// One turn's responses take the turn's own evidence, the next turn's first
+/// response what was carried, and one with two repositories is shared.
+#[test]
+fn responses_take_the_nearest_evidence_and_shared_work_stays_whole() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/w/api", Some("https://example.org/acme/api"), &[]),
+            checkout("/w/web", Some("https://example.org/acme/web"), &[]),
+        ],
+    );
+    let text = || {
+        vec![Block::Text {
+            text: "words".into(),
+        }]
+    };
+    let shell = |call: &str, command: &str| vec![shell_block(call, command)];
+    let done = |id: &str, call: &str| {
+        message(
+            id,
+            "s",
+            Role::User,
+            YEAR + DAY + 90_000,
+            vec![result_block(call, ToolOutcome::Ok, "ok")],
+        )
+    };
+    let mut messages = vec![
+        asks("p1", "s", 1),
+        says("m1", "s", 1, text()),
+        asks("p2", "s", 1),
+        says("m2", "s", 1, text()),
+        says("m3", "s", 1, shell("c1", "cd /w/api && make")),
+        done("r1", "c1"),
+        says("m4", "s", 1, shell("c2", "cat /tmp/out.txt")),
+        done("r2", "c2"),
+        asks("p3", "s", 1),
+        says("m5", "s", 1, text()),
+        asks("p4", "s", 1),
+        says(
+            "m6",
+            "s",
+            1,
+            shell("c3", "git -C /w/api diff && git -C /w/web diff"),
+        ),
+    ];
+    // Times rise with the order, and each response costs twice the one
+    // before, so a sum says which responses it holds.
+    let mut cost = 250;
+    for (n, m) in messages.iter_mut().enumerate() {
+        m.at = Timestamp::from_unix_ms(YEAR + DAY + n as i64 * 1000);
+        if m.role == Role::Assistant {
+            *m = priced(m.clone(), HAIKU, cost);
+            cost *= 2;
+        }
+    }
+    let expected = [
+        ("m1", "web", "start"),
+        ("m2", "api", "same_turn"),
+        ("m3", "api", "stated"),
+        ("m4", "api", "same_turn"),
+        ("m5", "api", "carried"),
+        ("m6", "api + web", "stated"),
+    ];
+    let answers = |w: &WriterArchive| -> Vec<(String, String, String)> {
+        rows(
+            w,
+            "messages where written_by:model | sort by at",
+            &["id", "worked_in", "work_basis"],
+        )
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap_or("-").to_owned();
+            (
+                text("id").trim_start_matches("claude-code:s-").to_owned(),
+                text("worked_in"),
+                text("work_basis"),
+            )
+        })
+        .collect()
+    };
+    let expected: Vec<_> = expected
+        .iter()
+        .map(|(id, place, basis)| (id.to_string(), place.to_string(), basis.to_string()))
+        .collect();
+    w.write_session(session("s", "/w/web", 1), messages.clone());
+    assert_eq!(answers(&w), expected);
+    // Message by message gives the same answers as all at once.
+    let mut one = WriterArchive::new();
+    lookups(
+        &mut one,
+        vec![
+            checkout("/w/api", Some("https://example.org/acme/api"), &[]),
+            checkout("/w/web", Some("https://example.org/acme/web"), &[]),
+        ],
+    );
+    for m in messages {
+        one.write_session(session("s", "/w/web", 1), vec![m]);
+    }
+    assert_eq!(answers(&one), expected);
+    // Work with no evidence, in a session of its own.
+    let nowhere = priced(says("u1", "u", 1, text()), HAIKU, 16_000);
+    w.write_session(session("u", "/tmp/scratch", 1), vec![nowhere]);
+    // A project's responses include the ones it shares.
+    let count = |text: &str| rows(&w, text, &["id"]).len();
+    assert_eq!(count("messages where worked_in:web"), 2);
+    assert_eq!(count("messages where worked_in:\"api + web\""), 1);
+    assert_eq!(count("messages where started_in:web written_by:model"), 6);
+    // Every response is in exactly one group: shared and unknown work are
+    // groups of their own, and together they are the whole cost.
+    let mut groups: Vec<(Option<String>, i64)> = rows(
+        &w,
+        "messages where written_by:model | group by worked_in | agg sum(cost) as spent",
+        &[],
+    )
+    .iter()
+    .map(|g| {
+        (
+            g["worked_in"].as_str().map(str::to_owned),
+            g["spent"].as_i64().unwrap(),
+        )
+    })
+    .collect();
+    groups.sort();
+    assert_eq!(
+        groups,
+        [
+            (None, 16_000),
+            (Some("api".into()), 500 + 1_000 + 2_000 + 4_000),
+            (Some("api + web".into()), 8_000),
+            (Some("web".into()), 250),
+        ]
+    );
+    let whole = rows(
+        &w,
+        "messages where written_by:model | agg sum(cost) as spent",
+        &[],
+    );
+    assert_eq!(
+        whole[0]["spent"].as_i64(),
+        Some(groups.iter().map(|(_, spent)| spent).sum())
+    );
+}
+
+/// A temporary directory says nothing, not even as the start.
+#[test]
+fn work_with_no_evidence_is_unknown() {
+    let mut w = WriterArchive::new();
+    w.write_session(
+        session("s", "/tmp/scratch", 1),
+        vec![
+            asks("p", "s", 1),
+            says("m", "s", 1, vec![shell_block("c", "cd /tmp/x && ls")]),
+        ],
+    );
+    let rows = rows(
+        &w,
+        "messages where work_basis:unknown written_by:model",
+        &["id", "worked_in"],
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["worked_in"], Json::Null);
+}

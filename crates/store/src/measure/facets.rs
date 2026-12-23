@@ -21,16 +21,9 @@ pub(super) fn tags_sql() -> String {
         WHERE n.kind='tag' AND {}",crate::annotations::sql::current_annotation("n"))
 }
 
-/// Each session's repository: its own, and that of the nearest stored
-/// directory above each of its working directories.
+/// Each repository a session recorded or worked in.
 pub(crate) fn repositories() -> String {
-    format!(
-        "SELECT pk,coalesce(repo_root,repo) AS value FROM session
-         UNION SELECT s.pk,(SELECT coalesce(json_extract(rl.root_commits,'$[0]'),rl.remote)
-           FROM ({}) rl ORDER BY length(rl.path) DESC LIMIT 1) AS value
-         FROM session s JOIN json_each(s.cwd_json) cwd WHERE value IS NOT NULL",
-        crate::repo_lookup::shown("pl_directories_above(cwd.value)")
-    )
+    crate::places::attribution::sessions_and("repo", "recorded")
 }
 
 pub fn families(options: &str) -> Result<Vec<&'static str>> {

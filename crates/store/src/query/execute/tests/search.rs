@@ -1301,6 +1301,7 @@ fn project_search_with_a_time_bound_skips_older_messages() {
     for older in [512, 4096] {
         let mut fixture = WriterArchive::new();
         let mut session = session_of("test:project", SessionKind::Main);
+        session.offer_cwd("/work/project");
         session.repo = Some("/work/project".into());
         let messages = (0..older)
             .map(|n| {
@@ -1379,6 +1380,7 @@ fn output_terms_select_the_same_rows_however_the_conjunction_is_written() {
         ("test:elsewhere", "/work/other", &["left beside right"][..]),
     ] {
         let mut row = session_of(session, SessionKind::Main);
+        row.offer_cwd(repo);
         row.repo = Some(repo.into());
         let messages = outputs
             .iter()
@@ -1468,6 +1470,7 @@ fn a_mid_sized_scope_costs_the_same_however_many_hits_lie_outside_it() {
     for outside in [3000, 12_000] {
         let mut fixture = WriterArchive::new();
         let mut session = session_of("test:project", SessionKind::Main);
+        session.offer_cwd("/work/project");
         session.repo = Some("/work/project".into());
         let messages = (0..300)
             .map(|n| {

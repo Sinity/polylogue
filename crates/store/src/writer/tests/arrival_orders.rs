@@ -625,13 +625,15 @@ fn reading(
             output_file: None,
         })
         .collect();
-    output.repo_lookups = part
+    output.directories = part
         .repository
         .iter()
-        .map(|remote| polylogue_model::batch::RepoLookup {
-            path: "/work/project".into(),
-            remote: Some(format!("https://example.invalid/remote-{remote}")),
-            root_commits: vec![format!("{remote:040}")],
+        .map(|remote| {
+            crate::fixture::writer::checkout(
+                "/work/project",
+                Some(&format!("https://example.invalid/remote-{remote}")),
+                &[&format!("{remote:040}")],
+            )
         })
         .collect();
     step.counts = counts((part.turns.len() + filler.len() + part.documents.len()) as u64);

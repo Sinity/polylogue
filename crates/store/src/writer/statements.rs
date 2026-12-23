@@ -43,8 +43,8 @@ pub(crate) enum StatementKind {
     /// That one session begins with a copy of another's messages; the item
     /// is the child.
     CopiedPrefix,
-    /// Which repository a directory is; the item is the directory.
-    RepositoryLookup,
+    /// What a directory was at a time; the item is the directory.
+    Directory,
     /// Part of another statement, read where that statement is read.
     PartOf,
     /// Stated by a chain and read as stated: nothing shown is composed
@@ -169,8 +169,8 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "repository",
-        StatementKind::RepositoryLookup,
+        "directory_statement",
+        StatementKind::Directory,
         &[],
         Some("t.path"),
         true,
@@ -603,11 +603,9 @@ impl Scope {
                         touched.sessions.extend(text(parent));
                     }
                 }
-                StatementKind::RepositoryLookup => {
+                StatementKind::Directory => {
                     for (path, _) in items()? {
-                        if let Some(path) = text(path) {
-                            crate::repo_lookup::mark_sessions_under(tx, &path)?;
-                        }
+                        touched.directories.extend(text(path));
                     }
                 }
                 PartOf | ReadAsStated | Computed => {}

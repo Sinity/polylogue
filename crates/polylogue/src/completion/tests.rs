@@ -395,7 +395,7 @@ fn completion_handler_answers_from_the_daemons_reader() {
 }
 
 #[test]
-fn projects_count_current_tags_and_servers_count_calls_across_tools() {
+fn tags_count_current_tags_and_servers_count_calls_across_tools() {
     use polylogue_store::fixture::writer::call;
     let mut fixture = WriterArchive::new();
     for (session, names) in [
@@ -439,14 +439,6 @@ fn projects_count_current_tags_and_servers_count_calls_across_tools() {
             ("atlas".into(), "3 occurrences".into()),
             ("amber".into(), "1 occurrence".into())
         ]
-    );
-    let filter = "project:mo";
-    let projects = candidates(&fixture, filter, filter.len());
-    assert!(
-        projects
-            .iter()
-            .any(|item| item.value == "morrow" && item.help == "2 tagged sessions"),
-        "{projects:?}"
     );
     let project = "tag:project:mo";
     let tags = candidates(&fixture, project, project.len());

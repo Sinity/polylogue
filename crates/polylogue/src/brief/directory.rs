@@ -136,30 +136,6 @@ fn structured_answer(text: &str) -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// Repository names known without looking up recorded sessions.
-pub(super) fn repo_names(dirs: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    // Inside a checkout, only its root names a repository; elsewhere the
-    // directory itself does.
-    let named = if dirs.len() > 1 { &dirs[1..] } else { dirs };
-    for d in named {
-        if let Some(name) = Path::new(d).file_name().and_then(|n| n.to_str()) {
-            names.push(name.to_owned());
-        }
-        // A checkout in `<project>/repo` is named after the project.
-        if Path::new(d).file_name().is_some_and(|n| n == "repo")
-            && let Some(project) = Path::new(d)
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|n| n.to_str())
-        {
-            names.push(project.to_owned());
-        }
-    }
-    names.retain(|n| n != "repo");
-    names
-}
-
 /// The deliveries that set the point a resume or compaction brief reports
 /// changes since, once delivered: session briefs, messages and other hand-overs to
 /// the session do not.
@@ -516,15 +492,15 @@ pub(super) fn session_start<'a>(
     // Resolve directory, checkout and recipient notes before exhaustive
     // reads. A slow repository lookup cannot erase the known scope.
     let mut targets: Vec<Reference> = dirs.iter().cloned().map(Reference::Cwd).collect();
-    targets.extend(
-        repo_names(&scope_dirs(cwd))
-            .into_iter()
-            .map(Reference::Repo),
-    );
+    if let Some(names) = fit.read(reader, "repository names", || {
+        reader.names_at(&scope_dirs(cwd))
+    }) {
+        targets.extend(names.into_iter().map(Reference::Repo));
+    }
     if let Some(s) = session {
         targets.push(Reference::Session(s.clone()));
     }
-    let mut notes = fit
+    let notes = fit
         .read(reader, "operator notes", || {
             operator_note_ids(reader, targets.clone(), since, context)
         })
@@ -546,22 +522,6 @@ pub(super) fn session_start<'a>(
                 .is_some_and(|ids| ids.is_empty()));
     let mut recent = recent.unwrap_or_default();
     label_worktrees(&mut recent, &scope_dirs(cwd), &dirs);
-    if let Some(repos) = fit.read(reader, "repository scope", || reader.repos_under(&dirs)) {
-        let extra: Vec<_> = repos
-            .into_iter()
-            .map(Reference::Repo)
-            .filter(|r| !targets.contains(r))
-            .collect();
-        if !extra.is_empty() {
-            targets.extend(extra.iter().cloned());
-            if let Some(additional) = fit.read(reader, "repository notes", || {
-                operator_note_ids(reader, extra, since, context)
-            }) {
-                let mut known: std::collections::HashSet<_> = notes.iter().cloned().collect();
-                notes.extend(additional.into_iter().filter(|r| known.insert(r.clone())));
-            }
-        }
-    }
     let scope = targets
         .iter()
         .map(|reference| {

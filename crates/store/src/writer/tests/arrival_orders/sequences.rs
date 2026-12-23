@@ -1910,7 +1910,13 @@ fn a_repository_a_replaced_parse_no_longer_states_leaves_its_sessions() {
         &[vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }]],
     );
     assert_eq!(
-        query(&w, "SELECT repo FROM session WHERE id = 'claude-code:s'"),
+        query(
+            &w,
+            &format!(
+                "SELECT {} AS repo FROM session s WHERE id = 'claude-code:s'",
+                crate::places::attribution::session("s", "repo")
+            )
+        ),
         [json!({"repo": null})]
     );
 }

@@ -297,6 +297,7 @@ pub(in crate::writer) fn write_messages(
             int(at),
             text(&facts.tool),
             Value::Text(facts.action.to_owned()),
+            text(&facts.directory),
             text(&facts.command),
             text(&facts.path),
             Value::Text(pairing.outcome.clone()),
@@ -366,9 +367,9 @@ pub(in crate::writer) fn write_messages(
     parses::insert_rows(
         tx,
         "INSERT INTO tool_call(session_pk, call_block_pk, call_id, at, tool, action,
-             command, path, outcome, outcome_reason, run_by_script, command_norm,
+             directory, command, path, outcome, outcome_reason, run_by_script, command_norm,
              result_message_id, result_position, exit_code, result_at, reported_duration_ms)",
-        17,
+        18,
         &call_rows,
     )?;
     if alone {

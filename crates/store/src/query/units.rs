@@ -517,6 +517,10 @@ pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]
 }
 
+fn session_repo(a: &Aliases) -> String {
+    crate::places::attribution::session(&a.s, "repo")
+}
+
 fn display_title(a: &Aliases) -> String {
     crate::session_sql::display_title(&a.s)
 }

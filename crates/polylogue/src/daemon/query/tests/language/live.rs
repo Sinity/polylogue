@@ -293,12 +293,8 @@ fn peers_are_symmetric() {
     // d, e and f work in checkouts of one repository, whose root commit
     // the repository lookups of their directories read.
     let root = "1111111111111111111111111111111111111111";
-    f.repo_lookups = ["/x", "/y"]
-        .map(|path| polylogue_model::RepoLookup {
-            path: path.into(),
-            remote: None,
-            root_commits: vec![root.into()],
-        })
+    f.directories = ["/x", "/y"]
+        .map(|path| polylogue_store::fixture::writer::checkout(path, None, &[root]))
         .into();
     // (id, latest event, waiting on, cwd)
     let rows = [

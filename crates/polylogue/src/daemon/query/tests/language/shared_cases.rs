@@ -389,8 +389,13 @@ impl Execution {
                 polylogue_model::SessionKind::Main,
             );
             session.repo = string(row.fields.get("repo")).map(str::to_owned);
+            // A repository is that of a directory.
             session.cwd = string(row.fields.get("cwd"))
                 .map(str::to_owned)
+                .or_else(|| {
+                    let repo = session.repo.as_deref()?;
+                    Some(format!("/checkouts/{repo}"))
+                })
                 .into_iter()
                 .collect();
             session.title = string(row.fields.get("title")).map(|text| polylogue_model::Title {

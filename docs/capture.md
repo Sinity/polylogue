@@ -165,6 +165,8 @@ Hooks are a capture channel: every event each harness emits is recorded whole. H
 - **A hook event belongs to its session and never creates one.** The daemon reads spool files like any growing file, including older numbered segments. A hook line keeps its identity across re-storage. Live tool-call attribution looks at the process-lifetime spool and its current PID fallback; a fallback line, recorded when the hook could not identify its process, counts for that process only when it was recorded after the process started.
 - **Hooks complete transcripts** where the transcript is incomplete: `PreCompact` gives the pre-compaction context and `UserPromptSubmit` gives paste bodies as typed. `PostToolUse` records the reported tool event.
 
+**Repository lookups.** For each directory a session recorded or worked in that exists on this host, at most once a minute, Polylogue writes what it is into its own spool as an input of origin `polylogue-repo-lookup`: one JSON document per checkout (`path`, `remote` without credentials, `root_commits`, and `main`, the main checkout of a linked worktree), or `outside: true` for a recorded directory with no `.git` at or above it. `read_at` is when that was first found and `confirmed_at` when it last was, moved once a week. A document is written again when what it says changes; the earlier versions stay in the archive as statements of their time ([places](measures.md#session-structure)). Temporary and system directories are left out of `outside`.
+
 ## Tool databases
 
 - **A tool's SQLite database is captured as committed rows, never as a database image.** Each capture keeps rows the tool later deleted (a row seen once stays in the archive) and writes no export side file. Uncommitted write-ahead-log rows are not read.

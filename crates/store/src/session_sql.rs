@@ -31,7 +31,7 @@ pub fn directory_bounds(directory: &str) -> [String; 3] {
     [exact.into(), format!("{base}/"), format!("{base}0")]
 }
 
-/// A directory as `repository.path` stores it: without trailing `/`,
+/// A directory as statements store it: without trailing `/`,
 /// except the root itself.
 pub fn directory_key(directory: &str) -> &str {
     let base = directory.trim_end_matches('/');
@@ -406,8 +406,7 @@ pub(crate) fn command_runs(condition: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT t.session_pk, coalesce(sess.repo_root, 'cwd:' || sess.cwd) AS repository,
-              sess.repo, sess.cwd, sess.id AS session, t.command_norm AS command,
+        "SELECT t.session_pk, sess.cwd, sess.id AS session, t.command_norm AS command,
               t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
               m.session_order, m.id AS message, b.position, t.call_id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
          FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
@@ -457,9 +456,14 @@ fn own_cost(s: &str) -> String {
 }
 /// Compare only the same repository's preceding thirty days, never future work.
 pub fn outlier(s: &str) -> String {
+    let same_repository = crate::places::attribution::sessions_named(
+        "key",
+        "recorded",
+        &crate::places::attribution::session(s, "key"),
+    );
     let distribution = |value: String| {
         format!(
-            "(SELECT avg(value) FROM (SELECT value,row_number() OVER(ORDER BY value) AS n,count(*) OVER() AS total FROM (SELECT {value} AS value FROM session previous WHERE (({s}.repo_root IS NOT NULL AND previous.repo_root={s}.repo_root) OR ({s}.repo_root IS NULL AND {s}.repo IS NOT NULL AND previous.repo={s}.repo)) AND previous.last_active_at>={s}.last_active_at-2592000000 AND previous.last_active_at<{s}.last_active_at) WHERE value IS NOT NULL) WHERE n IN ((total+1)/2,(total+2)/2))"
+            "(SELECT avg(value) FROM (SELECT value,row_number() OVER(ORDER BY value) AS n,count(*) OVER() AS total FROM (SELECT {value} AS value FROM session previous WHERE previous.pk IN ({same_repository}) AND previous.last_active_at>={s}.last_active_at-2592000000 AND previous.last_active_at<{s}.last_active_at) WHERE value IS NOT NULL) WHERE n IN ((total+1)/2,(total+2)/2))"
         )
     };
     let cost = distribution(own_cost("previous"));

@@ -1,4 +1,4 @@
-use super::directory::{repo_names, repository_dirs, scope_dirs};
+use super::directory::{repository_dirs, scope_dirs};
 use super::fit::{Fitter, Item, Quote};
 use super::notes::note_item;
 use super::*;
@@ -129,8 +129,6 @@ fn every_worktree_of_the_checkout_is_here() {
         [text(&main.join("crates/x")), text(&main), text(&linked)]
     );
     assert_eq!(repository_dirs(&linked), [text(&linked), text(&main)]);
-    // The repository's names still come from the caller's own checkout.
-    assert_eq!(repo_names(&scope_dirs(&linked)), ["feature"]);
 }
 
 #[test]

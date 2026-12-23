@@ -46,6 +46,7 @@ fn session(id: &str, title: Option<&str>, repo: &str) -> Session {
             text: text.into(),
             source: TitleSource::Generated,
         }),
+        cwd: vec![format!("/checkouts/{repo}")],
         repo: Some(repo.into()),
         ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
     }

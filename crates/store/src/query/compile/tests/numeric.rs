@@ -15,6 +15,7 @@ fn fixture() -> WriterArchive {
     ] {
         let session_id = format!("claude-code:{id}");
         let mut session = session_of(&session_id);
+        session.offer_cwd(&format!("/checkouts/{repo}"));
         session.repo = Some(repo.into());
         session.started = polylogue_model::Timestamp::from_unix_ms(1000);
         session.started_quality = polylogue_model::TimeQuality::Intrinsic;

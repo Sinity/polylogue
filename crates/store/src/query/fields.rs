@@ -3,6 +3,7 @@ use super::ast::Unit;
 use super::compile::custom_fields::{self as custom, CustomFieldRule};
 use crate::annotations::sql as annotation_sql;
 use crate::content::EVENT_DATA_SQL;
+use crate::places::attribution as places;
 use crate::{alternates, session_sql};
 use Unit::*;
 
@@ -685,11 +686,12 @@ pub(crate) fn sessions_peers(a: &Aliases, now: i64) -> String {
     format!(
         "(SELECT group_concat(pe.id, ' ') FROM (SELECT pp.id FROM session pp WHERE pp.pk <> {s}.pk \
          AND pp.live_last_at IS NOT NULL AND {mine} AND {theirs} \
-         AND ((pp.repo_root IS NOT NULL AND pp.repo_root = {s}.repo_root) \
-         OR ((pp.repo_root IS NULL OR {s}.repo_root IS NULL) AND pp.cwd = {s}.cwd)) \
+         AND coalesce({theirs_key} = {mine_key}, pp.cwd = {s}.cwd) \
          ORDER BY pp.id) pe)",
         mine = active(s),
         theirs = active("pp"),
+        mine_key = places::session(s, "key"),
+        theirs_key = places::session("pp", "key"),
     )
 }
 

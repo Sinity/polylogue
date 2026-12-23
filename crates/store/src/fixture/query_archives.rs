@@ -35,7 +35,12 @@ pub fn session_with(
     started: Option<i64>,
 ) -> Session {
     let mut s = Session::new(SessionId::parse(id).unwrap(), kind);
-    s.cwd = cwd.map(|c| vec![c.to_owned()]).unwrap_or_default();
+    // A source names a repository as that of a directory.
+    s.cwd = cwd
+        .map(str::to_owned)
+        .or_else(|| repo.map(|repo| format!("/checkouts/{repo}")))
+        .into_iter()
+        .collect();
     s.repo = repo.map(str::to_owned);
     s.started = started.and_then(polylogue_model::Timestamp::from_unix_ms);
     if s.started.is_some() {

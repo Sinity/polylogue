@@ -248,6 +248,7 @@ fn saved_query_hidden_condition_cannot_widen() {
     for id in ["claude-code:shown", "claude-code:hidden"] {
         fixture.write_session(
             Session {
+                cwd: vec!["/checkouts/morrow".into()],
                 repo: Some("morrow".into()),
                 ..session_of(id)
             },

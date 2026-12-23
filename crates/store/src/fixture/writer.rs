@@ -24,7 +24,7 @@ pub struct WriterArchive {
     /// Events sent with the next write.
     pub events: Vec<polylogue_model::Event>,
     /// Repository lookups sent with the next write.
-    pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
     /// The next write's parse stops short of its input's stored end, as a
@@ -217,6 +217,26 @@ pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block 
         data: None,
         attachments: vec![],
         output_file: None,
+    }
+}
+
+/// An undated statement that `path` holds a checkout.
+pub fn checkout(
+    path: &str,
+    remote: Option<&str>,
+    roots: &[&str],
+) -> polylogue_model::DirectoryStatement {
+    polylogue_model::DirectoryStatement {
+        path: path.into(),
+        at: None,
+        until: None,
+        was: polylogue_model::DirectoryWas::Checkout {
+            repository: polylogue_model::RepositoryIdentity {
+                remote: remote.map(Into::into),
+                root_commits: roots.iter().map(|root| (*root).into()).collect(),
+            },
+            main: None,
+        },
     }
 }
 
@@ -445,7 +465,7 @@ impl WriterArchive {
             links: vec![],
             events: vec![],
             mid_parse: false,
-            repo_lookups: vec![],
+            directories: vec![],
             requests: Default::default(),
         }
     }
@@ -589,7 +609,7 @@ impl WriterArchive {
         let mut output = session_output(s, messages, start);
         output.links = std::mem::take(&mut self.links);
         output.events = self.events.drain(..).map(Into::into).collect();
-        output.repo_lookups = std::mem::take(&mut self.repo_lookups);
+        output.directories = std::mem::take(&mut self.directories);
         let batch = step(input, "claude-code", &path, output, start, records);
         self.write_step(batch, snapshot_from, derive);
     }

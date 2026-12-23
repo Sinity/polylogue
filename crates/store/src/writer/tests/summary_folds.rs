@@ -43,6 +43,9 @@ const COMMANDS: &[(&str, &str)] = &[
         "https://github.com/owner/repo/pull/7\n",
     ),
     ("ls", "a b"),
+    ("cd /w/api && make", "ok"),
+    ("git -C /w/web status", "clean"),
+    ("cat /w/api/a.rs /w/docs/b.md", "text"),
 ];
 
 const HOOKS: &[&str] = &[
@@ -364,6 +367,16 @@ fn summaries(w: &WriterArchive) -> Json {
             "pulls",
             "SELECT s.id, l.repo, l.number, l.url, l.evidence FROM pull_request_link l
              JOIN session s ON s.pk = l.session_pk ORDER BY s.id, l.repo, l.number",
+        ),
+        (
+            "spans",
+            "SELECT s.id, hex(w.from_order) AS from_order, w.places, w.basis FROM work_span w
+             JOIN session s ON s.pk = w.session_pk ORDER BY s.id, w.from_order",
+        ),
+        (
+            "places",
+            "SELECT s.id, p.directory, p.calls, p.mentions, p.at FROM session_place p
+             JOIN session s ON s.pk = p.session_pk ORDER BY s.id, p.directory",
         ),
         (
             "intervals",

@@ -66,12 +66,13 @@ pub struct FrozenDefinition {
     pub ast: Query,
 }
 
-/// Repository paths and recorded repository identities captured for this execution.
+/// Repository paths and the keys of the repositories recorded there, captured
+/// for this execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HereScope {
     pub paths: Vec<String>,
-    pub repo_roots: Vec<String>,
+    pub repositories: Vec<String>,
 }
 
 /// Execution choices that remain after semantic references have been bound.

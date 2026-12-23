@@ -189,14 +189,11 @@ fn a_resume_row_always_names_its_reason() {
 #[test]
 fn path_under_agrees_in_every_read() {
     use crate::fixture::writer::{WriterArchive, prose, sid};
-    use polylogue_model::{RepoLookup, Session, SessionKind};
+    use polylogue_model::{Session, SessionKind};
     let mut w = WriterArchive::new();
     for (path, root) in [("/", "root"), ("/a/b/", "nested")] {
-        w.repo_lookups.push(RepoLookup {
-            path: path.into(),
-            remote: None,
-            root_commits: vec![root.into()],
-        });
+        w.directories
+            .push(crate::fixture::writer::checkout(path, None, &[root]));
     }
     for (n, path) in ["/", "/a/b", "/a/b/", "/a/b/c", "/a/bc"].iter().enumerate() {
         let id = format!("path{n}");
@@ -258,9 +255,19 @@ fn path_under_agrees_in_every_read() {
         }
     }
     assert_eq!(
-        w.rows("SELECT repo_root FROM session ORDER BY id"),
-        ["root", "nested", "nested", "nested", "root"]
-            .map(|root| serde_json::json!({"repo_root":root}))
+        w.rows(&format!(
+            "SELECT {} AS repository FROM session s ORDER BY id",
+            crate::places::attribution::session("s", "key")
+        )),
+        // `/` itself states no place, even as a starting directory.
+        [
+            None,
+            Some("nested"),
+            Some("nested"),
+            Some("nested"),
+            Some("root")
+        ]
+        .map(|root| serde_json::json!({"repository": root.map(|root| format!("root:{root}"))}))
     );
     use crate::measure::{Access, Grain, Page, Paging};
     let mut opts = options();
@@ -285,7 +292,7 @@ fn path_under_agrees_in_every_read() {
             )
         })
         .collect();
-    assert_eq!(counts, [("nested".into(), 3), ("root".into(), 2)]);
+    assert_eq!(counts, [("b".into(), 3), ("root:root".into(), 1)]);
 }
 
 #[test]

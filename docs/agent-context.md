@@ -62,7 +62,7 @@ A brief for continuing work lets its recipient recover the goal, the constraints
 
 A directory with no recorded sessions says `No session is recorded for this directory: DIR.` This check uses the last recorded working directory before excluding the recipient and applying the delivery cutoff. Incomplete reads cannot establish absence.
 
-**"Here" is the repository, not the directory:** the current directory, its repository root, every worktree sharing its Git directory, the project home, and every repository name recorded for sessions there. Sessions in sibling worktrees are labelled with their worktree.
+**"Here" is the repository, not the directory:** the current directory, its repository root, every worktree sharing its Git directory, and every directory below them; a session started elsewhere counts when its calls ran or changed files here. Notes are found by the directory and by the names of the repository recorded there. Sessions in sibling worktrees are labelled with their worktree.
 
 An unanswered prompt is the last active message written by a human, excluding commands. An unfinished tool call is any active, nonduplicate call without a result. Session summaries, open items and resume selection use these same definitions.
 
