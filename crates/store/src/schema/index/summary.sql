@@ -29,11 +29,11 @@ CREATE TABLE summary_resume (
 -- One session whose session summaries are pending, marked in the transaction
 -- that made them so; `from_order` is the earliest row key the changes reached;
 -- `observed_at` is the activity time of the newest chain that marked it, so
--- the summary worker drains newest first (layout/ENGINE-LOOP.md);
+-- the summary worker drains newest first;
 -- `waiting_since` is set while a chain stating the session is still being
 -- parsed toward the end of its stored bytes, so the worker leaves the session
 -- until that parse reaches the end or for at most a few seconds
--- (layout/WRITE-PATH.md 2.4, settled sessions first).
+-- (settled sessions first).
 CREATE TABLE summary_pending (
   session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
   observed_at       INTEGER,                 -- max over the marking chains' catch_up_order.observed_at

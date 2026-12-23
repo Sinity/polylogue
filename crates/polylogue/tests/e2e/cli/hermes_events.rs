@@ -12,7 +12,7 @@ fn hermes_observer_keeps_events_and_rebuilds_without_conversations() {
     std::fs::create_dir_all(&home).unwrap();
     let archive = dir.path().join("archive");
     let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let source = dir.path().join("synthetic.atof.jsonl");
     let display = "<script>synthetic()</script>\u{1b}[2J";
     let credential = "--secret=\"unfinished --token=\"synthetic-later-value\" tail";
@@ -276,8 +276,7 @@ fn hermes_verification_restart_and_rebuild_agree() {
         INSERT INTO verification_state VALUES('default','/neutral',1,NULL,'[]');").unwrap();
     drop(db);
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let before_rebuild = {
         let daemon = start_daemon(&env);
         let initial = caught_up_rows(&env, "events where source:hermes | sort by id", |rows| {
@@ -364,11 +363,8 @@ fn hermes_verification_restart_and_rebuild_agree() {
 #[test]
 fn hermes_atif_documents_preserve_roles_unknown_media_and_ordered_parts() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let value = json!({"schema_version":"ATIF-v1.7","trajectory_id":"native-trajectory","session_id":"default","agent":{"name":"synthetic","version":"1"},"steps":[
         {"step_id":1,"source":"user","message":[{"type":"text","text":" exact user λ🙂 "},{"type":"image","source":{"media_type":"image/png","path":"images/input.png"}}]},
         {"step_id":2,"source":"agent","llm_call_count":0,"message":[{"type":"text","text":"-----BEGIN PRIVATE KEY-----\n"},{"type":"text","text":"synthetic-atif-message-tail\n-----END PRIVATE KEY-----"}],"tool_calls":[{"tool_call_id":"native-call","function_name":"terminal","arguments":{"command":"printf synthetic"}}],"observation":{"results":[{"source_call_id":"native-call","content":[{"type":"text","text":"-----BEGIN PRIVATE KEY-----\n"},{"type":"image","source":{"media_type":"image/png","path":"images/result.png"}},{"type":"text","text":"synthetic-atif-result-tail\n-----END PRIVATE KEY-----"}]}]}}
