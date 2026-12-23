@@ -366,17 +366,15 @@ fn compaction_boundary(
         return Ok(none(refs));
     };
     let rows = reader.item_window(state.session_pk, i..i + 1, true, 1, |_| true)?;
-    let ids = rows
+    let Some(ids) = rows
         .first()
         .and_then(|row| row.entry.compaction.as_ref())
-        .map(|boundary| boundary.evicted.as_slice())
-        .unwrap_or_default();
-    // A boundary alone does not say which earlier messages were kept.
+        .and_then(|boundary| boundary.evicted.as_deref())
+    else {
+        return Ok(Item::new("not recorded by the harness".into(), refs));
+    };
     let Some((first, rest)) = ids.split_first() else {
-        return Ok(Item::new(
-            "not available (the boundary names no dropped messages)".into(),
-            refs,
-        ));
+        return Ok(Item::new("none, as the harness recorded it".into(), refs));
     };
     let first = Reference::Message(first.clone()).to_string();
     let mut line = format!("{} recorded messages, first {first}", ids.len());

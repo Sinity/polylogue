@@ -521,7 +521,7 @@ fn rename_in_boundary<E>(
     for id in boundary
         .summary
         .iter_mut()
-        .chain(&mut boundary.evicted)
+        .chain(boundary.evicted.iter_mut().flatten())
         .chain(&mut boundary.kept)
         .chain(boundary.kept_after.iter_mut())
     {
