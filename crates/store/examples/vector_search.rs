@@ -45,20 +45,23 @@ impl Values {
     }
 }
 
-/// The resident memory of this process in MiB.
-fn resident() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("VmRSS:"))?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-        .map_or(0, |kib| kib / 1024)
+/// This process's memory in MiB: all of it, the part that is not pages of
+/// files, and the most it ever held.
+fn resident() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mib = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.split_whitespace().next())
+            .and_then(|kib| kib.parse::<u64>().ok())
+            .map_or(0, |kib| kib / 1024)
+    };
+    format!(
+        "{} MiB ({} its own, {} at most)",
+        mib("VmRSS:"),
+        mib("RssAnon:"),
+        mib("VmHWM:")
+    )
 }
 
 /// Writes `texts` messages, a hundred to a session a minute apart, each
@@ -152,36 +155,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             started.elapsed().as_secs_f64()
         );
     }
-    println!("resident before loading: {} MiB", resident());
+    println!("resident before loading: {}", resident());
 
-    let started = Instant::now();
-    let loaded = store.load(&space)?;
-    println!(
-        "read {} vectors from vectors.db into the search form in {:.1} s; resident {} MiB",
-        loaded.vectors(),
-        started.elapsed().as_secs_f64(),
-        resident()
-    );
-    let mut file = SearchFile::of(&archive, &store.archive_id()?, &space);
-    let started = Instant::now();
-    file.save(&loaded)?;
-    println!(
-        "wrote the search file in {:.1} s",
-        started.elapsed().as_secs_f64()
-    );
-    drop(loaded);
-    let before = resident();
-    let started = Instant::now();
-    let loaded = Arc::new(
-        file.read(&space)?
-            .ok_or("the search file did not read back")?,
-    );
-    println!(
-        "read the search file ({} vectors) in {:.2} s; the set holds {} MiB",
-        loaded.vectors(),
-        started.elapsed().as_secs_f64(),
-        resident().saturating_sub(before)
-    );
+    // The first run writes the file; a later one reads it back.
+    let file = SearchFile::of(&archive, &store.archive_id()?, &space);
+    for source in ["vectors.db, writing the search file", "the search file"] {
+        let started = Instant::now();
+        let loaded = file.bring(&store, None)?;
+        println!(
+            "read {} vectors from {source} in {:.2} s; resident {}",
+            loaded.vectors(),
+            started.elapsed().as_secs_f64(),
+            resident()
+        );
+    }
+    let loaded = file.bring(&store, None)?;
 
     for round in 0..3 {
         let query = values.unit(dims);
@@ -237,7 +225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 })
             })?;
             println!(
-                "query {round} `{text}`: {rows} rows in {:.0} ms, {} texts scored; resident {} MiB",
+                "query {round} `{text}`: {rows} rows in {:.0} ms, {} texts scored; resident {}",
                 started.elapsed().as_secs_f64() * 1e3,
                 similarity.vectors_scored(),
                 resident()
@@ -254,14 +242,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     store.put(&key, &batch, &clock)?;
     let started = Instant::now();
-    let extended = store.bring(&loaded)?;
-    let brought = started.elapsed();
-    let started = Instant::now();
-    file.save(&extended)?;
+    let extended = file.bring(&store, Some(Arc::clone(&loaded)))?;
     println!(
-        "extended by {} stored vectors in {:.0} ms and appended them to the file in {:.0} ms; resident {} MiB",
-        extended.rows_read,
-        brought.as_secs_f64() * 1e3,
+        "extended by {} stored vectors, appended to the file, in {:.0} ms; resident {}",
+        extended.vectors() - loaded.vectors(),
         started.elapsed().as_secs_f64() * 1e3,
         resident()
     );

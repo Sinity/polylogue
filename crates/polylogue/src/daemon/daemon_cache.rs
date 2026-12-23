@@ -1,10 +1,12 @@
 //! DaemonCache state: what the daemon keeps between requests so common answers
 //! come without reloading or recomputing.
 //!
-//! - **Vectors**: a request extends the newest held set to its snapshot's
-//!   model revision. Concurrent requests for the same model and revision
-//!   share one load and its result. The two newest sets stay in memory;
-//!   older snapshots load their own set without replacing newer values.
+//! - **Vectors**: the set `similar:` ranks by, one at a time. It follows the
+//!   newest snapshot that asked for it, and older snapshots read the part of
+//!   it they hold. One request loads or extends it while others that need it
+//!   wait. After a change that was no append, older snapshots need a set of
+//!   their own: one such set exists at a time, shared by the requests of its
+//!   revision and freed with the last of them.
 //! - **Query vectors**: the vector for each recent `similar:` text, so a
 //!   repeated or paged query neither reads nor waits again and ranks by the
 //!   same values. A text's vector is the one stored in `vectors.db` when
@@ -13,7 +15,6 @@
 //!   text share one lookup and one provider call: one provider call per
 //!   query text is in flight.
 //!
-//! Entries are bound to their read position or embeddings snapshot revision.
 //! SQL reads and quantization do not hold the vector cache mutex.
 
 use crate::embeddings::Provider;
@@ -70,51 +71,41 @@ struct Counts {
     query_vectors_reused: AtomicU64,
 }
 
-/// The two newest vector sets and requests currently loading a set.
+/// Loaded vectors, and whether a request has its turn at them.
 #[derive(Default)]
-struct VectorCache {
-    sets: Vec<Arc<LoadedVectors>>,
-    loading: std::collections::HashMap<(String, i64), Arc<SharedLoad<LoadedVectors>>>,
+struct VectorSlot<S> {
+    set: S,
+    taken: bool,
 }
 
-impl VectorCache {
-    fn exact(&self, key: &str, revision: i64) -> Option<Arc<LoadedVectors>> {
-        self.sets
-            .iter()
-            .find(|set| set.key == key && set.revision == revision)
-            .cloned()
-    }
+/// A request's turn at a slot. It ends when this is dropped, however the
+/// load ended, and wakes the requests waiting.
+struct Turn<S>(Arc<Awaited<VectorSlot<S>>>);
 
-    fn newest(&self, key: &str) -> Option<&Arc<LoadedVectors>> {
-        self.sets.last().filter(|set| set.key == key)
+impl<S> Drop for Turn<S> {
+    fn drop(&mut self) {
+        self.0.value.locked().taken = false;
+        self.0.changed.notify_all();
     }
 }
+
+/// The space and revision of the older snapshots' set, and the set while a
+/// request uses it.
+type OlderVectors = ((String, i64), std::sync::Weak<LoadedVectors>);
 
 struct QueryVectors {
     recent: RecentlyUsed<Arc<Vec<f32>>>,
     loading: std::collections::HashMap<String, Arc<SharedLoad<Vec<f32>>>>,
 }
 
-/// One vector load or provider call shared by requests for the same key.
-struct SharedLoad<T> {
-    result: Mutex<Option<LoadResult<T>>>,
-    done: std::sync::Condvar,
-}
+/// A provider call shared by requests for the same key.
+type SharedLoad<T> = Awaited<Option<Result<Arc<T>, String>>>;
 
-enum LoadResult<T> {
-    Finished(Result<Arc<T>, String>),
-    /// The requesting reader stopped before it could finish reading its
-    /// snapshot. A waiter may read that same revision from its own snapshot.
-    Abandoned,
-}
-
-impl<T> Default for SharedLoad<T> {
-    fn default() -> Self {
-        Self {
-            result: Mutex::new(None),
-            done: std::sync::Condvar::new(),
-        }
-    }
+/// A value requests wait for.
+#[derive(Default)]
+struct Awaited<T> {
+    value: Mutex<T>,
+    changed: std::sync::Condvar,
 }
 
 /// The daemon's warm answers: loaded similarity vectors, query vectors and
@@ -122,9 +113,11 @@ impl<T> Default for SharedLoad<T> {
 pub struct DaemonCache {
     clock: polylogue_model::WallClock,
     archive: polylogue_store::Archive,
-    vectors: Mutex<VectorCache>,
-    /// Each space's search file beside the index.
-    search_files: Mutex<std::collections::HashMap<String, Arc<Mutex<SearchFile>>>>,
+    /// The held set. Whoever has the turn alone uses its search file.
+    vectors: Arc<Awaited<VectorSlot<Option<Arc<LoadedVectors>>>>>,
+    /// The set of snapshots older than a change that was no append. Its turn
+    /// lasts as long as the set, so no second one is loaded beside it.
+    older: Arc<Awaited<VectorSlot<OlderVectors>>>,
     query_vectors: Mutex<QueryVectors>,
     counts: Counts,
     resident: Mutex<polylogue_store::ResidentView>,
@@ -152,8 +145,8 @@ impl DaemonCache {
         Self {
             archive: archive.clone(),
             clock,
-            vectors: Mutex::default(),
-            search_files: Mutex::default(),
+            vectors: Arc::default(),
+            older: Arc::default(),
             spending: Default::default(),
             embedding: Mutex::default(),
             query_vectors: Mutex::new(QueryVectors {
@@ -165,13 +158,14 @@ impl DaemonCache {
         }
     }
 
-    /// The loaded vectors of the space `similar:` ranks by, in the
-    /// reader's snapshot. `None`: no vectors for this provider.
+    /// The loaded vectors of the space `similar:` ranks by, and the last
+    /// row of the reader's snapshot, which limits what it reads of them.
+    /// `None`: no vectors for this provider.
     pub fn vectors(
         &self,
         reader: &Reader<'_>,
         provider: &Provider,
-    ) -> Result<Option<Arc<LoadedVectors>>, String> {
+    ) -> Result<Option<(Arc<LoadedVectors>, i64)>, String> {
         let space = reader
             .vectors()
             .and_then(|store| provider.space(&store))
@@ -181,146 +175,91 @@ impl DaemonCache {
             .transpose()
     }
 
-    /// The search file of `space`, the one every load of it reads and saves.
-    fn search_file(
+    /// The held set when it answers the reader's snapshot. Otherwise a newer
+    /// snapshot brings the set, or the search file, to its own revision, and
+    /// an older one reads the older snapshots' set.
+    fn vectors_of(
         &self,
         reader: &Reader<'_>,
         space: &Space,
-    ) -> polylogue_store::Result<Arc<Mutex<SearchFile>>> {
-        if let Some(file) = self.search_files.locked().get(&space.name) {
-            return Ok(Arc::clone(file));
+    ) -> Result<(Arc<LoadedVectors>, i64), String> {
+        let text = |error: polylogue_store::StoreError| error.to_string();
+        reader.check().map_err(text)?;
+        let (revision, through) = reader
+            .vectors()
+            .and_then(|store| Ok((store.revision(space)?, store.last_row()?)))
+            .map_err(text)?;
+        let base = self.vectors.when(|held| {
+            let set = held.set.clone().filter(|set| set.space.name == space.name);
+            if set
+                .as_ref()
+                .is_none_or(|set| set.revision <= revision && !set.answers(revision, through))
+            {
+                if held.taken {
+                    return None;
+                }
+                held.taken = true;
+            }
+            Some(set)
+        })?;
+        if let Some(set) = &base {
+            if set.answers(revision, through) {
+                return Ok((Arc::clone(set), through));
+            }
+            if set.revision > revision {
+                return Ok((self.older_vectors(reader, space, revision)?, through));
+            }
         }
-        let archive_id = reader.vectors()?.archive_id()?;
-        Ok(Arc::clone(
-            self.search_files
-                .locked()
-                .entry(space.name.clone())
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(SearchFile::of(
-                        &self.archive,
-                        &archive_id,
-                        space,
-                    )))
-                }),
-        ))
+        let _turn = Turn(Arc::clone(&self.vectors));
+        if base.is_none() {
+            self.counts.vector_loads.fetch_add(1, Ordering::Relaxed);
+        }
+        let set = reader
+            .vectors()
+            .and_then(|store| {
+                SearchFile::of(&self.archive, &store.archive_id()?, space).bring(&store, base)
+            })
+            .map_err(text)?;
+        // A stopped daemon keeps nothing it loaded.
+        reader.check().map_err(text)?;
+        cache_lock(&self.vectors.value)?.set = Some(Arc::clone(&set));
+        Ok((set, through))
     }
 
-    /// One load per space and revision, performed on the requesting reader:
-    /// the newest held set, or else the search file, brought to the
-    /// reader's snapshot by the rows stored since.
-    fn vectors_of(&self, reader: &Reader<'_>, space: &Space) -> Result<Arc<LoadedVectors>, String> {
-        reader.check().map_err(|error| error.to_string())?;
-        let key = space.name.as_str();
-        let revision = reader
-            .vectors()
-            .and_then(|store| store.revision(space))
-            .map_err(|e| e.to_string())?;
-        let address = (key.to_owned(), revision);
-        let (flight, base, count_load) = loop {
-            let mut cache = cache_lock(&self.vectors)?;
-            if let Some(set) = cache.exact(key, revision) {
-                return Ok(set);
-            }
-            if let Some(flight) = cache.loading.get(&address).cloned() {
-                drop(cache);
-                if let Some(set) = wait_for(&flight)? {
-                    return Ok(set);
-                }
-                reader.check().map_err(|error| error.to_string())?;
-                continue;
-            }
-            let flight = Arc::new(SharedLoad::default());
-            cache.loading.insert(address.clone(), Arc::clone(&flight));
-            let base = cache.newest(key).cloned();
-            let count_load = base.is_none();
-            break (flight, base, count_load);
-        };
-        // Even an unwinding load wakes the requests sharing its result.
-        struct CacheLoad<'a> {
-            warm: &'a DaemonCache,
-            address: (String, i64),
-            flight: Arc<SharedLoad<LoadedVectors>>,
-        }
-        impl Drop for CacheLoad<'_> {
-            fn drop(&mut self) {
-                self.flight.result.locked().get_or_insert_with(|| {
-                    LoadResult::Finished(Err("the vector load did not finish".into()))
-                });
-                let mut cache = self.warm.vectors.locked();
-                if cache
-                    .loading
-                    .get(&self.address)
-                    .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
-                {
-                    cache.loading.remove(&self.address);
-                }
-                self.flight.done.notify_all();
-            }
-        }
-        let loading = CacheLoad {
-            warm: self,
-            address,
-            flight,
-        };
-        // The file's lock covers reading and saving it, never the store read:
-        // loads of other revisions do not wait behind this one's rows.
-        let result = self.search_file(reader, space).and_then(|file| {
-            let base = match base {
-                Some(base) => Some(base),
-                None => {
-                    if count_load {
-                        self.counts.vector_loads.fetch_add(1, Ordering::Relaxed);
-                    }
-                    file.locked().read(space)?.map(Arc::new)
-                }
-            };
-            let store = reader.vectors()?;
-            let set = match base {
-                Some(base) => store.bring(&base.in_space(space))?,
-                None => store.load(space)?,
-            };
-            drop(store);
-            // The file follows the store; a failed save costs the next
-            // start a longer read and nothing else.
-            if let Err(error) = file.locked().save(&set) {
-                polylogue_store::log!(warning, "saving the vector search file: {error}");
-            }
-            Ok(Arc::new(set))
-        });
-        let abandoned = matches!(
-            result,
-            Err(polylogue_store::StoreError::ReadCancelled
-                | polylogue_store::StoreError::ReadDeadlineExceeded
-                | polylogue_store::StoreError::ScopeChanged)
-        );
-        let result = result.map_err(|error| error.to_string());
-        {
-            let mut cache = cache_lock(&self.vectors)?;
-            // Clearing the cache disconnects existing loads from publication.
-            if cache
-                .loading
-                .get(&loading.address)
-                .is_some_and(|flight| Arc::ptr_eq(flight, &loading.flight))
+    /// The set of the older snapshots at `revision`, in this process's
+    /// memory: the one other requests of that revision use, or this
+    /// reader's own once no request uses another.
+    fn older_vectors(
+        &self,
+        reader: &Reader<'_>,
+        space: &Space,
+        revision: i64,
+    ) -> Result<Arc<LoadedVectors>, String> {
+        let wanted = (space.name.clone(), revision);
+        let shared = self.older.when(|older| {
+            // Upgraded only to be returned: freeing a set takes this lock,
+            // so its last use must not end here.
+            if older.set.0 == wanted
+                && let Some(set) = older.set.1.upgrade()
             {
-                cache.loading.remove(&loading.address);
-                if let Ok(set) = &result
-                    && cache
-                        .newest(key)
-                        .is_none_or(|newest| newest.revision < revision)
-                {
-                    let earlier = cache.newest(key).cloned();
-                    cache.sets = earlier.into_iter().chain([Arc::clone(set)]).collect();
-                }
+                return Some(Some(set));
             }
-            *cache_lock(&loading.flight.result)? = Some(if abandoned {
-                LoadResult::Abandoned
-            } else {
-                LoadResult::Finished(result.clone())
-            });
+            (!std::mem::replace(&mut older.taken, true)).then_some(None)
+        })?;
+        if let Some(set) = shared {
+            return Ok(set);
         }
-        drop(loading);
-        reader.check().map_err(|error| error.to_string())?;
-        result
+        let turn = Turn(Arc::clone(&self.older));
+        self.counts.vector_loads.fetch_add(1, Ordering::Relaxed);
+        let mut set = reader
+            .vectors()
+            .and_then(|store| store.load(space))
+            .map_err(|error| error.to_string())?;
+        set.on_free = Some(Box::new(turn));
+        let set = Arc::new(set);
+        cache_lock(&self.older.value)?.set = (wanted, Arc::downgrade(&set));
+        self.older.changed.notify_all();
+        Ok(set)
     }
 
     /// Texts' similarity to `text`, for `similar:`, scored as the query
@@ -335,7 +274,7 @@ impl DaemonCache {
         let loaded = self.vectors(reader, provider);
         reader.check()?;
         let loaded = loaded.map_err(|problem| Reason::EmbeddingStore { problem })?;
-        let Some(loaded) = loaded else {
+        let Some((loaded, through)) = loaded else {
             return Err(Reason::NoVectors {
                 model: provider.model.clone(),
             }
@@ -354,7 +293,7 @@ impl DaemonCache {
                 Reason::EmbeddingProvider { problem }
             }
         })?;
-        loaded.similarity(&query).map(Arc::new)
+        loaded.similarity_through(&query, through).map(Arc::new)
     }
 
     /// The vector for `text`: kept from an earlier read, taken from a
@@ -393,7 +332,7 @@ impl DaemonCache {
             self.counts
                 .query_vectors_reused
                 .fetch_add(1, Ordering::Relaxed);
-            return wait_for(&flight)?.ok_or_else(|| "the provider call did not finish".into());
+            return flight.when(|answer| answer.clone())?;
         }
         // Waiting reads hear how the call ended, however it ends.
         struct CacheFill<'a> {
@@ -403,13 +342,12 @@ impl DaemonCache {
         }
         impl Drop for CacheFill<'_> {
             fn drop(&mut self) {
-                let mut result = self.flight.result.locked();
-                result.get_or_insert_with(|| {
-                    LoadResult::Finished(Err("the provider call did not finish".into()))
-                });
-                drop(result);
+                self.flight
+                    .value
+                    .locked()
+                    .get_or_insert_with(|| Err("the provider call did not finish".into()));
                 self.warm.query_vectors.locked().loading.remove(self.key);
-                self.flight.done.notify_all();
+                self.flight.changed.notify_all();
             }
         }
         let land = CacheFill {
@@ -423,7 +361,7 @@ impl DaemonCache {
                 .recent
                 .put(key.to_owned(), Arc::clone(vector));
         }
-        *cache_lock(&land.flight.result)? = Some(LoadResult::Finished(result.clone()));
+        *cache_lock(&land.flight.value)? = Some(result.clone());
         drop(land);
         result
     }
@@ -488,10 +426,7 @@ impl DaemonCache {
 
     /// Drops everything; the next requests rebuild what they use.
     pub fn clear(&self) {
-        if let Ok(mut v) = self.vectors.lock() {
-            v.sets.clear();
-            v.loading.clear();
-        }
+        self.vectors.value.locked().set = None;
         if let Ok(mut q) = self.query_vectors.lock() {
             q.recent.clear();
         }
@@ -502,12 +437,11 @@ impl DaemonCache {
         // The view is copied out, so its lock is not held while the set's
         // own locks are taken.
         let resident = self.resident.locked().clone();
-        let vectors = self.vectors.lock().ok().and_then(|vectors| {
-            vectors.sets.last().map(|loaded| Vectors {
-                key: loaded.key.clone(),
-                vectors: loaded.vectors(),
-                memory_bytes: loaded.memory_bytes() as u64,
-            })
+        let held = self.vectors.value.locked().set.clone();
+        let vectors = held.map(|loaded| Vectors {
+            key: loaded.space.name.clone(),
+            vectors: loaded.vectors(),
+            memory_bytes: loaded.memory_bytes() as u64,
         });
         CacheSummary {
             vectors,
@@ -544,50 +478,48 @@ impl DaemonCache {
     }
 }
 
-/// Waits for another request's vectors; the read's deadline bounds the
-/// wait and its cancellation wakes it.
-fn wait_for<T: Send + Sync + 'static>(
-    flight: &Arc<SharedLoad<T>>,
-) -> Result<Option<Arc<T>>, String> {
-    polylogue_store::read::limit::ReadLimit::set_stage("vector wait");
-    let limit = polylogue_store::read::limit::ReadLimit::current();
-    let _wake: Option<polylogue_store::cancellation::CancellationWake> =
-        limit.as_ref().map(|limit| {
-            let flight = Arc::clone(flight);
-            limit.cancellation.on_cancel(move || {
-                // The waiter reports poison. Cancellation still needs to wake it.
-                let held = flight.result.locked();
-                flight.done.notify_all();
-                drop(held);
-            })
-        });
-    let mut result = cache_lock(&flight.result)?;
-    loop {
-        if let Some(limit) = &limit {
-            limit.check().map_err(|error| error.to_string())?;
+impl<T: Send + 'static> Awaited<T> {
+    /// What `take` gets from the value once it gets something, which another
+    /// request makes possible; the read's deadline bounds the wait and its
+    /// cancellation wakes it.
+    fn when<R>(self: &Arc<Self>, take: impl Fn(&mut T) -> Option<R>) -> Result<R, String> {
+        use polylogue_store::read::limit::ReadLimit;
+        let mut value = cache_lock(&self.value)?;
+        if let Some(taken) = take(&mut value) {
+            return Ok(taken);
         }
-        if let Some(result) = result.as_ref() {
-            return match result {
-                LoadResult::Finished(result) => result.clone().map(Some),
-                LoadResult::Abandoned => Ok(None),
+        drop(value);
+        ReadLimit::set_stage("vector wait");
+        let limit = ReadLimit::current();
+        let _wake: Option<polylogue_store::cancellation::CancellationWake> =
+            limit.as_ref().map(|limit| {
+                let awaited = Arc::clone(self);
+                limit.cancellation.on_cancel(move || {
+                    // The waiter reports poison. Cancellation still needs to wake it.
+                    let held = awaited.value.locked();
+                    awaited.changed.notify_all();
+                    drop(held);
+                })
+            });
+        let poisoned = |error: &dyn std::fmt::Display| format!("read cache poisoned: {error}");
+        let mut value = cache_lock(&self.value)?;
+        loop {
+            if let Some(limit) = &limit {
+                limit.check().map_err(|error| error.to_string())?;
+            }
+            if let Some(taken) = take(&mut value) {
+                return Ok(taken);
+            }
+            value = match limit.as_ref().and_then(ReadLimit::remaining) {
+                Some(left) => {
+                    self.changed
+                        .wait_timeout(value, left)
+                        .map_err(|error| poisoned(&error))?
+                        .0
+                }
+                None => self.changed.wait(value).map_err(|error| poisoned(&error))?,
             };
         }
-        result = match limit
-            .as_ref()
-            .and_then(polylogue_store::read::limit::ReadLimit::remaining)
-        {
-            Some(left) => {
-                flight
-                    .done
-                    .wait_timeout(result, left)
-                    .map_err(|error| format!("read cache poisoned: {error}"))?
-                    .0
-            }
-            None => flight
-                .done
-                .wait(result)
-                .map_err(|error| format!("read cache poisoned: {error}"))?,
-        };
     }
 }
 

@@ -72,11 +72,16 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
         )
         .unwrap();
     assert_eq!(v.revision(KEY).unwrap(), 1);
-    let base = v.load(KEY).unwrap();
+    let bring = |v: &Vectors, key: &str, held| {
+        SearchFile::of(&archive, &v.archive_id().unwrap(), &key.into())
+            .bring(v, held)
+            .unwrap()
+    };
+    let base = bring(&v, KEY, None);
     assert_eq!(base.vectors(), 3);
     import(&mut v, paid(4, 20, &[0., 1.]));
-    let appended = v.bring(&base).unwrap();
-    assert_eq!((appended.vectors(), appended.rows_read), (4, 1));
+    let appended = bring(&v, KEY, Some(base));
+    assert_eq!((appended.vectors(), appended.revision), (4, 2));
     let other = "synthetic/failure/2/document/unit";
     v.fail(
         other,
@@ -85,14 +90,14 @@ fn seeded_old_revision_and_failed_first_loads_do_not_loop() {
         &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
     )
     .unwrap();
-    let empty = v.load(other).unwrap();
+    let empty = bring(&v, other, None);
     assert_eq!(empty.vectors(), 0);
     assert_eq!(empty.revision, 1);
     let mut incoming = paid(8, 20, &[1., 0.]);
     incoming.model = other.into();
     import(&mut v, incoming);
-    let loaded = v.bring(&empty).unwrap();
-    assert_eq!((loaded.vectors(), loaded.rows_read), (1, 1));
+    let loaded = bring(&v, other, Some(empty));
+    assert_eq!((loaded.vectors(), loaded.revision), (1, 2));
 }
 
 #[test]
