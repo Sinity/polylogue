@@ -163,7 +163,6 @@ fn expected(reader: &Reader<'_>) -> (Vec<Value>, BTreeMap<String, Value>) {
                 "unfinished_tool_call": i64::from(own.call),
                 "unrecovered_failures": own.unrecovered,
                 "failure_streak": own.streak,
-                "cost_nusd": own.cost,
             })
         })
         .collect();
@@ -273,7 +272,7 @@ fn check(morrow: &Morrow, when: &str) -> BTreeMap<String, Value> {
         sql(
             &reader,
             "SELECT s.id, t.unanswered_prompt, t.unfinished_tool_call, t.unrecovered_failures,
-                    t.failure_streak, t.cost_nusd
+                    t.failure_streak
              FROM session s LEFT JOIN session_triage t ON t.session_pk = s.pk ORDER BY s.id",
         ),
         stored,

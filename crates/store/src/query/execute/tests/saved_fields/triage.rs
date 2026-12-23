@@ -1,4 +1,4 @@
-//! The outlier comparison, prices under the stored cost, and what the
+//! The outlier comparison, the prices it reads, and what the
 //! built-in queries `unfinished` and `triage` cost as an archive grows.
 
 use super::*;
@@ -78,11 +78,10 @@ fn an_outlier_is_three_times_its_repositorys_median_of_the_thirty_days_before() 
     );
 }
 
-/// A stored cost holds only under the catalog that priced it: a reader with
-/// other prices reads the right answer before anything is stored again, and
-/// the summary then stores the cost under them.
+/// The comparison prices the stored rows under the reader's catalog, with no
+/// index write between.
 #[test]
-fn a_changed_catalog_prices_stored_costs_again() {
+fn outliers_follow_the_readers_prices() {
     let home = tempfile::tempdir().unwrap();
     let catalog = |first: i64, second: i64| {
         let prices = serde_json::from_value(json!({
@@ -109,15 +108,6 @@ fn a_changed_catalog_prices_stored_costs_again() {
         };
         m
     };
-    let costs = |f: &WriterArchive| -> Vec<Value> {
-        f.rows(
-            "SELECT t.cost_nusd / 1000000000 AS dollars FROM session_triage t
-             JOIN session s ON s.pk = t.session_pk ORDER BY s.id",
-        )
-        .into_iter()
-        .map(|row| row["dollars"].clone())
-        .collect()
-    };
     let in_repo = |id: &str| {
         let mut session = session_of(id);
         session.repo = Some("r".into());
@@ -127,10 +117,8 @@ fn a_changed_catalog_prices_stored_costs_again() {
         let mut f = WriterArchive::priced_at(home.path(), catalog(1, 1));
         f.write_session(in_repo("test:a"), vec![response("a", 1, "first")]);
         f.write_session(in_repo("test:b"), vec![response("b", 2, "second")]);
-        assert_eq!(costs(&f), [1, 1]);
         assert_eq!(outliers(&f), Vec::<String>::new());
     }
-    // The same stored rows under other prices, before any summary runs.
     {
         let (archive, _lock, _) =
             crate::Archive::open_with_prepared_index(home.path(), None, catalog(1, 4), |_| {})
@@ -143,12 +131,6 @@ fn a_changed_catalog_prices_stored_costs_again() {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0]["id"], "test:b");
     }
-    let mut f = WriterArchive::priced_at(home.path(), catalog(1, 4));
-    f.writer.summarize().unwrap();
-    assert_eq!(costs(&f), [1, 4]);
-    f.write_session(in_repo("test:b"), vec![response("b", 3, "first")]);
-    assert_eq!(costs(&f), [1, 5]);
-    assert_eq!(outliers(&f), ["test:b"]);
 }
 
 /// SQLite steps of the built-in `unfinished` (in one repository) and
@@ -201,12 +183,18 @@ fn unfinished_and_triage_read_stored_facts() {
     let longer = built_in_steps(64, 32);
     let more = built_in_steps(512, 4);
     println!("unfinished, triage: 64x4 {small:?}, 64x32 {longer:?}, 512x4 {more:?}");
+    // Whether a session ends open is read without its messages or calls.
+    assert!(
+        longer[0] <= small[0] + small[0] / 20,
+        "eight times the calls: {small:?} became {longer:?}"
+    );
+    // The outlier comparison prices each response, once: eight times the
+    // messages cost at most in proportion.
+    assert!(
+        longer[1] <= small[1] * 10,
+        "eight times the calls: {small:?} became {longer:?}"
+    );
     for i in 0..2 {
-        // Neither query reads a session's messages or calls.
-        assert!(
-            longer[i] <= small[i] + small[i] / 20,
-            "eight times the calls: {small:?} became {longer:?}"
-        );
         // Eight times the sessions cost eight times the steps, not 64.
         assert!(
             more[i] <= small[i] * 10,

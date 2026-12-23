@@ -668,7 +668,6 @@ What a change costs:
 |---|---|---|
 | a parser fix (one origin's parser version) | that origin's chains are parsed again, newest first | the earlier parses serve until each chain's new parse replaces it |
 | a session summary rule | that summary is computed again for every session, newest first | sessions show without that value until computed; replies say so |
-| the price catalog | the open and triage facts are computed again for every session, newest first | costs are right at once, priced from the responses |
 | a group's tables or what its rows mean (its SQL or its rule version) | the group and the groups that depend on it are ordinarily emptied and recomputed, newest first | the other groups serve; replies name what is missing |
 | the `base` or the `parse` group | rebuilding the index: catch-up from empty, in a new index file | sessions appear newest first as their rows commit |
 | a table added to an archive file | added in place at open; stored rows are untouched | down for the restart |

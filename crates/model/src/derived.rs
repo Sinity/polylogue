@@ -280,7 +280,7 @@ pub const SESSION_TRIAGE: Construct = Construct {
     tests: &[
         "stored_facts_equal_the_rules_over_morrow_after_notes_and_an_append",
         "an_outlier_is_three_times_its_repositorys_median_of_the_thirty_days_before",
-        "a_changed_catalog_prices_stored_costs_again",
+        "outliers_follow_the_readers_prices",
     ],
     figures: &[],
 };

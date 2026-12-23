@@ -342,7 +342,7 @@ fn summaries(w: &WriterArchive) -> Json {
         (
             "triage",
             "SELECT s.id, unanswered_prompt, unfinished_tool_call, unrecovered_failures,
-                    failure_streak, cost_nusd
+                    failure_streak
              FROM session_triage t JOIN session s ON s.pk = t.session_pk ORDER BY s.id",
         ),
         (

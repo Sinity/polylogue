@@ -96,22 +96,19 @@ fn name_of(place: usize) -> &'static str {
     declared().nth(place).expect("a declared place").0
 }
 
-/// Rule versions stay readable; the ordered summaries share one digest of
-/// their declarations ([`ordered::version`]).
+/// Rule versions stay readable; no summary reads the price catalog (costs
+/// are priced on read, [`crate::cost`]); the ordered summaries share one
+/// digest of their declarations ([`ordered::version`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Version {
     Rules(i64),
-    /// Rules whose values also depend on the price catalog: its hash is
-    /// part of the version.
-    Priced(i64),
     Ordered,
 }
 
 impl Version {
-    fn resolve(self, price_hash: &str) -> String {
+    fn resolve(self) -> String {
         match self {
             Self::Rules(n) => n.to_string(),
-            Self::Priced(n) => format!("{n}-{}", &price_hash[..16]),
             Self::Ordered => ordered::version(),
         }
     }
@@ -184,17 +181,16 @@ pub(crate) struct Output {
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
 
-/// Every declared summary and row value with its current version under the
-/// price catalog whose hash is `price_hash`.
-pub(crate) fn versions(price_hash: &str) -> Versions {
+/// Every declared summary and row value with its current version.
+pub(crate) static VERSIONS: std::sync::LazyLock<Versions> = std::sync::LazyLock::new(|| {
     declared()
-        .map(|(name, version)| (name, version.resolve(price_hash)))
+        .map(|(name, version)| (name, version.resolve()))
         .collect()
-}
+});
 
 #[cfg(test)]
 fn builtin_versions() -> Versions {
-    crate::archive::Prices::builtin().summary_versions
+    VERSIONS.clone()
 }
 
 /// Whether the session summary `name` of the session `pk` is current, by
@@ -419,9 +415,7 @@ pub(crate) fn mark_every_session(conn: &Connection) -> Result<()> {
 /// connection and the writer's [`apply`]; this one serves tests.
 #[cfg(test)]
 pub(crate) fn run(index: &mut Connection) -> Result<u64> {
-    // The triage summary prices responses.
-    crate::sql_functions::register(index)?;
-    let versions = &builtin_versions();
+    let versions = &*VERSIONS;
     mark_moved_versions(index, versions)?;
     let pass = Pass::new(versions);
     let index: &Connection = index;
@@ -509,7 +503,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
 
 impl<'a> Pass<'a> {
     pub(crate) fn for_archive(archive: &'a crate::Archive) -> Self {
-        Self::new(archive.summary_versions()).with_work_kib(archive.summary_work_kib())
+        Self::new(&VERSIONS).with_work_kib(archive.summary_work_kib())
     }
 
     pub(crate) fn new(versions: &'a Versions) -> Self {

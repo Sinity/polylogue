@@ -146,21 +146,17 @@ pub(crate) const ROW_FACTS: [(&str, fn(&str) -> String); 4] = [
 ];
 
 /// A `session_triage` column of the session `s`: the stored value while its
-/// summary is current, else `computed`. The version names the price
-/// catalog, so a cost stored under other prices is not current.
-fn triage_fact(s: &str, column: &str, computed: &str) -> String {
-    format!(
-        "(CASE WHEN {} THEN (SELECT f.{column} FROM session_triage f WHERE f.session_pk={s}.pk) ELSE {computed} END)",
-        current(s, "triage")
-    )
-}
-
+/// summary is current, else computed from the rows.
 fn row_fact(s: &str, column: &str) -> String {
     let (_, compute) = ROW_FACTS
         .iter()
         .find(|(name, _)| *name == column)
         .unwrap_or_else(|| panic!("{column} is not a stored row fact"));
-    triage_fact(s, column, &compute(&format!("{s}.pk")))
+    format!(
+        "(CASE WHEN {} THEN (SELECT f.{column} FROM session_triage f WHERE f.session_pk={s}.pk) ELSE {} END)",
+        current(s, "triage"),
+        compute(&format!("{s}.pk"))
+    )
 }
 
 pub fn unanswered_prompt(s: &str) -> String {
@@ -504,6 +500,8 @@ pub fn open_items(s: &str) -> String {
         ),
     )
 }
+/// The cost the outlier comparison reads, under the reader's prices: the one
+/// place it is taken from, once for each session of the compared set.
 fn own_cost(s: &str) -> String {
     crate::measure::cost_of(&format!("{s}.pk"))
 }
@@ -537,7 +535,7 @@ pub fn outlier(s: &str) -> String {
               UNION ALL
               SELECT * FROM ({by_name}) WHERE repo_root IS NULL)
             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)))",
-        cost = triage_fact("o", "cost_nusd", &own_cost("o")),
+        cost = own_cost("o"),
         wall = span("o", "wall_ms"),
         by_root = compared("repo_root", "repo_root IS NOT NULL"),
         by_name = compared(

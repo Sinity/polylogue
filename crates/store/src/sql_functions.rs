@@ -169,8 +169,7 @@ pub(crate) fn register_with_prices(
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(prices
-            .summary_versions
+        Ok(crate::summary::VERSIONS
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
     })?;
