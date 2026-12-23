@@ -12,8 +12,8 @@ mod objects;
 mod values;
 pub(crate) use diagnostics::Diagnostics;
 pub use objects::{
-    catalog_fingerprint, query_id_from_reference, referenced_query_ids, referenced_saved_names,
-    referenced_saved_results, rerun, rerun_binding, saved_query_bindings, validate_object,
+    CheckedQuery, catalog_fingerprint, query_id_from_reference, referenced_query_ids,
+    referenced_saved_names, referenced_saved_results, rerun, rerun_binding,
 };
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ pub struct ResolvedDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct Plan {
-    saved_object: Option<polylogue_model::query_objects::QueryObject>,
+    saved_object: Option<Arc<polylogue_model::query_objects::QueryObject>>,
     original: Arc<BoundQuery>,
     expanded: Arc<BoundQuery>,
     expanded_text: String,
@@ -297,7 +297,7 @@ fn prepare_inner(
             } = &definition.body
             {
                 let (node, dependency_nodes) =
-                    objects::definition_with_dependencies(object, definition.hash)?;
+                    object.definition_with_dependencies(definition.hash)?;
                 for node in std::iter::once(node).chain(dependency_nodes) {
                     if !saved_definitions
                         .iter()

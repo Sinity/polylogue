@@ -155,7 +155,7 @@ fn accepting_preparation_uses_original_rows() {
     let mut provisional = ProvisionalQueries::default();
     provisional.record(&new_plan).unwrap();
     assert_eq!(
-        provisional.object(new_plan.query_id()).unwrap().id,
+        provisional.object(new_plan.query_id()).unwrap().object().id,
         new_plan.query_id()
     );
     assert!(provisional.object(QueryId([0; 32])).is_none());
@@ -282,9 +282,9 @@ fn numeric_saved_revision_binds_the_original_recorded_question_and_body() {
         else {
             panic!("original stored body")
         };
-        assert_eq!(body.id, hash);
+        assert_eq!(body.object().id, hash);
         assert_eq!(
-            body.normal_form,
+            body.object().normal_form,
             if id == "first" {
                 first.normal_form.clone()
             } else {

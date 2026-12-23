@@ -276,11 +276,7 @@ pub(crate) fn saved_body<'o>(
         object: Some(object),
         ..
     } = &definition.body
-        && definition.hash != object.id
-        && !object
-            .definitions
-            .iter()
-            .any(|node| node.query_id == definition.hash)
+        && !object.defines(definition.hash)
     {
         return Err(QueryError::invalid(
             "saved query differs from its declared hash",

@@ -57,9 +57,9 @@ pub enum SavedQueryBody {
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_saved_object"
         )]
-        object: Option<std::sync::Arc<polylogue_model::query_objects::QueryObject>>,
-        /// `syntax` parsed once, under the stored object's catalog, so its
-        /// spans are positions in `syntax`; `None` without an object.
+        object: Option<std::sync::Arc<crate::plan::CheckedQuery>>,
+        /// The tree `syntax` prints, read once with the definition; `None`
+        /// when only the text is known.
         #[serde(skip)]
         parsed: Option<std::sync::Arc<query_language::ast::Query>>,
     },
@@ -68,10 +68,13 @@ pub enum SavedQueryBody {
     },
 }
 fn serialize_saved_object<S: serde::Serializer>(
-    object: &Option<std::sync::Arc<polylogue_model::query_objects::QueryObject>>,
+    object: &Option<std::sync::Arc<crate::plan::CheckedQuery>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    object.as_deref().serialize(serializer)
+    object
+        .as_ref()
+        .map(|checked| checked.object())
+        .serialize(serializer)
 }
 impl SavedQuery {
     pub fn executable_text(&self) -> Result<&str, QueryError> {
@@ -241,9 +244,9 @@ impl Bindings {
         revision: &str,
         root: &str,
     ) -> Result<(), QueryError> {
-        let object = plan.query_object()?;
-        let saved = crate::plan::saved_query_bindings(&object)?;
-        let mut definition = saved[&object.id.to_string()][0].clone();
+        let checked = crate::plan::CheckedQuery::check(plan.query_object()?)?;
+        let saved = checked.saved_queries()?;
+        let mut definition = saved[&plan.query_id().to_string()][0].clone();
         definition.revision = revision.into();
         definition.root = root.into();
         for (id, nodes) in saved {

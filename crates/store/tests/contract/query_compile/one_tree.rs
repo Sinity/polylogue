@@ -121,7 +121,9 @@ fn alike(
         "{text}: re-run"
     );
     let mut saved = opts().bindings();
-    saved.saved = polylogue_query::plan::saved_query_bindings(&object).unwrap();
+    saved.saved = polylogue_query::plan::CheckedQuery::check(object.clone())
+        .and_then(|checked| checked.saved_queries())
+        .unwrap();
     let spliced = polylogue_query::plan::prepare(&format!("query:{}", object.id), &saved).unwrap();
     assert_eq!(
         outcome(fixture, &lower(&spliced, &opts()).unwrap()),
