@@ -283,36 +283,3 @@ fn remembered_day_matches_the_walk_across_dst_and_a_late_day_start() {
     // The month ends at 2026-03-31T23:00Z, 16:00 PDT on 03-31.
     assert_eq!(on("2026-03-31"), 10);
 }
-
-/// Times the remembered day against the uncached walk over a month of
-/// minute-spaced instants. Run with `--ignored --nocapture`.
-#[test]
-#[ignore = "measurement"]
-fn remembered_day_cost() {
-    let setting = day("America/Los_Angeles", "06:00:01");
-    let first = "2026-03-01T00:00:00Z".parse::<Timestamp>().unwrap();
-    let instants = (0..31 * 24 * 60 * 3)
-        .map(|n| first.as_millisecond() + n * 20_000)
-        .collect::<Vec<_>>();
-    let started = std::time::Instant::now();
-    let walked = instants
-        .iter()
-        .map(|&ms| {
-            setting
-                .logical_day(Timestamp::from_millisecond(ms).unwrap())
-                .unwrap()
-        })
-        .collect::<Vec<_>>();
-    let walk = started.elapsed();
-    let started = std::time::Instant::now();
-    let remembered = instants
-        .iter()
-        .map(|&ms| date(&setting, ms).unwrap())
-        .collect::<Vec<_>>();
-    let cached = started.elapsed();
-    assert_eq!(walked, remembered);
-    eprintln!(
-        "{} instants: logical_day {walk:?}, date {cached:?}",
-        instants.len()
-    );
-}

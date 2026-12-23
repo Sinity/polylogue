@@ -40,7 +40,7 @@ fn fixture() -> WriterArchive {
 }
 
 fn ids(fixture: &WriterArchive, text: &str) -> Vec<String> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let program = compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     reader
@@ -94,7 +94,7 @@ fn matches_read_the_pattern_of_a_where_stage() {
     let fixture = fixture();
     let program = compile(
         "sessions where repo:east | where exists messages(role:assistant) | matches",
-        &opts(&[]),
+        &opts(),
     )
     .unwrap();
     let reads = fixture.reads().unwrap();

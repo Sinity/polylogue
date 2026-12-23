@@ -254,16 +254,6 @@ fn ranged_observations_cover_completion_and_appends_only_at_the_same_location() 
     assert!(received::observed_length(&conn, "b", 14).unwrap());
 }
 
-/// The imports of the inputs of a session's messages, walking every message.
-const BY_MESSAGES: &str =
-    "SELECT DISTINCT im.import_id, coalesce(c.commit_number,0) AS commit_number
-     FROM session s JOIN message m ON m.session_pk=s.pk
-     JOIN message_parse p ON p.pk=m.statement_pk AND p.message_pk=m.pk
-     JOIN input_key i ON i.pk=p.input_pk
-     JOIN import_member im ON im.input=i.id
-     LEFT JOIN import_change c ON c.import_id=im.import_id
-     WHERE s.id=?1 ORDER BY im.import_id";
-
 #[test]
 fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
     use crate::fixture::writer::{WriterArchive, message_in};
@@ -298,19 +288,23 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
         )
         .unwrap();
     let pool = archive.reads().unwrap();
-    let read = || {
+    // The imports that hold each session's input, with their commits.
+    let read = |small_commit: i64| {
         let reader = pool.reader().unwrap();
-        ["small", "large", "plain"].map(|session| {
+        [
+            (
+                "small",
+                vec![("import-both", 0), ("import-small", small_commit)],
+            ),
+            ("large", vec![("import-large", 4)]),
+            ("plain", vec![]),
+        ]
+        .map(|(session, imports)| {
+            let imports: Vec<_> = imports
+                .into_iter()
+                .map(|(import, commit)| (import.to_owned(), commit))
+                .collect();
             let id = format!("claude-code:{session}");
-            let by_messages: Vec<(String, i64)> = reader
-                .conn()
-                .unwrap()
-                .prepare(BY_MESSAGES)
-                .unwrap()
-                .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
-                .unwrap();
             let by_inputs: Vec<(String, i64)> = reader
                 .conn()
                 .unwrap()
@@ -322,25 +316,14 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
                 .into_iter()
                 .map(|row| (row.import_id, row.commit_number))
                 .collect();
-            assert_eq!(by_inputs, by_messages, "{id}");
+            assert_eq!(by_inputs, imports, "{id}");
             let session = SessionId::parse(&id).unwrap();
-            let conn = reader.conn().unwrap();
-            let counted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let count = std::sync::Arc::clone(&counted);
-            conn.progress_handler(
-                10,
-                Some(move || {
-                    count.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-                    false
-                }),
-            )
-            .unwrap();
-            let version = reader.session_attachment_version(&session).unwrap();
-            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-            (version, counted.load(std::sync::atomic::Ordering::Relaxed))
+            crate::fixture::steps(reader.conn().unwrap(), |_| {
+                reader.session_attachment_version(&session).unwrap()
+            })
         })
     };
-    let [(small, small_steps), (large, large_steps), (plain, _)] = read();
+    let [(small, small_steps), (large, large_steps), (plain, _)] = read(3);
     assert!(small.is_some() && large.is_some() && small != large);
     assert_eq!(plain, None);
     assert!(
@@ -353,7 +336,7 @@ fn a_session_attachment_version_reads_its_inputs_not_its_messages() {
             [],
         )
         .unwrap();
-    let [(changed, _), (unchanged, _), _] = read();
+    let [(changed, _), (unchanged, _), _] = read(9);
     assert_ne!(changed, small);
     assert_eq!(unchanged, large);
 }

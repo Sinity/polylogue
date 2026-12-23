@@ -404,12 +404,11 @@ impl Reader<'_> {
     fn count_key(&self, program: &Program) -> Result<(blake3::Hash, String), StoreError> {
         let mut position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
-        // The compiler qualifies every reference to the query archive.
-        // Recording a run only changes counts whose SQL reads that archive.
-        if !sql.contains("queries.") {
+        // Recording a run only changes the counts that read that archive.
+        if !program.reads.queries {
             position.queries = 0;
         }
-        let search = if crate::search::publication::reads_postings(&sql) {
+        let search = if program.reads.postings {
             self.search_position()?
         } else {
             None
@@ -1553,9 +1552,7 @@ pub fn options_from_snapshot(
         seen_marks_of: options.seen_marks_of.clone(),
         embeddings: options.embeddings,
         self_session: options.self_session.as_ref().map(ToString::to_string),
-        saved: Default::default(),
         fields: options.fields.clone(),
-        saved_results: Default::default(),
         conversation_session: None,
     }
 }

@@ -67,8 +67,7 @@ impl Compiler<'_> {
             });
         }
         let id = reference.strip_prefix("result:").unwrap_or(reference);
-        let opts = self.opts;
-        let saved_result = opts
+        let saved_result = self
             .saved_results
             .get(id)
             .ok_or_else(|| QueryError::Unavailable {

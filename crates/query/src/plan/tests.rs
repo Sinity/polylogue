@@ -148,6 +148,11 @@ fn object_validation_refuses_forged_or_missing_dependencies() {
         polylogue_model::Code::UnknownField
     );
 }
+
+fn validate_object(object: &polylogue_model::query_objects::QueryObject) -> Result<(), QueryError> {
+    CheckedQuery::check(object.clone()).map(drop)
+}
+
 fn refusal(object: &polylogue_model::query_objects::QueryObject) -> String {
     match validate_object(object) {
         Err(QueryError::Invalid { message, .. }) => message,
@@ -690,8 +695,8 @@ fn preparing_a_query_reads_it_this_often() {
     // get cheaper without changing this test.
     for (reads, most, what) in [
         (ordinary_reads, (1, 2, 0), "ordinary"),
-        (spliced_reads, (1, 7, 1), "spliced"),
-        (rerun_reads, (0, 6, 2), "re-run"),
+        (spliced_reads, (1, 4, 1), "spliced"),
+        (rerun_reads, (0, 2, 1), "re-run"),
     ] {
         assert!(
             reads.parses <= most.0 && reads.binds <= most.1 && reads.formats <= most.2,
