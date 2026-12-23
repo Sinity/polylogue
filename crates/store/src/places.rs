@@ -12,6 +12,9 @@
 //!   into one stretch, from the first to the last;
 //! - before the first stretch and after the last, the nearest answers;
 //! - between two that disagree nothing is known;
+//! - a record that a session was in some checkout, without saying which
+//!   repository's, carries the repository known on one side of it as far as
+//!   that record, when the other side is no repository;
 //! - a directory found outside any checkout says so of each one above it;
 //! - statements without a time count only while no statement has one, and
 //!   then only when they agree.
@@ -199,6 +202,11 @@ impl Stated {
         })
     }
 
+    /// In a checkout of a repository the source does not name.
+    fn unnamed(&self) -> bool {
+        self.was == "inside" && self.repository.is_none()
+    }
+
     fn agrees(&self, other: &Self) -> bool {
         self.repository == other.repository || (self.root.is_some() && self.root == other.root)
     }
@@ -291,7 +299,7 @@ fn compose_one(tx: &Connection, path: &str) -> Result<bool> {
     let statements: Vec<Statement> = tx
         .prepare_cached(
             "SELECT was, repository, remote, root, main, from_at, until_at FROM directory_statement
-             WHERE path = ?1 AND (repository IS NOT NULL OR was = 'outside')
+             WHERE path = ?1 AND (repository IS NOT NULL OR was IN ('inside', 'outside'))
              UNION ALL
              SELECT was, repository, remote, root, main, from_at, until_at FROM directory_statement
              WHERE was = 'outside' AND path >= ?2 AND path < ?3 AND path <> ?1",
@@ -368,6 +376,8 @@ fn composed(path: &str, mut statements: Vec<Statement>) -> Vec<Stretch> {
         }];
     }
     statements.retain(|s| s.from.is_some());
+    let (unnamed, mut statements): (Vec<_>, Vec<_>) =
+        statements.into_iter().partition(|s| s.said.unnamed());
     // The content after the times: the order must not depend on arrival.
     statements.sort_by(|a, b| (a.from, a.until, &a.said).cmp(&(b.from, b.until, &b.said)));
     let mut runs: Vec<Vec<Statement>> = Vec::new();
@@ -383,20 +393,27 @@ fn composed(path: &str, mut statements: Vec<Statement>) -> Vec<Stretch> {
             _ => runs.push(vec![statement]),
         }
     }
+    let mut runs: Vec<Run> = runs.into_iter().map(|run| Run::of(path, &run)).collect();
+    for statement in &unnamed {
+        carry(&mut runs, statement);
+    }
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut runs = runs.into_iter().peekable();
-    while let Some(run) = runs.next() {
-        let mut one = stretch(path, &run);
-        let (from, last) = one.recorded.expect("a dated run");
+    while let Some(Run {
+        mut one,
+        from,
+        last,
+    }) = runs.next()
+    {
         if !stretches.is_empty() {
             one.from = Some(from);
         }
         if let Some(next) = runs.peek() {
-            let next = next[0].from.expect("a dated run");
+            let next = next.from;
             // Where two overlap the later statement stands.
             let end = (last + 1).min(next);
             one.until = Some(end);
-            one.recorded = Some((from, end - 1));
+            one.recorded = one.recorded.map(|(from, until)| (from, until.min(end - 1)));
             let gap = (end < next).then(|| Stretch {
                 from: Some(end),
                 until: Some(next),
@@ -412,6 +429,46 @@ fn composed(path: &str, mut statements: Vec<Statement>) -> Vec<Stretch> {
         }
     }
     stretches
+}
+
+/// Statements that agree, and the time they answer for.
+struct Run {
+    one: Stretch,
+    from: i64,
+    last: i64,
+}
+
+impl Run {
+    fn of(path: &str, statements: &[Statement]) -> Self {
+        let one = stretch(path, statements);
+        let (from, last) = one.recorded.expect("a dated run");
+        Self { one, from, last }
+    }
+}
+
+/// Extends the repository known on one side of `unnamed` to the time of that
+/// record. With a repository on both sides nothing says which it was, and
+/// with none beyond it the nearest answers already.
+fn carry(runs: &mut [Run], unnamed: &Statement) {
+    let Some(from) = unnamed.from else {
+        return;
+    };
+    let next = runs.partition_point(|run| run.from <= from);
+    let Some(earlier) = next.checked_sub(1) else {
+        return;
+    };
+    if next == runs.len() {
+        return;
+    }
+    let known = |run: &Run| run.one.repository.is_some();
+    match (known(&runs[earlier]), known(&runs[next])) {
+        (true, false) => {
+            let until = unnamed.until.unwrap_or(from);
+            runs[earlier].last = runs[earlier].last.max(until);
+        }
+        (false, true) if runs[earlier].last < from => runs[next].from = from,
+        _ => {}
+    }
 }
 
 /// What a directory is called where no remote names it: its own name, or for

@@ -191,6 +191,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 - statements that agree (the same remote in any form, or a shared root commit) join into one stretch, from the first to the last;
 - before the first stretch and after the last, the nearest answers;
 - between two that disagree nothing is known;
+- a record that names a branch but no repository, as Claude Code's do, carries the repository known on one side of it as far as that record, when the other side is no repository;
 - a directory found outside any checkout says so of each one above it;
 - statements without a time count only while none has one, and only when they agree.
 

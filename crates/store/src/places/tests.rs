@@ -363,6 +363,72 @@ fn a_moved_checkout_is_one_repository_in_every_arrival_order() {
     assert_eq!(moved(&[3, 6, 1, 4, 0, 5, 2]), first);
 }
 
+/// A session that names a branch was in a checkout, though it does not say
+/// of what. It carries the repository recorded on one side of it, as the
+/// nearest record; between two repositories it says nothing.
+#[test]
+fn a_named_branch_carries_the_repository_recorded_beside_it() {
+    let branch = |path: &str, day: i64| {
+        dated(
+            path,
+            day,
+            DirectoryWas::Inside {
+                repository: RepositoryIdentity::default(),
+                main: None,
+            },
+        )
+    };
+    let remote = |name: &str| holds(&format!("https://example.org/op/{name}"), None);
+    let statements = vec![
+        dated("/w/left", 0, remote("left")),
+        branch("/w/left", 50),
+        dated("/w/left", 100, DirectoryWas::Outside),
+        dated("/w/came", 0, DirectoryWas::Outside),
+        branch("/w/came", 50),
+        dated("/w/came", 100, remote("came")),
+        dated("/w/swapped", 0, remote("one")),
+        branch("/w/swapped", 50),
+        dated("/w/swapped", 100, remote("two")),
+        branch("/w/unknown", 50),
+    ];
+    let build = |statements: Vec<DirectoryStatement>| {
+        let mut w = WriterArchive::new();
+        // Each from an input of its own, so the order they arrive in differs.
+        for (n, statement) in statements.into_iter().enumerate() {
+            w.directories.push(statement);
+            w.write(&format!("lookup-{n}"), vec![]);
+        }
+        for (id, directory, day) in [
+            ("left-on", "/w/left", 40),
+            ("left-after", "/w/left", 60),
+            ("came-before", "/w/came", 40),
+            ("came-on", "/w/came", 60),
+            ("swapped", "/w/swapped", 50),
+            ("unknown", "/w/unknown", 50),
+        ] {
+            w.write_session(session(id, directory, day), vec![]);
+        }
+        w
+    };
+    let mut backwards = statements.clone();
+    backwards.reverse();
+    let w = build(statements);
+    let known = |w: &WriterArchive, text: &str| -> Vec<String> {
+        ids(w, text)
+            .into_iter()
+            .filter(|id| !id.starts_with("lookup-"))
+            .collect()
+    };
+    assert_eq!(known(&w, "repo:left repo_basis:nearest"), ["left-on"]);
+    assert_eq!(known(&w, "repo:came repo_basis:nearest"), ["came-on"]);
+    assert_eq!(
+        known(&w, "repo:unknown"),
+        ["came-before", "left-after", "swapped", "unknown"]
+    );
+    let sql = "SELECT * FROM checkout ORDER BY path, ordinal";
+    assert_eq!(build(backwards).rows(sql), w.rows(sql));
+}
+
 /// A recreated group composes what the writer composed as rows arrived.
 #[test]
 fn composing_every_directory_again_changes_nothing() {

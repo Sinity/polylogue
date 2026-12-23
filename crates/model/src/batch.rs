@@ -216,6 +216,27 @@ impl Output {
         self.events.push(event.into());
     }
 
+    /// Adds what a record says of a directory. A source that repeats it with
+    /// every record makes one statement of a step, over their period.
+    pub fn state_directory(&mut self, statement: crate::DirectoryStatement) {
+        let repeated = self
+            .directories
+            .iter_mut()
+            .rev()
+            .find(|said| said.path == statement.path)
+            .filter(|said| said.was == statement.was);
+        if let (Some(said), Some(at)) = (repeated, statement.at)
+            && let Some(first) = said.at
+        {
+            let last = said.until.unwrap_or(first).max(at);
+            let first = first.min(at);
+            said.at = Some(first);
+            said.until = (last > first).then_some(last);
+        } else {
+            self.directories.push(statement);
+        }
+    }
+
     /// Adds another step's rows after these. Every field is named, so a new
     /// one cannot be left behind.
     pub fn append(&mut self, next: Self) {

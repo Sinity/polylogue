@@ -37,6 +37,8 @@ pub enum DirectoryWas {
         main: Option<String>,
     },
     /// The directory is in a checkout whose own directory is not recorded.
+    /// A source that names a branch but no repository says this with an
+    /// empty identity.
     Inside {
         #[serde(flatten)]
         repository: RepositoryIdentity,
