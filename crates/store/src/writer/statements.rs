@@ -347,12 +347,17 @@ impl ReplacedChain {
         changes: &ChangeSummary,
         input_pk: i64,
         chain: i64,
+        compared: Option<Restated>,
         touched: &mut ChangedNames,
     ) -> Result<()> {
         // Each reset inventories the rows it replaces, including statements
         // and text written since an earlier reset in this unit. The final
         // ownership comparison still starts from the first reset.
-        let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
+        let rows = match compared {
+            Some(rows) => rows,
+            None => Restated::of(tx, input_pk, chain)?,
+        };
+        Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
         match touched.replaced.entry((input_pk, chain)) {
             Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
             Entry::Vacant(entry) => {
@@ -454,6 +459,18 @@ pub(super) struct Restated {
 }
 
 impl Restated {
+    /// The messages and events the chain states, none of them stated again
+    /// yet.
+    pub(super) fn of(conn: &Connection, input_pk: i64, chain: i64) -> Result<Self> {
+        let mut stated = Self::default();
+        for declared in TABLES {
+            if matches!(declared.kind, StatementKind::Message | StatementKind::Event) {
+                stated.remember(conn, Scope::ReplacedChain(input_pk, chain), declared)?;
+            }
+        }
+        Ok(stated)
+    }
+
     /// Use the same source and session columns as the other chain reads.
     /// Stream keys directly into the inventory, without reading row bodies.
     fn remember(&mut self, tx: &Connection, scope: Scope, declared: &ChainTable) -> Result<()> {
@@ -492,21 +509,19 @@ impl Scope {
     }
 
     /// Mark existing statements before they change. A replacement's writes
-    /// name their new keys in the ordinary append path. Its old keys are
-    /// needed here even if nothing in the new parse mentions them.
+    /// name their new keys in the ordinary append path; its old messages and
+    /// events are kept apart ([`Restated::of`]).
     pub(super) fn affect(
         self,
         tx: &Connection,
         changes: &ChangeSummary,
         touched: &mut ChangedNames,
-    ) -> Result<Restated> {
+    ) -> Result<()> {
         let (input_pk, chain) = self.key();
-        let mut prior = Restated::default();
         for declared in TABLES {
             if matches!(declared.kind, StatementKind::Message | StatementKind::Event)
                 && chain.is_some()
             {
-                prior.remember(tx, self, declared)?;
                 continue;
             }
             // Recency can change the choice among every chain of one input.
@@ -613,7 +628,7 @@ impl Scope {
                 PartOf | ReadAsStated | Computed => {}
             }
         }
-        Ok(prior)
+        Ok(())
     }
 }
 

@@ -31,6 +31,9 @@ pub(crate) struct AppendWrite<'a> {
     pub inputs: &'a Connection,
     pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
+    /// What the replaced chain states, if a worker has compared the
+    /// replacement with it ([`super::compare`]).
+    pub compared: Option<super::statements::Restated>,
 }
 
 /// The refusals [`write_append`] would meet for `parts` of `chain`, read
@@ -121,7 +124,7 @@ pub(crate) fn write_append(
     // A new input has no parse rows to retract. A known input can have
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
-        parses::start_replacement(tx, w.changes, input_pk, chain, touched)?;
+        parses::start_replacement(tx, w.changes, input_pk, chain, w.compared, touched)?;
         if previous.version().is_some_and(|prior| {
             prior != p.parse_version
                 && (b.input.format == "chatgpt"
@@ -138,10 +141,12 @@ pub(crate) fn write_append(
     parses::write(
         tx,
         &parses::Chain {
-            input_pk,
-            input: &b.input.id,
-            route: b.input.route,
-            chain,
+            source: parses::ChainSource {
+                input_pk,
+                input: &b.input.id,
+                route: b.input.route,
+                chain,
+            },
             committed,
             changes: w.changes,
             holds_changed: matches!(previous, ChainState::Parsed { .. })

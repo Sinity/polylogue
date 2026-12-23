@@ -139,10 +139,7 @@ impl ChangedNames {
 
 /// The chain a step's rows belong to and what they are written with.
 pub(crate) struct Chain<'a> {
-    pub input_pk: i64,
-    pub input: &'a str,
-    pub route: Route,
-    pub chain: i64,
+    pub source: ChainSource<'a>,
     /// The record commit the rows were read at, kept with each row.
     pub committed: Option<i64>,
     /// The transaction's change summary: relations named by copied-prefix
@@ -151,6 +148,21 @@ pub(crate) struct Chain<'a> {
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
+}
+
+/// The chain a statement belongs to, and the route it came by.
+pub(crate) struct ChainSource<'a> {
+    pub input_pk: i64,
+    pub input: &'a str,
+    pub route: Route,
+    pub chain: i64,
+}
+
+impl<'a> std::ops::Deref for Chain<'a> {
+    type Target = ChainSource<'a>;
+    fn deref(&self) -> &ChainSource<'a> {
+        &self.source
+    }
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
@@ -213,11 +225,14 @@ pub(super) fn position(value: u64) -> Result<i64> {
 /// and event statements stay where they are: the steps that follow compare
 /// what they state with them, and those not stated again are withdrawn
 /// when the transaction's rows are finished ([`finish_replacement`]).
+/// `compared` is what the chain states, when a worker has read it already
+/// ([`super::compare`]).
 pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
+    compared: Option<super::statements::Restated>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     // A chain that has stated nothing has no parse to replace: what its
@@ -227,7 +242,7 @@ pub(crate) fn start_replacement(
     {
         return Ok(());
     }
-    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
+    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, compared, touched)?;
     for declared in super::statements::TABLES
         .iter()
         .filter(|declared| declared.replaced_whole)

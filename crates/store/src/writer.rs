@@ -80,6 +80,7 @@ mod attachments;
 mod batch;
 pub(crate) mod capture;
 pub(crate) mod chain;
+mod compare;
 mod fill;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
@@ -2842,6 +2843,7 @@ impl IndexWriterThread {
                                 inputs: archive,
                                 mode: rows::AppendMode::Step,
                                 changes,
+                                compared: None,
                             },
                             touched,
                         )?;
