@@ -32,6 +32,27 @@ pub struct Statements {
     pub search: Option<TextSearch>,
     /// The best texts by similarity can drive the page instead.
     pub similar: Option<Box<SimilarSearch>>,
+    /// Conditions an index names the rows of. `selected` reads the rows in
+    /// their order and tests these, which suits a page of common ones.
+    pub candidates: Vec<Candidates>,
+}
+
+/// A condition whose possible rows an index names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidates {
+    /// Selects the keys of the possible rows.
+    pub named: String,
+    /// The condition as written into a statement that tests each row.
+    pub testing: String,
+    /// The same condition for a statement that starts from the named rows.
+    pub driving: String,
+}
+
+impl Candidates {
+    /// `statement` starting from the named rows.
+    pub fn drive(&self, statement: &str) -> String {
+        statement.replace(&self.testing, &self.driving)
+    }
 }
 
 // The explanation keeps the shape it has always shown: a keyed answer's
@@ -144,6 +165,7 @@ impl Statements {
             hydration: None,
             search: None,
             similar: None,
+            candidates: vec![],
         }
     }
 

@@ -262,6 +262,57 @@ fn tool_call_output_excludes_non_matching_calls() {
     );
 }
 
+/// A page starts from the calls an index names while they are few, and
+/// tests each call in the page's order when they are many. Both give the
+/// same calls in the same order, and the count and members agree.
+#[test]
+fn few_and_many_calls_holding_a_command_are_listed_alike() {
+    use crate::fixture::writer::bash;
+    let mut fixture = WriterArchive::new();
+    let calls = (0..5000)
+        .flat_map(|n| {
+            let command = format!("cargo {} {n}", if n % 1000 == 0 { "bench" } else { "test" });
+            bash("many", n, i64::from(n) * 2, &command, true, "ok")
+        })
+        .collect();
+    fixture.write("many", calls);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(2);
+    options.fields = vec!["command".into()];
+    let bench = |n: u32| format!("cargo bench {n}");
+    for (query, count, first) in [
+        ("tool_calls where command:bench", 5, [bench(0), bench(1000)]),
+        (
+            "tool_calls where command:cargo",
+            5000,
+            [bench(0), "cargo test 1".into()],
+        ),
+        (
+            "tool_calls where command:cargo command:bench",
+            5,
+            [bench(0), bench(1000)],
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        assert!(!program.statements.candidates.is_empty(), "{query}");
+        let page = reader.query_page(&program, None).unwrap();
+        let shown: Vec<_> = page.rows.iter().map(|row| row["command"].clone()).collect();
+        assert_eq!(shown, first, "{query}");
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((count, 0)),
+            "{query}"
+        );
+        assert_eq!(
+            reader.query_keys(&program).unwrap().len() as u64,
+            count,
+            "{query}"
+        );
+    }
+}
+
 /// Calls are found from the word: by their result's output, by the body
 /// they write, or by a fragment of their command. The work does not grow
 /// with the calls that lack it, and NOT keeps exactly those.
