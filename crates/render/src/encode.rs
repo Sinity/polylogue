@@ -525,10 +525,13 @@ impl<'a, W: Write> Encoder<'a, W> {
                 if position.character > 0 {
                     self.line(&text_came_before(position.character))?;
                 }
-                if heading.is_some() {
-                    self.literal(text, "")?;
-                } else {
-                    self.line(text)?;
+                match heading {
+                    None => self.line(text)?,
+                    // Page text is authored Markdown, printed as written.
+                    heading if piece_is_markdown(heading.as_deref()) => {
+                        writeln!(self.out, "{}", terminal::escape(text))?;
+                    }
+                    Some(_) => self.literal(text, "")?,
                 }
                 if until < total {
                     self.line(&format!(
@@ -1286,6 +1289,20 @@ pub(crate) fn output_file_line(file: &OutputFileRead) -> String {
 
 pub(crate) fn skipped_text(lines: u64, characters: u64) -> String {
     format!("… {lines} lines / {characters} characters skipped")
+}
+
+/// Whether a text piece under `heading` is Markdown: a text item's, or an
+/// authored slot's. Any other text prints literally.
+pub(crate) fn piece_is_markdown(heading: Option<&ItemKind>) -> bool {
+    match heading {
+        None => true,
+        Some(ItemKind::Slot { slot }) => matches!(
+            &slot.shows,
+            SlotContent::Text { review, accepted, .. }
+                if accepted.is_none() || *review == Some(PageReview::Rejected)
+        ),
+        Some(_) => false,
+    }
 }
 
 /// The line of a stored record as captured: what it is and where it is from.

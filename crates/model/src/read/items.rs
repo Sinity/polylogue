@@ -322,7 +322,8 @@ pub enum ItemKind {
         opens_inside: Option<String>,
         /// What the item shows besides the text: all of it above the first
         /// piece, its own line above a later one. The text then prints
-        /// literally; a text item is Markdown and has no heading.
+        /// literally, but for a page's authored text, which is Markdown as
+        /// a text item is; that has no heading.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heading: Option<Box<ItemKind>>,
     },
@@ -436,7 +437,8 @@ pub enum SlotContent {
         open: Box<ReadyCall>,
     },
     /// The target cannot be shown: it is not stored yet (for a page, a red
-    /// link), it was withdrawn, or reading it failed for the stated reason.
+    /// link), it was withdrawn, it is too large for a page, or reading it
+    /// failed for the stated reason.
     Absent {
         state: crate::annotation::TargetState,
         #[serde(default, skip_serializing_if = "Option::is_none")]

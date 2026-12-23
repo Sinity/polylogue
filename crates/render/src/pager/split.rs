@@ -1,7 +1,8 @@
 //! An item larger than its page, as a person reads it: the text the pages
 //! cut, and what stands above it. The JSON formats cut the item's encoding
 //! instead, so that its reader joins the pieces into the exact item.
-use crate::encode::{cut_target, raw_line};
+use crate::encode::{cut_target, page::slot_text, raw_line};
+use polylogue_model::annotation::TargetState;
 use polylogue_model::read::*;
 
 pub(super) struct Split {
@@ -14,7 +15,9 @@ pub(super) struct Split {
 
 /// `None` for an item with no text of its own to cut along. A transcript's
 /// text item is all text and has nothing above it, so it is not one of these.
-pub(super) fn split(kind: &ItemKind) -> Option<Split> {
+/// A page read as Markdown is checked back in as the file it is, where a part
+/// of a slot would be an edit of it, so Markdown never cuts a slot.
+pub(super) fn split(kind: &ItemKind, format: Format) -> Option<Split> {
     let titled = |title: String, text: String| {
         let heading = ItemKind::Card {
             card: Box::new(Card::Fields {
@@ -75,9 +78,56 @@ pub(super) fn split(kind: &ItemKind) -> Option<Split> {
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         ),
         ItemKind::Other { type_name, data } => titled(type_name.clone(), pretty(data)),
+        ItemKind::Slot { slot } if format != Format::Markdown => {
+            let mut first = slot.clone();
+            let text = match &mut first.shows {
+                SlotContent::Text {
+                    text,
+                    review,
+                    accepted,
+                    ..
+                } => {
+                    let shown = slot_text(text, *review, accepted.as_deref())?.into_owned();
+                    text.clear();
+                    if let Some(prior) = accepted {
+                        prior.text.clear();
+                    }
+                    shown
+                }
+                SlotContent::Excerpt { text, .. } => std::mem::take(text),
+                _ => return None,
+            };
+            let mut later = first.clone();
+            later.caption = None;
+            if let SlotContent::Text { citations, .. } = &mut later.shows {
+                citations.clear();
+            }
+            Split {
+                text,
+                first: ItemKind::Slot { slot: first },
+                later: ItemKind::Slot { slot: later },
+            }
+        }
         _ => return None,
     };
     (!split.text.is_empty()).then_some(split)
+}
+
+/// A slot no page can hold, as a slot whose content is not shown. It keeps
+/// its place on the page, and check-in ignores what it says.
+pub(super) fn not_shown(item: &ReadItem) -> Option<ReadItem> {
+    let ItemKind::Slot { slot } = &item.kind else {
+        return None;
+    };
+    let mut slot = slot.clone();
+    slot.shows = SlotContent::Absent {
+        state: TargetState::Missing,
+        reason: Some("too large for one page; the json format gives it exactly".into()),
+    };
+    Some(ReadItem {
+        source: item.source.clone(),
+        kind: ItemKind::Slot { slot },
+    })
 }
 
 fn pretty(value: &serde_json::Value) -> String {

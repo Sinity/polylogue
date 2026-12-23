@@ -39,9 +39,24 @@ fn page(
     let limits = PageBudget::default().with_tokens(ReadBudget::Default);
     let frame = pager::Frame { format, ..frame() };
     let mut builder = pager::PageBuilder::new(frame, limits, direction, start, framing()).unwrap();
-    builder
-        .push_entry(selection(), Some(100), items.to_vec())
-        .unwrap();
+    if matches!(items[0].kind, ItemKind::Slot { .. }) {
+        // An authored page's slots are packed one by one.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        if direction == ReadDirection::Before {
+            order.truncate(start.unwrap().item as usize + 1);
+            order.reverse();
+        }
+        for at in order {
+            let item = items[at].clone();
+            if builder.push_at(selection(), at as u64, item).unwrap() == pager::PagerPush::Full {
+                break;
+            }
+        }
+    } else {
+        builder
+            .push_entry(selection(), Some(100), items.to_vec())
+            .unwrap();
+    }
     let (page, interval) = finish(builder);
     assert!(crate::json_bytes(&page).unwrap().len() <= limits.bytes.get());
     (page, interval)
@@ -301,4 +316,159 @@ fn an_item_without_a_text_waits_for_a_page_of_its_own() {
             framing().source().reference
         ),
     );
+}
+
+fn slot(root: &str, shows: SlotContent) -> ReadItem {
+    ReadItem {
+        source: Source::record(format!("annotation:{root}")),
+        kind: ItemKind::Slot {
+            slot: Box::new(SlotItem {
+                slot: format!("annotation:slot-{root}"),
+                revision: Some(format!("slot-{root}@one")),
+                parent: None,
+                position: "V".into(),
+                mode: polylogue_model::annotation::values::SlotMode::Current,
+                form: None,
+                caption: None,
+                x: None,
+                y: None,
+                w: None,
+                h: None,
+                author: polylogue_model::Author::Operator,
+                shows,
+            }),
+        },
+    }
+}
+
+fn note(root: &str, text: &str) -> ReadItem {
+    slot(
+        root,
+        SlotContent::Text {
+            annotation: format!("annotation:{root}@one"),
+            annotation_kind: "note".into(),
+            author: polylogue_model::Author::Operator,
+            text: text.into(),
+            review: None,
+            accepted: None,
+            citations: vec![],
+        },
+    )
+}
+
+/// A long note, a proposal that replaces it, and a long excerpt.
+fn long_slots() -> (String, Vec<(ReadItem, String)>) {
+    let long: String = (0..1_500)
+        .map(|n| format!("row {n:05} of a synthetic note.\n"))
+        .collect();
+    let mut proposal = note("proposal", &long);
+    let ItemKind::Slot { slot: changed } = &mut proposal.kind else {
+        unreachable!()
+    };
+    let SlotContent::Text {
+        review, accepted, ..
+    } = &mut changed.shows
+    else {
+        unreachable!()
+    };
+    *review = Some(PageReview::Proposed);
+    *accepted = Some(Box::new(AcceptedText {
+        annotation: "annotation:proposal@zero".into(),
+        author: polylogue_model::Author::Operator,
+        text: "earlier".into(),
+        citations: vec![],
+    }));
+    let excerpt = slot(
+        "excerpt",
+        SlotContent::Excerpt {
+            text: long.clone(),
+            author: ValueState::known("model".into()),
+            session: None,
+            time: TimeValue::unknown(),
+            state: polylogue_model::annotation::TargetState::Current,
+        },
+    );
+    let slots = vec![
+        (note("long", &long), long.clone()),
+        (proposal, format!("[-earlier-]{{+{long}+}}")),
+        (excerpt, long.clone()),
+    ];
+    (long, slots)
+}
+
+#[test]
+fn a_long_slot_shows_every_line_once_forwards_and_backwards() {
+    let (long, slots) = long_slots();
+    for (item, whole) in slots {
+        let name = item.source.reference.clone();
+        let items = [note("before", "Opening."), item, note("after", "Closing.")];
+        for format in [Format::Terminal, Format::Html] {
+            for pages in both_ways(format, &items) {
+                assert!(pages.len() > 2, "{name} as {format:?}");
+                assert_eq!(joined(&pages), whole, "{name} as {format:?}");
+                let shown: Vec<String> = pages
+                    .iter()
+                    .map(|page| encode(&page.document, format))
+                    .collect();
+                for line in long.lines().chain(["Opening.", "Closing."]) {
+                    let count: usize = shown.iter().map(|page| page.matches(line).count()).sum();
+                    assert_eq!(count, 1, "{name} as {format:?}: {line}");
+                }
+                // Each piece stands under the slot it is a part of.
+                for page in &pages {
+                    let cut = page
+                        .document
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.kind, ItemKind::TextPiece { .. }));
+                    let shown = encode(&page.document, format);
+                    assert!(
+                        !cut || shown.contains(&name.replace(':', ":slot-")),
+                        "{shown}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A page read as Markdown is the file that check-in reads: a slot is in it
+/// whole, or as a generated region that check-in ignores.
+#[test]
+fn a_working_copy_never_holds_a_part_of_a_slot() {
+    use polylogue_model::markdown::{BlockBody, parse_working_copy};
+    let (_, slots) = long_slots();
+    for (item, _) in slots {
+        let items = [note("before", "Opening."), item, note("after", "Closing.")];
+        for pages in both_ways(Format::Markdown, &items) {
+            let mut blocks = Vec::new();
+            for mut page in pages {
+                page.document.header.kind = HeaderKind::Record {
+                    record_type: "page".into(),
+                };
+                let copy = encode(&page.document, Format::Markdown);
+                blocks.extend(parse_working_copy(&copy).unwrap().blocks);
+            }
+            let [before, long, after] = blocks.as_slice() else {
+                panic!("{blocks:?}")
+            };
+            for (block, expected) in [(before, "Opening."), (after, "Closing.")] {
+                assert!(
+                    matches!(&block.body, BlockBody::Text { text, .. } if text.trim() == expected),
+                    "{block:?}"
+                );
+            }
+            assert!(long.slot.is_some(), "the slot keeps its place");
+            assert!(
+                matches!(&long.body, BlockBody::Generated { text, .. }
+                    if text.contains("the json format gives it exactly") && !text.contains("row ")),
+                "{long:?}"
+            );
+        }
+    }
+    // Over the token budget but not the page, a slot is there whole.
+    let items = [note("whole", &"kept line\n".repeat(1_700))];
+    let (page, interval) = page(Format::Markdown, &items, ReadDirection::After, None);
+    assert_eq!(page.document.items, items);
+    assert!(interval.more.is_none());
 }

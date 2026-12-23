@@ -34,7 +34,7 @@ pub enum PagerPush {
 mod markdown;
 mod split;
 
-use crate::encode::{json_bytes, json_size};
+use crate::encode::{json_bytes, json_size, piece_is_markdown};
 
 pub struct Frame {
     pub format: Format,
@@ -228,8 +228,8 @@ impl Window<'_> {
         let until = (low + keep) as u64;
         let total = s.total as u64;
         let kind = if let Some(lines) = &self.lines {
-            // Only a text item is Markdown; a heading's text prints literally.
-            let opening = (s.headings.is_none())
+            let above = s.headings.as_ref().map(|headings| &*headings.first);
+            let opening = piece_is_markdown(above)
                 .then(|| lines.opening(&s.body, range.start))
                 .flatten();
             if opening.is_some_and(|opener| opener.len() > self.bytes - range.len()) {
@@ -332,7 +332,11 @@ impl PageBuilder {
         if let ItemKind::Text { text } = &item.kind {
             return Ok((self.transcript || self.prose()).then(|| (text.clone(), None)));
         }
-        let Some(split) = self.prose().then(|| split::split(&item.kind)).flatten() else {
+        let Some(split) = self
+            .prose()
+            .then(|| split::split(&item.kind, self.frame.format))
+            .flatten()
+        else {
             return Ok(None);
         };
         let above = json_size(&split.first).map_err(serialization)?;
@@ -501,7 +505,17 @@ impl PageBuilder {
             self.more = Some(place);
             return Ok(PagerPush::Full);
         }
-        let (item, resumed, charge, bytes) = if partial || oversized || exceeds {
+        // Any item but a text cut to fit shows a person nothing, so the first
+        // on a page is placed whole over the token budget.
+        let uncut = self.prose() && cut.is_none() && !partial;
+        let not_shown = (uncut && oversized)
+            .then(|| split::not_shown(&item))
+            .flatten();
+        let (item, resumed, charge, bytes) = if let Some(item) = not_shown {
+            let encoded = json_bytes(&item).map_err(serialization)?;
+            let charge = item_cost(&item, &encoded);
+            (item, None, charge, encoded.len())
+        } else if partial || oversized || (exceeds && !uncut) {
             let slice = Slice::new(item.source, cut, encoded, place, self, prior)?;
             self.start = None;
             // An item's text can fit where the item, which may hold the same
@@ -674,10 +688,23 @@ impl PageBuilder {
             if let Some(result) = self.trial(None, self.more, self.ended_by, &mut footer)? {
                 return Ok(result);
             }
-            self.ended_by = Some(self.byte_end());
-            let Some(last) = self.placed.pop() else {
+            let Some(mut last) = self.placed.pop() else {
                 return Err(PageError::MetadataTooLarge.into());
             };
+            // The signed calls can leave too little room for a slot alone on
+            // its page.
+            if self.placed.is_empty()
+                && self.prose()
+                && last.resumed.is_none()
+                && let Some(item) = split::not_shown(&last.item)
+                && item != last.item
+                && self.cut(&last.item)?.is_none()
+            {
+                last.item = item;
+                self.placed.push(last);
+                continue;
+            }
+            self.ended_by = Some(self.byte_end());
             self.more = Some(last.lower);
             if self.transcript || self.placed.is_empty() {
                 if let Some(slice) = last.resumed {

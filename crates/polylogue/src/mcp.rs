@@ -266,7 +266,9 @@ async fn run(
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
     let request = match request.format {
         command_surface::Format::Json => request,
-        _ => crate::protocol::printing(&request, polylogue_render::Format::Markdown),
+        // The Markdown a model reads is no working copy, so its pages are cut
+        // as the terminal's are, slots included.
+        _ => crate::protocol::printing(&request, polylogue_render::Format::Terminal),
     };
     let mut caller = crate::client::this_process();
     if tool_call_id.is_some() {

@@ -413,7 +413,9 @@ impl PageCursor {
             return Err(CursorError::EarlierBuild);
         }
         if self.digest != digest {
-            return Err(CursorError::OtherReading("the reading options differ"));
+            return Err(CursorError::OtherReading(
+                "its options or format differ; repeat those of its first page, or read again without the cursor",
+            ));
         }
         Ok(())
     }

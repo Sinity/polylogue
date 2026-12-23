@@ -78,7 +78,9 @@ fn a_cursor_names_its_own_reading() {
     );
     assert_eq!(
         cursor.check("session:test:one", "other"),
-        Err(CursorError::OtherReading("the reading options differ"))
+        Err(CursorError::OtherReading(
+            "its options or format differ; repeat those of its first page, or read again without the cursor"
+        ))
     );
     // A digest outside the current domain was written by an earlier build,
     // which read its options another way.
