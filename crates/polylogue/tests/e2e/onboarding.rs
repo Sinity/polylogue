@@ -191,10 +191,8 @@ fn demo_steps_run_through_rows() {
 
     // The README daemon uses the same declared absolute aliases as the tour.
     // Canonical paths above are only for inspecting the bundled bytes.
-    let home = declared_directory.join("home");
     let archive = declared_directory.join("archive");
-    let config = declared_directory.join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(&declared_directory);
     let before = {
         let pool =
             polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))

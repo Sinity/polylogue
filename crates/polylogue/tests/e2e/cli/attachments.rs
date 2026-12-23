@@ -40,7 +40,7 @@ impl TestArchive {
         let archive = dir.path().join("archive");
         let config = dir.path().join("config");
         std::fs::create_dir_all(&home).unwrap();
-        let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+        let env = crate::Fixture::under(dir.path());
         let daemon = start_daemon(&env);
         let conversation = conversation();
         let naming = serde_json::to_vec(&json!({"file-Native.dat":label})).unwrap();

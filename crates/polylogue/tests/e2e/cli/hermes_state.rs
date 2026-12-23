@@ -38,9 +38,7 @@ fn hermes_query_read_export_keep_compression_parents() {
     )
     .unwrap();
     drop(db);
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"].as_u64() == Some(3)
@@ -219,8 +217,7 @@ fn empty_active_path_differs_from_missing_flags() {
           (6,'unknown','user','unknown first',NULL,NULL),(7,'unknown','assistant','unknown second',NULL,NULL);").unwrap();
     drop(db);
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let (daemon, status) = capture_state(&env);
     // Seven messages are stored; the total counts those on a session's
     // active path or with an unknown one: 0 + 1 + 2.

@@ -3,10 +3,6 @@ use super::*;
 #[test]
 fn raw_event_reads_the_selected_source_without_scanning_unrelated_events() {
     use crate::fixture::writer::{WriterArchive, event, prose};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
 
     let mut fixture = WriterArchive::new();
     fixture.events = (1..=2_048)
@@ -26,20 +22,12 @@ fn raw_event_reads_the_selected_source_without_scanning_unrelated_events() {
         "marker"
     );
 
-    let conn = reader.conn().unwrap();
-    let work = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&work);
-    conn.progress_handler(
-        100,
-        Some(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let selected = reader.stored_record(RecordTable::Event, id).unwrap();
-    let missing = reader.stored_record(RecordTable::Event, "absent").unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let ((selected, missing), steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        (
+            reader.stored_record(RecordTable::Event, id).unwrap(),
+            reader.stored_record(RecordTable::Event, "absent").unwrap(),
+        )
+    });
 
     assert_eq!(
         selected,
@@ -49,12 +37,8 @@ fn raw_event_reads_the_selected_source_without_scanning_unrelated_events() {
         })
     );
     assert_eq!(missing, None);
-    let work = work.load(Ordering::Relaxed);
-    assert!(
-        work < 30,
-        "both lookups used at least {} VM steps",
-        work * 100
-    );
+    // Fewer than two steps for each unrelated event.
+    assert!(steps < 3_000, "both lookups took {steps} SQLite steps");
 }
 
 #[test]

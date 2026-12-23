@@ -2,8 +2,6 @@ use super::*;
 use crate::Change;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
 use crate::{Observation, ParsePart};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// No inputs commit bound: every stored row counts.
 const ALL: u64 = i64::MAX as u64;
@@ -415,7 +413,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     );
 }
 
-fn history_work(revisions: usize) -> usize {
+fn history_work(revisions: usize) -> u64 {
     // Each chain a file rewritten in place and then grown three times, each
     // step seen as another file at the one path.
     let fixture = WriterArchive::new();
@@ -457,28 +455,12 @@ fn history_work(revisions: usize) -> usize {
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(
-            100,
-            Some(move || {
-                observed.fetch_add(100, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-    let found = reader
-        .pending_chains(&versions(&["codex-rollout"]), None, ALL, 1)
-        .unwrap()
-        .chains;
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
+    let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        reader
+            .pending_chains(&versions(&["codex-rollout"]), None, ALL, 1)
+            .unwrap()
+            .chains
+    });
     let rows: Vec<_> = (1..=chains)
         .rev()
         .map(|k| {
@@ -495,7 +477,7 @@ fn history_work(revisions: usize) -> usize {
         })
         .collect();
     assert_eq!(found, rows);
-    steps.load(Ordering::Relaxed)
+    steps
 }
 
 #[test]
@@ -791,7 +773,7 @@ fn pages_follow_activity_then_input_and_go_on_past_inputs_with_nothing_pending()
     );
 }
 
-fn page_work(unrelated: usize, after: bool) -> usize {
+fn page_work(unrelated: usize, after: bool) -> u64 {
     // Each input is a file grown three times at one path. For a later page,
     // the unrelated inputs are ahead of the cursor, including ties.
     const NEWEST: i64 = 1_000_000;
@@ -832,31 +814,15 @@ fn page_work(unrelated: usize, after: bool) -> usize {
     fixture.store_steps(steps);
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(
-            100,
-            Some(move || {
-                observed.fetch_add(100, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
     let cursor = after.then(|| OrderKey {
         observed_at: Some(NEWEST),
         input: "other".into(),
     });
-    let found = reader
-        .pending_chains(&versions(&["native"]), cursor.as_ref(), ALL, 1)
-        .unwrap();
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
+    let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        reader
+            .pending_chains(&versions(&["native"]), cursor.as_ref(), ALL, 1)
+            .unwrap()
+    });
     assert_eq!(
         found.chains,
         vec![expected(
@@ -869,7 +835,7 @@ fn page_work(unrelated: usize, after: bool) -> usize {
             None
         )]
     );
-    steps.load(Ordering::Relaxed)
+    steps
 }
 
 #[test]

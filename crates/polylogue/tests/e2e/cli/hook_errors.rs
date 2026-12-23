@@ -6,7 +6,6 @@ fn cli_read_shows_hook_error_events_in_every_format() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-hooks");
     std::fs::create_dir_all(&project).unwrap();
     let source = project.join("hooks.jsonl");
@@ -15,7 +14,7 @@ fn cli_read_shows_hook_error_events_in_every_format() {
         "hookAdditionalContext":[], "preventedContinuation":true, "stopReason":"check blocked"});
     let original = format!("{summary}\n");
     std::fs::write(&source, &original).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     // The daemon has caught up: the pass that stored the summary has also
     // derived from it.

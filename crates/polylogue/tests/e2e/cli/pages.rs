@@ -123,11 +123,7 @@ fn the_command_line_and_mcp_build_the_same_page() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     polylogue_testkit::Morrow::lay_out_in(polylogue_testkit::MorrowSet::Main, &home);
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_caught_up(&env);
 

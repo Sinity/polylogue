@@ -15,11 +15,7 @@ fn run(root: &Path, harness: &str, extra: &[&str]) -> std::process::Output {
         fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let fixture = crate::Fixture::new(
-        &root.join("archive"),
-        &root.join("home"),
-        &root.join("config"),
-    );
+    let fixture = crate::Fixture::under(root);
     fixture
         .command()
         .env("PATH", fixture.path_with(&stubs))

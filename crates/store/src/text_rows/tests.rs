@@ -377,10 +377,6 @@ mod durability;
 
 #[test]
 fn search_work_follows_the_queue_instead_of_text_history() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
     const HISTORY: u64 = 8192;
     let dir = tempfile::tempdir().unwrap();
     let mut conn = index(dir.path());
@@ -398,24 +394,13 @@ fn search_work_follows_the_queue_instead_of_text_history() {
         [i64::MAX],
     )
     .unwrap();
-    let work = Arc::new(AtomicU64::new(0));
-    let seen = Arc::clone(&work);
-    conn.progress_handler(
-        100,
-        Some(move || {
-            seen.fetch_add(100, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    assert_eq!(index_pending(&conn).unwrap(), 2);
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let (indexed, steps) = crate::fixture::steps(&conn, |_| index_pending(&conn).unwrap());
+    assert_eq!(indexed, 2);
     // Even one VM instruction per unrelated historical text exceeds the
     // complete budget for a queued entry and the orphan's removal.
     assert!(
-        work.load(Ordering::Relaxed) < HISTORY,
-        "search drain visited history: {} VM instructions",
-        work.load(Ordering::Relaxed)
+        steps < HISTORY,
+        "search drain visited history: {steps} VM instructions"
     );
     assert_eq!(count(&conn, "SELECT count(*) FROM output_pending"), 0);
     assert_eq!(matching(&conn, Some("walrus")), [id]);

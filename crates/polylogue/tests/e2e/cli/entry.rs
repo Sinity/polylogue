@@ -41,11 +41,7 @@ fn malformed_utf8_in_cli_lookaheads_is_a_bad_request() {
 #[test]
 fn startup_without_working_directory_exits_4() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(dir.path());
     let gone = dir.path().join("gone");
     std::fs::create_dir(&gone).unwrap();
     // The process starts in a directory removed under it.
@@ -158,11 +154,7 @@ fn hook_with_unusable_configuration_exits_0_after_valued_globals() {
 #[test]
 fn help_and_version_answer_with_an_unreadable_configuration() {
     let dir = tempfile::tempdir().unwrap();
-    let fixture = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(dir.path());
     let explicit = dir.path().join("deployment.toml");
     for args in [&["--version"][..], &["--help"], &["help"]] {
         let mut command = std::process::Command::new(crate::BIN);

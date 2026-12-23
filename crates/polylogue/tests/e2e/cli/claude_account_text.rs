@@ -149,9 +149,7 @@ pub(super) fn joined_items_with_options(
 #[test]
 fn account_and_project_text_import_without_turns_or_invented_document_authorship() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let source = dir.path().join("export");
-    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(source.join("projects")).unwrap();
     let memories = json!([{"account_uuid":"account-a","conversations_memory":"Provider account summary.","project_memories":{"project-a":"Provider project summary."}}]);
     let project = json!({"uuid":"project-a","name":"Synthetic knowledge","description":"Supplied project context","is_starter_project":false,"prompt_template":"Use supplied records.","created_at":"2026-05-01T00:00:00Z","docs":[{"uuid":"doc-a","filename":"manual.md","content":"Vendor document λ🙂","created_at":"2026-05-02T00:00:00Z"}]});
@@ -177,8 +175,7 @@ fn account_and_project_text_import_without_turns_or_invented_document_authorship
     }]"#;
     std::fs::write(source.join("conversations.json"), conversation).unwrap();
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);
     let _ = import_report(&env, &imported);

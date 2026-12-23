@@ -160,7 +160,7 @@ fn daemon_under_a_marker_parent() {
     let project = home.join(".claude/projects/-p");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("inside.jsonl"), session_line("i1", "inside")).unwrap();
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
+    let env = crate::Fixture::under(&root);
     let port = env.sandbox().listen().port();
     assert_ne!(port, DEFAULT_PORT);
     let mut command = env.command();
@@ -334,13 +334,7 @@ fn socket_status(env: &crate::Fixture) -> (serde_json::Value, Vec<String>) {
 #[test]
 fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_free() {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(
-        &root.path().join("archive"),
-        &home,
-        &root.path().join("config"),
-    );
+    let env = crate::Fixture::under(root.path());
     let address = env.sandbox().listen();
     let holder = std::net::TcpListener::bind(address).unwrap();
     let mut command = env.command();
@@ -384,13 +378,7 @@ fn a_daemon_whose_web_address_is_taken_starts_its_reader_once_the_address_is_fre
 #[test]
 fn a_daemon_with_its_web_reader_off_serves_its_socket_without_it() {
     let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(
-        &root.path().join("archive"),
-        &home,
-        &root.path().join("config"),
-    );
+    let env = crate::Fixture::under(root.path());
     let mut command = env.command();
     // The environment is the setting that wins over the sandbox's own.
     command

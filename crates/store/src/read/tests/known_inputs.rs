@@ -1,7 +1,5 @@
 use crate::Change;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SESSION: &str = "/home/op/session.jsonl";
 
@@ -195,7 +193,7 @@ fn known_inputs_choose_the_latest_usable_observation() {
     );
 }
 
-fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
+fn lookup_work(history: usize, point: bool, unrelated: usize) -> u64 {
     // Each append is seen as another file (inode) at the one path, so each
     // records an observation.
     let fixture = WriterArchive::new();
@@ -241,32 +239,17 @@ fn lookup_work(history: usize, point: bool, unrelated: usize) -> usize {
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(
-            100,
-            Some(move || observed.fetch_add(100, Ordering::Relaxed) >= 1_000_000),
-        )
-        .unwrap();
-    let found = if point {
-        reader
-            .known_watched_input_at("m", b"/home/op/session.jsonl")
-            .map(|found| found.into_iter().collect::<Vec<_>>())
-    } else {
-        reader.known_watched_inputs("m")
-    };
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
-    let found = found.expect("startup lookup must not revisit every history for every observation");
+    let (found, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        if point {
+            let found = reader.known_watched_input_at("m", b"/home/op/session.jsonl");
+            found.unwrap().into_iter().collect()
+        } else {
+            reader.known_watched_inputs("m").unwrap()
+        }
+    });
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].stored, history as u64);
-    steps.load(Ordering::Relaxed)
+    steps
 }
 
 #[test]

@@ -4,10 +4,7 @@ use polylogue_model::{Block, Document, DocumentId, DocumentPurpose, Timestamp, T
 #[test]
 fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_continuations() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
     let mut doc = Document::new(
         DocumentId::parse("claude-ai:manual").unwrap(),
         DocumentPurpose::Context,
@@ -41,7 +38,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     other.id = DocumentId::parse("claude-ai:other").unwrap();
     let source = dir.path().join("documents.json");
     write_documents(&source, &[doc.clone(), other]);
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     eprintln!("document pages: initial import");
     let imported = cli(&env, &["--json", "import", source.to_str().unwrap()]);

@@ -479,8 +479,6 @@ fn io_counts(pid: u64) -> (u64, u64) {
 fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-idle");
     std::fs::create_dir_all(&project).unwrap();
     let complete = line("u1", "idle", &"synthetic content ".repeat(4096));
@@ -495,7 +493,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
         format!("{complete}{}", &partial[..20]),
     )
     .unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let first = start_daemon(&env);
     wait_status(&env, |s| {
         s["last_report"]["inputs_seen"].as_u64() == Some(2)
@@ -578,8 +576,6 @@ fn line(uuid: &str, session: &str, text: &str) -> String {
 fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-p");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -592,7 +588,7 @@ fn status_list_read_and_import_through_the_daemon_then_not_running() {
     let export = dir.path().join("exports/.claude/projects/-p/export.jsonl");
     std::fs::create_dir_all(export.parent().unwrap()).unwrap();
     std::fs::write(&export, line("x1", "exported", "from an import")).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
 
     let daemon = start_daemon(&env);
 
@@ -661,11 +657,7 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
         line("u1", "sample", "a synthetic prompt"),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let mut daemon = command(&env);
     daemon.env("POLYLOGUE_LOG_PERFORMANCE", "1");
     let _daemon: crate::cli::Daemon = start_daemon_with(&env, daemon);
@@ -1023,13 +1015,11 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-p");
     std::fs::create_dir_all(&project).unwrap();
     // The record names no working directory.
     std::fs::write(project.join("s1.jsonl"), line("u1", S1, "no directory")).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let claude = bin.join("claude");
@@ -1092,7 +1082,6 @@ fn terminal_resume_without_recorded_directory_is_refused_with_exit_3() {
 fn failed_step_exits_with_its_code_and_prints_undo() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
     let project = home.join(".claude/projects/-line-prefix");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -1100,7 +1089,7 @@ fn failed_step_exits_with_its_code_and_prints_undo() {
         line("u1", "s1", "Synthetic failed-prefix control"),
     )
     .unwrap();
-    let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let words = [
@@ -1186,11 +1175,7 @@ fn two_session_cli() -> (tempfile::TempDir, crate::Fixture, Daemon) {
         )
         .unwrap();
     }
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 2);
     (dir, env, daemon)
@@ -1287,7 +1272,6 @@ fn explain_option_runs_nothing() {
 fn ordered_read_destinations_receive_their_own_steps() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
     let project = home.join(".claude/projects/-line-delivery");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -1295,7 +1279,7 @@ fn ordered_read_destinations_receive_their_own_steps() {
         line("u1", "s1", "Synthetic ordered delivery body"),
     )
     .unwrap();
-    let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let before = dir.path().join("before.md");
@@ -1509,11 +1493,7 @@ fn picker_prefix_suffix_retry_cancellation_and_complete_undo_set() {
     ] {
         std::fs::write(project.join(format!("{id}.jsonl")), line(id, id, title)).unwrap();
     }
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 2);
     for (id, title) in [
@@ -1742,11 +1722,7 @@ fn printed_cli_continuation_and_previous_keep_the_accepted_options() {
         line("u1", "s1", &"Synthetic λ🙂 page text. ".repeat(100)),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1);
     let output = cli(
@@ -1843,11 +1819,7 @@ fn every_shipped_query_runs_on_the_demo_archive() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    let env = crate::Fixture::new(
-        &demo.join("archive"),
-        &demo.join("home"),
-        &demo.join("config"),
-    );
+    let env = crate::Fixture::under(&demo);
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let documented_units = BTreeMap::from(
         [
@@ -1891,7 +1863,7 @@ fn saved_query_fixture(root: &Path) -> crate::Fixture {
         line("u1", "s1", "a saved selection"),
     )
     .unwrap();
-    crate::Fixture::new(&root.join("archive"), &home, &root.join("config"))
+    crate::Fixture::under(root)
 }
 
 #[test]
@@ -2075,7 +2047,7 @@ fn resume_without_rows_uses_unfinished_here_and_explicit_targets_still_work() {
         }
         std::fs::write(sources.join(format!("{id}.jsonl")), input).unwrap();
     }
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
+    let env = crate::Fixture::under(&root);
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 5);
     let run = |args: &[&str]| {
@@ -2166,7 +2138,7 @@ fn resume_candidates_page_past_limit_at_family_tips() {
     write("caller-start", &work, 22, None);
     write("caller-tip", &work, 31, Some("caller-start"));
 
-    let env = crate::Fixture::new(&root.join("archive"), &home, &root.join("config"));
+    let env = crate::Fixture::under(&root);
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"] == 18 && status["caught_up"] == true
@@ -2351,13 +2323,7 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
 #[test]
 fn an_operator_only_setting_needs_the_operators_terminal() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let refused = cli(&env, &["--json", "set", "browser.actions", "on"]);
     assert!(!refused.status.success(), "{refused:?}");

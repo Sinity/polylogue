@@ -53,6 +53,16 @@ impl Fixture {
         std::env::join_paths([first.to_path_buf(), self.tools()]).unwrap()
     }
 
+    /// The fixture whose archive, home and configuration are `archive`,
+    /// `home` and `config` in `root`.
+    pub(crate) fn under(root: &std::path::Path) -> Self {
+        Self::new(
+            &root.join("archive"),
+            &root.join("home"),
+            &root.join("config"),
+        )
+    }
+
     /// The sandbox's root is `config`'s parent.
     pub(crate) fn new(
         archive: &std::path::Path,

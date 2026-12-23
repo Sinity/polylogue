@@ -13,11 +13,7 @@ fn the_daemon_reopens_the_archive_after_sigterm_and_sigkill() {
         std::fs::create_dir_all(&project).unwrap();
         let first_file = project.join("first.jsonl");
         std::fs::write(&first_file, line("u1", "first", "Plan the garden.")).unwrap();
-        let env = crate::Fixture::new(
-            &dir.path().join("archive"),
-            &home,
-            &dir.path().join("config"),
-        );
+        let env = crate::Fixture::under(dir.path());
 
         for (messages, expected_rows) in [
             (1, json!([{"id": "claude-code:first"}])),
@@ -82,7 +78,7 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
         conn.execute_batch(change).unwrap();
         drop(conn);
         drop(lock);
-        let env = crate::Fixture::new(&root, &home, &dir.path().join("config"));
+        let env = crate::Fixture::under(dir.path());
         let _daemon: crate::cli::Daemon = start_daemon(&env);
         // The empty home fills at once, and the record of why the index
         // started empty goes when the fill ends (docs/operations.md, What
@@ -118,8 +114,6 @@ fn the_daemon_starts_an_empty_index_over_one_from_another_schema_and_serves() {
 /// no socket, the file unchanged.
 fn daemon_refusal_of_inputs(change: impl FnOnce(&rusqlite::Connection)) -> String {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
     let (archive, lock) =
         polylogue_store::Archive::open_or_create(&dir.path().join("archive")).unwrap();
     drop(lock);
@@ -147,12 +141,7 @@ fn daemon_refusal_of_inputs(change: impl FnOnce(&rusqlite::Connection)) -> Strin
         .unwrap();
     assert_eq!(daemon.0.wait().unwrap().code(), Some(78), "{stderr}");
     assert!(!stderr.contains("serving"), "{stderr}");
-    let socket = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    )
-    .socket();
+    let socket = crate::Fixture::under(dir.path()).socket();
     assert!(!socket.exists());
     assert_eq!(std::fs::read(&inputs).unwrap(), before);
     stderr

@@ -17,9 +17,7 @@ fn typed_read_pages_unicode_once_and_writes_a_bundle() {
     let directory = tempfile::tempdir().unwrap().keep();
     eprintln!("typed read fixture: {}", directory.display());
     let home = directory.as_path().join("home");
-    let archive = directory.as_path().join("archive");
-    let config = directory.as_path().join("config");
-    let fixture = crate::Fixture::new(&archive, &home, &config);
+    let fixture = crate::Fixture::under(&directory);
     let project = home.join(".claude/projects/-typed-read");
     std::fs::create_dir_all(&project).unwrap();
     let expected = "A synthetic λ🙂 prompt across source and transport boundaries.";

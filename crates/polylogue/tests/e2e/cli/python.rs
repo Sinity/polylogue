@@ -6,7 +6,6 @@ fn the_python_client_reads_and_continues_the_real_daemons_answers() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-python");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -28,7 +27,7 @@ fn the_python_client_reads_and_continues_the_real_daemons_answers() {
         "message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png",
         "data":base64::engine::general_purpose::STANDARD.encode(b"synthetic Python attachment")}}]}});
     std::fs::write(project.join("python-image.jsonl"), format!("{image}\n")).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(3));
     let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/python");
@@ -57,7 +56,7 @@ fn python_ready_self_is_bound_to_the_cli_peer_on_either_socket_route() {
         polylogue_testkit::claude_user("u1", CALLER, "synthetic caller"),
     )
     .unwrap();
-    let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
     let python = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../clients/python");

@@ -16,11 +16,7 @@ fn call_read_from(files: &[(&str, String)], session: &str) -> CallItem {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
-    let fixture = crate::Fixture::new(
-        &directory.path().join("archive"),
-        &home,
-        &directory.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(directory.path());
     let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     wait_caught_up(&fixture);
     let output = cli(

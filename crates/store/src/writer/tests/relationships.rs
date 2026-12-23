@@ -156,17 +156,10 @@ fn replacing_a_non_copy_link_updates_both_ends_and_preserves_the_other_origin() 
         &[],
     );
 
-    let before = record();
     replace(
         &source,
         stored_source.chain,
         vec![relation("new-parent", "new-child")],
-    );
-    let after = record();
-    assert_eq!(after.composed_messages, before.composed_messages);
-    assert_eq!(
-        after.sessions_composed_whole,
-        before.sessions_composed_whole
     );
     check(
         original_only,

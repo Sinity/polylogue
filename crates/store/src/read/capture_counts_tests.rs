@@ -4,13 +4,17 @@ use super::*;
 use crate::fixture::writer::{SourceStep, WriterArchive, step};
 use crate::{Batch, Change, InputKey, ParsePart};
 use polylogue_model::{Output, RecordCounts, Route};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 type Counts = (u64, Vec<(String, u64)>, Vec<CaptureFault>);
 
 fn counts(reader: &Reader<'_>) -> Counts {
     let counts = reader.read_capture_counts().unwrap();
     (counts.fields, counts.top, counts.faults)
+}
+
+/// The counts and the SQLite steps they took.
+fn measured(reader: &Reader<'_>) -> (Counts, u64) {
+    crate::fixture::steps(reader.conn().unwrap(), |_| counts(reader))
 }
 
 fn fields(items: &[(&str, u64)]) -> RecordCounts {
@@ -159,29 +163,6 @@ fn hook_record(fixture: &WriterArchive, number: usize, session: Option<&str>) {
     );
 }
 
-fn measured<T>(reader: &Reader<'_>, read: impl FnOnce(&Reader<'_>) -> T) -> (T, usize) {
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(
-            1,
-            Some(move || {
-                observed.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-    let value = read(reader);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
-    (value, steps.load(Ordering::Relaxed))
-}
-
 #[test]
 fn capture_counts_follow_append_replacement_and_empty_parse() {
     let fixture = WriterArchive::new();
@@ -234,7 +215,7 @@ fn capture_counts_follow_append_replacement_and_empty_parse() {
     assert_eq!(counts(&pool.reader().unwrap()), (0, vec![], vec![]));
 }
 
-fn hook_work(unrelated_fields: usize) -> usize {
+fn hook_work(unrelated_fields: usize) -> u64 {
     let fixture = WriterArchive::new();
     let mut evidence = fields(&[]);
     evidence.unread_fields = (0..unrelated_fields)
@@ -242,7 +223,7 @@ fn hook_work(unrelated_fields: usize) -> usize {
         .collect();
     append(&fixture, "unrelated-evidence", 0, evidence);
     let pool = fixture.reads().unwrap();
-    let (initial, mut work) = measured(&pool.reader().unwrap(), counts);
+    let (initial, mut work) = measured(&pool.reader().unwrap());
     assert_eq!(initial.0, unrelated_fields as u64);
     assert_eq!(
         initial.1,
@@ -252,12 +233,12 @@ fn hook_work(unrelated_fields: usize) -> usize {
     );
     for (number, session) in [Some("synthetic-hooks"), None].into_iter().enumerate() {
         hook_record(&fixture, number + 1, session);
-        let (after, steps) = measured(&pool.reader().unwrap(), counts);
+        let (after, steps) = measured(&pool.reader().unwrap());
         assert_eq!(after, initial);
         work = work.max(steps);
     }
     append(&fixture, "changed-evidence", 0, fields(&[("new.field", 7)]));
-    let (changed, steps) = measured(&pool.reader().unwrap(), counts);
+    let (changed, steps) = measured(&pool.reader().unwrap());
     assert_eq!(changed.0, unrelated_fields as u64 + 1);
     assert_eq!(changed.1[0], ("field:new.field".into(), 7));
     assert_eq!(changed.1[1..], initial.1[..19]);
@@ -301,16 +282,15 @@ fn capture_counts_rank_shared_items_after_a_change_and_reopen() {
     assert_eq!(before.1[0], ("field:shared".into(), 4097));
     replace(&fixture, "first", chain, length, fields(&[("extra23", 3)]));
     let reader = pool.reader().unwrap();
-    let (after, steps) = measured(&reader, counts);
-    let (baseline, scan_steps) = measured(&reader, |r| {
-        r.query(
+    let (after, steps) = measured(&reader);
+    let baseline = reader
+        .query(
             "SELECT item, sum(count) AS n FROM parse_unused
              WHERE item GLOB 'field:*' OR item GLOB 'unreadable:*' OR item GLOB 'fault:*'
              GROUP BY item HAVING sum(count) > 0 ORDER BY n DESC, item",
             &[],
         )
-        .unwrap()
-    });
+        .unwrap();
     assert_eq!(
         reader
             .query(
@@ -320,7 +300,6 @@ fn capture_counts_rank_shared_items_after_a_change_and_reopen() {
             .unwrap(),
         baseline
     );
-    eprintln!("98,305 evidence rows: {steps} diagnostic VM steps, full aggregate {scan_steps}");
     assert!(steps < 500, "diagnostic VM steps: {steps}");
     assert_eq!(after.0, 21);
     assert_eq!(after.1[0], ("field:extra23".into(), 4099));

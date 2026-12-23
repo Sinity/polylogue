@@ -1166,29 +1166,6 @@ fn declaration_rows(conn: &Connection, format: &str, version: &str) -> Vec<Decla
     rows
 }
 
-fn declaration_work<T>(
-    conn: &mut Connection,
-    operation: impl FnOnce(&mut Connection) -> T,
-) -> (T, usize) {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let result = operation(conn);
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (result, steps.load(Ordering::Relaxed))
-}
-
 #[test]
 fn wire_declaration_work_is_bounded_by_observed_keys() {
     let mut work = Vec::new();
@@ -1234,7 +1211,7 @@ fn wire_declaration_work_is_bounded_by_observed_keys() {
             ),
         );
         let (before, old_vm) =
-            declaration_work(&mut conn, |conn| declaration_rows(conn, "fixture", "v1"));
+            crate::fixture::steps(&mut conn, |conn| declaration_rows(conn, "fixture", "v1"));
         assert_eq!(before.len(), unrelated + 2);
         let parsed = step(
             "v1",
@@ -1246,7 +1223,7 @@ fn wire_declaration_work_is_bounded_by_observed_keys() {
                 shape("/created", "number", &["number"]),
             ],
         );
-        let (_, new_vm) = declaration_work(&mut conn, |conn| {
+        let (_, new_vm) = crate::fixture::steps(&mut conn, |conn| {
             store(conn, source(2, 1, 10, 2), &parsed);
         });
         let mut expected = before;
@@ -1259,27 +1236,11 @@ fn wire_declaration_work_is_bounded_by_observed_keys() {
             "[]".into(),
         ));
         expected.sort();
-        let after = declaration_rows(&conn, "fixture", "v1");
-        assert_eq!(after, expected);
-        let (_, repeat_vm) = declaration_work(&mut conn, |conn| {
+        assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
+        let (_, repeat_vm) = crate::fixture::steps(&mut conn, |conn| {
             store(conn, source(2, 2, 10, 3), &parsed);
         });
         assert_eq!(declaration_rows(&conn, "fixture", "v1"), expected);
-        let digest = blake3::hash(&serde_json::to_vec(&after).unwrap())
-            .to_hex()
-            .to_string();
-        println!(
-            "{}",
-            serde_json::json!({
-                "unrelated_declarations": unrelated,
-                "observed_declarations": 3,
-                "old_full_catalog_vm_steps": old_vm,
-                "new_apply_vm_steps": new_vm,
-                "repeat_apply_vm_steps": repeat_vm,
-                "catalog_rows": after.len(),
-                "normalized_blake3": digest,
-            })
-        );
         work.push((old_vm, new_vm, repeat_vm));
     }
     let (small, large) = (work[0], work[1]);

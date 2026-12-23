@@ -196,10 +196,6 @@ fn copied_witnesses_do_not_require_their_message_to_be_stored() {
 
 #[test]
 fn copied_witnesses_skip_unrelated_prefix_edges() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
     let (archive, id) = copied_archive();
     let index = crate::archive::open_write(&archive.archive.index_db(), 64).unwrap();
     let reads = ReadPool::open(&archive.archive).unwrap();
@@ -207,19 +203,7 @@ fn copied_witnesses_skip_unrelated_prefix_edges() {
         let reader = reads.reader().unwrap();
         let conn = reader.conn().unwrap();
         conn.flush_prepared_statement_cache();
-        let steps = Arc::new(AtomicU64::new(0));
-        let count = Arc::clone(&steps);
-        conn.progress_handler(
-            1,
-            Some(move || {
-                count.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let result = reader.copied_for(&id).unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        (result, steps.load(Ordering::Relaxed))
+        crate::fixture::steps(conn, |_| reader.copied_for(&id).unwrap())
     };
     let (expected, before) = measure();
     assert_eq!(expected.len(), 1);

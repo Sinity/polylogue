@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixture::steps;
 use crate::fixture::writer::{WriterArchive, message_in};
 use polylogue_model::{Block, Role, Session, SessionKind};
 
@@ -96,31 +97,6 @@ fn message_ordinal_seek_uses_stored_physical_order() {
     );
 }
 
-/// SQLite steps `work` runs on `reader`'s connection, to the nearest ten.
-fn steps<T>(reader: &Reader<'_>, work: impl FnOnce() -> T) -> (T, u64) {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    let conn = reader.conn().unwrap();
-    let counted = Arc::new(AtomicU64::new(0));
-    let count = Arc::clone(&counted);
-    conn.progress_handler(
-        10,
-        Some(move || {
-            count.fetch_add(10, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let value = work();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (value, counted.load(Ordering::Relaxed))
-}
-
-/// The ordinal as the session's own messages define it, counted.
-const COUNTED_ORDER: &str = "SELECT (SELECT count(*) FROM message o WHERE o.session_pk=m.session_pk
-    AND o.duplicate_of IS NULL AND (o.session_order,o.id)<(m.session_order,m.id))
-    FROM message m WHERE m.id=?1 AND m.duplicate_of IS NULL";
-
 #[test]
 fn message_ordinal_is_the_count_before_it_and_costs_the_same_in_any_session() {
     let mut fixture = WriterArchive::new();
@@ -154,21 +130,13 @@ fn message_ordinal_is_the_count_before_it_and_costs_the_same_in_any_session() {
     }
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    for id in small
-        .iter()
-        .chain(large.iter().step_by(97))
-        .chain(large.last())
-    {
-        let counted: i64 = reader
-            .conn()
-            .unwrap()
-            .query_row(COUNTED_ORDER, [id], |row| row.get(0))
-            .unwrap();
+    let sampled = large.iter().enumerate().step_by(97);
+    for (order, id) in small.iter().enumerate().chain(sampled) {
         assert_eq!(
             reader
                 .message_order(&MessageId::parse(id).unwrap())
                 .unwrap(),
-            Some(counted as u64),
+            Some(order as u64),
             "{id}"
         );
     }
@@ -178,10 +146,11 @@ fn message_ordinal_is_the_count_before_it_and_costs_the_same_in_any_session() {
             .unwrap(),
         None
     );
+    let conn = reader.conn().unwrap();
     let last = |ids: &[String]| MessageId::parse(ids.last().unwrap()).unwrap();
-    let (order, small_steps) = steps(&reader, || reader.message_order(&last(&small)).unwrap());
+    let (order, small_steps) = steps(conn, |_| reader.message_order(&last(&small)).unwrap());
     assert_eq!(order, Some(3));
-    let (order, large_steps) = steps(&reader, || reader.message_order(&last(&large)).unwrap());
+    let (order, large_steps) = steps(conn, |_| reader.message_order(&last(&large)).unwrap());
     assert_eq!(order, Some(1_199));
     assert!(
         large_steps <= small_steps + 200,

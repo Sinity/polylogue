@@ -59,11 +59,7 @@ fn captured_calls_are_one_session_per_run_and_new_calls_arrive() {
     )
     .unwrap();
     std::fs::write(captures.join("direct-llm-api.seq"), "7\n").unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let sessions = caught_up_rows(
         &env,

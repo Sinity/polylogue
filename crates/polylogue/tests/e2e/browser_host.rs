@@ -124,7 +124,7 @@ pub(crate) fn native(
 }
 
 fn fixture(dir: &std::path::Path) -> crate::Fixture {
-    crate::Fixture::new(&dir.join("archive"), &dir.join("home"), &dir.join("config"))
+    crate::Fixture::under(dir)
 }
 fn capture(id: &str, text: &str) -> serde_json::Value {
     serde_json::json!({"capture_id":"extension-01800000-0000-7000-8000-000000000000:01800000-0000-7000-8000-000000000001","schema_version":2,"polylogue_capture_kind":"browser_llm_session",
@@ -273,11 +273,7 @@ fn a_different_native_version_is_refused_with_a_reload_message() {
 fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
     use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
-    let environment = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let environment = crate::Fixture::under(dir.path());
     let command = || environment.command();
     let start = || crate::cli::start_daemon(&environment);
     let native = |operation: &str, body: &Value| -> (u64, Value) {
@@ -356,11 +352,7 @@ fn a_native_selection_note_is_readable_by_cli_after_daemon_restart() {
 fn web_chat_acts_run_through_the_command_line_and_the_popup() {
     use serde_json::{Value, json};
     let dir = tempfile::tempdir().unwrap();
-    let environment = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let environment = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&environment);
     let cli = |args: &[&str]| -> String {
         let output = environment.command().args(args).output().unwrap();

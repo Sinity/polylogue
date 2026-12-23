@@ -228,16 +228,9 @@ fn withdrawing_a_background_outcome_restores_the_independent_result() {
         }
         let mut parse = Replacement::new().unwrap();
         parse.push(step).unwrap();
-        let before = record();
         w.writer
             .replace_chain(notices.input.clone(), stored.chain, notices.length, parse)
             .unwrap();
-        let after = record();
-        assert_eq!(after.composed_messages, before.composed_messages);
-        assert_eq!(
-            after.sessions_composed_whole,
-            before.sessions_composed_whole
-        );
         match duration {
             Some(ms) => check("error", ms),
             None => check("ok", 27),

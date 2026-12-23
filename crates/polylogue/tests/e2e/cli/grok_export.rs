@@ -7,11 +7,7 @@ use std::collections::BTreeSet;
 #[test]
 fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let a = json!({"conversation":{"title":"Synthetic account A", "create_time":{"$date":{"$numberLong":"1712000000000"}}}, "responses":[
         {"response":{"sender":"human", "message":"# AGENTS.md\nExplain this synthetic document.", "create_time":{"$date":{"$numberLong":"1712000001000"}}}},
@@ -129,11 +125,7 @@ fn grok_account_import_reads_turns_without_path_or_export_order_identity() {
 #[test]
 fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let value = json!({"conversations":[{"conversation":{"conversationId":"native-account", "title":"", "model":"not-inherited"}, "responses":[
         {"sender":"human", "responseId":"native-user", "message":"", "create_time":null},
@@ -201,11 +193,8 @@ fn grok_native_ids_blank_content_and_unknown_shapes_are_visible() {
 #[test]
 fn a_renamed_grok_export_with_metadata_first_is_recognized_by_its_structure() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let conversations = json!([{"conversation":{"id":"metadata-prefix"}, "responses":[
         {"responseId":"prefix-turn", "sender":"human", "message":"synthetic prefix turn"}

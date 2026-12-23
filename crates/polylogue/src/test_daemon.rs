@@ -76,27 +76,34 @@ pub(crate) fn start_with_deployment(
     Ok(runtime)
 }
 
-/// Waits until the daemon's loop has finished a pass and is idle, asking the
-/// writer after each finished pass for the summaries of every session marked
-/// so far, as a caller waiting for all summaries does (docs/measures.md,
-/// changes arriving together); without that the loop stays busy through the
-/// quiet interval before background changes are summarized. A loop that never idles is ended by the test
-/// runner's timeout.
+/// Waits until the daemon's loop has finished a pass and is idle.
 pub(crate) fn wait_until_idle(daemon: &Daemon) {
-    let status = &daemon.status;
+    wait_summarizing(daemon, || {
+        let state = daemon.status.get();
+        state.times_idle > 0 && !state.busy
+    });
+}
+
+/// Waits until `done`, looking again after each change to what status
+/// reports, so nothing is polled. After each pass the loop finishes it asks
+/// the writer for the summaries of every session marked so far, as a caller
+/// waiting for all summaries does (docs/measures.md, changes arriving
+/// together); otherwise background changes wait for a quiet interval before
+/// they are summarized, and every wait takes that long. A state that never
+/// comes is ended by the test runner's timeout.
+fn wait_summarizing(daemon: &Daemon, done: impl Fn() -> bool) {
     let mut summarized_after = 0;
     loop {
-        let seen = status.changes();
-        let state = status.get();
-        if state.times_idle > 0 && !state.busy {
+        let seen = daemon.status.changes();
+        let passes = daemon.status.get().times_idle;
+        if passes > summarized_after {
+            summarized_after = passes;
+            daemon.writer().summarize().unwrap();
+        }
+        if done() {
             return;
         }
-        if state.times_idle > summarized_after {
-            summarized_after = state.times_idle;
-            daemon.writer().summarize().unwrap();
-            continue;
-        }
-        status.wait_past(
+        daemon.status.wait_past(
             seen,
             std::time::Instant::now() + Duration::from_secs(60),
             None,
@@ -287,42 +294,19 @@ impl TestDaemon {
         self.runtime.pause_notices().unwrap();
     }
 
-    /// Waits until a caught-up `status` satisfies `ok`, as `status --wait`
-    /// does: it looks again after each change to what status reports
-    /// (`after_changes`), so nothing is polled. After each pass the loop
-    /// finishes it asks the writer for the summaries of every session marked
-    /// so far, as a caller waiting for all summaries does
-    /// (docs/measures.md, changes arriving together); otherwise background
-    /// changes wait for a quiet interval before they are summarized and every
-    /// test start would wait that long. Once `ok` holds it asks once more, so
-    /// the rows of the pass that made it hold are derived too. A state that
-    /// never comes is ended by
-    /// the test runner's timeout.
+    /// Waits until a caught-up `status` satisfies `ok` and the sessions
+    /// stored by then are summarized.
     pub(crate) fn wait_for(&self, ok: impl Fn(&serde_json::Value) -> bool) {
-        let mut summarized_after = None;
-        loop {
-            let seen = self.daemon.status.changes();
-            let passes = self.daemon.status.get().times_idle;
-            if passes > 0 && summarized_after != Some(passes) {
-                summarized_after = Some(passes);
-                self.daemon.writer().summarize().unwrap();
-            }
+        wait_summarizing(&self.daemon, || {
             let mut request = Call::new("status", serde_json::json!({}));
             request.request.deadline = command_surface::Deadline::None;
             let status = crate::protocol::into_value(request.answer(&self.daemon))
                 .unwrap_or_else(|failure| panic!("status failed: {failure:?}"));
-            if status["caught_up"] == true && ok(&status) {
-                // The pass that made `ok` hold may have committed rows after
-                // the last summary request; summarize them before returning.
-                self.daemon.writer().summarize().unwrap();
-                return;
-            }
-            self.daemon.status.wait_past(
-                seen,
-                std::time::Instant::now() + Duration::from_secs(60),
-                None,
-            );
-        }
+            status["caught_up"] == true && ok(&status)
+        });
+        // The pass that made `ok` hold may have committed rows after the
+        // last summary request.
+        self.daemon.writer().summarize().unwrap();
     }
 
     /// Restarts the daemon over the same synthetic archive and home.
