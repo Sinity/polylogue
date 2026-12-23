@@ -3,13 +3,10 @@ use super::*;
 #[test]
 fn separate_immutable_exports_keep_older_text_when_new_collections_are_null_or_empty() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
     let source = dir.path().join("projects/p.json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     let context = "document:claude-ai:project:p:doc:d";
     let instruction = "document:claude-ai:project:p:instructions";

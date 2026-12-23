@@ -11,11 +11,7 @@ pub(super) fn with_source(records: &[Value], check: impl FnOnce(&crate::Fixture,
     let source = project.join("stored.jsonl");
     let original: String = records.iter().map(|value| format!("{value}\n")).collect();
     std::fs::write(&source, &original).unwrap();
-    let fixture = crate::Fixture::new(
-        &directory.path().join("archive"),
-        &home,
-        &directory.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(directory.path());
     let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     wait_status(&fixture, |status| {
         status["store"]["messages"] == records.len()
@@ -764,11 +760,7 @@ fn user_state_moves_between_archives_twice() {
                 expected[1].effect.annotations[0].root
             );
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             for pass in 1..=2 {
                 let imported = cli(
@@ -825,11 +817,7 @@ fn kept_result_moves_with_its_original_save() {
             let path = directory.join("kept");
             let original = export(fixture, &path);
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
@@ -863,11 +851,7 @@ fn page_bundle_carries_its_placed_text() {
             let path = directory.join("page");
             bundle_for(fixture, &path, "page:guide");
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,

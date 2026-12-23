@@ -220,11 +220,7 @@ const CODEX_CHILD: &str = "019a0000-0000-7000-8000-000000000002";
 
 fn archive_fixture(root: &Path) -> crate::Fixture {
     std::fs::create_dir_all(root).unwrap();
-    crate::Fixture::new(
-        &root.join("archive"),
-        &root.join("home"),
-        &root.join("config"),
-    )
+    crate::Fixture::under(root)
 }
 
 fn codex_through_point(home: &Path) {
@@ -597,11 +593,7 @@ fn cli_reads_deep_parents_and_reports_incomplete_parent_prefixes() {
     // Exercise a read with more than 65 ancestors.
     const CHAIN_SESSIONS: usize = 67;
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut sessions = Vec::new();
     for i in 0..CHAIN_SESSIONS {

@@ -10,7 +10,7 @@ fn cli_read_pages_cover_utf8_once_and_refuse_malformed_and_revoked_cursors() {
     std::fs::create_dir_all(&project).unwrap();
     let expected = "λ🙂 synthetic prompt with several pages";
     std::fs::write(project.join("pages.jsonl"), line("u1", "pages", expected)).unwrap();
-    let env = crate::Fixture::new(&archive, &home, &dir.path().join("config"));
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"] == 1 && status["store"]["search_pending"] == 0
@@ -107,7 +107,7 @@ pub(super) fn three_prompts(dir: &std::path::Path) -> (crate::Fixture, super::Da
     .map(|(uuid, text)| line(uuid, "pager", text))
     .collect();
     std::fs::write(project.join("pager.jsonl"), lines).unwrap();
-    let env = crate::Fixture::new(&dir.join("archive"), &home, &dir.join("config"));
+    let env = crate::Fixture::under(dir);
     let daemon = start_daemon(&env);
     wait_status(&env, |status| {
         status["store"]["messages"] == 3 && status["store"]["search_pending"] == 0
@@ -368,11 +368,7 @@ fn cli_flags_and_mcp_arguments_carry_read_budgets_none_zero_and_default() {
         line("large-u", "large", &large),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| {
         s["store"]["messages"] == 15 && s["store"]["search_pending"] == 0
@@ -580,11 +576,7 @@ fn fixed_read_preserves_separated_repeated_occurrences_across_daemon_restart() {
         line("a", "fixed", a) + &line("b", "fixed", &b),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 2);
 
@@ -705,11 +697,7 @@ fn fixed_1050_references_continue_with_one_run_across_daemon_restart() {
         })
         .collect();
     std::fs::write(project.join("fixed.jsonl"), capture).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 1049);
     let mut child = command(&env)
