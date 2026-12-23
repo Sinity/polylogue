@@ -38,6 +38,38 @@ impl Engine {
     }
 }
 
+/// An archive larger than a page with nothing pending: capture has its turn
+/// before the walk has passed every input.
+#[test]
+fn a_walk_that_finds_nothing_leaves_capture_its_turn() {
+    use polylogue_model::SessionId;
+    let home = ClaudeHome::new();
+    for n in 0..2 * PAGE_INPUTS_PER_WORKER {
+        let session = format!("stored-{n}");
+        home.append(
+            &format!("{session}.jsonl"),
+            &claude_user("stored", &session, "stored"),
+        );
+    }
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.run_until_idle().unwrap();
+    engine.catch_up.walk_again();
+    home.append("arrived.jsonl", &claude_user("arrived", "arrived", "new"));
+    engine.capture.walk();
+
+    let arrived = SessionId::parse("claude-code:arrived").unwrap();
+    let mut report = Report::default();
+    engine
+        .catch_up
+        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .unwrap();
+    assert!(!engine.catch_up.walked());
+    engine.drive(&mut report, None, Engine::quiet).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let reader = engine.reads.reader().unwrap();
+    assert_eq!(reader.messages(&arrived, false).unwrap().len(), 1);
+}
+
 #[cfg(feature = "faults")]
 #[test]
 fn a_capture_before_the_walk_opens_keeps_its_priority() {
