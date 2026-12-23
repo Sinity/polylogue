@@ -3,13 +3,10 @@ use super::*;
 #[test]
 fn export_folder_import_resolves_assets_after_rebuild() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let source = dir.path().join("export");
-    std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&source).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let unknown = dir.path().join("renamed.json");
     let body = conversation();
     std::fs::write(&unknown, &body).unwrap();

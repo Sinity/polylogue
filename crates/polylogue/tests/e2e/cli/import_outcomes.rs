@@ -5,13 +5,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
     use command_surface::{Answer, FailureKind, Outcome};
 
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let export = dir.path().join("export");
     let project = export.join(".claude/projects/-p");
     std::fs::create_dir_all(&project).unwrap();
@@ -196,13 +190,7 @@ fn file_import_reports_what_was_stored_and_logs_failures() {
 #[test]
 fn eof_with_unreadable_import_records_is_partial_after_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let partial = dir.path().join("conversations-partial.json");
     let skipped = dir.path().join("conversations-skipped.json");
     let partial_bytes = br#"[{"conversation_id":"good","current_node":null,"mapping":{}},{},{"conversation_id":"broken"}]"#;
@@ -273,18 +261,12 @@ fn eof_with_unreadable_import_records_is_partial_after_restart() {
 #[test]
 fn file_import_reports_a_mistyped_origin_once() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
     let export = dir.path().join("export");
-    std::fs::create_dir(&home).unwrap();
     std::fs::create_dir(&export).unwrap();
     for member in ["first.json", "second.json", "third.json"] {
         std::fs::write(export.join(member), b"{}").unwrap();
     }
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let args = ["import", export.to_str().unwrap(), "--origin", "nosuch"];
 
@@ -311,13 +293,7 @@ fn file_import_reports_a_mistyped_origin_once() {
 #[test]
 fn import_prints_a_runnable_next_call() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let out = cli(&env, &["import", "grok", "--wait", "1ms"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
@@ -348,13 +324,7 @@ fn import_prints_a_runnable_next_call() {
 #[test]
 fn an_unparsed_input_reads_back_as_it_was_stored() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     // Several ranges long, and not text.
     let bytes: Vec<u8> = (0..200_000u32)
         .flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes())
