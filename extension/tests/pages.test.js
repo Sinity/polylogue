@@ -75,7 +75,7 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     run?.();
     await delivered();
   };
-  for (const script of scripts) window.eval(source(script));
+  for (const script of ["bytes.js", ...scripts]) window.eval(source(script));
   return { window, sent, fetched, elapse, requested };
 }
 

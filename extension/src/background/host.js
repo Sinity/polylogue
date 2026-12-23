@@ -1,6 +1,8 @@
 // Logical requests to Polylogue's native messaging host. Each port carries
 // one message and its whole shared answer; large messages use ordered parts.
-import { decode, encode } from "./base64.js";
+import "../bytes.js";
+
+const { decode, encode } = globalThis.polylogueBytes;
 
 export const HOST_NAME = "com.polylogue.browser_capture";
 const CHUNK_BYTES = 64 * 1024;

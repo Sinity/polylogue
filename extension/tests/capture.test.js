@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
-import { chatTurnDigest, replySettled } from "../src/background/capture.js";
+import { replySettled } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
 import { fakeChrome, json, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
@@ -569,7 +569,7 @@ it("confirms a submitted turn only from a stored provider snapshot", async () =>
   await chrome.storage.local.set({ instance: "profile" });
   const extension = start(chrome, { indexedDB: new IDBFactory() });
   const capture = async (turn, text) => extension.capturer.capture(1, "chatgpt", { force: true,
-    confirm: { ...confirmation, turn, textDigest: await chatTurnDigest(text) } });
+    confirm: { ...confirmation, turn, textDigest: await globalThis.polylogueBytes.turnDigest(text) } });
   expect(await capture("m1", "hello")).toMatchObject({ outcome: "stored", confirmedTurn: "m1", reported: true });
   expect(await capture("other", "hello")).toMatchObject({ confirmedTurn: null });
   expect(await capture("m1", "different")).toMatchObject({ confirmedTurn: null });

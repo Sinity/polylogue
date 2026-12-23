@@ -4,10 +4,12 @@
 // names are downloaded after it is stored, never before: a large file
 // downloads slowly, and the conversation must not wait for it.
 
+import "../bytes.js";
 import "../capture_state.js";
 import { ProviderScheduler } from "./provider.js";
 import { askPage, chatTabs, PageError, providerOf } from "./tabs.js";
 
+const { sha256, turnDigest } = globalThis.polylogueBytes;
 const captureState = globalThis.polylogueCaptureState;
 const KIND = "browser_llm_session";
 // The host's refusals of a capture's own content: sending it again cannot
@@ -67,15 +69,6 @@ function content(value, key = null) {
   return value;
 }
 
-async function sha256(text) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-export function chatTurnDigest(text) {
-  return sha256(String(text ?? "").replace(/\s+/g, " ").trim());
-}
-
 export function submissionObservation({ by, generation }) {
   return `${by}:${generation}`;
 }
@@ -102,8 +95,8 @@ async function coversPage(snapshot, shown) {
   for (const [id, digest] of shown.proof) {
     const parts = messages.get(id)?.content?.parts;
     if (!Array.isArray(parts)) return false;
-    const text = parts.filter((part) => typeof part === "string").join("\n").replace(/\s+/g, " ").trim();
-    if (await sha256(text) !== digest) return false;
+    const text = parts.filter((part) => typeof part === "string").join("\n");
+    if (await turnDigest(text) !== digest) return false;
   }
   return true;
 }
@@ -248,7 +241,7 @@ export class Capturer {
       if (matches.length !== 1 || (confirm.newConversation && users.length !== 1)
         || (!confirm.baseline && !(turnTime(turn.create_time) >= confirm.clickedAt))
         || activeBranch(snapshot)?.get(confirm.turn) !== turn || !Array.isArray(parts)
-        || await chatTurnDigest(parts.filter((part) => typeof part === "string").join("\n")) !== confirm.textDigest) {
+        || await turnDigest(parts.filter((part) => typeof part === "string").join("\n")) !== confirm.textDigest) {
         return { outcome: "pending", provider, conversation, confirmedTurn: null };
       }
       confirmedTurn = turn.id;

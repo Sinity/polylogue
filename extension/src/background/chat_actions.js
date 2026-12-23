@@ -5,11 +5,12 @@
 // Replies come back through regular capture.
 
 import { attachmentInPage, chatActionInPage, failureOutcome, observeInPage, submitInPage } from "../actions/chatgpt.js";
-import { decode, encode } from "./base64.js";
-import { chatTurnDigest, submissionObservation } from "./capture.js";
+import "../bytes.js";
+import { submissionObservation } from "./capture.js";
 import { ProviderScheduler } from "./provider.js";
 import { PROVIDERS, askPage, loaded, providerOf } from "./tabs.js";
 
+const { decode, encode, turnDigest } = globalThis.polylogueBytes;
 const CHUNK_BYTES = 256 * 1024;
 const RENEW_MS = 60_000;
 // The writer's chat claim (CHAT_CLAIM_MS in the model).
@@ -211,7 +212,7 @@ export class ChatActions {
       if (await this.scope(tab.id, action.id, runId, true) !== scope) throw new Error("provider scope changed");
       const binding = { tab: tab.id, document: initial.documentId, scope };
       const submission = { id: action.id, claim, binding, observation: submissionObservation(claim), expires: Date.now() + CONFIRM_WINDOW_MS,
-        conversation: action.conversation ?? null, newConversation: !action.conversation, textDigest: await chatTurnDigest(action.text),
+        conversation: action.conversation ?? null, newConversation: !action.conversation, textDigest: await turnDigest(action.text),
         project: result.project, baseline: baseline && { scope: baseline.scope, project: baseline.project },
         evidence: { model: action.model, effort: action.effort, attachment_count: action.attachments?.length || 0,
           baseline_complete: !action.conversation || Boolean(baseline) },
