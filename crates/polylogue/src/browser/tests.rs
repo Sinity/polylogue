@@ -307,7 +307,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     let listed = call(
         &host,
         "rows",
-        json!({"selection": "deliveries where chat_state:*"}),
+        json!({"selection": "deliveries where NOT chat_state:unknown"}),
     )
     .json();
     let row = listed["reply"]["rows"]
@@ -869,7 +869,7 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
     now.fetch_add(polylogue_model::chat::CHAT_CLAIM_MS + 1, Ordering::SeqCst);
     let listed = crate::test_daemon::Call::new(
         "rows",
-        json!({"selection": "deliveries where chat_state:*"}),
+        json!({"selection": "deliveries where NOT chat_state:unknown"}),
     )
     .answer(&w.daemon);
     let action = &listed.value().expect("chat turns")["reply"]["rows"][0]["chat"];

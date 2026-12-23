@@ -62,7 +62,7 @@ anyone but the operator, waits for the operator's answer: **Allow** or
 **Deny** in the extension's popup, or `polylogue SESSION answer allow|deny`.
 The extension works in a background tab, leaves a draft open there, and
 captures the conversation after a send.
-`polylogue 'deliveries where chat_state:*'` lists the turns and where each
+`polylogue 'deliveries where NOT chat_state:unknown'` lists the turns and where each
 stands. Over MCP these are the `send` and `start`
 steps of `polylogue_act`.
 
