@@ -340,6 +340,12 @@ fn summaries(w: &WriterArchive) -> Json {
              FROM session_timing p JOIN session s ON s.pk = p.session_pk ORDER BY s.id",
         ),
         (
+            "triage",
+            "SELECT s.id, unanswered_prompt, unfinished_tool_call, unrecovered_failures,
+                    failure_streak, cost_nusd
+             FROM session_triage t JOIN session s ON s.pk = t.session_pk ORDER BY s.id",
+        ),
+        (
             "time",
             "SELECT s.id, party, key, ms FROM session_party_time t JOIN session s ON s.pk = t.session_pk
              ORDER BY s.id, party, key",

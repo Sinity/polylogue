@@ -112,6 +112,8 @@ impl OpenState {
 pub(crate) struct Prices {
     pub(crate) catalog: std::sync::Arc<polylogue_model::Catalog>,
     pub(crate) hash: std::sync::Arc<str>,
+    /// The current version of every session summary under this catalog.
+    pub(crate) summary_versions: crate::summary::Versions,
 }
 
 impl Prices {
@@ -121,7 +123,11 @@ impl Prices {
 
     pub(crate) fn new(catalog: std::sync::Arc<polylogue_model::Catalog>) -> Self {
         let hash: std::sync::Arc<str> = catalog.hash().into();
-        Self { catalog, hash }
+        Self {
+            summary_versions: crate::summary::versions(&hash),
+            catalog,
+            hash,
+        }
     }
 }
 
@@ -164,6 +170,10 @@ impl Archive {
 
     pub fn price_hash(&self) -> &str {
         &self.state.prices.hash
+    }
+
+    pub(crate) fn summary_versions(&self) -> &crate::summary::Versions {
+        &self.state.prices.summary_versions
     }
 
     pub(crate) fn summary_work_kib(&self) -> u64 {

@@ -21,6 +21,8 @@
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
 //!   percentiles of the known values; a `p` outside 0 to 100 is refused;
+//! - `pl_median(x)`: the median of the known values, the mean of the middle
+//!   two of an even number, also over a moving window;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
@@ -167,7 +169,8 @@ pub(crate) fn register_with_prices(
     conn.create_scalar_function("pl_summary_current", 2, FLAGS, move |ctx| {
         let name: String = ctx.get(0)?;
         let version: String = ctx.get(1)?;
-        Ok(crate::summary::VERSIONS
+        Ok(prices
+            .summary_versions
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
     })?;

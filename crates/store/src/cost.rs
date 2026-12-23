@@ -3,7 +3,9 @@
 //! The index stores a message's usage, model and time, never a catalog
 //! price. Every reading prices it through the one SQL function `pl_cost`
 //! under the price catalog its archive was opened with, so a changed
-//! catalog changes every reported cost without an index write. Continuations
+//! catalog changes every reported cost before any index write. A session's
+//! stored total ([`crate::summary::triage`]) is read only under the catalog
+//! that priced it. Continuations
 //! and counts bind the catalog's hash ([`crate::Archive::price_hash`]).
 //! A response the catalog cannot price has no cost (NULL), never zero.
 

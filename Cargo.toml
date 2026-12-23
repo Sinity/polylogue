@@ -46,7 +46,7 @@ blake3 = "1"
 memchr = "2"
 zstd = "0.13"
 jiff = { version = "0.2", default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
-rusqlite = { version = "0.40.2", features = ["bundled", "functions", "blob", "hooks", "fallible_uint", "trace", "backup", "vtab"] }
+rusqlite = { version = "0.40.2", features = ["bundled", "functions", "blob", "hooks", "fallible_uint", "trace", "backup", "vtab", "window"] }
 # The prose index. Its default features compress and analyse stored text,
 # which the index does not keep.
 tantivy = { version = "0.27", default-features = false, features = ["mmap"] }
