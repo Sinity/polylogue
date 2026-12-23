@@ -316,7 +316,7 @@ fn deliveries_list_web_chat_turns_where_they_stand() {
     let parts = ["text", "submit", "state", "conversation", "claimed_by"];
     let null = Value::Null;
     assert_eq!(
-        turns(&f, "deliveries where chat_state:*", &parts),
+        turns(&f, "deliveries where NOT chat_state:unknown", &parts),
         [
             [
                 json!("drafted"),
