@@ -627,18 +627,20 @@ browser!(
     protocol::ReaderAddress,
     print::json,
     Policy::READ,
-    |_a, call| {
+    |a, call| {
         let directory = call
             .daemon
             .config
             .paths
             .runtime_dir(&call.daemon.archive.root);
         let url =
-            crate::web::access::reader_url_in(&directory).map_err(|error| match error.kind() {
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotConnected => {
-                    Failure::refusal(polylogue_model::Reason::ReaderNotRunning {})
+            crate::web::access::reader_url_in(&directory, a.session.as_ref()).map_err(|error| {
+                match error.kind() {
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotConnected => {
+                        Failure::refusal(polylogue_model::Reason::ReaderNotRunning {})
+                    }
+                    _ => Failure::io(error),
                 }
-                _ => Failure::io(error),
             })?;
         Answer::ok(protocol::ReaderAddress { url })
     }
@@ -658,35 +660,11 @@ impl protocol::SelectionNote {
                 problem: "the note needs a request ID, a body, a selection and its source".into(),
             }));
         }
-        let Ok(url) = reqwest::Url::parse(&source.page_url) else {
-            return Err(Failure::refusal(polylogue_model::Reason::BadAnnotation {
-                problem: "the source page URL is invalid".into(),
-            }));
-        };
-        let Some((origin, chat)) = polylogue_sources::origin::by_extension_name(&source.provider)
-            .and_then(|origin| origin.web.as_ref().map(|chat| (origin, chat)))
-        else {
+        let Some(origin) = polylogue_sources::origin::by_extension_name(&source.provider) else {
             return Err(Failure::refusal(polylogue_model::Reason::BadAnnotation {
                 problem: "this provider has no selection-note target".into(),
             }));
         };
-        let parts: Vec<_> = url.path().split('/').filter(|s| !s.is_empty()).collect();
-        if url.scheme() != "https"
-            || !url
-                .host_str()
-                .is_some_and(|host| chat.hosts.contains(&host))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.port().is_some()
-            || parts.len() != 2
-            || parts[0] != chat.path
-            || parts[1] != source.conversation_id
-        {
-            return Err(Failure::refusal(polylogue_model::Reason::BadAnnotation {
-                problem: "the source page does not identify the supplied provider conversation"
-                    .into(),
-            }));
-        }
         let Some(session) = polylogue_sources::browser_capture::session_for(
             &source.provider,
             &source.conversation_id,
@@ -695,6 +673,14 @@ impl protocol::SelectionNote {
                 problem: "the supplied conversation ID is invalid".into(),
             }));
         };
+        if polylogue_sources::origin::conversation_session(&source.page_url).as_ref()
+            != Some(&session)
+        {
+            return Err(Failure::refusal(polylogue_model::Reason::BadAnnotation {
+                problem: "the source page does not identify the supplied provider conversation"
+                    .into(),
+            }));
+        }
         let Ok(message) = MessageId::parse(&format!("{}:{}", origin.name, source.message_id))
         else {
             return Err(Failure::refusal(polylogue_model::Reason::BadAnnotation {

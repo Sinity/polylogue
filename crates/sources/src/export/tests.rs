@@ -1,3 +1,4 @@
+use super::scan::first_repeated_key;
 use super::*;
 
 struct Fragmented<'a> {
@@ -115,13 +116,12 @@ fn scan_buffers_follow_element_size_rather_than_array_size_or_whitespace() {
     let reader = io::repeat(b' ')
         .take(1 << 20)
         .chain(io::Cursor::new(b"[{}]"));
-    // One `{}` element is held twice, as copied source bytes and as the raw
-    // value: 2 + 2 bytes, however much whitespace precedes it.
-    assert_eq!(scan(reader, |_, _| Ok(())).unwrap().peak_element_bytes, 4);
+    // Only the `{}` is held, however much whitespace precedes it.
+    assert_eq!(scan(reader, |_, _| Ok(())).unwrap().peak_element_bytes, 2);
 }
 
 #[test]
-fn scan_failures_distinguish_provider_syntax_input_callback_and_span() {
+fn scan_failures_distinguish_provider_syntax_input_and_callback() {
     struct Broken;
     impl Read for Broken {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -137,37 +137,9 @@ fn scan_failures_distinguish_provider_syntax_input_callback_and_span() {
         Err(ScanError::Malformed(_))
     ));
     assert!(matches!(
-        scan(b"[{}]".as_slice(), |_, _| Err(
-            "Serde element bytes differ".into()
-        )),
+        scan(b"[{}]".as_slice(), |_, _| Err("not wanted".into())),
         Err(ScanError::Callback(_))
     ));
-    // Normal reads present the same bytes to Serde and the span reader.
-    for observed in *b"10" {
-        let scan_state = Rc::new(RefCell::new(ScanState {
-            last: Some((1, observed)),
-            ..Default::default()
-        }));
-        let mut items = Vec::new();
-        let result = ItemSeed {
-            scan_state: &scan_state,
-            item: &mut |span, value: &RawValue| {
-                items.push((span, value.get().to_owned()));
-                Ok(())
-            },
-        }
-        .deserialize(&mut serde_json::Deserializer::from_str("0"));
-        if observed == b'1' {
-            assert!(matches!(
-                finish_scan(result, &scan_state),
-                Err(ScanError::Span)
-            ));
-            assert_eq!(items.len(), 0);
-        } else {
-            assert_eq!(finish_scan(result, &scan_state).unwrap().elements, 1);
-            assert_eq!(items, [(1..2, "0".to_owned())]);
-        }
-    }
 }
 
 #[test]
@@ -524,6 +496,46 @@ fn a_byte_order_mark_is_skipped_and_counted_in_spans() {
     })
     .unwrap();
     assert_eq!(spans, [(4, 11)]);
+}
+
+#[test]
+fn a_value_is_bounded_by_its_brackets_and_judged_by_serde() {
+    for (input, problem) in [
+        ("[{]}]", "of the value at byte 1"),
+        (r#"[1"a"]"#, "of the value at byte 1"),
+        ("[truefalse]", "of the value at byte 1"),
+        ("[1 2]", "expected `,` or `]` at byte 3"),
+        ("[,1]", "expected a value at byte 1"),
+        ("[1}", "expected `,` or `]` at byte 2"),
+        ("[1] 2", "trailing characters at byte 4"),
+        ("[\"\u{1}\"]", "of the value at byte 1"),
+    ] {
+        let error = scan(input.as_bytes(), |_, _| Ok(())).unwrap_err();
+        assert!(matches!(error, ScanError::Malformed(_)), "{input}: {error}");
+        let error = error.to_string();
+        assert!(error.starts_with("malformed export: "), "{input}: {error}");
+        assert!(error.ends_with(problem), "{input}: {error}");
+    }
+    for input in [
+        "",
+        "[",
+        "[1",
+        "[1,",
+        r#"[{"a":"#,
+        r#"[{"a":"b"#,
+        r#"["\"#,
+        "[tr",
+    ] {
+        let error = scan(input.as_bytes(), |_, _| Ok(()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("the file ends inside its JSON"),
+            "{input}: {error}"
+        );
+    }
+    let deep = [r#"{"a":"#.repeat(200), "1".into(), "}".repeat(200)].concat();
+    assert_eq!(first_repeated_key(deep.as_bytes()), None);
 }
 
 #[test]

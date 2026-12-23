@@ -12,7 +12,7 @@ fn terminal_identity_needs_adapter_process_and_window() {
         kitty_window: Some("42".into()),
     };
     let captured = snapshot(
-        "Stop",
+        Some(HookRole::TurnEnd),
         &json!({"cwd":"/synthetic"}),
         &environment,
         &paths(dir.path()),
@@ -39,7 +39,7 @@ fn terminal_identity_needs_adapter_process_and_window() {
     ] {
         assert!(
             snapshot(
-                "Stop",
+                Some(HookRole::TurnEnd),
                 &json!({}),
                 &missing,
                 &paths(dir.path()),
@@ -178,7 +178,7 @@ fn the_session_start_snapshot_never_stores_remote_credentials() {
         "https://user:secret@example.test/synthetic.git",
     ]);
     let captured = snapshot(
-        "SessionStart",
+        Some(HookRole::SessionStart),
         &json!({"cwd":dir.path()}),
         &Environment {
             host: "synthetic".into(),
@@ -206,7 +206,7 @@ fn an_elapsed_budget_starts_no_git_probe() {
 fn a_directory_outside_any_repository_leaves_git_identity_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let captured = snapshot(
-        "SessionStart",
+        Some(HookRole::SessionStart),
         &json!({"cwd":dir.path()}),
         &Environment {
             host: "synthetic".into(),
@@ -231,7 +231,7 @@ fn captured_stated_facts_survive_spooling_and_parsing() {
     let dir = tempfile::tempdir().unwrap();
     let payload = json!({"session_id":"synthetic", "objectives":[{"kind":"task","reference":"task-1","repository":"https://example.test/project.git"}]});
     let captured = snapshot(
-        "Stop",
+        Some(HookRole::TurnEnd),
         &payload,
         &Environment {
             host: "synthetic-host".into(),
@@ -483,16 +483,16 @@ fn prompt_and_stop_lines_carry_repo_state() {
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     let head = repo_with_changes(&repo);
-    for event in ["UserPromptSubmit", "Stop", "BeforeAgent", "AfterAgent"] {
+    for role in [HookRole::Prompt, HookRole::TurnEnd] {
         let captured = snapshot(
-            event,
+            Some(role),
             &json!({"cwd": repo}),
             &plain_environment(),
             &paths(dir.path()),
             Instant::now() + Duration::from_secs(10),
         );
         let state = &captured["repo_state"];
-        assert_eq!(state["head"], head, "{event}: {captured}");
+        assert_eq!(state["head"], head, "{role:?}: {captured}");
         assert_eq!(state["branch"], "work");
         assert_eq!(
             state["changed_paths"],
@@ -505,7 +505,7 @@ fn prompt_and_stop_lines_carry_repo_state() {
     }
     // Tool events carry no repository state.
     let captured = snapshot(
-        "PreToolUse",
+        Some(HookRole::ToolStart),
         &json!({"cwd": repo}),
         &plain_environment(),
         &paths(dir.path()),
@@ -548,7 +548,7 @@ fn repo_state_read_writes_nothing_to_the_repository() {
     };
     let before = listing(&repo.join(".git"));
     let captured = snapshot(
-        "UserPromptSubmit",
+        Some(HookRole::Prompt),
         &json!({"cwd": repo}),
         &plain_environment(),
         &paths(dir.path()),
@@ -565,7 +565,7 @@ fn repo_state_deadline_records_reason() {
     std::fs::create_dir(&repo).unwrap();
     repo_with_changes(&repo);
     let captured = snapshot(
-        "Stop",
+        Some(HookRole::TurnEnd),
         &json!({"cwd": repo}),
         &plain_environment(),
         &paths(dir.path()),

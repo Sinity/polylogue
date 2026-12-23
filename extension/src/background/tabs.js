@@ -3,9 +3,9 @@
 // work in for provider imports.
 
 import { decode } from "./base64.js";
-import { PROVIDERS } from "./providers.js";
+import "../providers.js";
 
-export { PROVIDERS };
+export const PROVIDERS = globalThis.polylogueProviders;
 
 const hostPatterns = (hosts) => hosts.map((host) => `https://${host}/*`);
 

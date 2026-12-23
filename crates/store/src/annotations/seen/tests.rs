@@ -268,13 +268,10 @@ fn seen_session_items_follow_the_readers_branch_prefix_before_own_messages() {
             .select_messages(&crate::fixture::writer::sid("child"), true)
             .unwrap();
         selection.require_complete().unwrap();
-        assert_eq!(
-            selection.locate(Some(&branch.id)).unwrap().unwrap().message,
-            0
-        );
-        assert_eq!(selection.locate(Some(&own.id)).unwrap().unwrap().message, 1);
-        assert!(selection.locate(Some(&excluded.id)).unwrap().is_none());
-        assert!(selection.locate(Some(&unrelated.id)).unwrap().is_none());
+        assert_eq!(selection.locate(&branch.id).unwrap().unwrap().message, 0);
+        assert_eq!(selection.locate(&own.id).unwrap().unwrap().message, 1);
+        assert!(selection.locate(&excluded.id).unwrap().is_none());
+        assert!(selection.locate(&unrelated.id).unwrap().is_none());
     }
     assert!(
         !archive
@@ -352,12 +349,9 @@ fn seen_session_items_use_recorded_copy_membership_and_share_readers_ambiguity()
             .select_messages(&crate::fixture::writer::sid("child"), true)
             .unwrap();
         selection.require_complete().unwrap();
-        assert_eq!(
-            selection.locate(Some(&copied.id)).unwrap().unwrap().message,
-            0
-        );
-        assert_eq!(selection.locate(Some(&own.id)).unwrap().unwrap().message, 1);
-        assert!(selection.locate(Some(&excluded.id)).unwrap().is_none());
+        assert_eq!(selection.locate(&copied.id).unwrap().unwrap().message, 0);
+        assert_eq!(selection.locate(&own.id).unwrap().unwrap().message, 1);
+        assert!(selection.locate(&excluded.id).unwrap().is_none());
     }
     assert!(
         !archive
@@ -421,7 +415,7 @@ fn seen_session_items_use_recorded_copy_membership_and_share_readers_ambiguity()
         selection.parents().issues.as_slice(),
         [crate::read::ParentIssue::ConflictingOrder { .. }]
     ));
-    assert!(selection.locate(Some(&copied.id)).unwrap().is_none());
+    assert!(selection.locate(&copied.id).unwrap().is_none());
     let mark = SeenMark {
         target: "session:claude-code:conflict".into(),
         item: Some(Reference::Message(copied.id).to_string()),

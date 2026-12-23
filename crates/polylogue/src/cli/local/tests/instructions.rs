@@ -150,8 +150,8 @@ fn instruction_dry_run_prints_the_mcp_card_without_writing_either_file() {
         let (code, output) = install(&startup, harness, &["--instructions", "--dry-run"]);
         assert_eq!(code, ExitCode::SUCCESS);
         let preview: serde_json::Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(preview["files"][0], path.to_str().unwrap());
-        assert_eq!(preview["content"], expected_block());
+        assert_eq!(preview["files"][0]["path"], path.to_str().unwrap());
+        assert_eq!(preview["files"][0]["content"], expected_block());
         assert!(!settings.exists());
         assert!(!path.exists());
         assert!(!crate::installation::backup_path(&path).exists());
@@ -162,7 +162,7 @@ fn instruction_dry_run_prints_the_mcp_card_without_writing_either_file() {
         let preview: serde_json::Value =
             serde_json::from_slice(&install(&startup, harness, &["--instructions", "--dry-run"]).1)
                 .unwrap();
-        assert_eq!(preview["content"], expected_block());
+        assert_eq!(preview["files"][0]["content"], expected_block());
         assert_eq!(fs::read(target).unwrap(), b"managed source");
     }
 }
@@ -219,19 +219,13 @@ fn install_updates_old_owned_guidance_without_rewriting_surrounding_text() {
         fs::read(&path).unwrap(),
         format!("# Before\r\n{}# After\r\n", expected_block()).as_bytes()
     );
-    assert_eq!(
-        fs::read(crate::installation::backup_path(&path)).unwrap(),
-        original
-    );
+    // A file that already holds the block is no original to come back to.
+    assert!(!crate::installation::backup_path(&path).exists());
     assert_eq!(
         install(&startup, "gemini-cli", &["--instructions", "--remove"]).0,
         ExitCode::SUCCESS
     );
     assert_eq!(fs::read(&path).unwrap(), b"# Before\r\n# After\r\n");
-    assert_eq!(
-        fs::read(crate::installation::backup_path(&path)).unwrap(),
-        original
-    );
 }
 
 #[test]

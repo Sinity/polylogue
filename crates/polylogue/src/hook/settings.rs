@@ -3,10 +3,10 @@
 //! its hooks from `config.yaml`; `settings_path` returns the entry to add.
 
 use super::Harness;
-use polylogue_model::live::channel::{self, HARNESSES};
+use polylogue_model::live::channel::{self, HARNESSES, HookRole};
 use serde_json::{Value, json};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub mod mcp;
 mod parse;
@@ -72,37 +72,25 @@ pub fn probe_version(harness: Harness, programs: &[PathBuf]) -> Option<HarnessVe
     HarnessVersion::parse(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// The events to register for `harness` at `version`: an event of its
-/// `hook_events_from` only when the version is known and not older.
+/// The events to register for `harness` at `version`: one that not every
+/// version has, only when the version is known and not older.
 fn harness_events(harness: Harness, version: Option<&HarnessVersion>) -> Vec<&'static str> {
-    let declared = declared(harness);
-    declared
-        .hook_events
-        .iter()
-        .copied()
-        .chain(
-            declared
-                .hook_events_from
-                .iter()
-                .filter_map(|(event, from)| {
-                    version
-                        .zip(HarnessVersion::parse(from))
-                        .is_some_and(|(v, from)| *v >= from)
-                        .then_some(*event)
-                }),
-        )
+    let has = |from| {
+        version
+            .zip(HarnessVersion::parse(from))
+            .is_some_and(|(version, from)| *version >= from)
+    };
+    let events = declared(harness).hook_events.iter();
+    events
+        .filter(|event| event.since.is_none_or(has))
+        .map(|event| event.name)
         .collect()
 }
 
 /// Every event an install may have registered for `harness`, for removal.
 fn every_event(harness: Harness) -> Vec<&'static str> {
-    let declared = declared(harness);
-    declared
-        .hook_events
-        .iter()
-        .chain(declared.hook_events_from.iter().map(|(event, _)| event))
-        .copied()
-        .collect()
+    let events = declared(harness).hook_events.iter();
+    events.map(|event| event.name).collect()
 }
 
 fn command(harness: Harness, event: &str) -> String {
@@ -182,22 +170,21 @@ fn ours(hook: &Value) -> bool {
         _ => false,
     };
     hook["type"] == "command"
-        && HARNESSES.iter().any(|declared| {
-            declared.hook_events.contains(&event)
-                || declared
-                    .hook_events_from
-                    .iter()
-                    .any(|(known, _)| *known == event)
-        })
+        && HARNESSES
+            .iter()
+            .any(|declared| declared.hook_event(event).is_some())
         && harness_ok
 }
 
 /// One hook entry this installer writes for `event`.
 fn entry(harness: Harness, event: &str) -> Value {
-    let seconds = if matches!(event, "SessionStart" | "UserPromptSubmit" | "BeforeAgent") {
-        10
-    } else {
-        2
+    let declared = declared(harness)
+        .hook_event(event)
+        .expect("only declared events are registered");
+    // Where the hook may give a brief or a pasted session.
+    let seconds = match declared.role {
+        HookRole::SessionStart | HookRole::Prompt => 10,
+        _ => 2,
     };
     let timeout = if harness == Harness::GeminiCli {
         seconds * 1000
@@ -208,13 +195,9 @@ fn entry(harness: Harness, event: &str) -> Value {
         json!({"type": "command", "command": command(harness, event), "timeout": timeout});
     // A recording entry prints nothing the harness reads, so it runs in the
     // background where the settings format has the field (Claude Code's
-    // `async`); context entries and the ones that hand over mail stay
-    // synchronous, because the harness injects or acts on their output.
-    let context = matches!(
-        event,
-        "SessionStart" | "UserPromptSubmit" | "BeforeAgent" | "PermissionRequest"
-    ) || super::accepts_mail(harness, event);
-    if harness == Harness::ClaudeCode && !context {
+    // `async`); the others stay synchronous, because the harness injects or
+    // acts on their output.
+    if harness == Harness::ClaudeCode && !declared.answers() {
         hook["async"] = json!(true);
     }
     json!({"hooks": [hook]})
@@ -225,8 +208,8 @@ fn entry(harness: Harness, event: &str) -> Value {
 /// and formatting stay as written. An entry, event or `hooks` object that
 /// removing Polylogue's commands leaves empty goes too; one that was empty
 /// before stays. Invalid containers are refused instead of replaced.
-/// `version` is the installed harness's, which decides the events of its
-/// `hook_events_from`; removal covers every event an install may have added.
+/// `version` is the installed harness's, which decides the events it is
+/// registered for; removal covers every event an install may have added.
 pub(super) fn edit(
     text: &str,
     harness: Harness,
@@ -329,77 +312,64 @@ pub(super) fn edit(
     Ok(spans::apply(text, edits))
 }
 
-/// Installs or removes the hooks in a settings file, atomically, editing only
-/// Polylogue's entries. Before the first edit of an existing file its bytes
-/// are kept in [`crate::installation::backup_path`]; a removal restores them exactly when the file
-/// is still what installing into them produced. A file that is a symlink
-/// (managed by Home Manager or similar) is refused: the hooks belong in the
-/// file's declared source. The version provider runs only for an install
-/// after the existing file has passed structural validation.
-pub fn install(
-    path: &Path,
-    harness: Harness,
-    version: impl FnOnce() -> Option<HarnessVersion>,
-    install: bool,
-) -> std::io::Result<()> {
-    let file = crate::installation::File::read(path)?;
-    let current = file
-        .current()
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if current.is_none() && !install {
-        return Ok(());
-    }
-    let text = current.unwrap_or("{}\n");
-    // Refuse the settings before consulting an external harness launcher.
-    validate(&parse::settings(text)?)?;
-    let saved = file
-        .backup()
-        .map(std::str::from_utf8)
-        .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    // A saved copy holding Polylogue's own entries is an earlier install,
-    // not the person's settings: removal edits the entries out instead.
-    let owns = |text: &str| edit(text, harness, None, false).is_ok_and(|removed| removed != text);
-    let generated_backup = saved.is_some_and(owns);
-    let restore = !install
-        && saved.is_some_and(|saved| !generated_backup && installed_from(saved, harness, text));
-    if restore {
-        return file.restore();
-    }
-    let version = install.then(version).flatten();
-    let new = edit(text, harness, version.as_ref(), install)?;
-    if !install
-        && new != text
-        && saved.is_none()
-        && parse::settings(&new)?
-            .as_object()
-            .is_some_and(|settings| settings.is_empty())
-    {
-        return file.restore();
-    }
-    file.write_keeping(new.as_bytes(), !owns(text))?;
-    if !install && generated_backup {
-        file.discard_backup()?;
-    }
-    Ok(())
+/// Polylogue's part of a harness's JSON settings: its hook entries, its MCP
+/// server, or both.
+pub struct Settings<'a> {
+    pub harness: Harness,
+    /// Asks the harness for its version, which decides the hook events. It is
+    /// asked only for an install, once the settings are valid. `None` leaves
+    /// the hooks alone.
+    pub hooks: Option<&'a dyn Fn() -> Option<HarnessVersion>>,
+    /// The entry of the MCP server.
+    pub server: Option<Value>,
 }
 
-/// Whether `current` is what an install into `saved` produces. The harness
-/// version decides only which `hook_events_from` events are added, so each
-/// version that changes them is tried.
-fn installed_from(saved: &str, harness: Harness, current: &str) -> bool {
-    std::iter::once(None)
-        .chain(
-            declared(harness)
-                .hook_events_from
-                .iter()
-                .map(|(_, from)| HarnessVersion::parse(from)),
-        )
-        .any(|version| {
-            edit(saved, harness, version.as_ref(), true).is_ok_and(|installed| installed == current)
-        })
+impl crate::installation::Content for Settings<'_> {
+    fn installed(&self, current: Option<&[u8]>) -> io::Result<Vec<u8>> {
+        let mut text = as_text(current.unwrap_or(b"{}\n"))?.to_owned();
+        if let Some(version) = self.hooks {
+            validate(&parse::settings(&text)?)?;
+            text = edit(&text, self.harness, version().as_ref(), true)?;
+        }
+        if let Some(entry) = &self.server {
+            text = mcp::edit(&text, entry, true)?;
+        }
+        Ok(text.into_bytes())
+    }
+
+    fn without(&self, current: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        let mut text = as_text(current)?.to_owned();
+        if let Some(entry) = &self.server {
+            text = mcp::edit(&text, entry, false)?;
+        }
+        if self.hooks.is_some() {
+            validate(&parse::settings(&text)?)?;
+            text = edit(&text, self.harness, None, false)?;
+        }
+        Ok(Some(text.into_bytes()))
+    }
+
+    /// The harness version decides only which events are added, so each
+    /// version that changes them is tried.
+    fn made(&self, original: &[u8], current: &[u8]) -> bool {
+        let events = declared(self.harness).hook_events.iter();
+        std::iter::once(None)
+            .chain(events.filter_map(|event| event.since.map(HarnessVersion::parse)))
+            .any(|version| {
+                let version = || version.clone();
+                Settings {
+                    harness: self.harness,
+                    hooks: self.hooks.is_some().then_some(&version),
+                    server: self.server.clone(),
+                }
+                .installed(Some(original))
+                .is_ok_and(|made| made == current)
+            })
+    }
+}
+
+fn as_text(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Hermes's configuration file, where its hooks and MCP servers are declared.
@@ -407,27 +377,6 @@ pub fn hermes_config_path(roots: &polylogue_engine::Roots) -> PathBuf {
     roots
         .root(polylogue_sources::locations::HERMES_ROOT)
         .join("config.yaml")
-}
-
-/// The settings file `text` (a missing file is `{}`) with Polylogue's hooks
-/// installed for `version`: the bytes an install would write.
-///
-/// `version` is asked only once the settings are valid, so malformed
-/// settings are refused without running the harness.
-pub fn installed(
-    text: Option<&str>,
-    harness: Harness,
-    version: impl FnOnce() -> Option<HarnessVersion>,
-) -> io::Result<String> {
-    let text = text.unwrap_or("{}\n");
-    validate(&parse::settings(text)?)?;
-    edit(text, harness, version().as_ref(), true)
-}
-
-/// The settings `text` with Polylogue's hooks taken out.
-pub fn removed(text: &str, harness: Harness) -> io::Result<String> {
-    validate(&parse::settings(text)?)?;
-    edit(text, harness, None, false)
 }
 
 /// The part of Hermes's `config.yaml` that Polylogue declares: its hook

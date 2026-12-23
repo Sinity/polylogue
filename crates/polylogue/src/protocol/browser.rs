@@ -51,7 +51,11 @@ pub struct ChatAttachment {
 /// The extension asks for the running reader's authenticated address.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ReaderUrl {}
+pub struct ReaderUrl {
+    /// The session whose page to open; without one, the reader's first page
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<polylogue_model::SessionId>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -146,3 +146,26 @@ fn a_unit_refused_after_writing_rolls_its_batch_back() {
         .unwrap();
     assert_eq!(kept, 0);
 }
+
+/// A statement inside a transaction may change any number of existing
+/// pages (here 47 MB). A journal that spills to a file at a limit of a
+/// multiple of 128 KiB fails it with `SQLITE_FULL` on a disk with room.
+#[test]
+fn a_statement_that_changes_many_existing_pages_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = Connection::open(dir.path().join("index.db")).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA temp_store=FILE;
+         CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT) STRICT;
+         CREATE TABLE page(pk INTEGER PRIMARY KEY, body BLOB NOT NULL) STRICT;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12000)
+         INSERT INTO page SELECT i, zeroblob(3500) FROM n;",
+    )
+    .unwrap();
+    let unit = Unit::begin(&conn).unwrap();
+    let changed = unit
+        .execute("UPDATE page SET body = randomblob(3500)", [])
+        .unwrap();
+    assert_eq!(changed, 12_000);
+    unit.commit().unwrap();
+}

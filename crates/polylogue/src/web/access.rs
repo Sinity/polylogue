@@ -96,10 +96,15 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 /// disclosing its token.
 pub fn reader_url(paths: &crate::config::Paths, root: &Path) -> io::Result<String> {
     let dir = paths.runtime_dir(root);
-    reader_url_in(&dir)
+    reader_url_in(&dir, None)
 }
 
-pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
+/// As [`reader_url`], opening `session`'s page. A listener with a token is
+/// entered through its sign-in, which names no page.
+pub(crate) fn reader_url_in(
+    dir: &Path,
+    session: Option<&polylogue_model::SessionId>,
+) -> io::Result<String> {
     verify_platform()?;
     let token = match fs::read_to_string(dir.join("token")) {
         Ok(token) => Some(token),
@@ -130,7 +135,13 @@ pub(crate) fn reader_url_in(dir: &Path) -> io::Result<String> {
     }
     Ok(match token {
         Some(token) => format!("{}/auth#{}", origin.trim(), token.trim()),
-        None => format!("{}/", origin.trim()),
+        None => {
+            let mut url = reqwest::Url::parse(origin.trim()).map_err(io::Error::other)?;
+            if let (Some(session), Ok(mut path)) = (session, url.path_segments_mut()) {
+                path.clear().push("s").push(&session.to_string());
+            }
+            url.into()
+        }
     })
 }
 

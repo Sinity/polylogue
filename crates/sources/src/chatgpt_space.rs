@@ -64,9 +64,9 @@ impl ExportParser for SpaceCapture {
             || header.get("version").and_then(Json::as_u64) != Some(1)
             || !header.get("responses").is_some_and(Json::is_array)
         {
-            return Err(ScanError::Malformed(serde::de::Error::custom(
+            return Err(ScanError::malformed(
                 "expected a version 1 ChatGPT Space capture",
-            )));
+            ));
         }
         Ok(stats)
     }

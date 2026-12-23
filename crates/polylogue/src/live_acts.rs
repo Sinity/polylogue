@@ -749,16 +749,10 @@ impl LiveActs {
             return true;
         }
         let asks = {
-            let confirmed =
-                polylogue_model::live::channel::harness(crate::hook::Harness::ClaudeCode.origin())
-                    .and_then(|declared| {
-                        let event = declared.permission_hook?;
-                        declared
-                            .hook_events_from
-                            .iter()
-                            .find(|(known, _)| *known == event)
-                            .and_then(|(_, from)| crate::hook::HarnessVersion::parse(from))
-                    });
+            let confirmed = crate::hook::Harness::ClaudeCode
+                .declaration()
+                .permission_hook()
+                .and_then(|event| crate::hook::HarnessVersion::parse(event.since?));
             crate::hook::probe_version(crate::hook::Harness::ClaudeCode, &self.programs)
                 .zip(confirmed)
                 .is_some_and(|(installed, from)| installed >= from)
@@ -1182,7 +1176,7 @@ pub(crate) fn probe(
         hosted,
         hooks,
         permission_hook: polylogue_model::live::channel::harness(&harness)
-            .is_some_and(|h| h.permission_hook.is_some())
+            .is_some_and(|h| h.permission_hook().is_some())
             && acts.permission_hook(),
         headless_resume: polylogue_model::live::channel::harness(&harness)
             .is_some_and(|h| h.headless_resume.is_some()),

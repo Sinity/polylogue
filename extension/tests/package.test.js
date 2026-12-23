@@ -61,7 +61,7 @@ function verify(out, version, rawVersion, before, revision = null) {
     const sources = Object.keys(before).filter((path) => path.startsWith("src/"));
     expect(actual.members).toEqual(["manifest.json", ...sources].sort());
     expect(actual.manifest.host_permissions).toEqual(hosts);
-    expect(actual.manifest.permissions).toEqual(["alarms", "nativeMessaging", "scripting", "storage", "tabs"]);
+    expect(actual.manifest.permissions).toEqual(["alarms", "nativeMessaging", "scripting", "storage"]);
     const expected = structuredClone(sourceManifest);
     expected.version = version;
     if (revision) expected.version_name = revision;
@@ -128,7 +128,8 @@ it("rejects malformed versions before creating output or modifying source", () =
 });
 
 it("every provider page host in the sources comes from its declaration", async () => {
-  const { PROVIDERS } = await import("../src/background/providers.js");
+  await import("../src/providers.js");
+  const PROVIDERS = globalThis.polylogueProviders;
   const declared = Object.values(PROVIDERS).flatMap((provider) => provider.hosts);
   const quoted = new RegExp(`(?:["'\`]|//|["'\`]\\.)(${declared.map((host) => host.replaceAll(".", "\\.")).join("|")})\\b`);
   const found = [];
@@ -136,7 +137,7 @@ it("every provider page host in the sources comes from its declaration", async (
     for (const entry of readdirSync(join(root, directory), { withFileTypes: true })) {
       const file = join(directory, entry.name);
       if (entry.isDirectory()) visit(file);
-      else if (file.endsWith(".js") && file !== join("src", "background", "providers.js")) {
+      else if (file.endsWith(".js") && file !== join("src", "providers.js")) {
         readFileSync(join(root, file), "utf8").split("\n").forEach((line, i) => {
           if (!line.trim().startsWith("//") && !line.trim().startsWith("*") && quoted.test(line)) found.push(`${file}:${i + 1}`);
         });

@@ -8,7 +8,9 @@ import { ImportJob } from "./import_job.js";
 import { Capturer } from "./capture.js";
 import { ChatActions } from "./chat_actions.js";
 import { Host } from "./host.js";
+import "../providers.js";
 import "../capture_state.js";
+import "../wording.js";
 import { notePayload } from "./notes.js";
 import { ProviderScheduler } from "./provider.js";
 import { Outbox } from "./outbox.js";
@@ -37,10 +39,10 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     return { ...DEFAULT_SETTINGS, ...(await local.get({ settings: {} })).settings };
   }
 
-  // Recent problems, for the popup; cleared when the browser restarts.
+  // Recent problems, for the popup.
   async function log(text) {
-    const { problems } = await session.get({ problems: [] });
-    await session.set({ problems: [{ at: new Date().toISOString(), text }, ...problems].slice(0, PROBLEMS_KEPT) });
+    const { problems } = await local.get({ problems: [] });
+    await local.set({ problems: [{ at: new Date().toISOString(), text }, ...problems].slice(0, PROBLEMS_KEPT) });
   }
 
   let instancePromise = null;
@@ -65,13 +67,21 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     reply: (tabId, turn) => capturer.reply(tabId, turn),
   });
 
-  async function remember(provider, conversation, last) {
+  // How the last capture of each conversation went, with how many in a row
+  // have not been stored.
+  async function remember(provider, conversation, outcome, text) {
     if (!conversation) return;
     const { results } = await session.get({ results: {} });
-    await session.set({ results: { ...results, [`${provider}:${conversation}`]: last } });
+    const key = `${provider}:${conversation}`;
+    const attempts = ["failed", "refused"].includes(outcome) ? (results[key]?.attempts || 0) + 1 : 0;
+    await session.set({ results: { ...results, [key]: { at: new Date().toISOString(), outcome, text, attempts } } });
   }
 
   const running = new Map();
+  // Tabs whose conversation is being captured now.
+  const capturing = new Set();
+  // The newest look at each tab: an older one that answers late sets no badge.
+  const looks = new Map();
 
   /** Captures a tab's conversation now; answers what happened. */
   async function captureTab(tabId, reason, force = false) {
@@ -79,6 +89,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     const provider = providerOf(tab?.url);
     if (!provider) return null;
+    capturing.add(tabId);
     try {
       const done = await capturer.capture(tabId, provider, { reason, force });
       const text = {
@@ -87,16 +98,16 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         waiting: "waiting for Polylogue to store it",
         unchanged: "no change since the last capture",
       }[done.outcome];
-      await remember(provider, done.conversation, { at: new Date().toISOString(), outcome: done.outcome, text });
+      await remember(provider, done.conversation, done.outcome, text);
       return done;
     } catch (error) {
       if (error.code === "no_conversation_on_page") return null;
       const page = await askPage(chrome, tabId, { type: "page" }).catch(() => null);
       const text = error.status === 429 ? "the provider asked to wait" : String(error.code || error.message);
-      await remember(provider, page?.info?.id, { at: new Date().toISOString(), outcome: "failed", text });
+      await remember(provider, page?.info?.id, "failed", text);
       await log(`Capture on ${provider} failed: ${text}`);
       return null;
-    }
+    } finally { capturing.delete(tabId); }
   }
 
   /** Asks for a capture of a tab after a change, spacing them out. */
@@ -116,7 +127,11 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     const delay = state ? Math.max(0, state.last + SPACING_MS - now) : 0;
     try {
       await new Promise((resolve) => setTimeout(resolve, delay));
-      if ((await settings()).automatic) await captureTab(tabId, reason);
+      if ((await settings()).automatic) {
+        await captureTab(tabId, reason);
+        const shown = await chrome.tabs.get(tabId).catch(() => null);
+        if (shown) await pageState(shown);
+      }
     } finally {
       next.busy = false;
       next.last = Date.now();
@@ -124,15 +139,34 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     }
   }
 
+  async function showBadge(tabId, page) {
+    const { text, color, title } = globalThis.polylogueWording.badge(page);
+    // The tab may have closed meanwhile.
+    await Promise.all([
+      chrome.action.setBadgeText({ tabId, text }),
+      chrome.action.setBadgeBackgroundColor({ tabId, color }),
+      chrome.action.setTitle({ tabId, title }),
+    ]).catch(() => undefined);
+  }
+
+  /** What is known of a tab's conversation; the tab's badge shows the same. */
   async function pageState(tab) {
-    const provider = providerOf(tab?.url || "");
+    const look = (looks.get(tab.id) || 0) + 1;
+    looks.set(tab.id, look);
+    const page = await readPage(tab);
+    if (page.provider && looks.get(tab.id) === look) await showBadge(tab.id, page);
+    return page;
+  }
+
+  async function readPage(tab) {
+    const provider = providerOf(tab.url || "");
     const shown = await settings();
-    const panel = shown.panel && !shown.hidden_sites.includes(new URL(tab?.url || "about:blank").hostname);
+    const site = new URL(tab.url || "about:blank").hostname;
+    const hidden = shown.hidden_sites.includes(site);
+    const panel = shown.panel && !hidden;
     if (!provider) return { provider: null, panel };
     const page = await askPage(chrome, tab.id, { type: "page" }).catch(() => null);
     const conversation = page?.info?.id || null;
-    const { results } = await session.get({ results: {} });
-    const last = conversation ? results[`${provider}:${conversation}`] || null : null;
     let held = null;
     let hostState = "ok";
     if (conversation) {
@@ -143,13 +177,27 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         hostState = error.code === "host_missing" ? "missing" : "failed";
       }
     }
+    // Read after the answers above, so a capture that ended meanwhile counts.
+    const { results } = await session.get({ results: {} });
     return {
-      provider, conversation, panel, last, host: hostState,
+      provider, conversation, panel, hidden_site: hidden ? site : null, host: hostState,
+      temporary: page?.info?.temporary === true, capturing: capturing.has(tab.id),
+      last: conversation ? results[`${provider}:${conversation}`] || null : null,
+      session: held?.session || null,
       state: held?.state || "unknown", messages: held?.messages ?? null, daemon: held?.daemon || "no_answer",
       downloading: held?.downloading === true,
       files_missing: held?.files_missing === true,
       rendered_turns: held?.rendered_turns === true,
     };
+  }
+
+  // Rows for the popup. A refused listing says so; it is not an empty one.
+  async function listed(selection) {
+    try {
+      return { rows: (await host.call("rows", { selection })).reply?.rows || [], error: null };
+    } catch (error) {
+      return { rows: [], error: error.message };
+    }
   }
 
   async function popup(tabId) {
@@ -160,12 +208,13 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     } catch (error) {
       status = { host: error.code === "host_missing" ? "missing" : "failed", daemon: "unknown" };
     }
-    const daemonUp = status.daemon === "running";
-    const jobs = daemonUp ? (await host.call("rows", { selection: "import_jobs" }).catch(() => null))?.reply?.rows || [] : [];
+    // Without the daemon nothing can be listed, which the status already says.
+    const list = status.daemon === "running" ? listed : async () => ({ rows: [], error: null });
+    const { rows: jobs, error: importError } = await list("import_jobs");
     // Held turns, and turns a provider refused before submission: neither is
     // sent until the operator answers.
-    const waiting = daemonUp ? (await host.call("rows", { selection: "deliveries where chat_state:(awaiting_approval|blocked)" }).catch(() => null))?.reply?.rows || [] : [];
-    const { problems } = await session.get({ problems: [] });
+    const { rows: waiting, error: approvalsError } = await list("deliveries where chat_state:(awaiting_approval|blocked)");
+    const { problems } = await local.get({ problems: [] });
     return {
       status,
       page: tab ? await pageState(tab) : null,
@@ -177,6 +226,8 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         ...jobs.filter((job) => JOB_ENDED.includes(job.state)).slice(0, JOBS_ENDED_SHOWN),
       ],
       approvals: waiting.map((delivery) => ({ id: delivery.id, ...delivery.chat })),
+      importError,
+      approvalsError,
       problems,
       settings: await settings(),
       version: chrome.runtime.getManifest().version,
@@ -240,38 +291,39 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     await sweep("opened");
   }
 
-  const handlers = {
-    "polylogue.provider-request": async (_message, sender) => {
-      const provider = providerOf(sender.tab?.url || "");
-      if (!provider || sender.frameId !== 0) return { error: "provider request is not from a chat page" };
-      try { await capturer.scheduler.authorize(provider, sender.tab.id); return { ok: true }; }
+  async function captureNow(tabId) {
+    await captureTab(tabId, "asked", true);
+    return pageState(await chrome.tabs.get(tabId));
+  }
+
+  // What this extension's script in a chat page may ask, for its own tab.
+  const pageHandlers = {
+    "polylogue.provider-request": async (_message, { tab }) => {
+      try { await capturer.scheduler.authorize(providerOf(tab.url), tab.id); return { ok: true }; }
       catch (error) { return { error: error.message, until: error.until ?? null }; }
     },
-    "polylogue.changed": (message, sender) => {
-      if (sender.tab?.id !== undefined) void changed(sender.tab.id, message.reason);
+    "polylogue.changed": (message, { tab }) => {
+      void changed(tab.id, message.reason);
       return { ok: true };
     },
-    "polylogue.page": (_message, sender) => pageState(sender.tab),
-    "polylogue.capture": async (message, sender) => {
-      const tabId = message.tabId ?? sender.tab?.id;
-      await captureTab(tabId, "asked", true);
-      return pageState(await chrome.tabs.get(tabId));
-    },
+    "polylogue.page": (_message, { tab }) => pageState(tab),
+    "polylogue.capture": (_message, { tab }) => captureNow(tab.id),
     "polylogue.note": async (message, sender) => {
       const { request_id, body, quote, source } = notePayload(message.note, sender);
       return { note: await host.call("internal selection-note", { body, quote, ...source }, request_id) };
     },
-    "polylogue.hide-panel": async (message) => {
+    "polylogue.hide-panel": async (_message, { tab }) => {
       const now = await settings();
-      await local.set({ settings: { ...now, hidden_sites: [...new Set([...now.hidden_sites, message.site])] } });
+      await local.set({ settings: { ...now, hidden_sites: [...new Set([...now.hidden_sites, new URL(tab.url).hostname])] } });
       return { ok: true };
     },
+  };
+
+  // What the popup, the extension's own page, may ask.
+  const popupHandlers = {
+    "polylogue.capture": (message) => captureNow(message.tabId),
     "polylogue.popup": (message) => popup(message.tabId),
-    "polylogue.export-refused": async (message, sender) => {
-      // The popup is an extension page; content scripts have a tab.
-      if (sender.tab) return { error: "export is offered by the popup" };
-      return { text: await outbox.refusedText(message.key) };
-    },
+    "polylogue.export-refused": async (message) => ({ text: await outbox.refusedText(message.key) }),
     "polylogue.settings": async (message) => {
       const now = await settings();
       const next = { ...now };
@@ -288,9 +340,9 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       // the worker must still repeat the same decision after a lost reply.
       return host.call("internal chat answer", { id, value }, `chat-answer/${id}/${value}`);
     },
-    "polylogue.reader": async () => {
+    "polylogue.reader": async ({ session: conversation }) => {
       try {
-        const { url } = await host.call("internal reader-url");
+        const { url } = await host.call("internal reader-url", conversation ? { session: conversation } : {});
         await chrome.tabs.create({ url });
         return {};
       } catch (error) {
@@ -299,9 +351,21 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     },
   };
 
+  // The handlers a sender may use. Page scripts cannot send here; this
+  // keeps one of our own scripts in a page from answering for the operator.
+  function handlersFor(sender) {
+    if (sender.id !== chrome.runtime.id) return {};
+    if (sender.url?.startsWith(chrome.runtime.getURL(""))) return popupHandlers;
+    return sender.frameId === 0 && providerOf(sender.tab?.url || "") ? pageHandlers : {};
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    const handler = handlers[message?.type];
-    if (!handler) return false;
+    if (!(message?.type in pageHandlers) && !(message?.type in popupHandlers)) return false;
+    const handler = handlersFor(sender)[message.type];
+    if (!handler) {
+      sendResponse({ error: "not_allowed" });
+      return true;
+    }
     Promise.resolve()
       .then(() => handler(message, sender))
       .then(sendResponse, (error) => sendResponse({ error: String(error.code || error.message || error) }));
@@ -316,10 +380,13 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   chrome.tabs.onUpdated.addListener((tabId, update, tab) => {
     if (update.status === "complete" && providerOf(tab.url)) void changed(tabId, "opened");
   });
-  chrome.tabs.onRemoved?.addListener((tabId) => running.delete(tabId));
+  chrome.tabs.onRemoved?.addListener((tabId) => {
+    running.delete(tabId);
+    looks.delete(tabId);
+  });
   chrome.runtime.onInstalled.addListener(() => void wake("installed"));
   chrome.runtime.onStartup.addListener(() => void wake("started"));
   if (revision) void refreshPageScripts().catch((error) => log(`Page scripts could not be refreshed: ${error.message}`));
 
-  return { capturer, outbox, tick, changed, captureTab, pageState, popup, handlers };
+  return { capturer, outbox, tick, changed, captureTab, pageState, popup, pageHandlers, popupHandlers };
 }

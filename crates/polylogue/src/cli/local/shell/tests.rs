@@ -62,8 +62,12 @@ fn install_shell_remove_restores_original_bytes_and_repeats() {
         assert_eq!(code, ExitCode::SUCCESS);
         let preview: serde_json::Value = serde_json::from_slice(&preview).unwrap();
         assert_eq!(preview["dry_run"], true);
-        assert_eq!(preview["files"][0], completion.to_str().unwrap());
-        let script = preview["content"].as_str().unwrap().as_bytes().to_vec();
+        assert_eq!(preview["files"][0]["path"], completion.to_str().unwrap());
+        let script = preview["files"][0]["content"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
         assert_eq!(
             std::fs::read(&completion).unwrap(),
             b"# original shell configuration\n"

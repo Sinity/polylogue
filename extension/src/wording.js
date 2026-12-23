@@ -1,10 +1,8 @@
 // What the popup and the in-page panel say about the page's conversation
 // and about Polylogue, in plain words. Loaded as a classic script by both.
 (function (root) {
-  const PROVIDERS = { chatgpt: "ChatGPT", "claude-ai": "Claude", grok: "Grok", gemini: "Gemini" };
-
   function providerName(provider) {
-    return PROVIDERS[provider] || provider || "this site";
+    return root.polylogueProviders[provider]?.label || provider || "this site";
   }
 
   function ago(at) {
@@ -23,9 +21,10 @@
     const states = root.polylogueCaptureState;
     const state = states.of(page);
     const last = page?.last;
-    const failed = last?.outcome === "failed";
-    const lastLine = last ? `Last capture ${ago(last.at)}: ${last.text}` : "";
-    const lastOrFailureLine = failed ? `The last capture failed ${ago(last.at)}: ${last.text}` : lastLine;
+    const failed = last?.outcome === "failed" || last?.outcome === "refused";
+    const tries = last?.attempts > 1 ? ` (${last.attempts} attempts in a row)` : "";
+    const lastLine = last ? `Last capture ${ago(last.at)}: ${last.text}${tries}` : "";
+    const lastOrFailureLine = failed ? `The last capture ${last.outcome === "refused" ? "was refused" : "failed"} ${ago(last.at)}: ${last.text}${tries}` : lastLine;
     const said = (tone, label, detail) => ({ state, tone, label, detail });
     switch (state) {
       case states.COULD_NOT_CHECK:
@@ -34,6 +33,8 @@
         return said("neutral", "Not a chat page", "");
       case states.NO_CONVERSATION_OPEN:
         return said("neutral", `${providerName(page.provider)}: no conversation open`, "");
+      case states.CAPTURING:
+        return said("neutral", "Capturing…", lastOrFailureLine);
       case states.HOST_NOT_INSTALLED:
         return said("bad", "Polylogue is not installed for this browser", "Run `polylogue install chrome`.");
       case states.HOST_DID_NOT_ANSWER:
@@ -41,6 +42,8 @@
       case states.IN_ARCHIVE:
         if (page.rendered_turns) return said("warn", "Rendered turns archived", lastOrFailureLine);
         return said(failed ? "warn" : "ok", `In the archive: ${page.messages} message${page.messages === 1 ? "" : "s"}`, lastOrFailureLine);
+      case states.IN_ARCHIVE_EMPTY:
+        return said("warn", "In the archive, but without any message", lastOrFailureLine);
       case states.IN_ARCHIVE_FILES_DOWNLOADING:
         return said("warn", "Conversation archived; attachment downloads pending", lastOrFailureLine);
       case states.IN_ARCHIVE_FILES_MISSING:
@@ -51,8 +54,11 @@
         return said("warn", "Stored; Polylogue reads it when its daemon answers", lastOrFailureLine);
       case states.LAST_CAPTURE_FAILED:
         return said("bad", "The last capture failed", lastLine);
+      case states.LAST_CAPTURE_REFUSED:
+        return said("bad", "Polylogue refused the last capture", lastLine);
       case states.NOT_CAPTURED:
-        return said("warn", "Not captured yet", lastLine);
+        return said("warn", "Not captured yet", lastLine
+          || (page.temporary ? `${providerName(page.provider)} does not keep a temporary chat.` : ""));
       case states.DAEMON_DID_NOT_ANSWER:
         return said("warn", "The daemon did not answer", lastLine || "It is stopped (start it with `polylogue daemon`) or busy.");
       default:
@@ -68,5 +74,14 @@
     return `${(bytes / 1_000_000).toFixed(1)} MB`;
   }
 
-  root.polylogueWording = Object.freeze({ conversation, providerName, ago, size });
+  // The toolbar badge for the same state: a mark only where something is not
+  // as it should be, and the words as its title.
+  const BADGES = { bad: ["!", "#ad2f2f"], warn: ["…", "#9a5b00"] };
+  function badge(page) {
+    const { tone, label } = conversation(page);
+    const [text, color] = BADGES[tone] || ["", "#59636e"];
+    return { text, color, title: page?.provider ? `Polylogue: ${label}` : "Polylogue" };
+  }
+
+  root.polylogueWording = Object.freeze({ conversation, badge, providerName, ago, size });
 })(globalThis);

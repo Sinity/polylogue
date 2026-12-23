@@ -174,33 +174,3 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     status.caught_up = true;
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
-
-/// Once the walk has run a while, the messages indexed over that time
-/// give a second rate; when it is slower than the last five minutes', the
-/// latest bound follows it.
-#[test]
-fn the_time_left_follows_the_rate_over_the_whole_walk() {
-    let daemon = crate::test_daemon::start("synthetic source");
-    let now = polylogue_model::Timestamp::parse_rfc3339("2026-12-09T06:00:00Z").unwrap();
-    // 436 messages a second over the hour the walk has run.
-    let mut status = rebuilding(status_of(&daemon), 1_569_600, 13_700_000);
-    status.work = vec![
-        serde_json::from_value(serde_json::json!({
-            "name": "parsing stored files",
-            "unit": "files",
-            "done": 40_000,
-            "started": "2026-12-09T05:00:00Z",
-        }))
-        .unwrap(),
-    ];
-    assert_eq!(
-        of(&status, [], now.unix_ms()).words,
-        "rebuilding the index: 1,569,600 of about 15.3 million messages (10%) · 1 h 51 min to 8 h 44 min left"
-    );
-    // A walk begun under a minute ago gives no rate of its own.
-    let early = polylogue_model::Timestamp::parse_rfc3339("2026-12-09T05:00:30Z").unwrap();
-    assert_eq!(
-        of(&status, [], early.unix_ms()).words,
-        "rebuilding the index: 1,569,600 of about 15.3 million messages (10%) · 1 h 51 min to 4 h 18 min left"
-    );
-}

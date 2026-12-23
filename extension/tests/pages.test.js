@@ -51,7 +51,17 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     const [status, body, headers] = typeof route[1] === "function" ? route[1](init) : route[1];
     return respond(status, typeof body === "string" ? body : JSON.stringify(body), headers);
   };
-  window.performance.getEntriesByType = () => resources.map((name) => ({ name }));
+  // The page's requests so far, then each later one as `requested` tells it.
+  const observers = [];
+  window.PerformanceObserver = class {
+    constructor(told) { this.told = told; this.waiting = []; }
+    observe() { observers.push(this); this.waiting = resources.map((name) => ({ name })); }
+    takeRecords() { return this.waiting.splice(0); }
+  };
+  const requested = (name) => { for (const observer of observers) {
+    const entries = [...observer.takeRecords(), { name }];
+    observer.told({ getEntries: () => entries });
+  } };
   let pending = null;
   if (manualTimers) {
     window.setTimeout = (run) => { pending = run; return 1; };
@@ -66,7 +76,7 @@ function page(url, scripts, { html = "<body></body>", routes = {}, resources = [
     await delivered();
   };
   for (const script of scripts) window.eval(source(script));
-  return { window, sent, fetched, elapse };
+  return { window, sent, fetched, elapse, requested };
 }
 
 describe("the ChatGPT page script", () => {
@@ -86,6 +96,15 @@ describe("the ChatGPT page script", () => {
       resources: ["https://chatgpt.com/backend-api/conversation/tmp-1", "https://chatgpt.com/backend-api/me"],
     });
     expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-1", temporary: true });
+  });
+
+  it("finds the temporary chat opened last on a page that stays open", async () => {
+    const { window, requested } = page("https://chatgpt.com/?temporary-chat=true", ["content/chatgpt.js"], {
+      resources: ["https://chatgpt.com/backend-api/conversation/tmp-1"],
+    });
+    requested("https://chatgpt.com/backend-api/conversation/tmp-9");
+    requested("https://files.example.test/backend-api/conversation/other");
+    expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "tmp-9", temporary: true });
   });
 
   it("finds a temporary chat's ID in the page's paged conversation read", async () => {
@@ -475,7 +494,7 @@ describe("the shared page script", () => {
         return chrome.runtime.sendMessage(message, { tab, frameId: 0 });
       };
       const opened = await extension.captureTab(tab.id, "opened");
-      const { problems } = await chrome.storage.session.get({ problems: [] });
+      const { problems } = await chrome.storage.local.get({ problems: [] });
       expect(opened, problems.map(({ text }) => text).join("\n")).toMatchObject({ outcome: "stored" });
       const shown = "covered page chatgpt:c1";
       const original = (await chrome.storage.local.get(shown))[shown];
@@ -510,7 +529,7 @@ describe("the in-page panel", () => {
   };
 
   it.each(Object.entries(layouts))("keeps a selection note on one message with %s", (_layout, messages) => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
       html: `<main>${messages}</main>`,
     });
     const { selectionNote } = window.polylogueTestHooks.panel;
@@ -535,11 +554,10 @@ describe("the in-page panel", () => {
   });
 
   it("keeps an unsaved note when another passage is selected", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
       html: `<main>${layouts["message IDs"]}</main>`,
     });
     const doc = window.document;
-    doc.getElementById("polylogue-panel")?.remove();
     const { mount } = window.polylogueTestHooks.panel;
     const panel = mount({ doc, runtime: { sendMessage: async () => ({}) }, provider: window.polylogueProvider });
     const select = (id) => {
@@ -569,8 +587,56 @@ describe("the in-page panel", () => {
     window.close();
   });
 
+  it("offers no note where the page names no message", () => {
+    const { window } = page("https://claude.ai/chat/c1", ["content/claude.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
+      html: "<main><p id='a'>an answer</p></main>",
+    });
+    const { mount, selectionNote } = window.polylogueTestHooks.panel;
+    const panel = mount({ doc: window.document, runtime: { sendMessage: async () => ({}) }, provider: window.polylogueProvider });
+    expect(panel.shadow.querySelector("textarea").closest("section").hidden).toBe(true);
+    window.getSelection().selectAllChildren(window.document.getElementById("a"));
+    expect(selectionNote(window.getSelection(), window.location.href, window.polylogueProvider)).toBeNull();
+    panel.stop();
+    window.close();
+  });
+
+  it("stays through a failed message, leaves a newer capture's outcome in place, and comes back when shown again", async () => {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {});
+    const shown = { provider: "chatgpt", conversation: "c1", host: "ok", daemon: "running", state: "archived", messages: 2, panel: true };
+    const changed = event();
+    window.chrome.storage = { onChanged: changed };
+    let answer = async () => { throw new Error("Could not establish connection."); };
+    const { mount } = window.polylogueTestHooks.panel;
+    const panel = mount({ doc: window.document, runtime: { sendMessage: (message) => answer(message) }, provider: window.polylogueProvider });
+    const label = () => panel.shadow.querySelector(".line").textContent;
+    await until(() => label() === "The extension could not check this page", "the failed check");
+    expect(panel.host.isConnected).toBe(true);
+
+    // An answer about the page from before the capture arrives after it.
+    let late;
+    answer = (message) => (message.type === "polylogue.page" ? new Promise((resolve) => { late = resolve; }) : Promise.resolve(shown));
+    const stale = panel.refresh();
+    await panel.capture();
+    expect(label()).toBe("In the archive: 2 messages");
+    late({ ...shown, state: "missing", messages: null });
+    await stale;
+    expect(label()).toBe("In the archive: 2 messages");
+
+    answer = async () => ({ ...shown, panel: false });
+    await panel.refresh();
+    expect(panel.shell.hidden).toBe(true);
+    answer = async () => shown;
+    changed.fire({ settings: {} });
+    await until(() => !panel.shell.hidden, "the panel again");
+
+    answer = async () => { throw new Error("Extension context invalidated."); };
+    await panel.refresh();
+    expect(panel.host.isConnected).toBe(false);
+    window.close();
+  });
+
   it("puts the chip above ChatGPT's Usage button, and in the corner where a provider names no place", () => {
-    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "capture_state.js", "wording.js", "content/panel.js"], {
+    const { window } = page("https://chatgpt.com/c/c1", ["content/chatgpt.js", "providers.js", "capture_state.js", "wording.js", "content/panel.js"], {
       html: `<nav><button aria-label="Usage"></button><button aria-label="Open profile menu"></button></nav><main></main>`,
     });
     const doc = window.document;
@@ -583,7 +649,6 @@ describe("the in-page panel", () => {
     expect(window.polylogueProvider.chipPlace(doc)).toEqual({ left: 8, bottom: 96 });
 
     const runtime = { sendMessage: async () => ({}) };
-    doc.getElementById("polylogue-panel")?.remove();
     const { mount } = window.polylogueTestHooks.panel;
     const corner = mount({ doc, runtime, provider: { ...window.polylogueProvider, chipPlace: undefined } });
     corner.render({});
