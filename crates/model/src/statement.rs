@@ -160,7 +160,8 @@ fn field_order<'a>(parse: &StatedMessage<'a>, group: FieldGroup) -> FieldOrder<'
 /// Content comes from an explicitly recorded work session. Otherwise it
 /// prefers a parse that has content, then a main session's parse, then one
 /// not known to be in progress, then the route precedence, then the later
-/// observed input, and last the content hash. A finished compaction may
+/// observed input, and last the content hash; between exports that state the
+/// message in different sessions, the input ID instead. A finished compaction may
 /// extend an in-progress main statement (`copy_extends`) without changing
 /// placement or which parents are eligible. Competing extensions must
 /// agree on the blocks. Each other field group comes from a parse that
@@ -179,16 +180,32 @@ pub fn message<E>(
     mut same_texts: impl FnMut(usize, usize) -> Result<bool, E>,
     parents_of: impl FnMut(&str, &str) -> Result<Vec<String>, E>,
 ) -> Result<Option<Composition>, E> {
-    // The kind is already known for every statement. Stable ties follow source order.
-    let Some(mut main) = (0..parses.len()).min_by_key(|&n| {
+    let rank = |n: usize| {
         let statement = &parses[n];
-        (
-            matches!(statement.kind, None | Some(SessionKind::Compaction)),
-            field_order(statement, FieldGroup::Content),
-        )
-    }) else {
+        let (absent, main, running, route, (observed, _)) =
+            field_order(statement, FieldGroup::Content);
+        let inferred = matches!(statement.kind, None | Some(SessionKind::Compaction));
+        (inferred, absent, main, running, route, observed)
+    };
+    let tie_break = |n: usize| structural_source_order(parses[n].hash, parses[n].input);
+    // Stable ties follow source order.
+    let Some(mut main) = (0..parses.len()).min_by_key(|&n| (rank(n), tie_break(n))) else {
         return Ok(None);
     };
+    // Exports of one newest time can state a conversation's messages in
+    // different sessions, each message with a hash of its own. Taking all of
+    // them from one input keeps the messages of a conversation together.
+    let tied = |&n: &usize| rank(n) == rank(main);
+    if parses[main].observed.is_some()
+        && (0..parses.len())
+            .filter(tied)
+            .any(|n| parses[n].session != parses[main].session)
+        && let Some(first) = (0..parses.len())
+            .filter(tied)
+            .min_by_key(|&n| (parses[n].input, parses[n].hash))
+    {
+        main = first;
+    }
     let placement = main;
     let original = &parses[placement];
     if original.is_main() && original.has_content && original.completion == FinishState::InProgress
