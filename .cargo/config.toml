@@ -10,14 +10,15 @@ xtask = "run --quiet --locked -p xtask --"
 # Nothing reads SQLite's process-wide memory statistics or releases its memory
 # on demand, and both took a global mutex on every allocation and page fetch:
 # memory statistics are off, and each connection keeps its own page cache.
-# Keep statement journals in memory up to 32 MiB. Once one spills, SQLite
-# keeps the file for the rest of the transaction and every later statement
-# writes its journal through it: at 128 KiB a rebuild's occasional larger
-# statement made the index writer's single-row statements write hundreds of
-# megabytes a second to a temporary file. The largest journal seen during a
-# rebuild was 7 MiB. The writer continues to use FILE temporary storage for
-# SQL.
-LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_STMTJRNL_SPILL=33554432"
+# Statement journals stay in memory (a spill limit of -1) and are freed when
+# their statement ends. No limit works: SQLite writes a spilled journal in
+# pieces as large as the limit, and its Unix layer writes nothing of a piece
+# of a multiple of 128 KiB, so the statement fails as if the disk were full.
+# With a smaller limit the file stays for the rest of the transaction once one
+# statement has spilled, and every later statement writes its journal through
+# it: hundreds of megabytes a second from the index writer's single-row
+# statements during a rebuild. Other temporary storage is in files.
+LIBSQLITE3_FLAGS = "-DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_STMTJRNL_SPILL=-1"
 # Property tests draw from one fixed seed, so every run of the suite (local
 # checks and the nightly workflow, which nextest gives this section too) tests the
 # same cases and a failure reproduces. A set variable wins: the scheduled

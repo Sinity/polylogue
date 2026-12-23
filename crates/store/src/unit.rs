@@ -8,10 +8,9 @@
 //! A unit inside a batch takes no savepoint. While a savepoint is open,
 //! SQLite copies every existing page a statement changes into the
 //! statement journal, once for the savepoint and again for each statement
-//! inside it. Units of a large batch wrote that journal past its in-memory
-//! limit (`SQLITE_STMTJRNL_SPILL` in `.cargo/config.toml`) to a temporary
-//! file: hundreds of megabytes per batch, several times the index's own
-//! growth during a rebuild.
+//! inside it. For a large batch that is hundreds of megabytes, several
+//! times the index's own growth during a rebuild. The journal is held in
+//! memory (`SQLITE_STMTJRNL_SPILL` in `.cargo/config.toml`).
 use crate::Result;
 use rusqlite::Connection;
 
