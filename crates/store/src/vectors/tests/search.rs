@@ -310,6 +310,63 @@ fn the_search_file_follows_the_store_and_a_torn_or_foreign_one_reads_as_absent()
     assert_eq!(std::fs::read(&name).unwrap(), whole);
 }
 
+/// A set mapped from the search file and extended by later rows scores as
+/// one read from the store alone, also where a text's best chunk is in the
+/// file and where it came later.
+#[test]
+fn a_mapped_set_extended_from_the_store_scores_as_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, mut v) = store(dir.path());
+    let key = "local/test/3/document/unit";
+    let space = Space::from(key);
+    let id = v.archive_id().unwrap();
+    let chunk = |hash: u8, chunk, values: &[f32]| Vector {
+        text_hash: vec![hash; 32],
+        chunk,
+        values: unit(values),
+    };
+    let first = [
+        chunk(1, 0, &[0.1, 1., 0.]),
+        chunk(2, 0, &[1., 0.1, 0.]),
+        chunk(3, 0, &[0., 0., 1.]),
+    ];
+    v.put(key, &first, &clock()).unwrap();
+    SearchFile::of(&archive, &id, &space)
+        .save(&v.load(&space).unwrap())
+        .unwrap();
+    let later = [
+        chunk(1, 1, &[1., 0., 0.]),
+        chunk(2, 1, &[0., 1., 0.]),
+        chunk(4, 0, &[1., 1., 0.]),
+    ];
+    v.put(key, &later, &clock()).unwrap();
+
+    let mapped = SearchFile::of(&archive, &id, &space)
+        .read(&space)
+        .unwrap()
+        .unwrap();
+    let extended = v.bring(&mapped).unwrap();
+    assert_eq!((extended.vectors(), extended.rows_read), (6, 3));
+    let scores = |set: LoadedVectors| {
+        let near = Arc::new(set).similarity(&[1., 0., 0.]).unwrap();
+        [1u8, 2, 3, 4, 5].map(|hash| near.of(&[hash; 32]))
+    };
+    let shown = scores(extended);
+    assert_eq!(shown, scores(v.load(&space).unwrap()));
+    for (score, expected) in shown.into_iter().zip([
+        Some(1.),
+        Some(1. / 1.01_f32.sqrt()),
+        Some(0.),
+        Some(0.5_f32.sqrt()),
+        None,
+    ]) {
+        match (score, expected) {
+            (Some(score), Some(expected)) => assert!((score - expected).abs() < 0.01),
+            other => assert_eq!(other, (None, None)),
+        }
+    }
+}
+
 #[test]
 fn a_provider_call_counts_its_free_tokens_once_and_costs_the_rest() {
     let dir = tempfile::tempdir().unwrap();

@@ -173,11 +173,11 @@ impl Served {
     /// One call without a deadline: a comparison needs the whole answer,
     /// and the time is judged against the class budget afterwards.
     fn call(&self, args: &[String]) -> Call {
-        let before = daemon::log_length(&self.log);
+        let before = unit::log_length(&self.log);
         let mut line: Vec<&str> = args.iter().map(String::as_str).collect();
         line.extend(["--deadline", "none"]);
         let reply = self.client.request(&line);
-        let steps = sqlite_steps(&daemon::log_after(&self.log, before));
+        let steps = sqlite_steps(&unit::log_after(&self.log, before));
         let answered = reply.answered();
         let envelope = reply.value.unwrap_or(Value::Null);
         let failure = (!answered

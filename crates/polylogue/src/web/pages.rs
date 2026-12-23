@@ -25,10 +25,12 @@ pub fn layout(title: &str, query: &str, cli: &str, body: &str) -> Page {
 /// `status --line` prints, marked with the headline's state; or why the
 /// status could not be read.
 pub fn status_strip(status: &command_surface::Answer<Value>) -> maud::Markup {
-    let headline = status.value().map(|reply| &reply["headline"]);
-    maud::html! { @match headline.and_then(|headline| Some((headline["line"].as_str()?, headline["state"].as_str()?))) {
-        Some((line, state)) => {
-            span class="daemon-state" data-headline=(state) { (line) }
+    let headline = status.value().and_then(|reply| {
+        overview::status_part::<crate::protocol::status::Headline>(reply, "headline")
+    });
+    maud::html! { @match headline {
+        Some(headline) => {
+            span class="daemon-state" data-headline=(headline.state.as_str()) { (headline.line) }
         },
         None => {
             span class="daemon-state" data-state="unavailable" {
@@ -102,7 +104,7 @@ pub(super) fn answer_content<T>(answers: &[(&command_surface::Answer<T>, &str)])
                             @if let Some(code) = &failure.code { p { code { (code) } } }
                             p { (&failure.message) }
                             @if let Some(hint) = &failure.hint { p { (hint) } }
-                            @match crate::cli::print::separate_suggestion(failure, &answer.envelope.next) {
+                            @match crate::print::separate_suggestion(failure, &answer.envelope.next) {
                                 Some(command_surface::Suggestion::Query(query)) => {
                                     p { "Try " a href=(format!("/search?q={}", encode_id(query))) { code { (query) } } }
                                 },

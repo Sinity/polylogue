@@ -1678,26 +1678,12 @@ impl Reader<'_> {
         selected.visit(Default::default(), &mut visit).map(drop)
     }
 
-    /// The keys of the messages a session shows with its parents, each once.
-    /// Totals with parents refuse a missing parent rather than count what is
-    /// stored as complete.
-    pub fn message_keys_with_parents(&self, id: &SessionId) -> Result<Vec<MessagePk>> {
-        let selected = self.select_messages(id, true)?;
-        selected.require_complete()?;
-        selected.keys()
-    }
-
     /// The row of session `id`. A session whose composition is pending
     /// has no rows to read yet, whether or not it has a row.
     pub(crate) fn session_pk(&self, id: &SessionId) -> Result<Option<SessionPk>> {
         let id = id.to_string();
         let conn = self.conn()?;
         conn.value("SELECT pk FROM session WHERE id = ?1", [id])
-    }
-
-    /// A session's own message keys and IDs in reading order.
-    fn own_keys(&self, session: SessionPk) -> Result<Vec<parents::OwnKey>> {
-        parents::own_keys(self.conn()?, session)
     }
 
     fn resident_groups(&self) -> &Arc<crate::content::ResidentGroups> {
@@ -2084,10 +2070,7 @@ impl Reader<'_> {
                 .latest_stored_chain(input)?
                 .map(|latest| (latest.chain, latest.stored)));
         };
-        let length: Option<u64> = self.conn()?.scalar(
-            "SELECT max(length) FROM inputs.revision WHERE input=?1 AND chain=?2",
-            rusqlite::params![input, chain],
-        )?;
+        let length = crate::source::chain_length(self.conn()?, input, chain)?;
         Ok(length.map(|length| (chain, length)))
     }
 

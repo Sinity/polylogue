@@ -526,7 +526,7 @@ fn mcp_and_cli_print_the_same_step_text() {
         expected
     );
     assert_eq!(
-        crate::cli::print::line(&line, command_surface::TextStyle::Plain),
+        crate::print::line(&line, command_surface::TextStyle::Plain),
         expected
     );
 }

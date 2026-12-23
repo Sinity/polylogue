@@ -2,6 +2,7 @@
 //! browser host. A request is one JSON line; its reply is server-sent-event
 //! frames: zero or more events, then one `answer`. A reply that ends
 //! without its answer is reported as the daemon having gone away.
+use crate::protocol::ProductCode as _;
 use command_surface::{Answer, SseDecoder, SseEvent};
 use polylogue_store::paths::HomePaths;
 use serde_json::Value;
@@ -349,7 +350,9 @@ impl<'a> Exchange<'a> {
         // because of the caller, not the daemon.
         let hung_up = self.connection.is_some_and(Connection::hung_up);
         let ended = |answer: &Answer<Value>| {
-            answer.failure().and_then(|failure| failure.code.as_deref()) == Some("not_running")
+            answer
+                .failure()
+                .is_some_and(|failure| failure.is(polylogue_model::Code::NotRunning))
         };
         match reply {
             Err(_) if hung_up => Ok(Some(cancelled())),

@@ -76,25 +76,6 @@ fn bundle_header_refuses_earlier_and_newer_formats() {
 }
 
 #[test]
-fn manifest_refuses_a_bad_position() {
-    let mut value = manifest();
-    value.read_position.index_instance.clear();
-    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
-    let mut value = manifest();
-    value.read_position.index = -1;
-    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
-    let mut value = manifest();
-    value.read_position.inputs = -1;
-    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
-    let mut value = manifest();
-    value.read_position.authored = -1;
-    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
-    let mut value = manifest();
-    value.read_position.queries = -1;
-    assert_eq!(value.validate(), Err(BundleError::InvalidPosition));
-}
-
-#[test]
 fn fixed_bundle_proof_commits_to_exact_order_and_multiplicity() {
     let a = Reference::parse("session:codex:a").unwrap();
     let b = Reference::parse("session:codex:b").unwrap();

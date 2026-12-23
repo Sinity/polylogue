@@ -76,7 +76,7 @@ pub struct Results {
     /// `daemon_exited`, `failed`).
     pub outcome: String,
     /// Whether nothing else used the machine beyond the rule in
-    /// `daemon::quiet`; `None` when not measured. Times count only from a
+    /// `unit::quiet`; `None` when not measured. Times count only from a
     /// quiet run.
     pub quiet: Option<bool>,
     pub figures: Figures,

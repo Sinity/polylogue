@@ -69,10 +69,10 @@ fn an_array_with_a_tool_round_trip() {
 
 #[test]
 fn an_object_names_its_own_session() {
-    let step = parse(
-        json!({"messages": [{"role": "user", "content": "hi", "id": "message-1"}], "id": "conv-9",
-               "model": "gpt-4o", "title": "Greeting"}),
-    );
+    let doc = json!({"messages": [{"role": "user", "content": "hi", "id": "message-1"},
+                                  {"role": "assistant", "content": "hello"}],
+                     "id": "conv-9", "model": "gpt-4o", "title": "Greeting"});
+    let step = parse(doc.clone());
     assert_eq!(step.output.sessions[0].id.native().as_str(), "conv-9");
     assert_eq!(
         step.output.messages[0].message.id.to_string(),
@@ -82,6 +82,19 @@ fn an_object_names_its_own_session() {
         step.output.sessions[0].title.as_ref().unwrap().text,
         "Greeting"
     );
+    // The model beside the messages is the one that answered.
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    for (row, (role, model)) in step
+        .output
+        .messages
+        .iter()
+        .zip([("user", None), ("assistant", Some("gpt-4o"))])
+    {
+        assert_eq!(row.message.model.as_deref(), model);
+        let raw: Json =
+            serde_json::from_slice(&bytes[row.offset as usize..row.end as usize]).unwrap();
+        assert_eq!(raw["role"], role);
+    }
 }
 
 #[test]

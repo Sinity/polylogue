@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// What a parser carries from its last complete record to the next one,
 /// stored with the chain's state at the byte it stands after. `None` is a
 /// parser that carries nothing.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ParserState(pub Option<Json>);
 

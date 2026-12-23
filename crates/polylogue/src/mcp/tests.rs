@@ -895,7 +895,7 @@ fn typed_acceptance_failure_answers_without_a_daemon() {
 /// the list of what is not built appears as an option of its verb.
 #[test]
 fn tool_descriptions_name_only_built_options() {
-    let verbs = crate::daemon::verbs::declarations();
+    let verbs = crate::protocol::verbs::declarations();
     for tool in tools() {
         let description = tool["description"].as_str().unwrap();
         for line in description.lines() {
@@ -934,7 +934,7 @@ fn tool_descriptions_name_only_built_options() {
         .iter()
         .map(|tool| tool["description"].as_str().unwrap().to_owned())
         .collect();
-    for verb in crate::daemon::verbs::declarations().verbs() {
+    for verb in crate::protocol::verbs::declarations().verbs() {
         if verb.offered_to_agents() {
             assert!(
                 all.contains(&format!("  {}(", verb.verb())),

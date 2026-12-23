@@ -7,9 +7,6 @@ fn claude_code_harness() -> crate::hook::Harness {
     crate::hook::Harness::ClaudeCode
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NoArguments {}
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Daemon {

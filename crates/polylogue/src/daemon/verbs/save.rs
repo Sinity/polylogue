@@ -1,7 +1,6 @@
 //! `save [NAME]`: name the question and keep this line's rows; `--watch`
 //! also watches the question.
 use super::{RowRule, Selection, StepDone, Verb};
-use crate::commands::ToolAccess;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::service::handlers;
@@ -11,15 +10,7 @@ use crate::protocol::steps::SaveStep;
 pub(crate) struct Save;
 impl Verb for Save {
     type Step = SaveStep;
-    const NAME: &'static str = "save";
     const ROWS: RowRule = RowRule::Any;
-    const ACCESS: ToolAccess = ToolAccess::Write;
-    const EXAMPLES: &'static [&'static str] = &[
-        "polylogue 'tool_calls where outcome:error since:7d' save failing-calls",
-        "polylogue 'sessions where outlier:true' save outliers --watch --hold 20m --notify",
-        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --section Sessions --as card",
-        "polylogue 'sessions where repo:morrow since:7d' save page:morrow-week --live --as table",
-    ];
     fn run(step: SaveStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
         if on_page(&step)? {
             return super::page::save(&step, selection, call);
@@ -146,7 +137,7 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
         let catalog = polylogue_query::catalog::catalog(&[]);
         let captured = if crate::commands::is_cli_command(name) {
             Some("command")
-        } else if crate::daemon::verbs::declarations()
+        } else if crate::protocol::verbs::declarations()
             .verbs()
             .iter()
             .any(|verb| verb.verb() == name)
@@ -207,7 +198,7 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
             .or_else(|| selection.query_text())
             .unwrap_or_else(|| "QUERY".into());
         let line =
-            crate::cli::line::shell_line(&[query, "save".into(), "NAME".into(), "--watch".into()]);
+            crate::print::shell_line(&[query, "save".into(), "NAME".into(), "--watch".into()]);
         return Err(Failure::bad_request(format!(
             "a watch needs a name: {line}"
         )));

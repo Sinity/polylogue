@@ -226,8 +226,20 @@ impl ResidentSet {
     }
 }
 
-/// What the resident set holds and how often reads found it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What the resident set holds and how often reads found it
+/// (docs/operations.md, The daemon's cache).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
 pub struct ResidentSummary {
     /// The bytes it may hold now.
     pub budget_bytes: u64,

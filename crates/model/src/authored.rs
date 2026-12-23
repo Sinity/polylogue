@@ -16,7 +16,7 @@ stored_names! {
 }
 
 /// Computed from the local bundle ingress and authenticated importing channel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportAttribution {
     /// The receiving machine, computed by the import boundary.
     pub machine: String,

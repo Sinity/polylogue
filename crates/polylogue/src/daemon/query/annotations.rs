@@ -2,6 +2,7 @@
 //! signal definitions. Every caller sees the same current revisions and visibility.
 
 use super::{QueryRequest, run};
+use crate::protocol::ProductCode as _;
 use polylogue_model::{Reference, RevisionReference, annotation::Annotation};
 use polylogue_store::{Reader, StoreError};
 
@@ -95,7 +96,7 @@ fn page(
             ..QueryRequest::new(text, std::sync::Arc::clone(context))
         },
     )
-    .and_then(|answer| answer.value.into_rows())
+    .and_then(|answer| Ok(answer.value.into_rows()?))
     .map_err(|f| store_error(&f, text))
 }
 
@@ -105,7 +106,7 @@ fn page(
 pub(crate) fn store_error(f: &crate::daemon::Failure, text: &str) -> StoreError {
     let message = format!("annotations query {text:?}: {}", f.message);
     use polylogue_model::Code;
-    match Code::from_name(f.code()) {
+    match f.product_code() {
         Some(Code::DeadlineExceeded) => StoreError::ReadDeadlineExceeded,
         Some(Code::Cancelled) => StoreError::ReadCancelled,
         Some(code) => StoreError::Selection { code, message },

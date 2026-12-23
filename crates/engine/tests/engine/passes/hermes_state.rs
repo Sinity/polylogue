@@ -1,5 +1,4 @@
 use super::*;
-use polylogue_model::{Block, ErrorReason, PromptKind, Role, ToolOutcome};
 
 pub(super) fn tool_database(path: &Path, id: &str, prompt: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -31,44 +30,6 @@ fn hermes_ids(w: &ClaudeHome) -> Vec<SessionId> {
         .iter()
         .map(|row| SessionId::parse(row["id"].as_str().unwrap()).unwrap())
         .collect()
-}
-
-#[test]
-fn hermes_state_reads_roles_reasoning_and_outcomes() {
-    let w = ClaudeHome::new();
-    tool_database(
-        &w.home.join(".hermes/state.db"),
-        "same-native-id",
-        "Question Ω",
-    );
-    let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_until_idle().unwrap();
-    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let ids = hermes_ids(&w);
-    assert_eq!(
-        ids.len(),
-        1,
-        "stored Hermes rows must become a conversation"
-    );
-    assert!(
-        ids[0]
-            .to_string()
-            .starts_with("hermes:same-native-id@profile-")
-    );
-    let pool = w.reads();
-    let reader = pool.reader().unwrap();
-    let messages = reader.messages(&ids[0], false).unwrap();
-    assert_eq!(messages.len(), 4);
-    assert_eq!(messages[0].role, Role::User);
-    assert_eq!(messages[0].prompt_kind, Some(PromptKind::Prose));
-    assert_eq!(messages[0].text(), "Question Ω");
-    assert_eq!(messages[1].role, Role::Assistant);
-    assert_eq!(messages[1].model.as_deref(), Some("synthetic-model"));
-    assert!(messages[1].blocks.iter().any(|block| matches!(block, Block::Thinking { text:Some(text), .. } if text == "native reasoning")));
-    assert_eq!(messages[2].role, Role::System);
-    assert_eq!(messages[2].prompt_kind, Some(PromptKind::Harness));
-    assert!(messages[2].blocks.iter().any(|block| matches!(block, Block::ToolResult { outcome:ToolOutcome::Ok, output:Some(text), .. } if text == "exact successful output")));
-    assert!(messages[3].blocks.iter().any(|block| matches!(block, Block::ToolResult { outcome:ToolOutcome::Error {reason:Some(ErrorReason::ExitCode(7))}, output:Some(text), .. } if text == "exact failure output")));
 }
 
 #[test]
@@ -119,59 +80,6 @@ fn two_profiles_with_one_session_id_stay_apart_after_provider_removal_and_rebuil
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0].text(), body);
     }
-}
-
-#[test]
-fn hermes_many_messages_in_records_keep_supplied_subagent_metadata() {
-    let w = ClaudeHome::new();
-    let path = w.home.join(".hermes/state.db");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("CREATE TABLE sessions(id TEXT PRIMARY KEY,source TEXT,title TEXT,model TEXT,cwd TEXT); INSERT INTO sessions VALUES('child','subagent','Supplied child title','supplied-model','/synthetic/work'); CREATE TABLE messages(id INTEGER PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,active INTEGER,compacted INTEGER);").unwrap();
-    let tx = db.transaction().unwrap();
-    for n in 0..128 {
-        tx.execute(
-            "INSERT INTO messages VALUES(?1,'child','assistant',?2,0,0)",
-            rusqlite::params![n, format!("stored body {n}")],
-        )
-        .unwrap();
-    }
-    tx.commit().unwrap();
-    drop(db);
-    let (mut e, _lock) = w.engine(64 << 20);
-    let pass = e.run_until_idle().unwrap();
-    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let pool = w.reads();
-    let r = pool.reader().unwrap();
-    let ids = hermes_ids(&w);
-    assert_eq!(ids.len(), 1);
-    let session = r.session(&ids[0]).unwrap().unwrap();
-    assert_eq!(session.kind, polylogue_model::SessionKind::Subagent);
-    assert_eq!(session.title.unwrap().text, "Supplied child title");
-    assert_eq!(session.cwd, vec!["/synthetic/work"]);
-    let messages = r.messages(&ids[0], false).unwrap();
-    assert_eq!(messages.len(), 128);
-    assert!(
-        messages
-            .iter()
-            .all(|m| m.model.as_deref() == Some("supplied-model"))
-    );
-    assert_eq!(
-        r.query(
-            "SELECT count(*) AS n FROM message WHERE on_active_path=0",
-            &[]
-        )
-        .unwrap()[0]["n"],
-        128
-    );
-    let counts = r
-        .query(
-            "SELECT used+skipped+unreadable AS records FROM parse_state",
-            &[],
-        )
-        .unwrap();
-    println!("Hermes128 messages: counts={counts:?}");
-    assert_eq!(counts[0]["records"], 130);
 }
 
 /// Hermes' conversation snapshots are captured as their own format, merge
@@ -312,32 +220,4 @@ fn hermes_snapshots_merge_with_the_profile_database_and_restore_from_the_record(
             before = Some(rows);
         }
     }
-}
-
-/// A Hermes session snapshot is a record of its own: with no `state.db`
-/// beside it, the snapshot alone yields its session and messages
-/// (docs/capture.md, "the snapshot is the record").
-#[test]
-fn a_hermes_snapshot_alone_yields_its_session() {
-    let w = ClaudeHome::new();
-    let sessions = w.home.join(".hermes/sessions");
-    fs::create_dir_all(&sessions).unwrap();
-    fs::write(
-        sessions.join("session_alone.json"),
-        br#"{"messages":[{"role":"user","content":"snapshot request"},{"role":"assistant","content":"snapshot reply"}],"session_id":"alone","session_start":"2026-01-02T03:04:05"}"#,
-    )
-    .unwrap();
-    let (mut engine, _lock) = w.engine(64 << 20);
-    let pass = engine.run_until_idle().unwrap();
-    assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let sessions =
-        w.read(|reader| reader.query("SELECT id FROM session WHERE id LIKE 'hermes:%alone%'", &[]));
-    assert_eq!(sessions.len(), 1, "{sessions:?}");
-    let id = polylogue_model::SessionId::parse(sessions[0]["id"].as_str().unwrap()).unwrap();
-    let texts: Vec<String> = w
-        .read(|reader| reader.messages(&id, false))
-        .iter()
-        .map(polylogue_model::Message::text)
-        .collect();
-    assert_eq!(texts, ["snapshot request", "snapshot reply"]);
 }

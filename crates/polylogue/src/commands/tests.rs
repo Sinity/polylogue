@@ -415,7 +415,7 @@ fn no_flag_name_has_two_units() {
             note(name, unit(property), command.name.to_owned());
         }
     }
-    let steps = crate::daemon::verbs::declarations();
+    let steps = crate::protocol::verbs::declarations();
     for verb in steps.verbs() {
         if let Some(properties) = verb.input_schema()["properties"].as_object() {
             for (name, property) in properties {

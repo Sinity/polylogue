@@ -28,7 +28,7 @@ impl SourceOutput {
 }
 
 /// Semantic identity excludes display names and the clock of an execution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryObject {
     pub id: QueryId,
@@ -44,7 +44,7 @@ pub struct QueryObject {
 }
 
 /// The complete semantic body of a dependency, addressed by its own hash.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedQueryDefinition {
     pub query_id: QueryId,
@@ -149,7 +149,7 @@ pub enum ExecutionPresentation {
 
 /// An exact object read has no semantic query or invented query identity.
 /// Serialized fields record inputs; only a current pinned Reader derives them.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObjectExecutionBinding {
     pub reference: crate::Reference,
@@ -208,7 +208,7 @@ run_outcomes! {
 }
 
 /// One accepted execution. Authorship is computed at the daemon boundary.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRun {
     pub id: crate::RunId,
@@ -221,7 +221,7 @@ pub struct QueryRun {
 }
 
 /// The inputs an execution ran with.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunBinding {
     /// An ordered population accepted for finite reading without a query.
@@ -236,7 +236,7 @@ pub enum RunBinding {
     },
 }
 /// The displayed identity of the accepted selection and its ordered exact targets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixedReadPopulation {
     pub identity: QueryId,
@@ -255,13 +255,6 @@ impl FixedReadPopulation {
 
 impl RunBinding {
     pub fn original(&self) -> Option<&ExecutionBinding> {
-        match self {
-            Self::Original { execution } => Some(execution),
-            Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
-        }
-    }
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn original_mut(&mut self) -> Option<&mut ExecutionBinding> {
         match self {
             Self::Original { execution } => Some(execution),
             Self::OriginalObject { .. } | Self::FixedRead { .. } => None,
@@ -287,7 +280,7 @@ impl QueryRun {
 }
 
 /// Completion never replaces the immutable execution inputs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRunOutcome {
     pub run: crate::RunId,
@@ -353,7 +346,7 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
 }
 
 /// Composition is recorded in semantic query coordinates, not mutable names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "how", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryEdge {
     Saved { query: QueryId },

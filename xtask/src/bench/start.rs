@@ -5,8 +5,8 @@
 //! second warm. The daemon's own opening steps (`opening: STEP took N s`
 //! in its log) are copied into the results.
 use super::cold::{self, Run};
-use super::daemon::{self, Limits, Wrapper};
 use super::results::{self, Figures, Results};
+use super::unit::{self, Limits, Wrapper};
 use serde_json::json;
 use std::{
     fs,
@@ -34,7 +34,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub cpus: Option<String>,
     #[command(flatten)]
-    pub priority: super::daemon::Priority,
+    pub priority: super::unit::Priority,
 }
 
 pub fn run(
@@ -105,7 +105,7 @@ pub fn run(
             format!("{phase}.instructions"),
             fs::read_to_string(run.dir.join(format!("perf-stat.csv-{segment}")))
                 .ok()
-                .and_then(|text| daemon::perf_instructions(&text)),
+                .and_then(|text| unit::perf_instructions(&text)),
         );
         figures.work(
             format!("{phase}.read_bytes"),
@@ -117,7 +117,7 @@ pub fn run(
         );
         figures.time(format!("{phase}.first_status_seconds"), Some(first_status));
         figures.time(format!("{phase}.first_read_seconds"), Some(first_read));
-        let steps = daemon::opening_stages(&daemon::log_after(&run.log, mark));
+        let steps = unit::opening_stages(&unit::log_after(&run.log, mark));
         for (step, seconds) in &steps {
             figures.time(format!("{phase}.opening.{step}"), Some(*seconds));
         }

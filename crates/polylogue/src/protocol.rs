@@ -1,4 +1,9 @@
 //! Product failure codes classified once into the shared transport contract.
+/// The arguments of an operation that takes none.
+#[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoArguments {}
+
 pub mod acts;
 pub mod browser;
 pub mod complete {
@@ -309,6 +314,7 @@ pub mod stream {
     }
 }
 
+pub mod verbs;
 pub mod wire;
 use command_surface::{Answer, Failure, FailureKind, InputSpan};
 
@@ -403,6 +409,23 @@ pub fn failure(code: polylogue_model::Code, message: impl Into<String>) -> Failu
         failure.retryable = true;
     }
     failure
+}
+
+/// The product code of a failure, which the shared envelope carries by name:
+/// a caller compares codes, never their spelling.
+pub trait ProductCode {
+    /// `None` for a code this build does not know.
+    fn product_code(&self) -> Option<polylogue_model::Code>;
+
+    fn is(&self, code: polylogue_model::Code) -> bool {
+        self.product_code() == Some(code)
+    }
+}
+
+impl ProductCode for Failure {
+    fn product_code(&self) -> Option<polylogue_model::Code> {
+        polylogue_model::Code::from_name(self.code.as_deref()?)
+    }
 }
 
 /// The refusal of a designed use the build does not have yet, at the branch

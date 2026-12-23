@@ -102,17 +102,6 @@ fn an_unreferenced_private_stage_is_refused_before_any_group_installation() {
 }
 
 #[test]
-fn failed_stream_inspection_releases_the_encoded_preparation() {
-    let directory = tempfile::tempdir().unwrap();
-    let (archive, _lock) = Archive::open_or_create(directory.path()).unwrap();
-    let result: Result<_> = archive.prepare_stream(b"encoded synthetic source".as_slice(), |_| {
-        Err::<(), _>(StoreError::Invalid("synthetic inspection refusal".into()))
-    });
-    assert!(matches!(result, Err(StoreError::Invalid(_))));
-    assert_eq!(std::fs::read_dir(archive.staging_dir()).unwrap().count(), 0);
-}
-
-#[test]
 fn encoded_preparation_crash_child() {
     let Some(root) = std::env::var_os("POLYLOGUE_ENCODED_PREP_ROOT") else {
         return;

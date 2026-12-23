@@ -79,7 +79,7 @@ fn stored_attachment_metadata_keeps_the_original_descriptor() {
             rows.selection.as_deref(),
             Some(format!("attachment:{message}#0").as_str())
         );
-        let [crate::protocol::line::Step::Read(read)] = rows.steps.as_slice() else {
+        let [crate::protocol::verbs::Step::Read(read)] = rows.steps.as_slice() else {
             panic!("an attachment opens with one read: {:?}", rows.steps);
         };
         let reader = daemon.daemon.reads.reader().unwrap();
