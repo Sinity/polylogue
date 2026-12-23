@@ -545,8 +545,6 @@ pub enum BundleError {
     SelectionIdentityMismatch,
     #[error("cannot encode a fixed read population: {0}")]
     SelectionEncoding(String),
-    #[error("bundle read position is invalid")]
-    InvalidPosition,
     #[error("bundle declares blob records while with_blobs is false")]
     BlobFlagMismatch,
     #[error("invalid bundle read options: {0}")]
@@ -668,14 +666,6 @@ impl Manifest {
     pub fn validate(&self) -> Result<(), BundleError> {
         Self::check_version(&self.format, self.version)?;
         self.selection.validate()?;
-        if self.read_position.index_instance.is_empty()
-            || self.read_position.index < 0
-            || self.read_position.inputs < 0
-            || self.read_position.authored < 0
-            || self.read_position.queries < 0
-        {
-            return Err(BundleError::InvalidPosition);
-        }
         if self.counts.blobs > 0 && !self.flags.with_blobs {
             return Err(BundleError::BlobFlagMismatch);
         }

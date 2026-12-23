@@ -18,14 +18,14 @@ fn encoding_scratch_is_seekable_and_unlinked() {
     spool.read_to_end(&mut body).unwrap();
     assert_eq!(body, bytes);
 
-    let (prepared, ()) = archive
-        .prepare_stream(&bytes[..], |reader| {
-            let mut decoded = Vec::new();
-            reader.read_to_end(&mut decoded)?;
-            assert_eq!(decoded, bytes);
-            Ok(())
-        })
+    let prepared = archive.prepare_bytes(&bytes[..]).unwrap();
+    let mut decoded = Vec::new();
+    prepared
+        .reader()
+        .unwrap()
+        .read_to_end(&mut decoded)
         .unwrap();
+    assert_eq!(decoded, bytes);
     assert_eq!(prepared.hash(), BlobHash::of(bytes));
     drop(prepared);
     assert!(

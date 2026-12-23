@@ -4,6 +4,7 @@ use super::printed;
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
 use crate::daemon::verbs::StepDone;
+use crate::protocol::ProductCode as _;
 
 use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
@@ -76,7 +77,7 @@ pub(crate) fn read(
         .accepted_request()
         .map_or(Default::default(), |r| r.deadline);
     match render(&mut request, reference, call, &context, deadline) {
-        Err(mut failure) if failure.code() == Code::StaleCursor.as_str() => {
+        Err(mut failure) if failure.is(Code::StaleCursor) => {
             // Restart just this read. Earlier steps may have changed the Page.
             let restart =
                 crate::daemon::verbs::read::ready_read(&request, None, &context, deadline)?;
@@ -328,7 +329,7 @@ fn ends_the_read(failure: &Failure) -> bool {
         Code::Internal,
     ]
     .iter()
-    .any(|code| code.as_str() == failure.code())
+    .any(|code| failure.is(*code))
 }
 
 /// Contents never runs a question or loads a saved table.

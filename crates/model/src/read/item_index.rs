@@ -30,7 +30,7 @@ stored_names! {
 }
 
 /// The context facts an in-place event carries for composition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Boundary {
     /// Everything before is replaced by the summary that follows.
@@ -51,7 +51,7 @@ impl Boundary {
 }
 
 /// One index entry. Everything here is known without decoding a body again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IndexEntry {
     pub key: EntryKey,

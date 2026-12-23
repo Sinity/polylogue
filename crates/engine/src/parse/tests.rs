@@ -1,5 +1,4 @@
 mod appends;
-mod pi;
 
 use polylogue_testkit::{ClaudeHome, claude_user};
 

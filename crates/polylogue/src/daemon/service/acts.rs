@@ -59,7 +59,7 @@ pub(crate) struct MailClaim;
 impl Operation for MailClaim {
     type Arguments = Claim;
     type Reply = ClaimedDeliveries;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::claimed;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::claimed;
     fn policy(_: &Claim, channel: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         hook_only("internal mail-claim", channel)?;
         Ok(Policy::WRITE)
@@ -76,7 +76,7 @@ pub(crate) struct StandingPermission;
 impl Operation for StandingPermission {
     type Arguments = Permission;
     type Reply = PermissionDecision;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::decided;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::decided;
     fn policy(
         _: &Permission,
         channel: polylogue_model::authorship::Channel,
@@ -110,7 +110,7 @@ pub(crate) struct StartSession;
 impl Operation for StartSession {
     type Arguments = Start;
     type Reply = StartReply;
-    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::cli::print::start;
+    const PRINT: fn(&Self::Reply, TextStyle) -> String = crate::print::start;
     fn policy(_: &Start, _: polylogue_model::authorship::Channel) -> Result<Policy, Failure> {
         Ok(Policy::WRITE)
     }

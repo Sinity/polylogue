@@ -1,7 +1,7 @@
 //! Drive consent and revocation use the collector's one credential file.
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 pub(crate) use polylogue_engine::collectors::drive::SCOPE;
-use polylogue_engine::collectors::drive::{AuthorizedUser, token_path};
+use polylogue_engine::collectors::drive::{AuthorizedUser, http_reason, token_path};
 use reqwest::Url;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -55,16 +55,12 @@ impl Drive {
     ) -> io::Result<Installation> {
         let path = token_path(state);
         let directory = path.parent().unwrap_or(state).to_path_buf();
-        let agent = ureq::Agent::new_with_config(
-            ureq::Agent::config_builder()
-                // The deadline bounds the consent wait; each HTTP call has its own bound.
-                .timeout_global(Some(
-                    wait.map_or(HTTP_TIMEOUT, |duration| duration.min(HTTP_TIMEOUT)),
-                ))
-                .http_status_as_error(false)
-                .max_redirects(0)
-                .build(),
-        );
+        let client = reqwest::blocking::Client::builder()
+            // The deadline bounds the consent wait; each HTTP call has its own bound.
+            .timeout(wait.map_or(HTTP_TIMEOUT, |duration| duration.min(HTTP_TIMEOUT)))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| io::Error::other(http_reason(error)))?;
         let existing = match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(io::Error::other(
@@ -94,18 +90,18 @@ impl Drive {
             if dry_run {
                 return Ok(Installation::RemovalDryRun { path });
             }
-            let mut response = agent
+            let response = client
                 .post(&self.revoke)
-                .send_form([("token", user.refresh_token.as_str())])
-                .map_err(|error| io::Error::other(format!("Drive revocation failed: {error}")))?;
+                .form(&[("token", user.refresh_token.as_str())])
+                .send()
+                .map_err(|error| {
+                    io::Error::other(format!("Drive revocation failed: {}", http_reason(error)))
+                })?;
             let status = response.status();
             let failure = if status.is_success() {
                 serde_json::Value::Null
             } else {
-                response
-                    .body_mut()
-                    .read_json::<serde_json::Value>()
-                    .unwrap_or_default()
+                response.json::<serde_json::Value>().unwrap_or_default()
             };
             let invalid_token = status == 400
                 && failure.get("error").and_then(serde_json::Value::as_str)
@@ -147,28 +143,33 @@ impl Drive {
         (self.browser)(url.as_str())?;
         let code = callback.code(wait)?;
         let client_secret = client_secret.filter(|secret| !secret.trim().is_empty());
-        let mut response = agent
+        let response = client
             .post(&self.token)
-            .send_form(exchange_form(
+            .form(&exchange_form(
                 client_id,
                 client_secret,
                 &code,
                 &verifier,
                 &redirect,
             ))
-            .map_err(|error| io::Error::other(format!("Drive token exchange failed: {error}")))?;
+            .send()
+            .map_err(|error| {
+                io::Error::other(format!(
+                    "Drive token exchange failed: {}",
+                    http_reason(error)
+                ))
+            })?;
         let status = response.status();
         if !status.is_success() {
-            let failure = response
-                .body_mut()
-                .read_json::<serde_json::Value>()
-                .unwrap_or_default();
+            let failure = response.json::<serde_json::Value>().unwrap_or_default();
             return Err(io::Error::other(format!(
                 "Drive token exchange returned HTTP {status}{}",
                 provider_reason(&failure)
             )));
         }
-        let value: serde_json::Value = response.body_mut().read_json().map_err(io::Error::other)?;
+        let value: serde_json::Value = response
+            .json()
+            .map_err(|error| io::Error::other(http_reason(error)))?;
         if let Some(scope) = value.get("scope").and_then(serde_json::Value::as_str)
             && !scope.split_whitespace().any(|scope| scope == SCOPE)
         {

@@ -164,7 +164,6 @@ fn a_1030_session_chain_has_no_depth_or_call_stack_cutoff() {
             .map(|i| format!("message {i}"))
             .collect::<Vec<_>>()
     );
-    assert_eq!(r.message_keys_with_parents(&id).unwrap().len(), 1030);
     let sql = format!(
         "SELECT {} AS cost FROM session s WHERE s.id='claude-code:s1029'",
         crate::session_sql::cost_with_parents("s")
@@ -224,10 +223,6 @@ fn unknown_branch_points_never_substitute_the_full_parent() {
         assert_eq!(texts(&selected), ["available child"]);
         assert!(matches!(
             r.messages(&id, true),
-            Err(StoreError::IncompleteParents(_))
-        ));
-        assert!(matches!(
-            r.message_keys_with_parents(&id),
             Err(StoreError::IncompleteParents(_))
         ));
         assert_eq!(r.messages(&id, false).unwrap()[0].text(), "available child");

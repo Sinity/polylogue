@@ -26,10 +26,10 @@ form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", default-features = false, features = ["sink", "std"] }
 futures-core = { version = "0.3" }
 futures-io = { version = "0.3" }
+futures-sink = { version = "0.3" }
 futures-util = { version = "0.3", features = ["channel", "io", "sink"] }
 getrandom-6f8ce4dd05d13bba = { package = "getrandom", version = "0.2", default-features = false, features = ["std"] }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher", "inline-more"] }
-httparse = { version = "1" }
 indexmap = { version = "2", features = ["serde"] }
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
 memchr = { version = "2" }
@@ -83,8 +83,12 @@ chrono = { version = "0.4", default-features = false, features = ["now", "serde"
 futures-channel = { version = "0.3" }
 getrandom-468e82937335b1c9 = { package = "getrandom", version = "0.3", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy", "http1", "server", "service"] }
 linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", default-features = false, features = ["stdio"] }
+sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
+tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 ### END HAKARI SECTION

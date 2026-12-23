@@ -1,25 +1,12 @@
 //! Checked attachment bytes through the usual application operation.
 use super::service::{Daemon, error, store_error};
+use crate::protocol::line::BytePage;
 use base64::Engine as _;
 use command_surface::Answer;
 use polylogue_model::read::{CursorError, CursorSeal};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct BytePage {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub descriptor: Option<polylogue_store::assets::AttachmentResolution>,
-    /// Receiving member input; inline bytes belong to the selected source slot.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<String>,
-    pub blob: polylogue_model::BlobHash,
-    pub size: u64,
-    pub offset: u64,
-    pub content_base64: String,
-    pub next: Option<String>,
-}
 
 /// Names attachment cursors in the seal, so no other cursor opens as one.
 const SEAL_DOMAIN: &[u8] = b"polylogue.attachment-cursor\0";

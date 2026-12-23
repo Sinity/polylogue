@@ -53,7 +53,7 @@ impl Event {
 }
 
 /// Provider context metadata normalized once, while reading the source.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactionBoundary {
     pub summary: Option<MessageId>,
@@ -72,14 +72,14 @@ pub struct CompactionBoundary {
     pub replacement_history: Json,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeptRange {
     pub first: MessageId,
     pub last: MessageId,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MicrocompactionBoundary {
     pub tokens_saved: Option<u64>,

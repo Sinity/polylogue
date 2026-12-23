@@ -90,7 +90,7 @@ fn read_keeps_its_directory_and_format() {
     assert_eq!(line.steps[0].to, Some(Destination::Dir("out/".into())));
     let request = super::super::run_line::request(&line).unwrap();
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
-    let [crate::protocol::line::Step::Read(step)] = rows.steps.as_slice() else {
+    let [crate::protocol::verbs::Step::Read(step)] = rows.steps.as_slice() else {
         panic!("one read")
     };
     assert_eq!(step.format.as_deref(), Some("jsonl"));
@@ -461,7 +461,7 @@ fn every_docs_example_parses() {
     }
     assert_eq!(
         verbs,
-        crate::daemon::verbs::declarations()
+        crate::protocol::verbs::declarations()
             .verbs()
             .iter()
             .map(|verb| verb.verb().to_owned())
@@ -651,8 +651,8 @@ fn every_listed_command_has_an_example() {
 
 #[test]
 fn every_verb_example_parses() {
-    for verb in crate::daemon::verbs::declarations().verbs() {
-        let examples = crate::daemon::verbs::examples(verb.verb());
+    for verb in crate::protocol::verbs::declarations().verbs() {
+        let examples = crate::protocol::verbs::examples(verb.verb());
         assert!((1..=4).contains(&examples.len()), "{}", verb.verb());
         for line in examples {
             let (words, bytes) = shell_arguments(line);

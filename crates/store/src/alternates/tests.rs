@@ -397,22 +397,11 @@ fn live_alternate_reads_use_one_source_snapshot_and_search_the_committed_text() 
             .id,
         "first",
     );
-    let mut hits = Vec::new();
-    reader
-        .visit_alternate_search("uniqueword", Some("pl"), |hit| {
-            hits.push(hit.part.body);
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(hits, ["uniqueword"]);
-    let mut hits = 0;
-    reader
-        .visit_alternate_search("uniqueword", Some("en"), |_| {
-            hits += 1;
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(hits, 0);
+    let hits = |language| {
+        crate::fixture::options::alternates_holding(&reader, "uniqueword", language).len()
+    };
+    assert_eq!(hits("pl"), 1);
+    assert_eq!(hits("en"), 0);
     drop(reader);
     archive
         .writer

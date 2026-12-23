@@ -216,7 +216,7 @@ fn assert_read_command(html: &str, selection: &str) {
         rows,
         crate::protocol::line::Rows {
             selection: Some(selection.into()),
-            steps: vec![crate::protocol::line::Step::Read(Default::default())],
+            steps: vec![crate::protocol::verbs::Step::Read(Default::default())],
             ..Default::default()
         }
     );
