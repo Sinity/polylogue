@@ -3,6 +3,7 @@
 //! temporary archive: tests hand it parsed records and read back what the
 //! writer and the derive step made of them.
 
+pub mod arrivals;
 pub mod authored;
 pub mod notices;
 pub mod old_deliveries;

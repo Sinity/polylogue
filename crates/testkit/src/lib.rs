@@ -6,6 +6,8 @@
 //! - [`ClaudeHome`]: an empty home with one Claude Code project directory,
 //!   for tests that write their own session lines
 //!   ([`claude_user`], [`claude_assistant`]).
+//! - [`FileCase`]: files and the answer a reader gets, checked however the
+//!   files arrive ([`schedule`]).
 //! - [`daemon`]: the shipped `polylogue` binary driven as a black box, for
 //!   the end-to-end tests and the benchmark harness alike.
 
@@ -14,14 +16,17 @@ mod bundle;
 mod claude_home;
 pub mod codex;
 pub mod daemon;
+mod file_case;
 mod morrow;
 pub mod read;
+pub mod schedule;
 pub mod view;
 
 pub use activity::{Activity, File, Transcript};
 pub use bundle::session_bundle;
 pub use claude_home::{
-    ClaudeHome, claude_assistant, claude_user, delete_index, install_empty_index,
+    ClaudeHome, claude_assistant, claude_file, claude_user, delete_index, install_empty_index,
 };
+pub use file_case::{FileCase, Schedules, check};
 pub use morrow::{Morrow, MorrowSet, morrow_dir, session, short};
 pub use view::View;

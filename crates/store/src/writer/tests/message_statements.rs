@@ -1610,14 +1610,14 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
         [json!({"pieces":2})]
     );
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     replace(&w, make("second", None, 0));
     replace(&w, make("third", None, 0));
     assert_eq!(texts(&w), ["final\n\nfinal"]);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     assert_eq!(
@@ -1726,7 +1726,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
             vec![json!({"parse_holds":1}); 2 + competing_count]
         );
         assert_eq!(
-            super::reparse::text_storage(w),
+            crate::fixture::arrivals::text_storage(w),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
         assert_eq!(
@@ -1867,7 +1867,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
     assert_eq!(record().batches - before, 2);
     let counts = |expected| {
         assert_eq!(
-            super::reparse::text_storage(&w),
+            crate::fixture::arrivals::text_storage(&w),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
         assert_eq!(
@@ -2022,7 +2022,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     assert_eq!(rows(&w, SHOWN), before);
     assert_eq!(unselected(&w), 0);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
     w.writer.send(next).unwrap();
@@ -2031,7 +2031,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     assert_eq!(unselected(&w), before.len());
     assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
@@ -2064,13 +2064,13 @@ fn fresh_index(w: &TestArchive, sources: &[Batch]) -> TestArchive {
     let fresh = test_archive();
     publish(&fresh, sources, |input| retained_bytes(w, input));
     for archive in [w, &fresh] {
-        super::recompute::settled(archive);
+        crate::fixture::arrivals::settled(archive);
         assert_eq!(
-            super::reparse::text_storage(archive),
+            crate::fixture::arrivals::text_storage(archive),
             json!([{"texts":0,"wrong_owner_counts":0}])
         );
     }
-    assert_eq!(super::arrival_orders::differences(w, &fresh), "");
+    assert_eq!(crate::fixture::arrivals::differences(w, &fresh), "");
     fresh
 }
 

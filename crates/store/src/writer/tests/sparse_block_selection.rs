@@ -52,7 +52,7 @@ fn write(w: &TestArchive, mut batch: Batch) {
     // Statements that each hold some of a message's blocks are kept apart
     // from its block rows; each text is held by exactly those that list it.
     assert_eq!(
-        super::reparse::text_storage(w),
+        crate::fixture::arrivals::text_storage(w),
         serde_json::json!([{"texts": 0, "wrong_owner_counts": 0}])
     );
 }
@@ -216,11 +216,11 @@ fn partial_statements_of_one_version_give_the_same_rows_in_either_order() {
             let part = selected(&message, ordinals);
             write(&w, projected_batch(input, part.0, part.1));
         }
-        super::recompute::settled(&w);
+        crate::fixture::arrivals::settled(&w);
         w
     };
     assert_eq!(
-        super::arrival_orders::differences(&stored([first, second]), &stored([second, first])),
+        crate::fixture::arrivals::differences(&stored([first, second]), &stored([second, first])),
         ""
     );
 }
@@ -826,7 +826,7 @@ fn a_losing_sparse_version_still_refuses_late_overlap_and_rolls_back_its_unit() 
             [serde_json::json!({"id":"a"}), serde_json::json!({"id":"b"}), serde_json::json!({"id":"main"})]
         );
         assert_eq!(
-            super::reparse::text_storage(&w),
+            crate::fixture::arrivals::text_storage(&w),
             serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
         );
     }
@@ -915,7 +915,7 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
     });
     assert_eq!(current(&w, &id), expected);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         serde_json::json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
