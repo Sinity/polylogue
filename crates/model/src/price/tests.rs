@@ -91,9 +91,11 @@ fn claude_thinking_is_priced_once() {
 fn the_models_in_use_are_priced() {
     let c = Catalog::builtin();
     for (model, input, output) in [
+        ("claude-opus-5-6", 4_000_000, 20_000_000),
         ("claude-opus-5-5", 4_000_000, 20_000_000),
         ("claude-opus-5", 5_000_000, 25_000_000),
         ("claude-fable-5-1", 10_000_000, 50_000_000),
+        ("claude-sonnet-5-6", 2_000_000, 10_000_000),
         ("claude-sonnet-5-5", 2_000_000, 10_000_000),
         ("claude-haiku-5-5", 100_000, 500_000),
         ("gpt-6.1-sol", 2_000_000, 10_000_000),
@@ -104,6 +106,9 @@ fn the_models_in_use_are_priced() {
         ("gpt-6.3-astra", 8_000_000, 40_000_000),
         ("gpt-6.1-terra", 1_000_000, 5_000_000),
         ("gemini-3.8-flash", 750_000, 3_750_000),
+        ("gemini-4-carbon", 4_000_000, 20_000_000),
+        ("gemini-4-neon", 3_000_000, 15_000_000),
+        ("gemini-4-hydrogen", 1_500_000, 7_500_000),
     ] {
         assert_eq!(
             c.price(model, None).map(|price| (
@@ -381,6 +386,16 @@ fn listed_cache_reads_and_dated_tier_multipliers_price_as_listed() {
     let gemini = |when: &str| c.cost_nusd(Some("gemini-3.8-flash"), Some(day(when)), &output);
     assert_eq!(gemini("2026-12-31"), Some(3_750_000_000));
     assert_eq!(gemini("2027-01-01"), Some(7_500_000_000));
+    // Gemini 4 bills cache writes from 2027-01-12, at 1.25x input ($5).
+    let write = usage(0, None, Some(1_000_000), 0);
+    let carbon = |when: &str| c.price_response(Some("gemini-4-carbon"), Some(day(when)), &write);
+    assert_eq!(
+        carbon("2027-01-11"),
+        Err(Unpriced::NoRate {
+            tokens: TokenKind::CacheWrite
+        })
+    );
+    assert_eq!(carbon("2027-01-12"), Ok(5_000_000_000));
     // Gemini 3.1 Pro switches to its long-context rates above 200K.
     let long = usage(200_001, None, None, 0);
     assert_eq!(
@@ -472,16 +487,21 @@ fn an_unpriced_response_names_its_reason() {
 #[test]
 fn an_effort_suffix_names_the_base_model() {
     let c = Catalog::builtin();
-    for model in ["claude-sonnet-5-5-medium", "claude-sonnet-5-5-xhigh"] {
+    for (model, input) in [
+        ("claude-sonnet-5-5-medium", 2_000_000),
+        ("claude-sonnet-5-5-xhigh", 2_000_000),
+        ("gemini-4-neon-high", 3_000_000),
+    ] {
         assert_eq!(
             c.price(model, None).map(|p| p.input.pico_usd_per_token()),
-            Some(2_000_000),
+            Some(input),
             "{model}"
         );
     }
     // Only a known effort is removed, and only to a priced base.
     assert!(c.price("claude-sonnet-5-5-turbo", None).is_none());
-    assert!(c.price("gemini-4-neon-medium", None).is_none());
+    // OpenAI's chat-app names are not API models with an effort.
+    assert!(c.price("gpt-6-sol-high", None).is_none());
 }
 
 #[test]
