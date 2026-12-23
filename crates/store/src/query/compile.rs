@@ -149,7 +149,7 @@ pub enum RowKind {
     Distinct { columns: Vec<String> },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Program {
     pub query: String,
     pub row_kind: RowKind,
@@ -194,6 +194,9 @@ pub struct Program {
     pub window: Option<RowWindow>,
     /// `similar:`: the text to embed and rank by.
     pub near: Option<SemanticMatch>,
+    /// The similarities to that text, once [`Program::ranking`] resolved them.
+    #[serde(skip)]
+    pub similarity: Option<std::sync::Arc<crate::vectors::Similarity>>,
     /// The answer rows have their own semantic similarities to count.
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
@@ -867,6 +870,7 @@ impl<'a> Compiler<'a> {
                 .unwrap_or(default_page_size(relation.unit, relation.shape)),
             window: relation.window,
             near: self.similar_text,
+            similarity: None,
             counts_near: relation.counts_near,
             definitions: self.definitions,
             clock: self.opts.clock.clone(),

@@ -262,7 +262,6 @@ pub(super) fn page(
                 snapshot,
                 header,
                 content_hash,
-                None,
                 Some(facts),
                 footer,
             )?;
@@ -298,7 +297,6 @@ pub(super) fn stream(
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,
-                None,
                 Some(facts),
                 footer,
                 output,

@@ -224,11 +224,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for round in 0..2 {
             let query = values.unit(dims);
             let started = Instant::now();
-            let program = polylogue_store::query::compile(text, &options)?;
+            let mut program = polylogue_store::query::compile(text, &options)?;
             let similarity = Arc::new(loaded.similarity(&query)?);
-            let near = |_: &str| Ok(Arc::clone(&similarity));
+            program.similarity = Some(Arc::clone(&similarity));
             let mut rows = 0;
-            reader.visit_query_values(&program, Some(&near), |_| {
+            reader.visit_query_values(&program, |_| {
                 rows += 1;
                 Ok::<_, polylogue_store::StoreError>(if rows == 50 {
                     std::ops::ControlFlow::Break(())

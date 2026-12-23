@@ -983,7 +983,7 @@ fn cached_counts_follow_the_vector_snapshot() {
     // Both counts run after the write notification, but their vectors differ.
     assert_eq!(
         old_reader
-            .with_similarity(old_similarity, || old_reader.query_count(&program))
+            .with_similarity(Some(old_similarity), || old_reader.query_count(&program))
             .unwrap(),
         Some((1, 1))
     );
@@ -992,7 +992,7 @@ fn cached_counts_follow_the_vector_snapshot() {
     let similarity = Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap());
     assert_eq!(
         new_reader
-            .with_similarity(similarity, || new_reader.query_count(&program))
+            .with_similarity(Some(similarity), || new_reader.query_count(&program))
             .unwrap(),
         Some((1, 0))
     );

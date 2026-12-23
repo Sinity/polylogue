@@ -365,11 +365,10 @@ fn visit_retained(
 
 fn capture_matches(
     reader: &Reader<'_>,
-    near: Option<&NearFn<'_>>,
     prepared: &polylogue_store::selection::PreparedSelection<'_>,
 ) -> Result<Option<LineMatches>, Failure> {
     let mut rows = Vec::new();
-    let program = reader.visit_selection_matches(prepared, near, |value| {
+    let program = reader.visit_selection_matches(prepared, |value| {
         rows.push(serde_json::from_value(value).map_err(Failure::internal)?);
         Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
     })?;
@@ -596,13 +595,7 @@ pub(super) fn accept_selection(
         .transpose()?;
     let run = history.as_ref().map(|history| history.id().clone());
     let execute = || {
-        let similarity = prepared.ranking(reader, ask.near)?;
-        let ready = |_: &str| {
-            similarity.clone().ok_or_else(|| {
-                polylogue_store::StoreError::from(polylogue_model::Reason::EmbeddingsOff {})
-            })
-        };
-        let near = ask.near.map(|_| &ready as &NearFn<'_>);
+        prepared.ranking(reader, ask.near)?;
         let program = prepared.program();
         if picking && (!current || !program.incomplete.is_empty()) {
             return Err(Failure::not_yet_available(
@@ -633,7 +626,7 @@ pub(super) fn accept_selection(
             references = Some(fixed.to_vec());
             seen = fixed.len();
         } else if !measure {
-            reader.visit_occurrences(&prepared, near, capture || picking, |ordinal, row| {
+            reader.visit_occurrences(&prepared, capture || picking, |ordinal, row| {
                 seen = ordinal + 1;
                 if let SelectionUse::Gather(send) = &mut usage {
                     let target = row
@@ -704,7 +697,7 @@ pub(super) fn accept_selection(
         let retained = if capture || (!picking && references.as_ref().is_some_and(Vec::is_empty)) {
             let current_fields = current_fields.cloned();
             let matches = if capture && !measure {
-                capture_matches(reader, near, &prepared)?
+                capture_matches(reader, &prepared)?
             } else {
                 None
             };
@@ -712,9 +705,8 @@ pub(super) fn accept_selection(
                 None
             } else {
                 let mut saved = if measure {
-                    reader.with_selection(&prepared, near, |program| {
-                        save_measure(reader, ask, program)
-                    })?
+                    reader
+                        .with_selection(&prepared, |program| save_measure(reader, ask, program))?
                 } else {
                     describe_saved(
                         reader,
@@ -918,14 +910,15 @@ impl PreparedQuery<'_, '_> {
         let Some(explanations) = &self.explanations else {
             return Ok(());
         };
-        let similarity = self.similarity.as_ref();
-        if self.why {
-            explain_counts(self.reader, explanations, similarity, &mut self.answer)?;
-        }
-        if self.empty {
-            name_emptying(self.reader, explanations, similarity, &mut self.answer)?;
-        }
-        Ok(())
+        self.reader.with_similarity(self.similarity.clone(), || {
+            if self.why {
+                explain_counts(self.reader, explanations, &mut self.answer)?;
+            }
+            if self.empty {
+                name_emptying(self.reader, explanations, &mut self.answer)?;
+            }
+            Ok(())
+        })
     }
 
     /// Completes a listing's page with its optional exact count, run on this
@@ -964,11 +957,7 @@ impl PreparedQuery<'_, '_> {
         let Some(program) = count_program else {
             return Ok(answer);
         };
-        let query_count = || reader.query_count(&program);
-        let counts = match similarity {
-            Some(similarity) => reader.with_similarity(similarity, query_count),
-            None => query_count(),
-        }?;
+        let counts = reader.with_similarity(similarity, || reader.query_count(&program))?;
         if let Some((count, without)) = counts {
             match &mut answer.value {
                 crate::protocol::query::Answer::Rows(rows) => {
@@ -1001,15 +990,10 @@ impl PreparedQuery<'_, '_> {
 fn explain_counts(
     reader: &Reader<'_>,
     explanations: &Explanations,
-    similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
     answer: &mut QueryAnswer,
 ) -> Result<(), Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("explanation counts");
-    let count = || why(reader, explanations);
-    let counted = match similarity {
-        Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), count),
-        None => count(),
-    }?;
+    let counted = why(reader, explanations)?;
     let stopped = counted
         .iter()
         .any(|explanation| explanation.matches.is_none() || explanation.of.is_none());
@@ -1039,15 +1023,10 @@ fn note_unfinished_counts(answer: &mut QueryAnswer, query: &str) {
 fn name_emptying(
     reader: &Reader<'_>,
     explanations: &Explanations,
-    similarity: Option<&std::sync::Arc<polylogue_store::vectors::Similarity>>,
     answer: &mut QueryAnswer,
 ) -> Result<(), Failure> {
     polylogue_store::read::limit::ReadLimit::set_stage("emptying conditions");
-    let relax = || polylogue_store::query::execute::relaxations(reader, explanations);
-    let emptied_by = match similarity {
-        Some(similarity) => reader.with_similarity(std::sync::Arc::clone(similarity), relax),
-        None => relax(),
-    }?;
+    let emptied_by = polylogue_store::query::execute::relaxations(reader, explanations)?;
     for relaxation in &emptied_by {
         let mut note = format!(
             "{} emptied the answer: without it {} rows match",
@@ -1343,8 +1322,9 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         .map_err(Failure::internal)?;
     let execute = || {
         let mut context = context;
-        let similarity = page::pin_ranking(&mut context, program.ranking(reader, ask.near)?)
-            .map_err(cursor_failure)?;
+        program.ranking(reader, ask.near)?;
+        page::pin_ranking(&mut context, &mut program.similarity).map_err(cursor_failure)?;
+        let similarity = program.similarity.clone();
         let paging = page::Paging {
             seal: &seal,
             context,
@@ -1362,22 +1342,16 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
             }),
             run,
         };
-        let ready = |_: &str| {
-            similarity.clone().ok_or_else(|| {
-                polylogue_store::StoreError::from(polylogue_model::Reason::EmbeddingsOff {})
-            })
-        };
-        let mut answer =
-            reader.with_query_context(&program, ask.near.map(|_| &ready as &NearFn<'_>), || {
-                answer(
-                    reader,
-                    &program,
-                    &place,
-                    &paging,
-                    resolved,
-                    fixed.map(|references| (references, &opts)),
-                )
-            })?;
+        let mut answer = reader.with_query_context(&program, || {
+            answer(
+                reader,
+                &program,
+                &place,
+                &paging,
+                resolved,
+                fixed.map(|references| (references, &opts)),
+            )
+        })?;
         if ask.cursor.is_some() && call.is_some() {
             answer.value.restore_first_page_count(original_count);
             if original_count.is_some() {

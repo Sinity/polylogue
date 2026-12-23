@@ -112,69 +112,64 @@ fn observe(
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
     let mut value = None;
-    reader.visit_occurrences(
-        &selection,
-        None,
-        true,
-        |_, row| -> Result<_, HeldNoticeBody> {
-            use std::ops::ControlFlow::Continue;
-            let target = row
-                .hit
-                .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
-            let reference = match target {
-                Some(Reference::Session(session)) => {
-                    Reference::Session(reader.logical_root(&session)?).to_string()
-                }
-                Some(Reference::Delivery(id)) => {
-                    if active.author != Author::Shipped
-                        || reader.delivery(&id)?.is_none_or(|(record, _)| {
-                            record.sender == polylogue_model::DeliverySender::Signal
-                        })
-                    {
-                        return Ok(Continue(()));
-                    }
-                    Reference::Delivery(id).to_string()
-                }
-                Some(reference) => reference.to_string(),
-                None => canonical_json::canonical_hash(
-                    "notice-row",
-                    row.identity
-                        .as_ref()
-                        .ok_or("notice result has no stable identity")?,
-                )
-                .map_err(|e| e.to_string())?
-                .to_hex()
-                .to_string(),
-            };
-            if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
-                || !seen.insert(reference.clone())
-            {
-                return Ok(Continue(()));
+    reader.visit_occurrences(&selection, true, |_, row| -> Result<_, HeldNoticeBody> {
+        use std::ops::ControlFlow::Continue;
+        let target = row
+            .hit
+            .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+        let reference = match target {
+            Some(Reference::Session(session)) => {
+                Reference::Session(reader.logical_root(&session)?).to_string()
             }
-            if rows.is_empty() && row.aggregates.len() == 1 {
-                value = row.aggregates.values().next().copied().flatten()
-            } else {
-                value = None
+            Some(Reference::Delivery(id)) => {
+                if active.author != Author::Shipped
+                    || reader.delivery(&id)?.is_none_or(|(record, _)| {
+                        record.sender == polylogue_model::DeliverySender::Signal
+                    })
+                {
+                    return Ok(Continue(()));
+                }
+                Reference::Delivery(id).to_string()
             }
-            let occurrence = Occurrence {
-                id: reference.clone(),
-                period: String::new(),
-            };
-            let observed = evaluator
-                .observed_row(&active.version, &occurrence)
-                .map_or(at, |old| old.observed);
-            rows.push(Row {
-                occurrence,
-                reference,
-                observed,
-                start: None,
-                end: None,
-                origin: Origin::Source,
-                evidence: row.values,
-            });
-            Ok(Continue(()))
-        },
-    )?;
+            Some(reference) => reference.to_string(),
+            None => canonical_json::canonical_hash(
+                "notice-row",
+                row.identity
+                    .as_ref()
+                    .ok_or("notice result has no stable identity")?,
+            )
+            .map_err(|e| e.to_string())?
+            .to_hex()
+            .to_string(),
+        };
+        if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
+            || !seen.insert(reference.clone())
+        {
+            return Ok(Continue(()));
+        }
+        if rows.is_empty() && row.aggregates.len() == 1 {
+            value = row.aggregates.values().next().copied().flatten()
+        } else {
+            value = None
+        }
+        let occurrence = Occurrence {
+            id: reference.clone(),
+            period: String::new(),
+        };
+        let observed = evaluator
+            .observed_row(&active.version, &occurrence)
+            .map_or(at, |old| old.observed);
+        rows.push(Row {
+            occurrence,
+            reference,
+            observed,
+            start: None,
+            end: None,
+            origin: Origin::Source,
+            evidence: row.values,
+        });
+        Ok(Continue(()))
+    })?;
     Ok(Evaluation {
         rule: active.version.clone(),
         at,

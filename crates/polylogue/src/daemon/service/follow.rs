@@ -165,7 +165,7 @@ fn select(
     }
     let execute = || {
         let mut out = Vec::new();
-        reader.visit_query_values(prepared.program(), None, |row| -> Result<_, Failure> {
+        reader.visit_query_values(prepared.program(), |row| -> Result<_, Failure> {
             if let Some(id) = row.str("id") {
                 out.push(id.to_owned());
             }

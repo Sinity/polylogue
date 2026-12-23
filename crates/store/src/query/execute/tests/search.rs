@@ -613,14 +613,17 @@ fn fused_search_counts_and_pages_the_same_population() {
         .unwrap();
     let reader = pool.reader().unwrap();
     let vectors = Arc::new(reader.vectors().unwrap().load(key).unwrap());
-    let similarity = || Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap());
-    let near = |_: &str| Ok(similarity());
+    let ranked = |query: &str, options: &_| {
+        let mut program = crate::query::compile(query, options).unwrap();
+        program.similarity = Some(Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap()));
+        program
+    };
     let mut options = options_for_search();
     options.page_size = Some(1);
     let query = "messages where needle similar:report";
-    let program = crate::query::compile(query, &options).unwrap();
+    let program = ranked(query, &options);
     reader
-        .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+        .with_query_context(&program, || -> Result<_, StoreError> {
             let rows = pages(&reader, &program);
             assert_eq!(ids(&rows), ["test:vector", "test:strong", "test:middle"]);
             let before: Vec<_> = program
@@ -644,13 +647,12 @@ fn fused_search_counts_and_pages_the_same_population() {
             Ok(())
         })
         .unwrap();
-    let limited = crate::query::compile(
+    let limited = ranked(
         &format!("{query} | first 2 | where id:test:middle"),
         &options,
-    )
-    .unwrap();
+    );
     reader
-        .with_query_context(&limited, Some(&near), || -> Result<_, StoreError> {
+        .with_query_context(&limited, || -> Result<_, StoreError> {
             assert!(pages(&reader, &limited).is_empty());
             assert!(reader.query_keys(&limited)?.is_empty());
             assert_eq!(reader.query_count(&limited)?, Some((0, 0)));
@@ -671,9 +673,9 @@ fn fused_search_counts_and_pages_the_same_population() {
             0,
         ),
     ] {
-        let program = crate::query::compile(query, &options).unwrap();
+        let program = ranked(query, &options);
         reader
-            .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+            .with_query_context(&program, || -> Result<_, StoreError> {
                 let rows = pages(&reader, &program);
                 let messages: Vec<_> = rows.iter().map(|row| &row["message"]).collect();
                 assert_eq!(messages, expected, "{query}");
