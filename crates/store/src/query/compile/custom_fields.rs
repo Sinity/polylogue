@@ -934,27 +934,47 @@ pub(crate) fn tool_call_text(
     if let Some(presence) = x.presence(|| format!("{t}.{name} IS NULL")) {
         return Ok(presence);
     }
-    let mut parts = vec![];
+    let mut exact = vec![];
+    // The calls the index names, while every value has a sequence.
+    let mut named = Some(vec![]);
     for v in x.values() {
         // The postings only narrow the candidates. Compare the same
         // lowercased text even for a short or NUL-containing needle.
         let needle = v.to_lowercase();
         let lowered = c.text_param(&needle);
-        let exact = format!("instr(pl_lower({t}.{name}), {lowered}) > 0");
+        exact.push(format!("instr(pl_lower({t}.{name}), {lowered}) > 0"));
         // Under a time window the window's calls are few: testing them
         // directly reads them alone, where the trigram list would be built
         // for every call in the archive's history.
         if !c.time_windowed && needle.chars().nth(2).is_some() && !needle.contains('\0') {
-            let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
-            // Without the field this predicate remains unknown under NOT.
-            parts.push(format!(
-                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND {exact} END"
-            ));
+            if let Some(named) = &mut named {
+                let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
+                named.push(format!(
+                    "SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}"
+                ));
+            }
         } else {
-            parts.push(exact);
+            named = None;
         }
     }
-    any_of(x, parts)
+    let exact = any_of(x, exact)?;
+    let Some(named) = named else {
+        return Ok(exact);
+    };
+    let named = named.join(" UNION ALL ");
+    let holds = format!("{t}.pk IN ({named}) AND {exact}");
+    // Without the field this stays unknown under NOT. CASE also keeps SQLite
+    // from starting at the named calls, or from sorting every call because
+    // it takes them to be few.
+    let testing = format!("(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)");
+    if x.cx.requires_match() {
+        c.candidates.push(Candidates {
+            named,
+            testing: testing.clone(),
+            driving: format!("({holds})"),
+        });
+    }
+    Ok(testing)
 }
 
 pub(crate) fn input(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {

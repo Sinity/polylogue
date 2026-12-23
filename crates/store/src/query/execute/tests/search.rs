@@ -262,6 +262,146 @@ fn tool_call_output_excludes_non_matching_calls() {
     );
 }
 
+/// A page starts from the calls an index names while they are few, and
+/// tests each call in the page's order when they are many. Both give the
+/// same calls in the same order, and the count and members agree.
+#[test]
+fn few_and_many_calls_holding_a_command_are_listed_alike() {
+    use crate::fixture::writer::bash;
+    let mut fixture = WriterArchive::new();
+    let calls = (0..5000)
+        .flat_map(|n| {
+            let command = format!("cargo {} {n}", if n % 1000 == 0 { "bench" } else { "test" });
+            bash("many", n, i64::from(n) * 2, &command, true, "ok")
+        })
+        .collect();
+    fixture.write("many", calls);
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut options = options_for_search();
+    options.page_size = Some(2);
+    options.fields = vec!["command".into()];
+    let bench = |n: u32| format!("cargo bench {n}");
+    for (query, count, first) in [
+        ("tool_calls where command:bench", 5, [bench(0), bench(1000)]),
+        (
+            "tool_calls where command:cargo",
+            5000,
+            [bench(0), "cargo test 1".into()],
+        ),
+        (
+            "tool_calls where command:cargo command:bench",
+            5,
+            [bench(0), bench(1000)],
+        ),
+    ] {
+        let program = crate::query::compile(query, &options).unwrap();
+        assert!(!program.statements.candidates.is_empty(), "{query}");
+        let page = reader.query_page(&program, None).unwrap();
+        let shown: Vec<_> = page.rows.iter().map(|row| row["command"].clone()).collect();
+        assert_eq!(shown, first, "{query}");
+        assert_eq!(
+            reader.query_count(&program).unwrap(),
+            Some((count, 0)),
+            "{query}"
+        );
+        assert_eq!(
+            reader.query_keys(&program).unwrap().len() as u64,
+            count,
+            "{query}"
+        );
+    }
+}
+
+/// Calls are found from the word: by their result's output, by the body
+/// they write, or by a fragment of their command. The work does not grow
+/// with the calls that lack it, and NOT keeps exactly those.
+#[test]
+fn calls_found_by_output_or_command_cost_nothing_for_unrelated_calls() {
+    use crate::fixture::writer::{bash, call};
+    let mut work = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    for unrelated in [100_u32, 2000] {
+        let mut fixture = WriterArchive::new();
+        let mut calls = bash(
+            "found",
+            1,
+            1,
+            "run sharpneedle.sh",
+            true,
+            "a needle in output",
+        );
+        let mut writes = call(
+            "found",
+            2,
+            3,
+            "Write",
+            None,
+            serde_json::json!({"file_path": "/w/a.txt"}),
+            Ok("written"),
+        );
+        let Block::ToolCall {
+            written_text, path, ..
+        } = &mut writes[0].blocks[0]
+        else {
+            unreachable!("a call's first block");
+        };
+        *written_text = Some("a needle in the body".into());
+        *path = Some("/w/a.txt".into());
+        calls.extend(writes);
+        fixture.write("found", calls);
+        let others = (0..unrelated)
+            .flat_map(|n| bash("others", n, i64::from(n) * 2, "true", true, "nothing"))
+            .collect();
+        fixture.write("others", others);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut options = options_for_search();
+        options.fields = vec!["message".into()];
+        for (query, found) in [
+            ("tool_calls where output:needle", 2),
+            ("tool_calls where command ~ \"DLE.sh\"", 1),
+            ("tool_calls where command:\"dle.sh\"", 1),
+            ("tool_calls where path ~ \"a.TXT\"", 1),
+        ] {
+            let program = crate::query::compile(query, &options).unwrap();
+            let (rows, page) = counted(&reader, || pages(&reader, &program));
+            assert_eq!(rows.len(), found, "{query}");
+            let (count, counting) = counted(&reader, || reader.query_count(&program).unwrap());
+            assert_eq!(count, Some((found as u64, 0)), "{query}");
+            let (mut keys, listing) = counted(&reader, || reader.query_keys(&program).unwrap());
+            keys.sort_unstable();
+            let mut shown: Vec<_> = rows.iter().map(|r| r["_pk"].as_i64().unwrap()).collect();
+            shown.sort_unstable();
+            assert_eq!(keys, shown, "{query}");
+            for (part, steps) in [("page", page), ("count", counting), ("keys", listing)] {
+                work.entry(format!("{query}: {part}"))
+                    .or_default()
+                    .push(steps);
+            }
+        }
+        for (query, kept) in [
+            ("tool_calls where NOT output:needle", unrelated),
+            // The Write call has no command, so nothing is known of it.
+            ("tool_calls where NOT command ~ \"dle.sh\"", unrelated),
+        ] {
+            let program = crate::query::compile(query, &options).unwrap();
+            assert_eq!(
+                reader.query_count(&program).unwrap(),
+                Some((u64::from(kept), 0)),
+                "{query}"
+            );
+        }
+    }
+    for (part, steps) in work {
+        assert!(
+            steps[1] <= steps[0] + steps[0] / 10,
+            "{part}: {} steps with 100 unrelated calls, {} with 2000",
+            steps[0],
+            steps[1]
+        );
+    }
+}
+
 #[test]
 fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let mut repeated = said(
@@ -334,7 +474,7 @@ fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     );
 }
 
-pub(super) fn counted(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Value>) -> (Vec<Value>, u64) {
+pub(super) fn counted<T>(reader: &Reader<'_>, run: impl FnOnce() -> T) -> (T, u64) {
     let steps = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&steps);
     let conn = reader.conn().unwrap();

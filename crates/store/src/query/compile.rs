@@ -53,7 +53,8 @@ use polylogue_query::filter::{bind_unit, value_text};
 use ranking::{LoweringContext, Ranking, RowPurpose};
 use relations::{Relation, RelationColumn, RowSql};
 pub use statements::{
-    PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements, TextSearch, page_of,
+    Candidates, PageColumns, RecentSearch, ScopedSearch, SimilarSearch, Statements, TextSearch,
+    page_of,
 };
 
 /// Reciprocal rank fusion gives a row `1 / (FUSION_K + place)` in each ranked
@@ -582,6 +583,8 @@ pub(crate) struct Compiler<'a> {
     /// Whether a `since:` or `until:` in an enclosing conjunction bounds
     /// the rows being lowered, so a condition below it reads few rows.
     time_windowed: bool,
+    /// The top-level conditions whose possible rows an index names.
+    candidates: Vec<Candidates>,
     /// Whether this compiler's rows are the answer, which has a count.
     counts: bool,
     /// Whether to compile the counts that explain the answer.
@@ -619,6 +622,7 @@ impl<'a> Compiler<'a> {
             definitions: vec![],
             session_window: (None, None),
             time_windowed: false,
+            candidates: vec![],
             counts: false,
             explains: false,
             why: Default::default(),
