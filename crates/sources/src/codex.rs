@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 5);
+    crate::origin::ParserPart::new("codex-rollout", 6);
 
 mod fields;
 mod header;
@@ -307,10 +307,25 @@ fn item_turn(item: &Json) -> Option<&str> {
 impl ParserState {
     fn begin_turn(&mut self, id: Option<&str>) {
         if id.is_none() || id != self.turn_id.as_deref() {
-            self.calls.clear();
+            self.end_calls();
             self.answer = None;
             self.turn_id = id.map(str::to_owned);
         }
+    }
+
+    /// Calls do not outlive their turn, but the harness can still record
+    /// how one ended that had no output yet or left its command running.
+    fn end_calls(&mut self) {
+        let running = &self.running;
+        self.unfinished.extend(
+            std::mem::take(&mut self.calls)
+                .into_iter()
+                .filter(|(id, call)| {
+                    call.completed.is_none()
+                        && (!call.answered || running.values().any(|(call, _)| call == id))
+                })
+                .map(|(id, _)| id),
+        );
     }
 }
 
@@ -371,6 +386,9 @@ pub(crate) struct ParserState {
     /// The open turn's tool calls, by call ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     calls: BTreeMap<String, Call>,
+    /// Calls of ended turns whose end is not recorded yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unfinished: BTreeSet<String>,
     /// Commands left running, by handle (`process 123`, `cell 4`), to the
     /// call that started them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1119,10 +1137,10 @@ impl Rollout {
                     );
                 };
                 let id = item.text("id").unwrap_or("");
-                if parser_state.turn_id.is_some()
-                    && turn != parser_state.turn_id.as_deref()
-                    && !id.is_empty()
-                {
+                let late =
+                    parser_state.turn_id.is_some() && turn != parser_state.turn_id.as_deref();
+                let of_ended_turn = parser_state.unfinished.remove(id);
+                if of_ended_turn || late && parser_state.calls.contains_key(id) {
                     if let Some(done) = items::completed_record(p) {
                         out.background
                             .push(call_ended(session, id, turn_id, done, at));
@@ -1148,6 +1166,7 @@ impl Rollout {
                     return RecordOutcome::Used;
                 }
                 // A command a code-mode script ran: no call item of its own.
+                // It can end after its turn has.
                 let Some(blocks) = items::recovered_call(item, &mut out.blobs) else {
                     return RecordOutcome::skipped("tool item without an ID");
                 };
@@ -1335,8 +1354,7 @@ impl Rollout {
                 }
                 parser_state.answer = None;
                 parser_state.turn_id = None;
-                // Calls do not outlive their turn; commands still running do.
-                parser_state.calls.clear();
+                parser_state.end_calls();
                 self.event(parser_state, p, sub, at, out)
             }
             "thread_settings" => {
