@@ -443,6 +443,22 @@ const ANTIGRAVITY_IDE_LOCATIONS: &[Location] = &[
     at("user_settings.pb", SideKind::Settings),
 ];
 
+/// What most tools' entries leave as it is.
+const TOOL: Tool = Tool {
+    name: "",
+    root: Root::HOME,
+    locations: &[],
+    ignored: &[],
+    profiles: None,
+    other_roots: &[],
+    user_projects: false,
+    compressed: None,
+};
+
+const fn under_home(default: &'static str) -> Root {
+    Root { env: None, default }
+}
+
 /// Polylogue's own state directory ([`crate::origin::STATE_DIR`] under
 /// [`Root::STATE`]), walked because the spool origins' locations lie in
 /// it: what Polylogue keeps there beside the spools, and what an earlier
@@ -451,12 +467,7 @@ const ANTIGRAVITY_IDE_LOCATIONS: &[Location] = &[
 /// relative to the state directory itself.
 pub static OWN_STATE: Tool = Tool {
     name: "polylogue",
-    profiles: None,
-    other_roots: &[],
-    user_projects: false,
-    compressed: None,
     root: crate::origin::Root::STATE,
-    locations: &[],
     ignored: &[
         ("daemon.lock", "the daemon's lock"),
         (
@@ -503,15 +514,13 @@ pub static OWN_STATE: Tool = Tool {
             "an earlier Polylogue's verification runs",
         ),
     ],
+    ..TOOL
 };
 
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "claude-code",
-        profiles: None,
-        other_roots: &[],
         user_projects: true,
-        compressed: None,
         root: crate::claude_code::ROOT,
         locations: &[
             at("*.meta.json", SideKind::AgentMetadata),
@@ -559,12 +568,11 @@ pub static TOOLS: &[Tool] = &[
             ("chrome/**", "program files"),
             ("ide/**", "program files"),
         ],
+        ..TOOL
     },
     Tool {
         name: "codex",
-        profiles: None,
         other_roots: &[crate::codex::database::ROOT],
-        user_projects: false,
         compressed: Some("codex-compressed"),
         root: crate::codex::ROOT,
         locations: &[
@@ -603,17 +611,11 @@ pub static TOOLS: &[Tool] = &[
             ("*.lock", "tool lock"),
             (".locks/**", "tool lock"),
         ],
+        ..TOOL
     },
     Tool {
         name: "gemini-cli",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".gemini",
-        },
+        root: under_home(".gemini"),
         locations: &[
             instruction("GEMINI.md"),
             at("tmp/*/chats/session-*.json", SideKind::SessionFile),
@@ -638,46 +640,28 @@ pub static TOOLS: &[Tool] = &[
             ("skills/**", "program files"),
             ("**/*.partial", "incomplete write"),
         ],
+        ..TOOL
     },
     Tool {
         name: "antigravity",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".gemini/antigravity",
-        },
+        root: under_home(".gemini/antigravity"),
         locations: ANTIGRAVITY_IDE_LOCATIONS,
         ignored: ANTIGRAVITY_IGNORED,
+        ..TOOL
     },
     // The IDE as it installs since its rename keeps the same layout under
     // its own data folder (`--app_data_dir antigravity-ide`); the earlier
     // app's folder stays with what it wrote.
     Tool {
         name: "antigravity-ide",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".gemini/antigravity-ide",
-        },
+        root: under_home(".gemini/antigravity-ide"),
         locations: ANTIGRAVITY_IDE_LOCATIONS,
         ignored: ANTIGRAVITY_IGNORED,
+        ..TOOL
     },
     Tool {
         name: "antigravity-cli",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".gemini/antigravity-cli",
-        },
+        root: under_home(".gemini/antigravity-cli"),
         locations: &[
             at("conversations/*.db", SideKind::SessionFile),
             at("history.jsonl", SideKind::PromptHistory),
@@ -690,13 +674,11 @@ pub static TOOLS: &[Tool] = &[
             at("jetski_state.pbtxt", SideKind::ToolState),
         ],
         ignored: ANTIGRAVITY_IGNORED,
+        ..TOOL
     },
     Tool {
         name: "hermes",
         profiles: Some("profiles"),
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
         root: HERMES_ROOT,
         locations: &[
             at("state.db", SideKind::Database),
@@ -726,17 +708,11 @@ pub static TOOLS: &[Tool] = &[
             ("sandboxes/**", "program files"),
             ("processes.json", "live process state"),
         ],
+        ..TOOL
     },
     Tool {
         name: "grok-cli",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".grok",
-        },
+        root: under_home(".grok"),
         locations: &[
             at("sessions/*/prompt_history.jsonl", SideKind::PromptHistory),
             at("sessions/*/*/terminal/*.log", SideKind::ToolOutput)
@@ -754,54 +730,36 @@ pub static TOOLS: &[Tool] = &[
             ("docs/**", "program files"),
             ("*.lock", "tool lock"),
         ],
+        ..TOOL
     },
     // `logs.db` itself is the `llm` origin's location; this entry holds the
     // home's ignored list.
     Tool {
         name: "llm",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".config/io.datasette.llm",
-        },
-        locations: &[],
-        ignored: &[],
+        root: under_home(".config/io.datasette.llm"),
+        ..TOOL
     },
     // The capture files are the `direct-llm-api` origin's location; this
     // entry holds the capture writer's own files.
     Tool {
         name: "sinnix-llm",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
         root: crate::direct_llm_api::ROOT,
-        locations: &[],
         ignored: &[
             ("*-index.jsonl", "the capture writer's index"),
             ("*.hw", "the capture writer's index"),
             ("*.seq", "the capture writer's sequence counter"),
             ("*.lock", "the capture writer's lock"),
         ],
+        ..TOOL
     },
     Tool {
         name: "antigravity-state",
-        profiles: None,
-        other_roots: &[],
-        user_projects: false,
-        compressed: None,
-        root: Root {
-            env: None,
-            default: ".config/Antigravity/User",
-        },
+        root: under_home(".config/Antigravity/User"),
         locations: &[
             at("globalStorage/state.vscdb", SideKind::ToolState),
             at("workspaceStorage/*/state.vscdb", SideKind::ToolState),
         ],
-        ignored: &[],
+        ..TOOL
     },
 ];
 
