@@ -208,7 +208,7 @@ impl Operation for Line {
                 .map(|(index, step)| {
                     let request_id = step_request(call.request_id, index);
                     let step_call = call.for_step(index, &request_id);
-                    let outcome = match verbs::would(&step, &selection, &step_call) {
+                    let outcome = match verbs::would(step, &selection, &step_call) {
                         Ok(would) => StepOutcome::WouldDo {
                             would,
                             refusal: None,
@@ -1651,7 +1651,7 @@ fn explain(
             let would = if selection.query.is_some() && verbs::rows(step) != RowRule::Any {
                 plain()
             } else {
-                verbs::would(&step, &selection, &step_call)
+                verbs::would(step, &selection, &step_call)
                     .unwrap_or_else(|failure| format!("{}; refused: {}", plain(), failure.message))
             };
             StepExplanation {
