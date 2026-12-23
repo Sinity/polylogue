@@ -126,25 +126,60 @@ fn writer_restore_changes_the_snapshot_once() {
 }
 
 #[test]
+fn a_reader_waiting_for_the_index_to_cover_a_write_is_woken() {
+    let archive = crate::fixture::writer::WriterArchive::new();
+    let pool = crate::ReadPool::open(&archive.archive).unwrap();
+    let commits = archive.writer.completion_commits();
+    // The index follows each write on its own thread, before or after the
+    // first look at it.
+    for write in 0..20 {
+        let on = if write % 2 == 0 { "on" } else { "off" };
+        let stored = archive
+            .writer
+            .archive()
+            .submit(setting(&format!("setting-{write}"), on), None)
+            .unwrap();
+        while !pool
+            .reader()
+            .unwrap()
+            .projected_archive_position()
+            .unwrap()
+            .index_covers(&stored.position)
+        {
+            commits
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("a commit that covers the write wakes its reader");
+        }
+    }
+}
+
+fn setting(id: &str, value: &str) -> UserRequest {
+    UserRequest {
+        authorship: polylogue_model::authorship::Authorship {
+            author: polylogue_model::Author::Operator,
+            via: polylogue_model::authorship::Channel::Cli,
+        },
+        id: id.into(),
+        machine: "machine".into(),
+        at: Timestamp::from_unix_ms(1).unwrap(),
+        write: UserWrite::SetSetting {
+            key: "browser.actions".into(),
+            value: value.into(),
+            machine: None,
+        },
+    }
+}
+
+#[test]
 fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
     let archive = crate::fixture::writer::WriterArchive::new();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let before = pool.reader().unwrap().read_position().unwrap();
     let commits = archive.writer.completion_commits();
-    let request = UserRequest {
-        authorship: polylogue_model::authorship::Authorship {
-            author: polylogue_model::Author::Operator,
-            via: polylogue_model::authorship::Channel::Cli,
-        },
-        id: "setting".into(),
-        machine: "machine".into(),
-        at: Timestamp::from_unix_ms(1).unwrap(),
-        write: UserWrite::SetSetting {
-            key: "browser.actions".into(),
-            value: "on".into(),
-            machine: None,
-        },
-    };
+    let content = archive
+        .writer
+        .completion_commits_with_wake(CommittedParts::CONTENT, || {});
+    let request = setting("setting", "on");
     let first = archive
         .writer
         .archive()
@@ -152,17 +187,22 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
         .unwrap();
     assert!(!first.outcome.outcome.repeat);
     assert_eq!(commits.try_recv().unwrap(), CommittedParts::AUTHORED);
-    // Following a setting advances the synced archive cursor without
-    // publishing a second change to readers of index content.
+    // Following a setting advances the synced archive cursor, which changes
+    // nothing for readers of index content.
     assert!(archive.writer.flush_rows().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     assert_eq!(reader.projected_archive_position().unwrap(), first.position);
     assert_eq!(reader.read_position().unwrap().index, before.index);
     drop(reader);
     assert!(matches!(
-        commits.try_recv(),
+        content.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
+    // The cursor's own wake may have come with the setting's.
+    assert_eq!(
+        commits.try_recv().unwrap_or_default(),
+        CommittedParts::default()
+    );
     let replay = archive
         .writer
         .archive()

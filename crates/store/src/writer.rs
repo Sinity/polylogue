@@ -1465,10 +1465,15 @@ impl IndexWriterThread {
         if let Some(followed) = after.followed {
             self.published.publish(followed);
         }
-        if after.content {
+        if after.content || after.followed.is_some() {
+            // A position alone changes no records, but a reader may wait
+            // for the index to cover it.
             self.commits
                 .locked()
-                .committed(crate::completion::CommittedParts::CONTENT);
+                .committed(crate::completion::CommittedParts {
+                    content: after.content,
+                    ..Default::default()
+                });
         }
         // Readers find the rows this commit added by their keys in what
         // the process holds.
