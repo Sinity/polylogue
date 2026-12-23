@@ -1,5 +1,6 @@
 //! Status answer types shared by discovery, transports and rendering.
 mod sources;
+pub mod time_left;
 
 pub use sources::{DriveRevisions, SourceCoverage, SourceWalks};
 
@@ -168,7 +169,7 @@ pub struct Answer {
     /// the recent rate, and overall (the longest kind, since they run at
     /// once). Absent when nothing is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_left: Option<crate::daemon::service::time_left::TimeLeft>,
+    pub time_left: Option<time_left::TimeLeft>,
     /// The long work running now and what ended in the last minute: name,
     /// unit, done of total, rate, time left, and the stages inside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -210,7 +211,7 @@ pub struct Answer {
     /// free allowances and the month's spending. Absent while embeddings
     /// are off or the fill has not yet looked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub embedding: Option<crate::daemon::embedding::Status>,
+    pub embedding: Option<EmbeddingFill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<polylogue_store::verify::Verification>,
     pub pending_writes: PendingWrites,
@@ -519,26 +520,7 @@ pub struct CacheSummary {
     pub query_vectors_reused: u64,
     /// The resident set, once it was first prepared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resident: Option<Resident>,
-}
-/// What the resident set holds and how often reads found it
-/// (docs/operations.md, The daemon's cache).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Resident {
-    /// The bytes it may hold now.
-    pub budget_bytes: u64,
-    pub sessions: u64,
-    pub session_bytes: u64,
-    /// Reads of a session's transcript lines answered from memory, and
-    /// those read from the index, once per read and session.
-    pub session_hits: u64,
-    pub session_misses: u64,
-    pub groups: u64,
-    pub group_bytes: u64,
-    /// Decoded content groups found in memory, and those decoded again.
-    pub group_hits: u64,
-    pub group_misses: u64,
+    pub resident: Option<polylogue_store::ResidentSummary>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -548,6 +530,26 @@ pub struct Vectors {
     /// This process's memory for them, without the pages of their search
     /// file, which the kernel can drop.
     pub memory_bytes: u64,
+}
+
+/// What the background fill of embeddings is doing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingFill {
+    pub provider: String,
+    pub model: String,
+    /// `off`, `embedding`, `current`, `paused`, `failed` or `stopped`.
+    pub state: String,
+    /// Why it is off, paused, failed or stopped.
+    pub reason: Option<String>,
+    /// The free allowances and the month's spending; absent for a provider
+    /// that costs nothing.
+    pub spending: Option<crate::embeddings::spending::Account>,
+    /// Since the daemon started.
+    pub vectors_stored: u64,
+    pub texts_refused: u64,
+    pub tokens_sent: u64,
+    pub requests: u64,
 }
 
 #[cfg(test)]

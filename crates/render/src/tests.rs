@@ -504,7 +504,7 @@ fn archived_html_and_dangerous_urls_stay_inert() {
     let item = text(
         "[bad](javascript:alert%281%29) [encoded](java&#x73;cript:foo) ![pic](https://example.test/a.png) <img src=x onerror=alert(1)>\n<script>bad()</script>",
     );
-    let output = html::item(&item, 0, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+    let output = html::item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
         .unwrap()
         .into_string();
     assert_eq!(
@@ -616,7 +616,7 @@ fn html_message_headers_show_the_context_meter_only_when_given() {
                 }),
             },
         };
-        html::item(&item, 0, &jiff::tz::TimeZone::UTC, None)
+        html::item(&item, &jiff::tz::TimeZone::UTC, None)
             .unwrap()
             .into_string()
     };
@@ -1096,7 +1096,7 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
         blob: Some(polylogue_model::BlobHash::of(&bytes)),
         ..Default::default()
     };
-    let render = |attachment: polylogue_model::Attachment, limit| {
+    let render = |attachment: polylogue_model::Attachment, bytes: &[u8]| {
         html::item(
             &ReadItem {
                 source: Source::record("block:test#0"),
@@ -1105,12 +1105,11 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
                     supplied_by: ValueState::default(),
                     availability: ValueState::known("present".into()),
                     link: Some("blobs/hash".into()),
-                    inline_bytes: Some(bytes.clone()),
+                    inline_bytes: Some(bytes.to_vec()),
                     verified_hash: None,
                     open: None,
                 },
             },
-            limit,
             &jiff::tz::TimeZone::UTC,
             Some(read_commands()),
         )
@@ -1119,15 +1118,15 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
     };
     let png_line =
         "<p class=\"attachment\">▣ <a href=\"blobs/hash\">sample</a> (image/png, size unknown)</p>";
-    for limit in [3, 0] {
-        assert_eq!(
-            render(attachment.clone(), limit),
-            format!(
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\">{png_line}</section>"
-            ),
-            "limit {limit}"
-        );
-    }
+    let large = vec![0; 10 * 1024 * 1024 + 1];
+    let mut too_large = attachment.clone();
+    too_large.blob = Some(polylogue_model::BlobHash::of(&large));
+    assert_eq!(
+        render(too_large, &large),
+        format!(
+            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\">{png_line}</section>"
+        )
+    );
     for (media_type, expected) in [
         (
             "image/svg+xml",
@@ -1140,10 +1139,10 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
     ] {
         let mut refused = attachment.clone();
         refused.media_type = Some(media_type.into());
-        assert_eq!(render(refused, 100), expected, "{media_type}");
+        assert_eq!(render(refused, &bytes), expected, "{media_type}");
     }
     assert_eq!(
-        render(attachment.clone(), 100),
+        render(attachment.clone(), &bytes),
         format!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\"><img src=\"data:image/png;base64,iVBORw==\" alt=\"sample\">{png_line}</section>"
         )
@@ -1151,7 +1150,7 @@ fn inline_images_need_hash_safe_raster_type_and_size() {
     let mut wrong_hash = attachment;
     wrong_hash.blob = Some(polylogue_model::BlobHash::of(b"different"));
     assert_eq!(
-        render(wrong_hash, 100),
+        render(wrong_hash, &bytes),
         format!(
             "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test#0\">{png_line}</section>"
         )
@@ -2152,10 +2151,6 @@ fn supplied_attachment_action_survives_layout_and_all_encoders() {
             "polylogue read --request '{&quot;target&quot;:&quot;attachment:synthetic&quot;}' --request-id synthetic</a></p></section>"
         ),
     );
-    assert_eq!(
-        html::DEFAULT_INLINE_IMAGE_BYTES,
-        EncodeOptions::default().inline_image_bytes
-    );
     assert!(html::inline_media_type("image/png"));
     assert!(!html::inline_media_type("image/svg+xml"));
     assert!(!html::inline_media_type("text/html"));
@@ -2417,14 +2412,9 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         }]
     );
     assert_eq!(
-        html::item(
-            &items[0],
-            100,
-            &jiff::tz::TimeZone::UTC,
-            Some(read_commands())
-        )
-        .unwrap()
-        .into_string(),
+        html::item(&items[0], &jiff::tz::TimeZone::UTC, Some(read_commands()))
+            .unwrap()
+            .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><img src=\"data:image/png;base64,iVBORw==\" alt=\"attachment\"><p class=\"attachment\">▣ attachment (image/png, size unknown)</p></section>"
     );
     assert_eq!(block.block, Block::Image(attachment));
@@ -2433,7 +2423,7 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         attachment.media_type = Some("image/svg+xml".into());
     }
     assert_eq!(
-        html::item(&svg, 100, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+        html::item(&svg, &jiff::tz::TimeZone::UTC, Some(read_commands()))
             .unwrap()
             .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><p class=\"attachment\">▣ attachment (image/svg+xml, size unknown)</p></section>"
@@ -3169,7 +3159,6 @@ fn html_relationship_links_encode_only_recorded_session_references() {
                     }),
                 },
             },
-            1000,
             &jiff::tz::TimeZone::UTC,
             Some(read_commands()),
         )

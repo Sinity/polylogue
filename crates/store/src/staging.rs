@@ -373,19 +373,6 @@ impl crate::Archive {
         Ok(PreparedBody { layout, files })
     }
 
-    /// Encode a one-shot stream once, then inspect it through the seekable
-    /// decoder. No plaintext scratch file is created.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn prepare_stream<T>(
-        &self,
-        reader: impl std::io::Read,
-        inspect: impl FnOnce(&mut hashed_blobs::BlobReader) -> Result<T>,
-    ) -> Result<(PreparedBytes, T)> {
-        let prepared = self.prepare_bytes(reader)?;
-        let facts = inspect(&mut prepared.reader()?)?;
-        Ok((prepared, facts))
-    }
-
     /// Encodes bytes for the writer to append.
     pub fn prepare_bytes(&self, reader: impl std::io::Read) -> Result<PreparedBytes> {
         self.prepare_expected(reader, 0)

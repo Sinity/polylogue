@@ -1,6 +1,7 @@
 //! Runs the same rows request as the other surfaces and delivers each reply in order.
 mod editor;
 use super::{line::*, picker};
+use crate::protocol::ProductCode as _;
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use command_surface::{Answer, Outcome, RunnableRequest};
 use polylogue_model::Code;
@@ -411,19 +412,19 @@ fn choose_in_picker(
         }
         if needs_choice {
             if parsed.steps[0].verb == "resume" {
-                let mut step = match crate::protocol::line::Step::deserialize(&parsed.steps[0].step)
-                {
-                    Ok(crate::protocol::line::Step::Resume(step)) => step,
-                    _ => {
-                        return failed(&crate::protocol::protocol_mismatch(
-                            "rows",
-                            "invalid resume step",
-                        ));
-                    }
-                };
+                let mut step =
+                    match crate::protocol::verbs::Step::deserialize(&parsed.steps[0].step) {
+                        Ok(crate::protocol::verbs::Step::Resume(step)) => step,
+                        _ => {
+                            return failed(&crate::protocol::protocol_mismatch(
+                                "rows",
+                                "invalid resume step",
+                            ));
+                        }
+                    };
                 let listing = step.take_listing();
-                before.arguments["steps"] = json!([crate::protocol::line::Step::Resume(listing)]);
-                parsed.steps[0].step = json!(crate::protocol::line::Step::Resume(step));
+                before.arguments["steps"] = json!([crate::protocol::verbs::Step::Resume(listing)]);
+                parsed.steps[0].step = json!(crate::protocol::verbs::Step::Resume(step));
             } else {
                 before.arguments["selection"] = json!(format!(
                     "query:{}",
@@ -808,10 +809,9 @@ fn deliver(
     let mut result = send(&output_state.connection);
     if delivery.reconnect()
         && match &result {
-            Ok(answer) => {
-                answer.failure().and_then(|error| error.code.as_deref())
-                    == Some(Code::NotRunning.as_str())
-            }
+            Ok(answer) => answer
+                .failure()
+                .is_some_and(|failure| failure.is(Code::NotRunning)),
             Err(error) => lost_connection(error),
         }
     {
@@ -823,9 +823,9 @@ fn deliver(
         Ok(answer)
             if delivery.explained_locally
                 && !json
-                && answer.failure().is_some_and(|failure| {
-                    failure.code.as_deref() == Some(Code::NotRunning.as_str())
-                }) =>
+                && answer
+                    .failure()
+                    .is_some_and(|failure| failure.is(Code::NotRunning)) =>
         {
             let why = answer
                 .failure()
@@ -879,7 +879,7 @@ pub(crate) fn output(
             if eligible {
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
             }
-            let text = super::print::query(found, super::style(client.output));
+            let text = crate::print::query(found, super::style(client.output));
             let displayed = match text_output(&text, delivery.listing, client) {
                 Ok(displayed) => displayed,
                 Err(error) => {
@@ -889,7 +889,7 @@ pub(crate) fn output(
             };
             eprint!(
                 "{}",
-                super::print::paging(answer, client.output.stderr_color())
+                crate::print::paging(answer, client.output.stderr_color())
             );
             if eligible
                 && displayed
@@ -907,7 +907,7 @@ pub(crate) fn output(
         LineAnswer::Explained(explanation) => {
             print!(
                 "{}",
-                super::print::explained(explanation, super::style(client.output))
+                crate::print::explained(explanation, super::style(client.output))
             );
         }
         LineAnswer::Steps(steps) => {
@@ -916,10 +916,10 @@ pub(crate) fn output(
                 let index = offset + relative;
                 match &report.outcome {
                     StepOutcome::Failed { .. } => {
-                        eprint!("{}", super::print::step_ended(&report.verb, "failed"));
+                        eprint!("{}", crate::print::step_ended(&report.verb, "failed"));
                     }
                     StepOutcome::NotRun => {
-                        eprint!("{}", super::print::step_ended(&report.verb, "not run"));
+                        eprint!("{}", crate::print::step_ended(&report.verb, "not run"));
                     }
                     StepOutcome::WouldDo { would, refusal } => {
                         println!("{}", polylogue_render::terminal::escape(would));
@@ -948,13 +948,13 @@ pub(crate) fn output(
                             ),
                             StepAnswer::Streamed(_) | StepAnswer::Followed(_) => Ok(()),
                             StepAnswer::Attachment(page) => text_output(
-                                &super::print::json(page, super::style(client.output)),
+                                &crate::print::json(page, super::style(client.output)),
                                 to,
                                 client,
                             )
                             .map(drop),
                             StepAnswer::Brief(brief) => text_output(
-                                &super::print::brief(brief, super::style(client.output)),
+                                &crate::print::brief(brief, super::style(client.output)),
                                 to,
                                 client,
                             )
@@ -969,21 +969,21 @@ pub(crate) fn output(
                                 }
                                 print!(
                                     "{}",
-                                    super::print::resume(resume, super::style(client.output))
+                                    crate::print::resume(resume, super::style(client.output))
                                 );
                                 Ok(())
                             }
                             StepAnswer::Saved(report) => {
                                 eprint!(
                                     "{}",
-                                    super::print::saved(report, super::style(client.output))
+                                    crate::print::saved(report, super::style(client.output))
                                 );
                                 Ok(())
                             }
                             other => {
                                 eprint!(
                                     "{}",
-                                    super::print::step_reply(
+                                    crate::print::step_reply(
                                         other,
                                         &report.verb,
                                         super::style(client.output),
@@ -1097,7 +1097,7 @@ fn candidates(
     let incomplete = matches!(answer.outcome, Outcome::Degraded { .. });
     match decoded(answer)? {
         LineAnswer::Listing(found) => {
-            let rows = found.into_rows().map_err(|failure| failure.error)?;
+            let rows = found.into_rows()?;
             let references = rows.references.as_ref().ok_or_else(|| {
                 crate::protocol::failure(Code::BadRequest, "pick needs rows with native identities")
             })?;
@@ -1309,7 +1309,7 @@ impl picker::Source for Source {
         )
         .await?;
         match decoded(&answer).map_err(crate::daemon::Failure::from)? {
-            LineAnswer::Steps(steps) => Ok(super::print::line(
+            LineAnswer::Steps(steps) => Ok(crate::print::line(
                 &LineAnswer::Steps(steps),
                 command_surface::TextStyle::Plain,
             )),
@@ -1333,10 +1333,7 @@ impl picker::Source for Source {
                     reply: StepAnswer::Wrote(_),
                     ..
                 }) => {
-                    return Ok(crate::cli::print::line(
-                        &line,
-                        command_surface::TextStyle::Plain,
-                    ));
+                    return Ok(crate::print::line(&line, command_surface::TextStyle::Plain));
                 }
                 Some(StepOutcome::Failed { error, .. }) => return Err(error.clone().into()),
                 _ => {}

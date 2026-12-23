@@ -335,13 +335,30 @@ fn a_room_whose_first_message_has_no_id_keeps_its_later_messages() {
 }
 
 /// A repeated message key keeps its last value; the replaced message cannot
-/// name the room even when it is the earliest.
+/// name the room even when it is the earliest. The characters that name a
+/// message's model may follow the messages.
 #[test]
 fn a_replaced_message_does_not_name_the_room() {
-    let bytes = br#"{"version":"orpg.2.0","characters":{},"messages":{
+    let bytes = br#"{"version":"orpg.2.0","messages":{
         "k":{"id":"replaced","type":"user","content":"old","createdAt":"2020-01-01T00:00:00Z"},
         "m":{"id":"kept","type":"user","content":"First","createdAt":"2026-01-01T00:00:00Z"},
-        "k":{"id":"later","type":"user","content":"Second","createdAt":"2026-01-02T00:00:00Z"}}}"#;
+        "k":{"id":"later","type":"assistant","characterId":"c","parentMessageId":"kept",
+             "content":"Second","createdAt":"2026-01-02T00:00:00Z"}},
+        "characters":{"c":{"model":"example-model"}}}"#;
     let step = parse(bytes);
     assert_eq!(step.output.sessions[0].id.native().as_str(), "kept");
+    let [first, second] = &step.output.messages[..] else {
+        panic!("{:?}", step.output.messages);
+    };
+    assert_eq!(second.message.parent.as_ref(), Some(&first.message.id));
+    assert_eq!(second.message.model.as_deref(), Some("example-model"));
+    for (row, id) in [(first, "kept"), (second, "later")] {
+        let raw: Json =
+            serde_json::from_slice(&bytes[row.offset as usize..row.end as usize]).unwrap();
+        assert_eq!(raw["id"], id);
+    }
+    assert_eq!(
+        step.output.events[0].event.range,
+        Some((0, bytes.len() as u64))
+    );
 }

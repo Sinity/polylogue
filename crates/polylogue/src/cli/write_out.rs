@@ -6,6 +6,7 @@ pub(crate) mod bundle;
 mod tests;
 
 use crate::client::Connection;
+use crate::protocol::ProductCode as _;
 use crate::protocol::wire::Displayed;
 use base64::Engine as _;
 use polylogue_model::{bundle::Counts, read::*};
@@ -229,7 +230,7 @@ pub(crate) fn line_stream(
         if retry
             && state.local_exit.is_none()
             && matches!(&result, Err(OutputError::Answer(answer))
-            if answer.failure().and_then(|error| error.code.as_deref()) == Some(polylogue_model::Code::NotRunning.as_str()))
+            if answer.failure().is_some_and(|failure| failure.is(polylogue_model::Code::NotRunning)))
         {
             retry = false;
             state.connection = Arc::default();
@@ -284,7 +285,7 @@ fn page_notes(client: &crate::config::Client, answer: &command_surface::Answer<s
     for note in crate::protocol::notes(answer) {
         eprint!(
             "{}",
-            super::print::diagnostic("note", note, None, client.output.stderr_color())
+            crate::print::diagnostic("note", note, None, client.output.stderr_color())
         );
     }
 }
@@ -744,8 +745,9 @@ fn write_read_stream(
     let result = match run(&mut on_frame) {
         Ok(Some(mut answer)) => {
             if delivery.reconnect()
-                && answer.failure().and_then(|error| error.code.as_deref())
-                    == Some(polylogue_model::Code::NotRunning.as_str())
+                && answer
+                    .failure()
+                    .is_some_and(|failure| failure.is(polylogue_model::Code::NotRunning))
             {
                 return Err(OutputError::Answer(Box::new(answer)));
             }

@@ -193,7 +193,7 @@ fn already_given(
                 ..query::QueryRequest::new(&text, Arc::clone(context))
             },
         )
-        .and_then(|answer| answer.value.into_rows())
+        .and_then(|answer| Ok(answer.value.into_rows()?))
         .map_err(|failure| query::annotations::store_error(&failure, &text))?;
         // History that cannot be read whole may hold this pair: a pair is
         // offered once, so an unknown answer offers nothing. A note naming

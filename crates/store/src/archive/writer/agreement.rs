@@ -21,9 +21,7 @@ use std::collections::BTreeMap;
 
 /// One chain's record: the earlier chain it begins like and through which
 /// byte.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Agreement {
     pub begins_like: Option<i64>,
     pub agrees_to: u64,

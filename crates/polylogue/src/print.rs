@@ -119,7 +119,7 @@ fn next_lines(via: command_surface::Via, next: Vec<command_surface::Next>) -> St
 /// Use model-facing Markdown only for the MCP channel. Over MCP the page
 /// ends with the call that reads the next page; the command line prints
 /// its `continue:` line apart from the page.
-pub(super) fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
+pub(crate) fn read(page: &polylogue_model::read::ReadPage, via: command_surface::Via) -> String {
     let mut bytes = Vec::new();
     polylogue_render::encode_document(
         &page.document,
@@ -666,6 +666,14 @@ fn resumable(page: &crate::resume::CandidatePage, via: command_surface::Via) -> 
         }
     }
     out
+}
+
+/// A `polylogue` command line holding `words`, as a shell would run it.
+pub(crate) fn shell_line(words: &[String]) -> String {
+    std::iter::once("polylogue".to_owned())
+        .chain(words.iter().map(|word| polylogue_render::shell_quote(word)))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A command line as a shell would run it, in its directory.

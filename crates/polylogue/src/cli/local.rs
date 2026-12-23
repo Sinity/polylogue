@@ -37,12 +37,12 @@ pub fn daemon(
                     Err(error) => eprintln!("polylogue: the run summary: {error}"),
                 }
             } else {
-                print!("{}", super::print::idle_summary(summary));
+                print!("{}", crate::print::idle_summary(summary));
             }
         }
         Err(e) => eprint!(
             "{}",
-            super::print::diagnostic(
+            crate::print::diagnostic(
                 "",
                 &e.to_string(),
                 None,
@@ -56,7 +56,7 @@ pub fn daemon(
 pub fn mcp(
     _: &Command,
     _: &command_surface::ParsedCommand,
-    _: arguments::NoArguments,
+    _: crate::protocol::NoArguments,
     client: &crate::config::Client,
     _: bool,
 ) -> ExitCode {
@@ -124,7 +124,7 @@ pub(crate) fn assistant_frame() -> Result<serde_json::Value, crate::daemon::Fail
 pub fn web(
     _: &Command,
     _: &command_surface::ParsedCommand,
-    _: arguments::NoArguments,
+    _: crate::protocol::NoArguments,
     client: &crate::config::Client,
     json: bool,
 ) -> ExitCode {
@@ -134,7 +134,7 @@ pub fn web(
 pub fn browser_host(
     _: &Command,
     _: &command_surface::ParsedCommand,
-    _: arguments::NoArguments,
+    _: crate::protocol::NoArguments,
     startup: &crate::config::Startup,
     _: bool,
 ) -> ExitCode {
@@ -590,7 +590,7 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
         // The operator's own terminal: a sign-in link may be shown here.
         eprint!(
             "{}",
-            super::print::diagnostic(
+            crate::print::diagnostic(
                 "",
                 &format!("could not start a browser; open {auth}"),
                 None,

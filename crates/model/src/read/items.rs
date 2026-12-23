@@ -853,7 +853,7 @@ impl ReadDocument {
     }
 }
 /// The original ordinal remains meaningful when a view omits earlier blocks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceBlock {
     pub source: Source,

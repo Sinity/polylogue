@@ -396,11 +396,6 @@ impl ArchiveLock {
 }
 
 impl Archive {
-    /// The archive's recorded mode, read without opening or creating a database.
-    pub fn recorded_mode(root: &Path) -> Result<Option<Mode>> {
-        Ok(metadata::read(&crate::paths::HomePaths::of(root))?.map(|json| json.mode))
-    }
-
     fn lock(&self) -> Result<ArchiveLock> {
         let root = &self.root;
         let fresh = !root.exists();

@@ -17,7 +17,6 @@ pub struct EncodeOptions<'a> {
     pub standalone_html: bool,
     /// The model-facing transcript starts with the archive notice.
     pub model_facing: bool,
-    pub inline_image_bytes: usize,
     /// Text and HTML controls use the product's existing operation declarations.
     /// Structured JSON needs no transport rendering.
     pub commands: Option<&'a command_surface::OperationDeclarations>,
@@ -28,7 +27,6 @@ impl std::fmt::Debug for EncodeOptions<'_> {
         f.debug_struct("EncodeOptions")
             .field("standalone_html", &self.standalone_html)
             .field("model_facing", &self.model_facing)
-            .field("inline_image_bytes", &self.inline_image_bytes)
             .field("commands", &self.commands.is_some())
             .field("via", &self.via)
             .finish()
@@ -39,7 +37,6 @@ impl Default for EncodeOptions<'_> {
         Self {
             standalone_html: false,
             model_facing: false,
-            inline_image_bytes: crate::html::DEFAULT_INLINE_IMAGE_BYTES,
             commands: None,
             via: command_surface::Via::Cli,
         }
@@ -211,14 +208,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::item(
-                        item,
-                        self.options.inline_image_bytes,
-                        &self.zone,
-                        self.options.commands,
-                    )
-                    .map_err(io::Error::other)?
-                    .into_string()
+                    html::item(item, &self.zone, self.options.commands,)
+                        .map_err(io::Error::other)?
+                        .into_string()
                 )?;
             }
             Format::Terminal | Format::Markdown => self.prose(item)?,
