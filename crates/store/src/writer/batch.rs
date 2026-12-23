@@ -488,16 +488,20 @@ impl ParseCheckpoint {
         Ok(Self::state(conn, &self.input.id, self.chain)?.map(|state| state.stamp))
     }
 
+    /// Whether `conn` sees the chain's parse as this checkpoint has it.
+    pub(super) fn names_parse_in(&self, conn: &Connection) -> Result<bool> {
+        Ok(Self::state(conn, &self.input.id, self.chain)? == self.state)
+    }
+
     pub(super) fn check_state(&self, conn: &Connection) -> Result<()> {
-        if Self::state(conn, &self.input.id, self.chain)? != self.state {
+        if !self.names_parse_in(conn)? {
             return Err(StoreError::SourceChanged("the chain was parsed again"));
         }
         Ok(())
     }
 
     fn matches(&self, files: &Arc<IndexFiles>, conn: &Connection) -> Result<bool> {
-        Ok(self.files.ptr_eq(&Arc::downgrade(files))
-            && self.state == Self::state(conn, &self.input.id, self.chain)?)
+        Ok(self.files.ptr_eq(&Arc::downgrade(files)) && self.names_parse_in(conn)?)
     }
 
     pub(super) fn check(

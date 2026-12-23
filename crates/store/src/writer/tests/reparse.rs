@@ -359,6 +359,221 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
     );
 }
 
+/// A replacement as the engine makes it: planned from the parse the index
+/// holds, whose rows the parse worker compares with the new ones.
+fn planned(w: &TestArchive, b: &Batch) -> (Replacement, std::sync::mpsc::Receiver<Result<u64>>) {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let checkpoint = pool
+        .reader()
+        .unwrap()
+        .parse_checkpoint(&b.input, 1, b.length, &b.parse[0].parse_version)
+        .unwrap();
+    let (replacement, committed) =
+        Replacement::of(&w.writer.sender(), b.input.clone(), 1, b.length).unwrap();
+    (replacement.continuing(checkpoint), committed)
+}
+
+/// The messages and events the writer is given of a replacement.
+fn given(replacement: &mut Replacement) -> (usize, usize) {
+    let mut rows = (0, 0);
+    replacement.finish().unwrap();
+    replacement
+        .read_parts(|part| {
+            rows.0 += part.rows.messages.len();
+            rows.1 += part.rows.events.len();
+            Ok(true)
+        })
+        .unwrap();
+    rows
+}
+
+#[test]
+fn a_parse_that_states_the_stored_rows_gives_the_writer_none_of_them() {
+    let w = test_archive();
+    write(&w, fixture(false));
+    // Everything but the parser versions, which do change.
+    let shown = |w: &TestArchive| {
+        let mut rows = natural_rows(w);
+        rows.as_object_mut().unwrap().remove("parse").unwrap();
+        rows
+    };
+    let before = shown(&w);
+    let keys = |w: &TestArchive| {
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        // A session composed or summarized again takes the transaction's number.
+        [
+            "message_parse",
+            "event_parse",
+            "message",
+            "event",
+            "session",
+            "session_link",
+        ]
+        .map(|table| {
+            reader
+                .query(&format!("SELECT * FROM {table}"), &[])
+                .unwrap()
+        })
+    };
+    let stored = keys(&w);
+    for mut b in fixture(false) {
+        b.parse[0].parse_version = "synthetic=2".into();
+        let (mut replacement, committed) = planned(&w, &b);
+        replacement.push(b.parse.remove(0)).unwrap();
+        // An export's newest message time is read from all its messages.
+        let whole = usize::from(b.input.route == Route::Export);
+        assert_eq!(given(&mut replacement), (whole, 0), "{}", b.input.id);
+        replacement.end().unwrap();
+        committed.recv().unwrap().unwrap();
+    }
+    write(&w, []);
+    assert_eq!(shown(&w), before);
+    assert_eq!(keys(&w), stored);
+    let pool = ReadPool::open(&w.archive).unwrap();
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .query("SELECT DISTINCT parser_version AS v FROM parse_state", &[])
+            .unwrap(),
+        [json!({"v":"synthetic=2"})]
+    );
+}
+
+#[test]
+fn a_compared_replacement_equals_a_fresh_build() {
+    let compared = test_archive();
+    write(&compared, fixture(false));
+    for mut b in fixture(true) {
+        let (mut replacement, committed) = planned(&compared, &b);
+        replacement.push(b.parse.remove(0)).unwrap();
+        replacement.end().unwrap();
+        committed.recv().unwrap().unwrap();
+    }
+    write(&compared, []);
+    let fresh = test_archive();
+    write(&fresh, fixture(true));
+    assert_eq!(natural_rows(&compared), natural_rows(&fresh));
+}
+
+/// Parts of one chain, each stating one message and one event; `texts`
+/// names the messages in order, so a name can come again.
+fn parts(texts: &[(&str, &str)], version: &str) -> Vec<ParsePart> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(n, (id, text))| {
+            let at = n as u64 * 10;
+            let message = text_message(id, "main", Role::Assistant, text, Some("end_turn"));
+            let mut part = batch(
+                "main",
+                Route::Live,
+                0,
+                vec![row(at + 1, message)],
+                &["main"],
+            )
+            .parse
+            .remove(0);
+            part.output.push_event(Event {
+                at_quality: polylogue_model::TimeQuality::Intrinsic,
+                at_precision: Some(polylogue_model::Precision::Instant),
+                at_until: None,
+                session: Some(sid("main")),
+                kind: "quota_report".into(),
+                at: Timestamp::from_unix_ms(1000),
+                after: None,
+                range: Some((at + 2, at + 3)),
+                data: json!({"report_id":format!("report-{id}"),"limit":text}),
+            });
+            part.start = at;
+            part.parsed_upto = if n + 1 == texts.len() { 100 } else { at + 10 };
+            part.at_end = n + 1 == texts.len();
+            part.reset = n == 0;
+            part.parse_version = version.into();
+            part
+        })
+        .collect()
+}
+
+#[test]
+fn only_the_parts_that_differ_reach_the_writer_whichever_they_are() {
+    let old = [("a", "one"), ("b", "two"), ("c", "three"), ("d", "four")];
+    let cases: [(&[(&str, &str)], usize); 6] = [
+        (
+            &[("a", "one"), ("b", "TWO"), ("c", "three"), ("d", "four")],
+            1,
+        ),
+        // Left out: the writer withdraws it, though no part names it.
+        (&[("a", "one"), ("b", "two"), ("c", "three")], 0),
+        (
+            &[("a", "one"), ("b", "two"), ("c", "three"), ("e", "five")],
+            1,
+        ),
+        // Stated again by a later part, once stored as it was and once not.
+        (
+            &[("a", "one"), ("b", "two"), ("c", "three"), ("a", "ONE")],
+            1,
+        ),
+        (
+            &[("a", "ONE"), ("b", "two"), ("c", "three"), ("a", "one")],
+            2,
+        ),
+        (
+            &[("d", "four"), ("c", "three"), ("b", "two"), ("a", "one")],
+            4,
+        ),
+    ];
+    for (texts, whole) in cases {
+        let build = |texts: &[(&str, &str)], version: &str| {
+            let w = test_archive();
+            let mut b = batch("main", Route::Live, 0, vec![], &[]);
+            b.parse = parts(texts, version);
+            write(&w, [b]);
+            w
+        };
+        let w = build(&old, "synthetic=1");
+        let mut b = batch("main", Route::Live, 0, vec![], &[]);
+        b.parse = parts(texts, "synthetic=2");
+        let (mut replacement, committed) = planned(&w, &b);
+        for part in b.parse.drain(..) {
+            replacement.push(part).unwrap();
+        }
+        assert_eq!(given(&mut replacement), (whole, whole), "{texts:?}");
+        replacement.end().unwrap();
+        committed.recv().unwrap().unwrap();
+        write(&w, []);
+        assert_eq!(
+            natural_rows(&w),
+            natural_rows(&build(texts, "synthetic=2")),
+            "{texts:?}"
+        );
+    }
+}
+
+#[test]
+fn a_comparison_with_rows_since_replaced_is_refused() {
+    let w = test_archive();
+    write(&w, fixture(false));
+    let mut late = fixture(false).remove(0);
+    late.parse[0].parse_version = "synthetic=3".into();
+    let (mut replacement, committed) = planned(&w, &late);
+    replacement.push(late.parse.remove(0)).unwrap();
+    let mut first = fixture(true).remove(0);
+    let (mut other, done) = planned(&w, &first);
+    other.push(first.parse.remove(0)).unwrap();
+    other.end().unwrap();
+    done.recv().unwrap().unwrap();
+    // The live state follows with the summaries.
+    write(&w, []);
+    let stands = natural_rows(&w);
+    replacement.end().unwrap();
+    assert!(matches!(
+        committed.recv().unwrap(),
+        Err(StoreError::SourceChanged(_))
+    ));
+    assert_eq!(natural_rows(&w), stands);
+}
+
 #[test]
 fn retracting_the_winner_restores_complete_structured_payloads() {
     let w = test_archive();

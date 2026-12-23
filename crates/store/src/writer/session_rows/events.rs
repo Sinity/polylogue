@@ -677,7 +677,7 @@ fn whole(piece: ContentPiece) -> crate::content::ContentRange {
 /// One part's statement, before any earlier delivery of this event adds
 /// its imported source references.
 fn event_statement(
-    chain: &parses::Chain<'_>,
+    chain: &parses::ChainSource<'_>,
     step: &PreparedPart,
     index: usize,
     id: &str,
@@ -761,6 +761,108 @@ fn touch(statement: &EventStatement, alias: Option<&str>, touched: &mut ChangedN
     touched.sessions.extend(statement.session.iter().cloned());
 }
 
+/// Compares an event's prepared bytes with those its chain stores.
+struct StoredPieces<'r> {
+    reader: &'r mut crate::content::Reader,
+    /// The group of the part decoded last: its pieces lie in its groups in
+    /// order, so it usually serves the next one.
+    decoded: Option<(usize, Vec<u8>)>,
+}
+
+impl StoredPieces<'_> {
+    /// Whether the fields are the same, and whether all of the piece is.
+    fn compare(
+        &mut self,
+        conn: &Connection,
+        step: &PreparedPart,
+        prepared: &crate::encoding::PreparedEvent,
+        own: &EventStatement,
+    ) -> Result<(bool, bool)> {
+        let place = prepared.content;
+        if self
+            .decoded
+            .as_ref()
+            .is_none_or(|(group, _)| *group != place.group)
+        {
+            self.decoded = Some((
+                place.group,
+                crate::content::decode(&step.rows.content.get(place.group)?.body)?,
+            ));
+        }
+        let incoming = self
+            .decoded
+            .as_ref()
+            .and_then(|(_, bytes)| {
+                bytes.get(place.start as usize..(place.start + place.length) as usize)
+            })
+            .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
+        let existing = self.reader.bytes(conn, whole(own.piece))?;
+        let fields = prepared.fields_length as usize;
+        Ok((
+            existing.get(..fields) == incoming.get(..fields),
+            existing == incoming,
+        ))
+    }
+}
+
+/// Whether [`write`] would leave every event of a replacement's part, named
+/// by `ids`, as its chain stores it. One stated twice in the parse can
+/// combine what both say, which only the writer does.
+pub(in crate::writer) fn are_stored(
+    conn: &Connection,
+    source: &parses::ChainSource<'_>,
+    step: &PreparedPart,
+    ids: &[String],
+    stated: &Restated,
+) -> Result<bool> {
+    let mut unique = HashSet::new();
+    if !ids
+        .iter()
+        .all(|id| stated.events.get(id) == Some(&false) && unique.insert(id))
+    {
+        return Ok(false);
+    }
+    let mut reader = crate::content::Reader::with_group_cache();
+    let mut pieces = StoredPieces {
+        reader: &mut reader,
+        decoded: None,
+    };
+    for first in (0..ids.len()).step_by(page_size()) {
+        let page = &ids[first..ids.len().min(first + page_size())];
+        let mut stored = HashMap::new();
+        each(
+            conn,
+            OWN,
+            params![serde_json::to_string(page)?, source.input_pk, source.chain],
+            |event| {
+                stored.insert(event.source.id.clone(), event.source);
+                Ok(())
+            },
+        )?;
+        for (index, id) in (first..).zip(page) {
+            let prepared = &step.rows.events[index].1;
+            let Some(own) = stored.get(id) else {
+                return Ok(false);
+            };
+            if own.hash != prepared.hash
+                || own.piece.length != prepared.fields_length as i64
+                || !own.says_the_same(&event_statement(
+                    source,
+                    step,
+                    index,
+                    id,
+                    own.piece,
+                    Vec::new(),
+                )?)
+                || !pieces.compare(conn, step, prepared, own)?.1
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Retain source statements. Placement reads the final message anchors.
 pub(in crate::writer) fn write(
     tx: &Connection,
@@ -795,7 +897,10 @@ pub(in crate::writer) fn write(
         },
     )?;
     let mut reader = crate::content::Reader::with_group_cache();
-    let mut decoded = None;
+    let mut pieces = StoredPieces {
+        reader: &mut reader,
+        decoded: None,
+    };
     let mut firsts = Vec::new();
     for (i, (_, prepared)) in step.rows.events.iter().enumerate() {
         let id = &stated_ids[i];
@@ -818,32 +923,13 @@ pub(in crate::writer) fn write(
             && own.hash == prepared.hash
             && own.piece.length == fields_length
         {
-            // The step's pieces lie in its groups in order: the group
-            // decoded for the piece before serves this one.
-            let place = prepared.content;
-            if decoded
-                .as_ref()
-                .is_none_or(|(group, _): &(usize, Vec<u8>)| *group != place.group)
-            {
-                decoded = Some((
-                    place.group,
-                    crate::content::decode(&step.rows.content.get(place.group)?.body)?,
-                ));
-            }
-            let incoming = decoded
-                .as_ref()
-                .and_then(|(_, bytes)| {
-                    bytes.get(place.start as usize..(place.start + place.length) as usize)
-                })
-                .ok_or_else(|| StoreError::internal("a prepared piece lies outside its group"))?;
-            let existing = reader.bytes(tx, whole(own.piece))?;
-            let fields = fields_length as usize;
-            if !replaces && existing.get(..fields) == incoming.get(..fields) {
+            let (same_fields, same) = pieces.compare(tx, step, prepared, own)?;
+            if !replaces && same_fields {
                 earlier_sources = serde_json::from_str::<Vec<polylogue_model::bundle::StatedSource>>(
                     &own.imported,
                 )?;
             }
-            if existing == incoming {
+            if same {
                 piece = Some(own.piece);
             }
         }

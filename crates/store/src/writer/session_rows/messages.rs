@@ -1407,6 +1407,140 @@ fn select_edits(
     Ok(edits)
 }
 
+/// The messages a part states, by what tells them apart within their chain.
+pub(in crate::writer) fn keys(step: &PreparedPart) -> Result<Vec<(String, String)>> {
+    Ok(slots(step)?
+        .into_iter()
+        .flat_map(|(id, slots)| slots.into_keys().map(move |key| (id.clone(), key)))
+        .collect())
+}
+
+/// Whether [`write`] would leave every message of a replacement's part as
+/// its chain stores it. A part that states a message twice, or states hook
+/// fields, is left to the writer.
+pub(in crate::writer) fn are_stored(
+    conn: &Connection,
+    source: &parses::ChainSource<'_>,
+    step: &PreparedPart,
+    stated: &Restated,
+) -> Result<bool> {
+    if step.rows.messages.iter().any(|(row, _)| {
+        !row.attributes.hook_fields.is_empty() || !row.attributes.declared_injections.is_empty()
+    }) {
+        return Ok(false);
+    }
+    let mut stored = crate::content::Reader::with_group_cache();
+    let mut reader = SourceReader {
+        step,
+        group_matches: HashMap::new(),
+        stored: &mut stored,
+        decoded: None,
+    };
+    let mut names = slots(step)?.into_iter();
+    loop {
+        let page: Vec<_> = names.by_ref().take(256).collect();
+        if page.is_empty() {
+            return Ok(true);
+        }
+        let ids: Vec<_> = page.iter().map(|(id, _)| id.as_str()).collect();
+        let mut known = HashMap::<String, Vec<MessageStatement>>::new();
+        for own in statements(
+            conn,
+            &THIS_CHAIN_STATEMENTS,
+            params![serde_json::to_string(&ids)?, source.input_pk, source.chain],
+        )? {
+            known.entry(own.id.clone()).or_default().push(own);
+        }
+        for (id, slots) in page {
+            let mut own = known.remove(&id).unwrap_or_default();
+            for (key, slot) in slots {
+                let position = own
+                    .iter()
+                    .position(|old| key.is_empty() || old.session == key);
+                let Some(position) = position.filter(|_| slot.occurrences.len() == 1) else {
+                    return Ok(false);
+                };
+                let prior = own.swap_remove(position);
+                let live = stated.messages.get(&(id.clone(), key)) == Some(&true);
+                // None: an earlier part's statement of it stands.
+                let Some(edit) = reader.select(conn, slot, Some(prior), None, live)? else {
+                    continue;
+                };
+                let (Body::Retained, false, Some(prior)) =
+                    (edit.body, edit.keep_place, &edit.prior)
+                else {
+                    return Ok(false);
+                };
+                let (row, prepared) = &step.rows.messages[edit.index];
+                let restated = stated_in(
+                    source,
+                    row,
+                    edit.place,
+                    Some(prior),
+                    StatedContent {
+                        hash: prepared.hash.to_vec(),
+                        blocks_hash: prepared.blocks_hash.map(|hash| hash.to_vec()),
+                        stored: prior.stored,
+                        layout: prepared.layout(),
+                        text_keys: prior.text_keys.clone(),
+                    },
+                )?;
+                if !prior.says_the_same(&restated) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+/// A statement's content as it is or would be stored.
+struct StatedContent {
+    hash: Vec<u8>,
+    blocks_hash: Option<Vec<u8>>,
+    stored: ContentRange,
+    layout: ParseLayout,
+    text_keys: String,
+}
+
+/// The statement a part makes of a message at `place`, with its content.
+fn stated_in(
+    chain: &parses::ChainSource<'_>,
+    row: &crate::writer::batch::MessageFacts,
+    place: (i64, i64),
+    own: Option<&MessageStatement>,
+    content: StatedContent,
+) -> Result<MessageStatement> {
+    let route = row.route(chain.route);
+    let offset = parses::position(row.offset)?;
+    Ok(MessageStatement {
+        pk: 0,
+        message_pk: own.and_then(|prior| prior.message_pk),
+        input_pk: chain.input_pk,
+        input: chain.input.to_owned(),
+        chain: chain.chain,
+        id: row.id.to_string(),
+        session: row.session().to_string(),
+        position: place.0,
+        record_position: place.1,
+        // Seed new rows with their own time. The final fold may
+        // raise it and never trusts a value inside the interval.
+        order_time: own.map_or(row.at.map(Timestamp::unix_ms), |prior| prior.order_time),
+        at: row.at.map(Timestamp::unix_ms),
+        route,
+        completion: row.completion(route),
+        id_kind: row.id_kind,
+        start: offset,
+        length: parses::position(row.end.max(row.offset))? - offset,
+        response_key: row.response.clone(),
+        content_name: row.content_name.clone(),
+        hash: content.hash,
+        blocks_hash: content.blocks_hash,
+        stored: content.stored,
+        layout: content.layout,
+        text_keys: content.text_keys,
+    })
+}
+
 /// Apply one edit per source slot.
 pub(in crate::writer) fn write(
     tx: &Connection,
@@ -1543,47 +1677,24 @@ pub(in crate::writer) fn write(
                 )
             }
         };
-        let route = row.route(chain.route);
-        let offset = parses::position(row.offset)?;
-        let hash = hash.to_vec();
-        let blocks_hash = blocks_hash.map(|hash| hash.to_vec());
+        let content = StatedContent {
+            hash: hash.to_vec(),
+            blocks_hash: blocks_hash.map(|hash| hash.to_vec()),
+            stored: content,
+            layout,
+            text_keys: keys,
+        };
         let existing = if keep_place {
             MessageStatement {
-                hash,
-                blocks_hash,
-                stored: content,
-                layout,
-                text_keys: keys,
+                hash: content.hash,
+                blocks_hash: content.blocks_hash,
+                stored: content.stored,
+                layout: content.layout,
+                text_keys: content.text_keys,
                 ..own.expect("a retained place").clone()
             }
         } else {
-            MessageStatement {
-                pk: 0,
-                message_pk: own.and_then(|prior| prior.message_pk),
-                input_pk: chain.input_pk,
-                input: chain.input.to_owned(),
-                chain: chain.chain,
-                id: row.id.to_string(),
-                session: row.session().to_string(),
-                position: place.0,
-                record_position: place.1,
-                // Seed new rows with their own time. The final fold may
-                // raise it and never trusts a value inside the interval.
-                order_time: own.map_or(row.at.map(Timestamp::unix_ms), |prior| prior.order_time),
-                at: row.at.map(Timestamp::unix_ms),
-                route,
-                completion: row.completion(route),
-                id_kind: row.id_kind,
-                start: offset,
-                length: parses::position(row.end.max(row.offset))? - offset,
-                response_key: row.response.clone(),
-                content_name: row.content_name.clone(),
-                hash,
-                blocks_hash,
-                stored: content,
-                layout,
-                text_keys: keys,
-            }
+            stated_in(chain, row, place, own, content)?
         };
         if own.is_some_and(|old| old.says_the_same(&existing)) {
             continue;

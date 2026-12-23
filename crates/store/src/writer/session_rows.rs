@@ -33,15 +33,17 @@ pub(crate) use events::event_parses;
 #[cfg(test)]
 pub(crate) use events::set_events_per_page;
 pub(in crate::writer) use events::{
-    withdraw_unrestated as withdraw_unrestated_events, write as write_events,
+    are_stored as events_are_stored, withdraw_unrestated as withdraw_unrestated_events,
+    write as write_events,
 };
 pub(in crate::writer) use insert::{Dependents, NewBlock, NewMessage, write_messages};
 #[cfg(test)]
 pub(crate) use messages::statements_of as message_statements;
 pub(crate) use messages::{ChangedMessage, MessageStatement};
 pub(in crate::writer) use messages::{
-    OrderChanges, PreparedValues, fold_order, validate_sparse,
-    withdraw_unrestated as withdraw_unrestated_messages, write as write_messages_of_step,
+    OrderChanges, PreparedValues, are_stored as messages_are_stored, fold_order,
+    keys as message_keys, validate_sparse, withdraw_unrestated as withdraw_unrestated_messages,
+    write as write_messages_of_step,
 };
 #[cfg(test)]
 pub(crate) use {
