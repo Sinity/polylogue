@@ -34,7 +34,7 @@ impl<'a> SavedPreparation<'a> {
             self.original,
             self.authored,
             text,
-            self.context.bindings(),
+            &self.context.bindings().origins,
             Some(self.pending),
         )?;
         self.pending.record(&plan)?;

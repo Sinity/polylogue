@@ -62,7 +62,7 @@ impl Expansion<'_> {
                     &name,
                     &arguments,
                     position,
-                    self.options,
+                    &self.options.saved,
                     &catalog(self.options),
                     &self.stack,
                 )?;
@@ -266,7 +266,7 @@ pub(crate) fn saved_body<'o>(
     name: &str,
     arguments: &[Argument],
     position: usize,
-    definitions: &'o impl Definitions,
+    definitions: &'o Definitions,
     catalog: &Catalog,
     expanding: &[String],
 ) -> Result<(Query, &'o SavedQuery), QueryError> {

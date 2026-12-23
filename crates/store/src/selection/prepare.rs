@@ -66,7 +66,7 @@ pub(crate) fn prepare_query_plan_on(
     original: &Connection,
     authored: &Connection,
     text: &str,
-    supplied: &Bindings,
+    origins: &[String],
     provisional: Option<&ProvisionalQueries>,
 ) -> Result<Plan, StoreError> {
     if original.is_autocommit() || authored.is_autocommit() {
@@ -97,8 +97,7 @@ pub(crate) fn prepare_query_plan_on(
         // and private reading marks with this invocation's execution options.
         return Ok(polylogue_query::plan::rerun(&object)?);
     }
-    let (parsed, bindings) =
-        named_definitions(original, authored, text, &supplied.origins, provisional)?;
+    let (parsed, bindings) = named_definitions(original, authored, text, origins, provisional)?;
     // `self` stays in the query: the compiler binds it to the calling
     // session of each execution, so a saved query follows whoever runs it.
     Ok(polylogue_query::plan::prepare_parsed(

@@ -88,14 +88,8 @@ fn accepting_preparation_uses_original_rows() {
     )
     .unwrap();
     let tx = scratch.transaction().unwrap();
-    let by_hash = prepare_query_plan_on(
-        original,
-        &tx,
-        &format!("query:{}", unnamed.id),
-        &Bindings::default(),
-        None,
-    )
-    .unwrap();
+    let by_hash =
+        prepare_query_plan_on(original, &tx, &format!("query:{}", unnamed.id), &[], None).unwrap();
     assert_eq!(by_hash.definitions()[0].query_id, unnamed.id);
     let restored = polylogue_query::plan::rerun(&unnamed).unwrap();
     // Source spans now address their own text or are absent for a stored
@@ -111,22 +105,13 @@ fn accepting_preparation_uses_original_rows() {
     }
     let missing = format!("query:{}", "00".repeat(32));
     assert_eq!(
-        prepare_query_plan_on(original, &tx, &missing, &Bindings::default(), None)
+        prepare_query_plan_on(original, &tx, &missing, &[], None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    let mut supplied = Bindings {
-        origins: vec!["test".into()],
-        ..Default::default()
-    };
-    // Untrusted supplied dynamic definitions cannot replace either stored view.
-    let forged =
-        polylogue_query::plan::prepare("sessions where repo:forged", &Bindings::default()).unwrap();
-    supplied
-        .add_saved("focus", &forged, "forged", "forged")
-        .unwrap();
-    let prepared = prepare_query_plan_on(original, &tx, "query:focus", &supplied, None).unwrap();
+    let origins = ["test".to_owned()];
+    let prepared = prepare_query_plan_on(original, &tx, "query:focus", &origins, None).unwrap();
     let loaded = named_definitions(original, &tx, "query:focus", &[], None)
         .unwrap()
         .1
@@ -134,9 +119,9 @@ fn accepting_preparation_uses_original_rows() {
     assert_eq!(loaded["focus"][0].hash, object.id);
     assert_eq!(loaded["focus"][0].denominator, Some(object.id));
     assert_eq!(prepared.definitions()[0].query_id, object.id);
-    let plain = prepare_query_plan_on(original, original, "sessions", &supplied, None).unwrap();
+    let plain = prepare_query_plan_on(original, original, "sessions", &origins, None).unwrap();
     let mut options = super::super::tests::options();
-    options.origins = supplied.origins;
+    options.origins = origins.to_vec();
     assert_eq!(
         plain.query_id(),
         reader
@@ -146,7 +131,7 @@ fn accepting_preparation_uses_original_rows() {
     );
     // Preparation keeps `self` in the query; each execution binds it, and
     // one without a calling session is refused when it is compiled.
-    let own = prepare_query_plan_on(original, &tx, "self", &Bindings::default(), None).unwrap();
+    let own = prepare_query_plan_on(original, &tx, "self", &[], None).unwrap();
     assert!(own.text().contains("self"), "{}", own.text());
     let mut caller = super::super::tests::options();
     caller.self_session = None;
@@ -175,38 +160,26 @@ fn accepting_preparation_uses_original_rows() {
     );
     assert!(provisional.object(QueryId([0; 32])).is_none());
     let by_hash = format!("query:{}", new_plan.query_id());
-    let from_prepared = prepare_query_plan_on(
-        original,
-        &tx,
-        &by_hash,
-        &Bindings::default(),
-        Some(&provisional),
-    )
-    .unwrap();
+    let from_prepared =
+        prepare_query_plan_on(original, &tx, &by_hash, &[], Some(&provisional)).unwrap();
     assert_eq!(from_prepared.definitions()[0].query_id, new_plan.query_id());
     assert_eq!(
-        prepare_query_plan_on(original, &tx, &by_hash, &Bindings::default(), None)
+        prepare_query_plan_on(original, &tx, &by_hash, &[], None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    let prepared = prepare_query_plan_on(
-        original,
-        &tx,
-        "query:new",
-        &Bindings::default(),
-        Some(&provisional),
-    )
-    .unwrap();
+    let prepared =
+        prepare_query_plan_on(original, &tx, "query:new", &[], Some(&provisional)).unwrap();
     assert_eq!(prepared.definitions()[0].query_id, new_plan.query_id());
     assert_eq!(provisional.objects().count(), 1);
     assert_eq!(
-        prepare_query_plan_on(original, &tx, "query:new", &Bindings::default(), None)
+        prepare_query_plan_on(original, &tx, "query:new", &[], None)
             .unwrap_err()
             .code(),
         polylogue_model::Code::NotYetAvailable
     );
-    prepare_query_plan_on(original, &tx, "sessions", &Bindings::default(), None).unwrap();
+    prepare_query_plan_on(original, &tx, "sessions", &[], None).unwrap();
 }
 
 #[test]
@@ -230,8 +203,7 @@ fn hash_prefix_resolves() {
     let reader = pool.reader().unwrap();
     let original = reader.conn().unwrap();
     let full = object.id.to_string();
-    let prepare =
-        |text: &str| prepare_query_plan_on(original, original, text, &Bindings::default(), None);
+    let prepare = |text: &str| prepare_query_plan_on(original, original, text, &[], None);
     let by_hash = prepare(&format!("query:{full}")).unwrap();
     for length in [8, 12, 20, 63] {
         let by_prefix = prepare(&format!("query:{}", &full[..length])).unwrap();

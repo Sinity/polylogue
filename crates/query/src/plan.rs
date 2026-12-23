@@ -66,6 +66,29 @@ impl Plan {
         self.bind_execution(&self.expanded, options)
     }
 
+    /// Whether the query may rank by `similar:`. A saved condition's own body
+    /// is not read here, so one counts as if it might.
+    pub fn may_rank_by_similarity(&self) -> bool {
+        let mut found = false;
+        walk(
+            &mut self.expanded.query().clone(),
+            &mut |_| Ok(()),
+            &mut |condition, _| {
+                found |= matches!(
+                    condition.kind,
+                    ConditionKind::Saved { .. }
+                        | ConditionKind::Rank {
+                            list: RankList::Similar,
+                            ..
+                        }
+                );
+                Ok(())
+            },
+        )
+        .expect("looking for a ranking is infallible");
+        found
+    }
+
     /// The optional match output belongs to this exact expanded question.
     /// Appending a stage changes positional typing, so bind that tree anew.
     pub fn match_rows(
@@ -267,7 +290,7 @@ fn prepare_inner(
                 continue;
             }
             crate::compile::source::refuse_cycle(&name, stack, 0)?;
-            let definition = crate::compile::saved_definition(&name, options)?;
+            let definition = crate::compile::saved_definition(&name, &options.saved)?;
             if let crate::SavedQueryBody::Available {
                 object: Some(object),
                 ..

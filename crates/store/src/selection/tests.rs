@@ -204,11 +204,11 @@ fn a_saved_self_is_each_callers_own_session() {
     let caller = |session: Option<&str>| {
         let mut caller = options();
         caller.self_session = session.map(str::to_owned);
-        caller.saved = bindings.saved.clone();
         caller
     };
+    let named = polylogue_query::plan::prepare("query:mine", &bindings).unwrap();
     let ids = |session: Option<&str>| {
-        let program = crate::query::compile("query:mine", &caller(session))?;
+        let program = crate::query::lower(&named, &caller(session))?;
         Ok::<_, crate::query::QueryError>(
             reader
                 .query_page(&program, None)

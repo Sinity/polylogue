@@ -37,7 +37,7 @@ fn plain(session: &str, id: &str, role: Role, at: i64) -> Message {
 }
 
 fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
-    rows_with(fixture, text, &opts(&[]))
+    rows_with(fixture, text, compile(text, &opts()))
 }
 
 #[test]
@@ -117,7 +117,7 @@ fn projected_time_comparisons_keep_the_source_period() {
 #[test]
 fn scalar_predicates_keep_their_meaning_in_saved_and_projected_reads() {
     let fixture = fixture();
-    let options = opts(&[(
+    let definitions = named(&[(
         "saved-token-counts",
         "sessions | fields id, input_tokens as used",
     )]);
@@ -127,7 +127,7 @@ fn scalar_predicates_keep_their_meaning_in_saved_and_projected_reads() {
         "query:saved-token-counts | where abs(used - 3) between 1 and 3 AND abs(used - 3) != 1 | sort by id | fields id",
     ] {
         assert_eq!(
-            rows_with(&fixture, query, &options),
+            rows_with(&fixture, query, compile_named(query, &definitions)),
             [
                 json!({"id": "claude-code:a"}),
                 json!({"id": "claude-code:c"})
@@ -137,8 +137,12 @@ fn scalar_predicates_keep_their_meaning_in_saved_and_projected_reads() {
     }
 }
 
-fn rows_with(fixture: &WriterArchive, text: &str, options: &Options) -> Vec<Value> {
-    let program = compile(text, options).unwrap_or_else(|error| panic!("{text}: {error}"));
+fn rows_with(
+    fixture: &WriterArchive,
+    text: &str,
+    program: Result<Program, QueryError>,
+) -> Vec<Value> {
+    let program = program.unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let mut rows = reader
@@ -171,7 +175,7 @@ fn nested_membership_keeps_positional_bindings_and_empty_output_declarations() {
     let reader = reads.reader().unwrap();
     let options = Options {
         page_size: Some(1),
-        ..opts(&[])
+        ..opts()
     };
     let query = |conditions| {
         format!(
@@ -261,14 +265,14 @@ fn aggregate_outputs_reject_collisions_and_keep_shared_evidence_once() {
             "unknown_n",
         ),
     ] {
-        let Err(error) = compile(query, &opts(&[])) else {
+        let Err(error) = compile(query, &opts()) else {
             panic!("duplicate {column} accepted: {query}");
         };
         assert!(matches!(error, QueryError::Invalid { .. }), "{error}");
         assert!(error.to_string().contains(column), "{error}");
     }
     let query = "sessions | fields input_tokens as n | agg sum(n), count(n)";
-    let plan = compile(query, &opts(&[])).unwrap();
+    let plan = compile(query, &opts()).unwrap();
     assert_eq!(
         plan.columns
             .iter()
@@ -348,7 +352,7 @@ fn session_model_groups_count_each_recorded_membership_once() {
 fn a_grouped_row_count_reads_the_selected_relation_once() {
     let fixture = fixture();
     let query = "sessions | group by repo | count";
-    let program = compile(query, &opts(&[])).unwrap();
+    let program = compile(query, &opts()).unwrap();
     let sql = &program.statements.selected;
     assert!(!sql.contains("JOIN _step1 r ON"), "{sql}");
     assert_eq!(
@@ -589,7 +593,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
     let mut expected = vec![];
     for text in &spellings {
         assert!(
-            compile(text, &opts(&[]))
+            compile(text, &opts())
                 .unwrap()
                 .statements
                 .selected
@@ -597,7 +601,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             "{text}"
         );
         assert!(
-            !compile(&calls(text), &opts(&[]))
+            !compile(&calls(text), &opts())
                 .unwrap()
                 .statements
                 .selected
@@ -614,11 +618,11 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         "tool_calls where outcome:error | fields tool | group by repo | count",
         "tool_calls where outcome:error | sort by nonexistent | group by tool | count",
     ] {
-        assert!(compile(text, &opts(&[])).is_err(), "{text}");
-        assert!(compile(&calls(text), &opts(&[])).is_err(), "{text}");
+        assert!(compile(text, &opts()).is_err(), "{text}");
+        assert!(compile(&calls(text), &opts()).is_err(), "{text}");
     }
     // The `--fields` columns are what each call shows; they change no count.
-    let mut with_fields = opts(&[]);
+    let mut with_fields = opts();
     with_fields.fields = vec!["tool".into(), "session.title".into()];
     let text = "tool_calls where outcome:error | group by tool | count";
     assert!(
@@ -628,7 +632,10 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             .selected
             .contains("tool_error_counts")
     );
-    assert_eq!(rows_with(&fixture, text, &with_fields), expected[0]);
+    assert_eq!(
+        rows_with(&fixture, text, compile(text, &with_fields)),
+        expected[0]
+    );
     // `child.` reads the sessions a call spawned, not the call's session:
     // the calls answer it.
     for text in [
@@ -636,7 +643,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         "tool_calls where outcome:error child.kind:subagent | count",
     ] {
         assert!(
-            !compile(text, &opts(&[]))
+            !compile(text, &opts())
                 .unwrap()
                 .statements
                 .selected
@@ -915,7 +922,7 @@ fn historical_read_positions_refuse_without_substituting_current_membership() {
         "sessions | fields id | as of 2026-10-02",
         "sessions | group by repo | as of seq 42",
     ] {
-        let error = compile(text, &opts(&[])).unwrap_err();
+        let error = compile(text, &opts()).unwrap_err();
         assert_eq!(
             error.kind(),
             polylogue_model::Code::NotYetAvailable,
@@ -1267,7 +1274,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
     let reader = pool.reader().unwrap();
     for query in [direct, projected] {
         let prepared = reader
-            .prepare_query_selection(&format!("{query} | fields id | sort by id"), &opts(&[]))
+            .prepare_query_selection(&format!("{query} | fields id | sort by id"), &opts())
             .unwrap();
         let mut first_position = None;
         let mut targets = Vec::new();
@@ -1334,7 +1341,7 @@ fn grouped_references_keep_metadata_not_row_targets() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     for text in ["sessions | group by id", "sessions | agg min(id)"] {
-        let prepared = reader.prepare_query_selection(text, &opts(&[])).unwrap();
+        let prepared = reader.prepare_query_selection(text, &opts()).unwrap();
         assert_eq!(
             prepared.program().columns[0].reference,
             Some(ColumnReference::Session)
@@ -1451,7 +1458,8 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
 #[test]
 fn explanation_clauses_use_bound_syntax_instead_of_original_byte_spans() {
     let clauses = |text: &str| -> Vec<String> {
-        let explanation = polylogue_store::query::explain::query(text, &opts(&[])).unwrap();
+        let explanation =
+            polylogue_store::query::explain::query(text, &opts().bindings(), &opts()).unwrap();
         let clauses = explanation.why.clauses.into_iter();
         clauses.map(|clause| clause.clause).collect()
     };
@@ -1526,7 +1534,7 @@ fn annotation_aggregates_keep_the_selected_rowid_scope() {
 
 #[test]
 fn order_relation_over_a_unit_without_stored_time_is_unavailable() {
-    let Err(error) = compile("sessions where before(annotations) within 20s", &opts(&[])) else {
+    let Err(error) = compile("sessions where before(annotations) within 20s", &opts()) else {
         panic!("annotations have no stored time to order by");
     };
     match error {

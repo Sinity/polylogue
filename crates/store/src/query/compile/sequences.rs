@@ -83,7 +83,7 @@ impl<'a> Compiler<'a> {
         let link = self.under_parent(scope.unit, &child, &key, session)?;
         let mut w = self.defaults(&child, defaults);
         w.push(link);
-        Ok((base_from(unit, &child.a), and_all(&w), child))
+        Ok((self.base_from(unit, &child.a), and_all(&w), child))
     }
 
     /// `seq(a -> b -> c)`: tool calls of one session in session order,
@@ -159,7 +159,7 @@ impl<'a> Compiler<'a> {
     pub(super) fn exists_matches(
         &mut self,
         rows: &ChildRows,
-        (parent, parent_rows, parent_order): (&RowContext, &str, Vec<String>),
+        (parent, parent_rows, parent_order): (&RowContext, &str, Vec<OrderTerm>),
         span: Span,
         cx: LoweringContext<'_>,
     ) -> Result<MatchRel, QueryError> {
@@ -184,13 +184,13 @@ impl<'a> Compiler<'a> {
             format!("{parent_ref} AS parent"),
             format!(
                 "row_number() OVER (PARTITION BY {parent_pk} ORDER BY {}) AS match",
-                child_order.join(", ")
+                order_terms(&child_order)
             ),
             "1 AS position".into(),
             format!("{child_ref} AS step"),
         ];
         let mut columns = match_columns(parent.unit, unit);
-        let catalog = self.opts.catalog();
+        let catalog = self.bindings.catalog();
         if catalog.field(unit.name(), "position").is_some() {
             let (position, kind) = self.expr("position", &child, span.start)?;
             select.push(format!("{position} AS {}", column_sql("step.position")));
@@ -215,7 +215,7 @@ impl<'a> Compiler<'a> {
         let sql = format!(
             "SELECT {} FROM {}, {} WHERE {} ORDER BY {}",
             select.join(", "),
-            base_from(parent.unit, &parent.a),
+            self.base_from(parent.unit, &parent.a),
             child_from,
             and_all(&w),
             order_by(&order)
@@ -309,7 +309,7 @@ impl<'a> Compiler<'a> {
         let name = format!("seqm{}", self.aliases);
         let owners_sql = format!(
             "SELECT DISTINCT {s}.pk AS pk FROM {} WHERE {parent_rows}",
-            base_from(parent.unit, &parent.a)
+            self.base_from(parent.unit, &parent.a)
         );
         let mut next = vec![];
         for i in 1..k {
@@ -342,7 +342,7 @@ impl<'a> Compiler<'a> {
         };
         let (_, child_cols) =
             row_columns(child.unit, &child.a, self.opts.clock.now.as_millisecond());
-        let catalog = self.opts.catalog();
+        let catalog = self.bindings.catalog();
         let mut select = vec![
             "q.pk AS _pk".into(),
             format!(
@@ -377,9 +377,9 @@ impl<'a> Compiler<'a> {
              WHERE {s}.pk=q.session_pk AND ({parent_rows}) AND EXISTS (SELECT 1 FROM {name} complete WHERE complete.session_pk=q.session_pk \
              AND complete.mt=q.mt AND complete.step={last}) ORDER BY parent,q.mt,q.step",
             select.join(", "),
-            base_from(child.unit, &child.a),
+            self.base_from(child.unit, &child.a),
             child.a.expand(units::spec(child.unit).key),
-            base_from(parent.unit, &parent.a)
+            self.base_from(parent.unit, &parent.a)
         );
         Ok(MatchRel {
             sql,

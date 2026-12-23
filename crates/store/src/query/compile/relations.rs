@@ -386,7 +386,7 @@ impl Relation {
                     return Ok((
                         format!(
                             "(SELECT {value} FROM {} WHERE {key} = {alias}.{})",
-                            base_from(source.unit, &context.a),
+                            compiler.base_from(source.unit, &context.a),
                             column_sql(&source.key)
                         ),
                         kind,
@@ -908,7 +908,8 @@ impl<'a> Compiler<'a> {
                             .sources
                             .iter()
                             .find(|source| {
-                                source.prefix.is_empty() && units::spec(source.unit).order.is_none()
+                                source.prefix.is_empty()
+                                    && !units::spec(source.unit).order_by_identity
                             })
                             .map(|source| (source.clone(), key.descending))
                     }
@@ -926,7 +927,7 @@ impl<'a> Compiler<'a> {
                     select.push(format!(
                         "(SELECT {}.session_order FROM {} WHERE {key} = r.{}) AS {}",
                         context.a.m,
-                        base_from(source.unit, &context.a),
+                        self.base_from(source.unit, &context.a),
                         column_sql(&source.key),
                         column_sql(&slot)
                     ));
@@ -1040,7 +1041,7 @@ impl<'a> Compiler<'a> {
                 let key = context.a.expand(units::spec(context.unit).key);
                 return Ok(format!(
                     "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
-                    base_from(context.unit, &context.a),
+                    self.base_from(context.unit, &context.a),
                     column_sql(&source.key)
                 ));
             }
@@ -1206,7 +1207,7 @@ impl<'a> Compiler<'a> {
         let key = context.a.expand(units::spec(context.unit).key);
         format!(
             "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
-            base_from(source.unit, &context.a),
+            self.base_from(source.unit, &context.a),
             column_sql(&source.key)
         )
     }
@@ -1474,7 +1475,7 @@ impl Compiler<'_> {
             let key = context.a.expand(units::spec(context.unit).key);
             format!(
                 "{} JOIN {step} r ON {key}=r.{}",
-                base_from(context.unit, &context.a),
+                self.base_from(context.unit, &context.a),
                 column_sql(&input.sources[0].key)
             )
         } else {
@@ -1556,13 +1557,9 @@ impl Compiler<'_> {
                     }
                 },
                 evidence,
+                rows_count,
             )?;
             for (index, (name, expression, kind)) in values_for_aggregate.into_iter().enumerate() {
-                let expression = if expression == "count(*)" {
-                    rows_count.to_owned()
-                } else {
-                    expression
-                };
                 let evidence = index != 0;
                 values.push((
                     name,
@@ -1745,8 +1742,7 @@ impl Compiler<'_> {
         self.why = std::mem::take(&mut compiler.why);
         self.attach = std::mem::take(&mut compiler.attach);
         *relation = result;
-        join(&mut self.snippet_terms, &mut compiler.snippet_terms);
-        self.absorb(compiler);
+        self.absorb_operand(compiler);
         Ok(())
     }
 
@@ -1954,8 +1950,8 @@ impl Compiler<'_> {
         let input = self.input(relation);
         let keys = format!(
             "SELECT DISTINCT {target_key} AS _pk FROM {}, {} WHERE {link} AND {source_key} IN (SELECT {} FROM {input})",
-            base_from(source.unit, &source_context.a),
-            base_from(target, &target_context.a),
+            self.base_from(source.unit, &source_context.a),
+            self.base_from(target, &target_context.a),
             column_sql(&source.key),
         );
         let TransformBinding::Query(related) = binding else {
@@ -1977,8 +1973,7 @@ impl Compiler<'_> {
         self.similar_text = compiler.similar_text.take();
         self.why = std::mem::take(&mut compiler.why);
         self.attach = std::mem::take(&mut compiler.attach);
-        join(&mut self.snippet_terms, &mut compiler.snippet_terms);
-        self.absorb(compiler);
+        self.absorb_operand(compiler);
         Ok(())
     }
 }

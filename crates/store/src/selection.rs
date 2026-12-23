@@ -247,7 +247,7 @@ impl Reader<'_> {
     /// Execution options and the captured clock stay outside the query's identity.
     pub fn prepare_query_plan(&self, text: &str, options: &Options) -> Result<Plan, StoreError> {
         let conn = self.conn()?;
-        let plan = prepare_query_plan_on(conn, conn, text, &options.bindings(), None);
+        let plan = prepare_query_plan_on(conn, conn, text, &options.origins, None);
         self.conn()?;
         plan
     }
@@ -512,9 +512,7 @@ impl Reader<'_> {
             self_session: None,
             here: None,
             seen_marks_of: None,
-            saved: Default::default(),
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
-            saved_results: Default::default(),
             conversation_session: None,
         };
         let prepared = match self.prepare_query_selection(
@@ -1010,11 +1008,12 @@ impl Reader<'_> {
         plan: &Plan,
         options: &Options,
     ) -> Result<Option<crate::query::Explanations>, StoreError> {
-        let compiled = self.with_saved_results(plan, options).and_then(|options| {
+        let compiled = self.current_saved_results(plan).and_then(|saved_results| {
             Ok(crate::query::compile::explanations(
                 plan,
                 None,
-                &options,
+                options,
+                &saved_results,
                 crate::query::compile::Methods::Read(self),
             )?)
         });
@@ -1048,24 +1047,28 @@ impl Reader<'_> {
         bound: Option<&polylogue_query::bound::QueryBinding>,
         options: &Options,
     ) -> Result<Program, StoreError> {
-        let options = self.with_saved_results(plan, options)?;
+        let saved_results = self.current_saved_results(plan)?;
         Ok(crate::query::compile::lower_with_methods(
             plan,
             bound,
-            &options,
+            options,
+            &saved_results,
             crate::query::compile::Methods::Read(self),
         )?)
     }
 
-    fn with_saved_results(&self, plan: &Plan, options: &Options) -> Result<Options, StoreError> {
+    /// The saved results `plan` names, as this snapshot holds them.
+    fn current_saved_results(
+        &self,
+        plan: &Plan,
+    ) -> Result<crate::query::compile::SavedResults, StoreError> {
         let conn = self.conn()?;
-        let mut options = options.clone();
-        options.saved_results = saved_results_named(
+        let saved_results = saved_results_named(
             conn,
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(options)
+        Ok(saved_results)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id

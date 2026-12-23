@@ -58,8 +58,7 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
-        join(&mut self.snippet_terms, &mut inner.snippet_terms);
-        self.absorb(inner);
+        self.absorb_operand(inner);
         Ok(relation)
     }
 

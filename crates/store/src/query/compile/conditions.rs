@@ -456,6 +456,10 @@ impl<'a> Compiler<'a> {
         };
         let posting_matches = format!("{cte} AS MATERIALIZED ({})", leg.hits("", false, None));
         let mut matching = vec![];
+        self.record_reads(|reads| {
+            reads.postings = true;
+            reads.ranks |= top.is_some();
+        });
         if top.is_some() {
             matching.push(posting_matches);
             matching.extend(hits_relation.matching);
@@ -593,7 +597,7 @@ impl<'a> Compiler<'a> {
         // sort every session; other conditions keep their own access path.
         let from = match &within {
             None => format!("session {n} INDEXED BY session_last_active"),
-            Some(_) => base_from(Unit::Sessions, inner),
+            Some(_) => self.base_from(Unit::Sessions, inner),
         };
         conditions.extend(within);
         format!(

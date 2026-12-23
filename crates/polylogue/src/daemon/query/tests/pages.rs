@@ -11,7 +11,7 @@ fn continuation_refuses_the_pre_logical_session_compiler() {
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let request = ask(text);
-    let opts = options(&reader, &request, 1).unwrap();
+    let opts = execution_options(&reader, &request, 1).unwrap();
     let query_id = polylogue_query::compile(text, &opts).unwrap().query_id();
     let seal = CursorSeal::new(reader.cursor_key().unwrap());
     let mut cursor = page::open(
@@ -52,7 +52,7 @@ fn count_execution_plans_do_not_change_page_cursor_binding() {
     request.page_size = Some(1);
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let mut opts = options(&reader, &request, 1).unwrap();
+    let mut opts = execution_options(&reader, &request, 1).unwrap();
     let query_id = reader
         .prepare_query_plan(request.text, &opts)
         .unwrap()
@@ -437,7 +437,7 @@ fn random_selection_count_rows_and_pages_use_one_resolved_seed() {
         let pool = w.reads().unwrap();
         let reader = pool.reader().unwrap();
         let request = ask(query);
-        let options = options(&reader, &request, 0).unwrap();
+        let options = execution_options(&reader, &request, 0).unwrap();
         let query_id = polylogue_query::compile(query, &options)
             .unwrap()
             .query_id();
