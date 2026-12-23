@@ -667,6 +667,7 @@ fn compose(
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
         let settled = !status.loop_status.busy
+            && status.loop_status.capture_stalled.is_none()
             && snapshot.missing.is_ok()
             && status.store.is_some()
             && status
@@ -680,6 +681,10 @@ fn compose(
             && now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS;
     }
     status.missing = missing;
+    // First, so the headline says it whatever else is wrong.
+    if let Some(stall) = &status.loop_status.capture_stalled {
+        problems.insert(0, headline::capture_stalled(stall, now));
+    }
     finish(status, whole_log, details, problems)
 }
 

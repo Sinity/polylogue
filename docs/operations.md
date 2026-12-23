@@ -315,7 +315,7 @@ What is Polylogue's:
 |---|---|---|---|
 | daemon stalled | a unit has work pending and no committed step | `on_new`, `for: 10m` | interrupting |
 | source unreadable | a declared location cannot be read | `on_new`, `for: 1h` | interrupting |
-| capture stalled | a watched input has appended bytes not committed | `on_new`, `for: 10m` | interrupting |
+| capture stalled | a watched file has grown and the archive has not committed it for 10 minutes, checked once a minute beside the capture loop; tool databases, which are copied by rows, are not checked. One notice when it starts and one when it ends, and `status` leads with it; a restart during a stall forgets it, so its end is not told | `on_new` | interrupting |
 | Sinex blocked | primary mode: Sinex unreachable or refusing this producer | `on_new`, `for: 10m` | interrupting |
 | agent waiting on you | a session in live state `waiting` | `on_new`, `for: 5m` | passive |
 | unit halted | a unit entered its halt state | `on_new` | passive |

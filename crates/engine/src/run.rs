@@ -493,6 +493,20 @@ impl Engine {
         } else {
             None
         };
+        let _comparing: Option<crate::growth::Comparing> = self
+            .capture
+            .watcher
+            .as_ref()
+            .map(|roots| {
+                crate::growth::Comparing::start(
+                    Arc::clone(&roots.growth),
+                    self.config.clone(),
+                    Arc::clone(&self.reads),
+                    Arc::clone(status),
+                    &stop,
+                )
+            })
+            .transpose()?;
         let summary =
             polylogue_store::cancellation::under(&stop, || self.serve(&tx, &rx, status, lifetime));
         self.new_index = None;

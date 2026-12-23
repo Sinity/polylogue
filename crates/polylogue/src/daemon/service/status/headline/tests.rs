@@ -174,3 +174,26 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     status.caught_up = true;
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
+
+/// Capture that stands still leads the headline, and nothing is up to date.
+#[test]
+fn stalled_capture_leads_the_headline() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let since = daemon.daemon.clock.now_ms() - 62 * 60_000;
+    daemon.daemon.status.update(|status| {
+        status.capture_stalled = Some(polylogue_engine::CaptureStall {
+            since: polylogue_model::Timestamp::from_unix_ms(since).unwrap(),
+            files: 14,
+            path: "/synthetic/session.jsonl".into(),
+        });
+    });
+    let status = status_of(&daemon);
+    assert!(!status.caught_up && !status.caught_up_recently);
+    assert_eq!(status.headline.state, HeadlineState::Problem);
+    assert!(
+        status.headline.words.starts_with("capture stalled since ")
+            && status.headline.words.contains("14 files have grown"),
+        "{}",
+        status.headline.words
+    );
+}
