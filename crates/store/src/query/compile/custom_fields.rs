@@ -946,10 +946,16 @@ pub(crate) fn tool_call_text(
         // for every call in the archive's history.
         if !c.time_windowed && needle.chars().nth(2).is_some() && !needle.contains('\0') {
             let holds_all = c.text_param(&crate::search::holds_every_sequence(&needle));
-            // Without the field this predicate remains unknown under NOT.
-            parts.push(format!(
-                "CASE WHEN {t}.{name} IS NOT NULL THEN {t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all}) AND {exact} END"
-            ));
+            let candidate = format!(
+                "{t}.pk IN (SELECT rowid FROM tool_call_trigram WHERE tool_call_trigram MATCH {holds_all})"
+            );
+            parts.push(if x.cx.requires_match() {
+                // SQLite can start from the candidates here, not inside CASE.
+                format!("({candidate} AND {exact})")
+            } else {
+                // Without the field this predicate remains unknown under NOT.
+                format!("CASE WHEN {t}.{name} IS NOT NULL THEN {candidate} AND {exact} END")
+            });
         } else {
             parts.push(exact);
         }

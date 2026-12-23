@@ -373,16 +373,38 @@ fn tool_call_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
     if h.index != Index::Output {
         return None;
     }
-    let from = format!(
-        "FROM {cte} h JOIN block xb ON xb.text_id = h.text_id WHERE xb.pk = {t}.call_block_pk OR (xb.position = {t}.result_position AND xb.message_pk = (SELECT xr.pk FROM message xr WHERE xr.id = {t}.result_message_id))",
-        cte = h.cte,
-        t = a.t
-    );
+    // Find the calls from the hits: a hit's block is the call's own or
+    // holds its result.
+    let calls = format!("{}_calls", h.cte);
+    let relation = |rank: &str| {
+        let hits = format!(
+            "FROM {} h CROSS JOIN block xb ON xb.text_id=h.text_id",
+            h.cte
+        );
+        format!(
+            "SELECT t.pk AS call{rank} {hits} \
+             CROSS JOIN tool_call t ON t.call_block_pk=xb.pk \
+             UNION ALL SELECT t.pk AS call{rank} {hits} \
+             CROSS JOIN message xm ON xm.pk=xb.message_pk \
+             CROSS JOIN tool_call t ON t.result_message_id=xm.id AND t.result_position=xb.position"
+        )
+    };
+    let matching = format!("{calls} AS MATERIALIZED ({})", relation(""));
+    let pk = format!("{}.pk", a.t);
+    let ranked = h.rank != HitRank::None;
     Some(HitRelation {
-        ctes: vec![],
-        matching: None,
-        condition: format!("EXISTS (SELECT 1 {from})"),
-        rank: (h.rank != HitRank::None).then(|| format!("(SELECT min(h.rank) {from})")),
+        ctes: vec![if ranked {
+            format!(
+                "{calls} AS MATERIALIZED (SELECT call,min(rank) AS rank FROM ({}) GROUP BY call)",
+                relation(",h.rank")
+            )
+        } else {
+            matching.clone()
+        }],
+        matching: ranked.then_some(matching),
+        // A missing related call has no output, including under NOT.
+        condition: format!("({pk} IS NOT NULL AND {pk} IN (SELECT call FROM {calls}))"),
+        rank: ranked.then(|| format!("(SELECT rank FROM {calls} h WHERE h.call={pk})")),
         source: None,
     })
 }
