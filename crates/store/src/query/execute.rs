@@ -570,7 +570,9 @@ impl Reader<'_> {
                         reverse,
                         PageColumns::All,
                     ),
-                    _ => self.from_few_candidates(program, page).map_err(E::from)?,
+                    _ => self
+                        .start_from_few_candidates(program, page)
+                        .map_err(E::from)?,
                 };
                 let selected = search.filter(|search| {
                     driver == SearchDriver::Recency
@@ -677,7 +679,7 @@ impl Reader<'_> {
 
     /// `page` starting from the rows an index names for a condition when
     /// they are few; otherwise it reads in its order until it is full.
-    fn from_few_candidates(
+    fn start_from_few_candidates(
         &self,
         program: &Program,
         mut page: String,
