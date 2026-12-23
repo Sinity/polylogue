@@ -249,7 +249,6 @@ fn saved_query_hidden_condition_cannot_widen() {
         fixture.write_session(
             Session {
                 cwd: vec!["/checkouts/morrow".into()],
-                repo: Some("morrow".into()),
                 ..session_of(id)
             },
             vec![prompt_in(id, &format!("{id}-prompt"), 1_000)],

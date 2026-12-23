@@ -1529,7 +1529,7 @@ impl Reader<'_> {
         Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, instructions FROM session WHERE id = ?1",
-                crate::session_row::header_columns()
+                crate::session_row::HEADER_COLUMNS
             ))?
             .query_row([id.to_string()], |r| {
                 crate::session_row::read(id.clone(), r)
@@ -1543,7 +1543,7 @@ impl Reader<'_> {
         Ok(conn
             .prepare_cached(&format!(
                 "SELECT {}, {} AS display_title FROM session WHERE id = ?1",
-                crate::session_row::header_columns(),
+                crate::session_row::HEADER_COLUMNS,
                 crate::session_sql::display_title("session")
             ))?
             .query_row([id.to_string()], |r| {

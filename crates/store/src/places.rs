@@ -21,7 +21,7 @@
 
 use crate::session_sql::{directories_above, directory_bounds, directory_key};
 use crate::{Result, StoreError};
-use polylogue_model::{DirectoryStatement, DirectoryWas, RepositoryIdentity, Session};
+use polylogue_model::{DirectoryStatement, DirectoryWas, RepositoryIdentity};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
 
@@ -50,7 +50,7 @@ pub(crate) fn state(
     let last: Option<(i64, Stated, Option<i64>)> = tx
         .prepare_cached(
             "SELECT position, was, repository, remote, root, main, from_at
-             FROM directory_statement WHERE path = ?1 AND input_pk = ?2 AND chain = ?3 AND session_id = ''
+             FROM directory_statement WHERE path = ?1 AND input_pk = ?2 AND chain = ?3
              ORDER BY position DESC LIMIT 1",
         )?
         .query_row(params![path, input_pk, chain], |r| {
@@ -66,7 +66,7 @@ pub(crate) fn state(
                 "UPDATE directory_statement SET
                     until_at = max(from_at, coalesce(until_at, from_at), ?4),
                     from_at = min(from_at, ?5)
-                 WHERE input_pk = ?1 AND chain = ?2 AND session_id = '' AND position = ?3",
+                 WHERE input_pk = ?1 AND chain = ?2 AND position = ?3",
             )?
             .execute(params![
                 input_pk,
@@ -81,74 +81,28 @@ pub(crate) fn state(
     let position: i64 = tx
         .prepare_cached(
             "SELECT coalesce(max(position) + 1, 0) FROM directory_statement
-             WHERE input_pk = ?1 AND chain = ?2 AND session_id = ''",
+             WHERE input_pk = ?1 AND chain = ?2",
         )?
         .query_row(params![input_pk, chain], |r| r.get(0))?;
-    insert(tx, (input_pk, chain), "", position, path, (at, until), &row)
-}
-
-/// The statement a session's own facts make: its first directory was in the
-/// repository they name when it started. A chain's facts are merged as its
-/// steps arrive, so the statement is replaced when they change.
-pub(crate) fn state_session(
-    tx: &Connection,
-    before: Option<&Session>,
-    session: &Session,
-    (input_pk, chain): (i64, i64),
-    touched: &mut BTreeSet<String>,
-) -> Result<()> {
-    fn stated(session: &Session) -> Option<(&str, &str, Option<i64>)> {
-        let at = session
-            .started
-            .filter(|_| session.started_quality == polylogue_model::TimeQuality::Intrinsic);
-        Some((
-            directory_key(session.cwd.first()?),
-            session.repo.as_deref()?,
-            at.map(|at| at.unix_ms()),
-        ))
-    }
-    let now = stated(session);
-    let before = before.and_then(stated);
-    if before == now {
-        return Ok(());
-    }
-    let id = session.id.to_string();
-    if let Some((path, ..)) = before {
-        touched.insert(path.to_owned());
-        tx.prepare_cached(
-            "DELETE FROM directory_statement WHERE input_pk = ?1 AND chain = ?2 AND session_id = ?3",
-        )?
-        .execute(params![input_pk, chain, id])?;
-    }
-    if let Some((path, repo, at)) = now {
-        touched.insert(path.to_owned());
-        let row = Stated::of(&DirectoryWas::Inside {
-            repository: RepositoryIdentity::of_remote(repo),
-            main: None,
-        });
-        insert(tx, (input_pk, chain), &id, 0, path, (at, None), &row)?;
-    }
-    Ok(())
+    insert(tx, (input_pk, chain), position, path, (at, until), &row)
 }
 
 fn insert(
     tx: &Connection,
     (input_pk, chain): (i64, i64),
-    session: &str,
     position: i64,
     path: &str,
     (at, until): (Option<i64>, Option<i64>),
     row: &Stated,
 ) -> Result<()> {
     tx.prepare_cached(
-        "INSERT INTO directory_statement(input_pk, chain, session_id, position, path, from_at, until_at,
+        "INSERT INTO directory_statement(input_pk, chain, position, path, from_at, until_at,
              was, repository, remote, root, main)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?
     .execute(params![
         input_pk,
         chain,
-        session,
         position,
         path,
         at,

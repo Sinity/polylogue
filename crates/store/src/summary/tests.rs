@@ -437,7 +437,6 @@ fn session_read_preserves_every_recorded_fact() {
     session.offer_cwd("/first");
     session.offer_cwd("/second");
     session.git_branch = Some("topic".into());
-    session.repo = Some("https://example.test/source.git".into());
     session.tool_version = Some("1.2.3".into());
     session.started = polylogue_model::Timestamp::from_unix_ms(1234);
     session.mode = Some("bg".into());
@@ -447,12 +446,7 @@ fn session_read_preserves_every_recorded_fact() {
     );
     let reads = crate::ReadPool::open(&w.archive).unwrap();
     let reader = reads.reader().unwrap();
-    // The repository is read as that of its directories, in its normal form.
-    let expected = Session {
-        repo: Some("example.test/source".into()),
-        ..session.clone()
-    };
-    assert_eq!(reader.session(&session.id).unwrap(), Some(expected));
+    assert_eq!(reader.session(&session.id).unwrap(), Some(session.clone()));
     let messages = reader.messages(&session.id, false).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].session, session.id);

@@ -21,14 +21,6 @@ fn session(id: &str, cwd: &str, day: i64) -> Session {
     s
 }
 
-/// A Codex session: its records name the repository of its directory.
-fn codex(id: &str, cwd: &str, day: i64, remote: &str) -> Session {
-    Session {
-        repo: Some(remote.into()),
-        ..session(id, cwd, day)
-    }
-}
-
 fn says(id: &str, session: &str, day: i64, blocks: Vec<Block>) -> Message {
     message(
         id,
@@ -296,8 +288,8 @@ fn moved(order: &[usize]) -> Vec<(String, Json)> {
     let mut w = WriterArchive::new();
     let ssh = "git@example.org:op/lantern.git";
     let sessions = [
-        codex("jan-a", "/home/op/lantern", 5, ssh),
-        codex("jan-b", "/home/op/lantern", 20, ssh),
+        session("jan-a", "/home/op/lantern", 5),
+        session("jan-b", "/home/op/lantern", 20),
         session("between", "/home/op/lantern", 10),
         session("before", "/home/op/lantern", 1),
         session("gap", "/home/op/lantern", 60),
@@ -319,6 +311,14 @@ fn moved(order: &[usize]) -> Vec<(String, Json)> {
         } else {
             let s = sessions[n].clone();
             let id = s.id.native().as_str().to_owned();
+            // The headers of the two of January name the repository.
+            if id.starts_with("jan-") {
+                w.directories.push(DirectoryStatement::inside(
+                    &s.cwd[0],
+                    s.started,
+                    RepositoryIdentity::of_remote(ssh),
+                ));
+            }
             w.write_session(s, vec![asks("p", &id, 1)]);
         }
     }

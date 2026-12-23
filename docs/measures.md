@@ -186,7 +186,7 @@ Hermes uses the platform or tool message ID when both the state database and the
 
 **Display title.** For a session whose records name no title: the first line of the first human prose prompt. The repository is shown beside it, never inside it. NULL when there is no human prose prompt; never written out as a recorded title.
 
-**Working directories and repository.** A session records its directories in first-use order, and `cwd:` matches those and the ones below them. What each directory *was* comes from statements with a time: Polylogue's own lookups (this directory holds a checkout of this remote and these root commits; this one is outside any) and what a harness recorded about the checkout it ran in. `checkout` composes them per directory:
+**Working directories and repository.** A session records its directories in first-use order, and `cwd:` matches those and the ones below them. What each directory *was* comes from statements with a time: Polylogue's own lookups (this directory holds a checkout of this remote and these root commits; this one is outside any) and what a harness recorded about the checkout it ran in: the remote in a Codex or Hermes session record, the Git identity on a hook line, and the branch on a Claude Code line, which names no repository. `checkout` composes them per directory:
 
 - statements that agree (the same remote in any form, or a shared root commit) join into one stretch, from the first to the last;
 - before the first stretch and after the last, the nearest answers;

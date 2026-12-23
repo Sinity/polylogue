@@ -21,7 +21,6 @@ fn fixture() -> WriterArchive {
                 };
                 let placed = Session {
                     cwd: vec![format!("/checkouts/{repo}")],
-                    repo: Some(repo.into()),
                     ..session_of(&session)
                 };
                 (placed, vec![response])

@@ -1172,7 +1172,6 @@ fn outlier_uses_only_the_repositorys_preceding_thirty_days() {
         let name = format!("test:{id}");
         let mut session = session_of(&name);
         session.offer_cwd(&format!("/checkouts/{repo}"));
-        session.repo = Some(repo.into());
         f.write_session(
             session,
             vec![priced(&name, &format!("test:{id}-m"), at, cost)],

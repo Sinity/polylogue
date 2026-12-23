@@ -25,8 +25,9 @@ pub fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
 }
 
-/// A session with the facts its source states: kind, working directory,
-/// repository and start time (ms).
+/// A session with the facts its source states: kind, working directory and
+/// start time (ms). With no directory, `repo` puts it in a checkout of that
+/// remote.
 pub fn session_with(
     id: &str,
     kind: SessionKind,
@@ -35,13 +36,11 @@ pub fn session_with(
     started: Option<i64>,
 ) -> Session {
     let mut s = Session::new(SessionId::parse(id).unwrap(), kind);
-    // A source names a repository as that of a directory.
     s.cwd = cwd
         .map(str::to_owned)
-        .or_else(|| repo.map(|repo| format!("/checkouts/{repo}")))
+        .or_else(|| repo.map(super::writer::checkout_of))
         .into_iter()
         .collect();
-    s.repo = repo.map(str::to_owned);
     s.started = started.and_then(polylogue_model::Timestamp::from_unix_ms);
     if s.started.is_some() {
         s.started_quality = polylogue_model::TimeQuality::Intrinsic;

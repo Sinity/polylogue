@@ -1,6 +1,8 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, event, message_in};
-use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+use polylogue_model::{
+    Block, DirectoryStatement, RepositoryIdentity, Role, Session, SessionId, SessionKind,
+};
 
 const NOW: i64 = 1_790_856_000_000;
 
@@ -16,7 +18,11 @@ fn session_of_kind(
 ) -> i64 {
     let mut s = Session::new(SessionId::parse(id).unwrap(), kind);
     s.cwd = vec![cwd.into()];
-    s.repo = repo.map(str::to_owned);
+    if let Some(repo) = repo {
+        let repository = RepositoryIdentity::of_remote(repo);
+        f.directories
+            .push(DirectoryStatement::inside(cwd, None, repository));
+    }
     f.write_session(
         s,
         vec![message_in(

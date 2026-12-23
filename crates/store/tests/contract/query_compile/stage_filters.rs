@@ -28,7 +28,6 @@ fn fixture() -> WriterArchive {
         fixture.write_session(
             Session {
                 cwd: vec![format!("/checkouts/{repo}")],
-                repo: Some(repo.into()),
                 ..Session::new(SessionId::parse(&session).unwrap(), SessionKind::Main)
             },
             vec![

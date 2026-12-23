@@ -522,13 +522,6 @@ fn write_sessions(
              commit_number=coalesce(max(session_parse.commit_number,excluded.commit_number),session_parse.commit_number,excluded.commit_number)",
         )?
         .execute(params![chain.input_pk, chain.chain, id, serde_json::to_string(&merged)?, chain.committed])?;
-        crate::places::state_session(
-            tx,
-            stored.as_ref(),
-            &merged,
-            (chain.input_pk, chain.chain),
-            &mut touched.directories,
-        )?;
         let before: BTreeSet<String> = stored
             .iter()
             .flat_map(|s| s.aliases.iter().map(ToString::to_string))

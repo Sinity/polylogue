@@ -2,7 +2,7 @@
 //! keyset pages.
 use super::{QueryRequest, clock, fixture_context, run};
 use polylogue_model::{Precision, SessionId, TimeAccuracy, TimeQuality, Timestamp, Usage};
-use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block};
+use polylogue_store::fixture::writer::{WriterArchive, checkout_of, message_in, result_block};
 use polylogue_store::query::{Options, Shape};
 use query_language::cursor::{PageRequest, SealedCursor};
 use query_language::{
@@ -388,14 +388,21 @@ impl Execution {
                 SessionId::parse(&name).map_err(error)?,
                 polylogue_model::SessionKind::Main,
             );
-            session.repo = string(row.fields.get("repo")).map(str::to_owned);
             // A repository is that of a directory.
-            session.cwd = string(row.fields.get("cwd"))
+            let repo = string(row.fields.get("repo"));
+            let cwd = string(row.fields.get("cwd"));
+            if let (Some(repo), Some(cwd)) = (repo, cwd) {
+                fixture
+                    .directories
+                    .push(polylogue_model::DirectoryStatement::inside(
+                        cwd,
+                        at,
+                        polylogue_model::RepositoryIdentity::of_remote(repo),
+                    ));
+            }
+            session.cwd = cwd
                 .map(str::to_owned)
-                .or_else(|| {
-                    let repo = session.repo.as_deref()?;
-                    Some(format!("/checkouts/{repo}"))
-                })
+                .or_else(|| repo.map(checkout_of))
                 .into_iter()
                 .collect();
             session.title = string(row.fields.get("title")).map(|text| polylogue_model::Title {

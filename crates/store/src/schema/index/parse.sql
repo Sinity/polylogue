@@ -293,7 +293,6 @@ CREATE INDEX text_group_member ON text(group_id);
 CREATE TABLE directory_statement (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
-  session_id        TEXT NOT NULL,           -- the session whose own facts state it; '' for a statement of its own
   position          INTEGER NOT NULL,        -- its place among the chain's statements
   path              TEXT NOT NULL,           -- without a trailing '/'
   from_at           INTEGER,                 -- NULL: the source gives no time
@@ -303,7 +302,7 @@ CREATE TABLE directory_statement (
   remote            TEXT,                    -- the remote as recorded
   root              TEXT,                    -- the first of its sorted root commits
   main              TEXT,                    -- a linked worktree's main checkout
-  PRIMARY KEY (input_pk, chain, session_id, position),
+  PRIMARY KEY (input_pk, chain, position),
   CHECK (until_at IS NULL OR until_at >= from_at),
   CHECK (was <> 'outside' OR repository IS NULL)
 ) STRICT, WITHOUT ROWID;

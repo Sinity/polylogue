@@ -9,13 +9,8 @@ use polylogue_model::{Session, SessionId, SessionKind, Title, TitleSource};
 use rusqlite::{Connection, Row, params};
 
 /// The session facts a header and a full session record share, of a row of
-/// `session`; its repository is the one it mostly worked in.
-pub(crate) fn header_columns() -> String {
-    format!(
-        "kind, title, title_source, cwd_json, branch, {}, harness_version, started_time, mode, git_commit, model_provider",
-        crate::places::attribution::session("session", "repo")
-    )
-}
+/// `session`.
+pub(crate) const HEADER_COLUMNS: &str = "kind, title, title_source, cwd_json, branch, harness_version, started_time, mode, git_commit, model_provider";
 
 /// Writes `s`'s facts into the row `pk`; `cwd` is the last directory.
 pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
@@ -47,10 +42,10 @@ pub(crate) fn write(conn: &Connection, pk: i64, s: &Session) -> Result<()> {
     Ok(())
 }
 
-/// The full session record adds the archived instructions after [`header_columns`].
+/// The full session record adds the archived instructions after [`HEADER_COLUMNS`].
 pub(crate) fn read(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Session> {
     let mut s = read_header(id, r)?;
-    s.instructions = r.get(11)?;
+    s.instructions = r.get(10)?;
     Ok(s)
 }
 
@@ -78,16 +73,15 @@ pub(crate) fn read_header(id: SessionId, r: &Row<'_>) -> rusqlite::Result<Sessio
         .transpose()?
         .unwrap_or_default();
     s.git_branch = r.get(4)?;
-    s.repo = r.get(5)?;
-    s.tool_version = r.get(6)?;
-    let (at, accuracy) = crate::encoding::read_time(r, 7)?;
+    s.tool_version = r.get(5)?;
+    let (at, accuracy) = crate::encoding::read_time(r, 6)?;
     s.started = at;
     s.started_quality = accuracy.quality;
     s.started_precision = accuracy.precision;
     s.started_until = accuracy.until;
-    s.mode = r.get(8)?;
-    s.git_commit = r.get(9)?;
-    s.model_provider = r.get(10)?;
+    s.mode = r.get(7)?;
+    s.git_commit = r.get(8)?;
+    s.model_provider = r.get(9)?;
     Ok(s)
 }
 

@@ -455,8 +455,8 @@ fn a_moved_group_rule_recomputes_only_that_group() {
     index
         .execute_batch(
             "INSERT INTO input_key(pk, id) VALUES (1, 'synthetic');
-             INSERT INTO directory_statement(path, input_pk, chain, session_id, position, was)
-               VALUES ('/synthetic/repo', 1, 0, '', 0, 'checkout');
+             INSERT INTO directory_statement(path, input_pk, chain, position, was)
+               VALUES ('/synthetic/repo', 1, 0, 0, 'checkout');
              INSERT INTO catch_up_order(input, format, observed_at)
                VALUES ('synthetic', 'synthetic-format', 1);
              INSERT INTO meta VALUES ('index-marker', 'present');",

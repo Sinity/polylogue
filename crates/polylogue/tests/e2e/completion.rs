@@ -6,7 +6,9 @@ use polylogue_model::{
     Block, MessageRow, Output, Role, Session, SessionId, SessionKind, Title, TitleSource,
     ToolOutcome,
 };
-use polylogue_store::fixture::writer::{WriterArchive, message_in, result_block, shell_block};
+use polylogue_store::fixture::writer::{
+    WriterArchive, checkout_of, checkout_statement, message_in, result_block, shell_block,
+};
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -23,6 +25,7 @@ fn write_unparsed(
     let mut output = Output::default();
     let mut records = 0;
     for (session, messages) in sessions {
+        output.directories.extend(checkout_statement(&session));
         output.sessions.push(session);
         for message in messages {
             output.messages.push(MessageRow {
@@ -46,8 +49,7 @@ fn session(id: &str, title: Option<&str>, repo: &str) -> Session {
             text: text.into(),
             source: TitleSource::Generated,
         }),
-        cwd: vec![format!("/checkouts/{repo}")],
-        repo: Some(repo.into()),
+        cwd: vec![checkout_of(repo)],
         ..Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
     }
 }

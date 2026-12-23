@@ -20,7 +20,6 @@ fn fixture() -> WriterArchive {
                 };
                 let placed = Session {
                     cwd: vec![format!("/checkouts/{repo}")],
-                    repo: Some(repo.into()),
                     ..session_of(&session)
                 };
                 (placed, vec![response])
@@ -544,7 +543,6 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
         }
         let placed = Session {
             cwd: vec![format!("/checkouts/{repo}")],
-            repo: Some(repo.into()),
             ..session_of(&session)
         };
         fixture.write_session(placed, messages);
