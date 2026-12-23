@@ -26,6 +26,12 @@ filter = 'package(polylogue-store) & test(/^writer::tests::arrival_orders::/)'
 test-group = 'arrival-orders'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
+# The engine's generated schedules deliver and rebuild whole archives for
+# every case, over a minute and a half on a busy host.
+[[profile.default.overrides]]
+filter = 'package(polylogue-engine) & test(/^properties::generated::oracle::/)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # Four killed children and restarts over a large original on the durable
 # filesystem; a hosted runner's disk takes over two minutes.
 [[profile.default.overrides]]
