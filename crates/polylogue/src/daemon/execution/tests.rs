@@ -570,9 +570,7 @@ fn only_a_request_that_ranked_nothing_may_lift_its_deadline() {
                 self_session: None,
                 here: None,
                 seen_marks_of: None,
-                saved: Default::default(),
                 fields: vec![],
-                saved_results: Default::default(),
                 conversation_session: None,
             };
             for selection in selections {

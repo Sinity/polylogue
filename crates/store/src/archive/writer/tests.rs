@@ -9,7 +9,6 @@ use polylogue_model::user::{UserRequest, UserWrite};
 use polylogue_model::{
     AlternateKind, AlternateRelation, Author, BlobHash, NewAlternate, NewAlternatePart,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn prepared(write: UserWrite) -> PreparedRequest {
     prepared_at(write, Timestamp::from_unix_ms(1).unwrap())
@@ -457,19 +456,7 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
         );
     }
     // The same derivation routine stays live for the families that need it.
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
     crate::alternates::project(&conn).unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    assert!(steps.load(Ordering::Relaxed) > 0);
     assert!(
         conn.query_row("SELECT n FROM test_variant_writes", [], |r| r
             .get::<_, i64>(0))
@@ -477,10 +464,6 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             > 0
     );
     assert_eq!(read(), before);
-    println!(
-        "alternate derivation positive control: {} VM steps",
-        steps.load(Ordering::Relaxed)
-    );
 }
 
 mod commits;

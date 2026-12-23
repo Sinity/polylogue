@@ -62,7 +62,7 @@ impl Expansion<'_> {
                     &name,
                     &arguments,
                     position,
-                    self.options,
+                    &self.options.saved,
                     &catalog(self.options),
                     &self.stack,
                 )?;
@@ -266,7 +266,7 @@ pub(crate) fn saved_body<'o>(
     name: &str,
     arguments: &[Argument],
     position: usize,
-    definitions: &'o impl Definitions,
+    definitions: &'o Definitions,
     catalog: &Catalog,
     expanding: &[String],
 ) -> Result<(Query, &'o SavedQuery), QueryError> {
@@ -276,11 +276,7 @@ pub(crate) fn saved_body<'o>(
         object: Some(object),
         ..
     } = &definition.body
-        && definition.hash != object.id
-        && !object
-            .definitions
-            .iter()
-            .any(|node| node.query_id == definition.hash)
+        && !object.defines(definition.hash)
     {
         return Err(QueryError::invalid(
             "saved query differs from its declared hash",

@@ -3,7 +3,8 @@ use super::*;
 use crate::completion::CommittedParts as Changed;
 use polylogue_model::query_objects::{QueryObject, QueryRun, QueryRunOutcome};
 
-/// A closed batch. Only immutable bodies and the selection guard cross writers.
+/// A closed batch, each query checked when it was prepared. Only immutable
+/// bodies and the selection guard cross writers.
 pub(super) struct PreparedObjects {
     selected: saved::Selection,
     queries: crate::selection::ProvisionalQueries,
@@ -18,7 +19,6 @@ impl PreparedObjects {
             return Ok(None);
         }
         for object in queries.objects() {
-            crate::query_objects::validate_object(object)?;
             // A later authored refusal may leave this batch on its own.
             crate::query_objects::validate_result_bindings(published, object)?;
         }
@@ -164,7 +164,7 @@ impl WriterThread {
                     "query run names another question".into(),
                 ));
             }
-            crate::query_objects::validate_object(object)?;
+            crate::query_objects::check_object(object.clone())?;
             crate::query_objects::validate_result_bindings(&self.conn, object)?;
         }
         if let Some(outcome) = outcome {
@@ -197,7 +197,7 @@ impl WriterThread {
     }
 
     pub(super) fn write_query_object(&mut self, object: &QueryObject) -> Result<()> {
-        crate::query_objects::validate_object(object)?;
+        crate::query_objects::check_object(object.clone())?;
         crate::query_objects::validate_result_bindings(&self.conn, object)?;
         let tx = self.begin()?;
         let commit_number = self.bump(&tx)?;

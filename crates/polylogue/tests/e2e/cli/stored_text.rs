@@ -11,11 +11,7 @@ pub(super) fn with_source(records: &[Value], check: impl FnOnce(&crate::Fixture,
     let source = project.join("stored.jsonl");
     let original: String = records.iter().map(|value| format!("{value}\n")).collect();
     std::fs::write(&source, &original).unwrap();
-    let fixture = crate::Fixture::new(
-        &directory.path().join("archive"),
-        &home,
-        &directory.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(directory.path());
     let _daemon: crate::cli::Daemon = start_daemon(&fixture);
     wait_status(&fixture, |status| {
         status["store"]["messages"] == records.len()
@@ -318,8 +314,69 @@ fn indexed_tool_result_pages_reconstruct_the_pair_once() {
                 !cursors.is_empty(),
                 "large paired output must produce fragments"
             );
+            person_reads_the_output_once(fixture);
         },
     );
+}
+
+/// The command line's pages and a model's, neither naming a format, show the
+/// output as it was printed, each line once, under the call it belongs to.
+fn person_reads_the_output_once(fixture: &crate::Fixture) {
+    let line = "λ🙂 exact remote result\n";
+    let mut shown = cli(
+        fixture,
+        &[
+            "--deadline",
+            "none",
+            "block:claude-code:a1#0",
+            "read",
+            "--show",
+            "tools:full",
+            "--budget",
+            "1000",
+        ],
+    );
+    let (mut lines, mut pages) = (0, 0);
+    loop {
+        assert!(shown.status.success(), "{shown:?}");
+        pages += 1;
+        assert!(pages < 100, "finite source must advance");
+        let text = String::from_utf8(shown.stdout.clone()).unwrap();
+        assert!(text.contains("▸ Bash  synthetic command"), "{text}");
+        lines += text.matches(line).count();
+        let Some(next) = super::read_pages::continue_command(&shown) else {
+            break;
+        };
+        shown = printed_cli(fixture, &next);
+    }
+    assert!(pages > 2);
+    assert_eq!(lines, 1500);
+
+    let mut mcp = super::query_surfaces::Mcp::start(fixture);
+    let mut arguments = json!({
+        "operation":"rows",
+        "arguments":{"selection":"block:claude-code:a1#0", "steps":[{"verb":"read", "show":["tools:full"]}]},
+        "deadline":null
+    });
+    lines = 0;
+    for _ in 0..100 {
+        let reply = mcp.request(
+            "tools/call",
+            json!({"name":"polylogue_read", "arguments":arguments}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("▸ Bash  synthetic command"), "{text}");
+        lines += text.matches(line).count();
+        let Some(next) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("next: next page: polylogue_read "))
+        else {
+            break;
+        };
+        arguments = serde_json::from_str(next).unwrap();
+    }
+    assert_eq!(lines, 1500);
 }
 
 #[test]
@@ -764,11 +821,7 @@ fn user_state_moves_between_archives_twice() {
                 expected[1].effect.annotations[0].root
             );
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             for pass in 1..=2 {
                 let imported = cli(
@@ -825,11 +878,7 @@ fn kept_result_moves_with_its_original_save() {
             let path = directory.join("kept");
             let original = export(fixture, &path);
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
@@ -863,11 +912,7 @@ fn page_bundle_carries_its_placed_text() {
             let path = directory.join("page");
             bundle_for(fixture, &path, "page:guide");
             let restore = directory.join("restore");
-            let restored = crate::Fixture::new(
-                &restore.join("archive"),
-                &restore.join("home"),
-                &restore.join("config"),
-            );
+            let restored = crate::Fixture::under(&restore);
             let _daemon: crate::cli::Daemon = start_daemon(&restored);
             let imported = cli(
                 &restored,
