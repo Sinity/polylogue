@@ -86,7 +86,7 @@ fn stale_cursor_failures_suggest_rerun() {
         assert_eq!(repeated.operation, cursor.operation, "{case}");
         let expected = crate::protocol::line::Rows {
             selection: Some(target.into()),
-            steps: vec![crate::protocol::line::Step::Read(Box::new(
+            steps: vec![crate::protocol::verbs::Step::Read(Box::new(
                 crate::protocol::steps::ReadStep {
                     options: polylogue_model::read::ReadOptions {
                         view,

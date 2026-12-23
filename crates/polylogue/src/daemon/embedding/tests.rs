@@ -555,7 +555,7 @@ fn an_answer_that_cannot_be_stored_is_counted_and_not_asked_for_again() {
         ],
     );
     let status = || daemon.daemon.warm.embedding().unwrap();
-    let large = |status: &Status| {
+    let large = |status: &crate::protocol::status::EmbeddingFill| {
         let model = &status.spending.as_ref().unwrap().models[0];
         (model.tokens_sent, model.free_tokens_left)
     };

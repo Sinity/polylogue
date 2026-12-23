@@ -1,12 +1,5 @@
 use super::*;
 
-#[cfg(any(test, feature = "fixture"))]
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct AlternateMatch {
-    pub alternate: Alternate,
-    pub part: AlternatePart,
-}
-
 /// Brings the index's `alternate_text` (derived, searchable) up to the
 /// alternates stored in authored.db; `alternate_indexed` records the
 /// authored commit each alternate was taken in at, so repeating is a no-op.
@@ -45,45 +38,4 @@ pub(crate) fn project(conn: &Connection) -> Result<()> {
         conn.execute("INSERT INTO alternate_indexed(alternate,commit_number) VALUES(?1,?2) ON CONFLICT(alternate) DO UPDATE SET commit_number=excluded.commit_number",params![id,counter])?;
     }
     Ok(())
-}
-
-impl Reader<'_> {
-    /// Explicit alternate search. Captured-content searches do not
-    /// read this index. Language restricts the alternate's destination.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn visit_alternate_search(
-        &self,
-        text: &str,
-        language: Option<&str>,
-        mut visit: impl FnMut(AlternateMatch) -> Result<()>,
-    ) -> Result<()> {
-        let conn = self.conn()?;
-        let mut statement = conn.prepare(
-            "SELECT t.alternate,t.position FROM alternate_fts
-             JOIN alternate_text t ON t.rowid=alternate_fts.rowid
-             JOIN authored.alternate v ON v.id=t.alternate
-             JOIN authored.revision_standing s ON s.kind='alternate' AND s.id=v.id AND s.state='current'
-             WHERE alternate_fts MATCH ?1 AND (?2 IS NULL OR v.to_lang=?2)
-             ORDER BY rank,t.alternate,t.position",
-        )?;
-        let mut rows = statement.query(params![text, language])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let n: i64 = row.get(1)?;
-            let alternate = super::rows::get(conn, &id)?.ok_or_else(|| {
-                StoreError::stored(0, "alternate search refers to an absent alternate")
-            })?;
-            let n = u64::try_from(n).map_err(|error| {
-                crate::StoreError::stored(
-                    0,
-                    format!("negative indexed alternate part number: {error}"),
-                )
-            })?;
-            let part = super::rows::get_part(conn, &id, n)?.ok_or_else(|| {
-                StoreError::stored(1, "alternate search refers to an absent part")
-            })?;
-            visit(AlternateMatch { alternate, part })?;
-        }
-        Ok(())
-    }
 }

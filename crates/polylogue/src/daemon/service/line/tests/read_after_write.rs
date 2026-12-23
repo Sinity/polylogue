@@ -111,21 +111,19 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
         )
         .unwrap();
     let limit = ReadLimit::new(Duration::from_secs(10), Default::default());
-    let bodies = std::thread::scope(|threads| {
+    let found = std::thread::scope(|threads| {
         let read = threads.spawn(|| {
             limit.scope(|| {
                 let reader = daemon
                     .reads
                     .checkout_after(writer, written.position, ConnectionClass::Ordinary, &limit)
                     .unwrap();
-                let mut bodies = Vec::new();
-                reader
-                    .visit_alternate_search("parsowania", Some("pl"), |hit| {
-                        bodies.push(hit.part.body);
-                        Ok(())
-                    })
-                    .unwrap();
-                bodies
+                polylogue_store::fixture::options::alternates_holding(
+                    &reader,
+                    "Załóż bibliotekę do parsowania dat.",
+                    "pl",
+                )
+                .len()
             })
         });
         limit.wait_for_stage(Duration::from_secs(10), |stage| {
@@ -134,7 +132,7 @@ fn checkout_after_a_write_reads_the_alternate_search_entry() {
         drop(index);
         read.join().unwrap()
     });
-    assert_eq!(bodies, ["Załóż bibliotekę do parsowania dat."]);
+    assert_eq!(found, 1);
 }
 
 #[test]
@@ -216,7 +214,7 @@ fn read_after_a_write_times_out_and_the_line_keeps_the_write_result() {
         assert_eq!(error.code.as_deref(), Some(Code::DeadlineExceeded.as_str()));
         assert_eq!(answer.exit_code(), 7);
         assert_eq!(answer.failure(), Some(error));
-        let text = crate::cli::print::failure(&answer, false);
+        let text = crate::print::failure(&answer, false);
         assert_eq!(
             text.lines()
                 .find_map(|line| line.strip_prefix("polylogue: hint: ")),

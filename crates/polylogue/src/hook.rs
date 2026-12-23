@@ -25,6 +25,7 @@ mod spool;
 
 use crate::brief::StartSource;
 use crate::config::Startup;
+use crate::protocol::ProductCode as _;
 use base64::Engine as _;
 use polylogue_model::DeliveryOutcome;
 use polylogue_model::JsonExt as _;
@@ -312,7 +313,7 @@ impl HookNoAnswer {
         match self {
             Self::TimedOut(_) => true,
             Self::Failed(failure) => {
-                failure.code.as_deref() == Some("deadline_exceeded")
+                failure.is(polylogue_model::Code::DeadlineExceeded)
                     || failure.kind == command_surface::FailureKind::Timeout
             }
             _ => false,
@@ -389,7 +390,7 @@ fn exchange(
     let answer = crate::client::call_before(socket, request, deadline.until)
         .map_err(|error| HookNoAnswer::of(error, deadline.allowance))?;
     crate::protocol::into_value(answer).map_err(|failure| {
-        if failure.code.as_deref() == Some(polylogue_model::Code::NotRunning.as_str()) {
+        if failure.is(polylogue_model::Code::NotRunning) {
             HookNoAnswer::NotRunning(failure)
         } else {
             HookNoAnswer::Failed(failure)

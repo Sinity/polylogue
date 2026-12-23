@@ -111,18 +111,14 @@ fn writer_restore_changes_the_snapshot_once() {
         })
         .unwrap();
     assert_eq!(copies, vec![original.clone()]);
-    let mut results = Vec::new();
-    pool.reader()
-        .unwrap()
-        .visit_alternate_search("pierwszy", Some("pl"), |found| {
-            results.push(found);
-            Ok(())
-        })
-        .unwrap();
+    let results = crate::fixture::options::alternates_holding(
+        &pool.reader().unwrap(),
+        "pierwszy obraz",
+        "pl",
+    );
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0].part.body, "pierwszy obraz");
-    assert_eq!(results[0].alternate.author, Author::Agent(None));
-    assert_eq!(results[0].alternate.machine, "source-machine");
+    assert_eq!(results[0].author, Author::Agent(None));
+    assert_eq!(results[0].machine, "source-machine");
 }
 
 #[test]
@@ -407,19 +403,10 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
         .unwrap();
     destination.writer.flush_rows().unwrap();
     let pool = crate::ReadPool::open(&destination.archive).unwrap();
-    let read = || {
-        let mut alternates = Vec::new();
-        pool.reader()
-            .unwrap()
-            .visit_alternate_search("pierwszy", Some("pl"), |found| {
-                alternates.push(found);
-                Ok(())
-            })
-            .unwrap();
-        alternates
-    };
-    let before = serde_json::to_value(read()).unwrap();
-    assert_eq!(before.as_array().unwrap().len(), 1);
+    let read =
+        || crate::fixture::options::alternates_holding(&pool.reader().unwrap(), "pierwszy", "pl");
+    let before = read();
+    assert_eq!(before.len(), 1);
     let conn = rusqlite::Connection::open(destination.archive.index_db()).unwrap();
     crate::source::attach(
         &conn,
@@ -455,7 +442,7 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             },
         );
         destination.writer.archive().user(request).unwrap();
-        assert_eq!(serde_json::to_value(read()).unwrap(), before);
+        assert_eq!(read(), before);
         assert_eq!(
             conn.query_row("SELECT n FROM test_variant_writes", [], |r| r
                 .get::<_, i64>(0))
@@ -489,7 +476,7 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             .unwrap()
             > 0
     );
-    assert_eq!(serde_json::to_value(read()).unwrap(), before);
+    assert_eq!(read(), before);
     println!(
         "alternate derivation positive control: {} VM steps",
         steps.load(Ordering::Relaxed)

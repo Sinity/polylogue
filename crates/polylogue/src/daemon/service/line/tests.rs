@@ -1934,12 +1934,8 @@ fn unnamed_save_keeps_only_rows_and_named_only_options_explain_the_refusal() {
     ));
     assert_eq!(watch.code.as_deref(), Some("bad_request"));
     let query = "sessions where 'a quoted question'";
-    let suggested = crate::cli::line::shell_line(&[
-        query.into(),
-        "save".into(),
-        "NAME".into(),
-        "--watch".into(),
-    ]);
+    let suggested =
+        crate::print::shell_line(&[query.into(), "save".into(), "NAME".into(), "--watch".into()]);
     assert_eq!(watch.message, format!("a watch needs a name: {suggested}"));
     let figure = crate::test_answers::refusal(line(
         &d,

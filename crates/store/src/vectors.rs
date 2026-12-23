@@ -264,7 +264,7 @@ row! {
 row! {
     /// What one model has been sent: since the archive began, and since the
     /// start of a month.
-    #[derive(Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
+    #[derive(Eq, Serialize, serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct ModelSent {
         pub provider: String,
@@ -648,33 +648,6 @@ impl Vectors {
             },
         )?;
         Ok(stored)
-    }
-
-    /// Missing chunk identities for one space and a page of whole texts,
-    /// each with its number of chunks.
-    pub fn missing_chunks(
-        &self,
-        space: impl Into<Space>,
-        texts: &[(Vec<u8>, usize)],
-    ) -> Result<HashMap<Vec<u8>, HashSet<u32>>> {
-        let hashes: Vec<&[u8]> = texts.iter().map(|(hash, _)| hash.as_slice()).collect();
-        let stored = self.stored_chunks(space, &hashes)?;
-        let mut missing = HashMap::new();
-        for (hash, chunks) in texts {
-            let held = stored.get(hash);
-            let mut absent = HashSet::new();
-            for chunk in 0..*chunks {
-                let chunk = crate::ResultExt::or_internal(
-                    u32::try_from(chunk),
-                    "embedding chunk identity is out of range",
-                )?;
-                if !held.is_some_and(|held| held.contains(&chunk)) {
-                    absent.insert(chunk);
-                }
-            }
-            missing.insert(hash.clone(), absent);
-        }
-        Ok(missing)
     }
 
     /// Which of this page's texts were permanently refused under one of
