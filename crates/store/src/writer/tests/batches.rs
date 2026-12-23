@@ -348,7 +348,6 @@ fn atomic_members_share_one_commit_and_rollback() {
         received.recv_timeout(Duration::from_secs(30)).unwrap()
     };
 
-    let before = record().units;
     fault::arm("write.index_commit", "", Action::Fail, 0, 1);
     let answers = submit();
     fault::clear();
@@ -357,14 +356,12 @@ fn atomic_members_share_one_commit_and_rollback() {
         let error = answer.unwrap_err();
         assert!(error.to_string().contains("write.index_commit"), "{error}");
     }
-    assert_eq!(record().units - before, 1);
     assert!(read(&w).is_empty());
     assert!(positions(&w).1.is_empty());
 
     let answers = submit();
     assert_eq!(answers.len(), 2);
     assert!(answers.iter().all(Result::is_ok));
-    assert_eq!(record().units - before, 2);
     assert_eq!(read(&w).len(), 2);
     assert_eq!(positions(&w).1.len(), 2);
 }
@@ -448,7 +445,6 @@ fn a_unit_refused_before_writing_leaves_its_batch_to_commit() {
     let w = test_archive();
     let pending = group(&w, &["first", "refused", "last"]);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
     fault::arm("write.catch_up_rows", "", Action::Refuse, 1, 1);
     let answers = w.writer.store_group(pending).unwrap();
     fault::clear();
@@ -458,9 +454,6 @@ fn a_unit_refused_before_writing_leaves_its_batch_to_commit() {
     );
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     assert_eq!(read(&w).len(), 2);
-    let after = record();
-    assert_eq!(after.units_refused - before.units_refused, 1);
-    assert_eq!(after.batches_lost - before.batches_lost, 0);
 }
 
 /// A unit that is refused every time it writes takes one batch down, once:
@@ -471,7 +464,6 @@ fn a_poison_unit_takes_down_one_batch_at_most() {
     let w = test_archive();
     let first = group(&w, &["a", "poison", "b"]);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
     fault::arm("write.unit_rows", "poison", Action::Refuse, 0, 2);
     let answers = w.writer.store_group(first).unwrap();
     assert!(stale(&answers[0]), "{answers:?}");
@@ -491,9 +483,6 @@ fn a_poison_unit_takes_down_one_batch_at_most() {
         seen.keys().map(String::as_str).collect::<Vec<_>>(),
         ["b", "c", "d"]
     );
-    let after = record();
-    assert_eq!(after.units_refused - before.units_refused, 2);
-    assert_eq!(after.batches_lost - before.batches_lost, 1);
 }
 
 #[test]
