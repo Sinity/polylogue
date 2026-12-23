@@ -1455,6 +1455,173 @@ fn user_turns_an_agent_or_the_harness_composed_carry_that_writer() {
     assert_eq!(prompt_writers(&main_file("s1"), &records), expected);
 }
 
+/// Claude Code attaches a prompt sent while a turn runs to that turn, inside
+/// a notice for the model. The message is the prompt, by the writer the
+/// record names, whether or not the record keeps the notice.
+#[test]
+fn a_prompt_sent_during_a_turn_is_its_writers_message() {
+    use polylogue_model::WrittenBy;
+    let attached = |uuid: &str, mode: Option<&str>, origin: Option<&str>, prompt: Json| {
+        let text = prompt.as_str().unwrap_or("a picture").to_owned();
+        let mut record = json!({"type":"attachment","uuid":uuid,"sessionId":"s1","parentUuid":"call",
+            "entrypoint":"cli","timestamp":"2026-01-05T10:00:00Z",
+            "rendered":[{"content":format!(
+                "<system-reminder>\nThe user sent a new message while you were working:\n{text}\n</system-reminder>")}],
+            "attachment":{"type":"queued_command","prompt":prompt}});
+        if let Some(mode) = mode {
+            record["attachment"]["commandMode"] = mode.into();
+        }
+        if let Some(origin) = origin {
+            record["attachment"]["origin"] = json!({"kind":origin});
+        }
+        record
+    };
+    let mut unrendered = attached(
+        "older",
+        Some("prompt"),
+        Some("human"),
+        json!("Use the old name."),
+    );
+    unrendered.as_object_mut().unwrap().remove("rendered");
+    let mut peer = attached("peer", None, Some("peer"), json!("The build is green."));
+    peer["attachment"]["isMeta"] = true.into();
+    let records = [
+        attached(
+            "typed",
+            Some("prompt"),
+            Some("human"),
+            json!("Stop and explain."),
+        ),
+        unrendered,
+        attached("command", Some("prompt"), Some("human"), json!("/compact")),
+        attached(
+            "pasted",
+            Some("prompt"),
+            Some("human"),
+            json!([{"type":"text","text":"What is this?"},
+                   {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]),
+        ),
+        peer,
+        attached(
+            "coordinator",
+            None,
+            Some("coordinator"),
+            json!("Also update the page."),
+        ),
+        attached("unnamed", Some("prompt"), None, json!("Go on.")),
+        attached(
+            "notice",
+            Some("task-notification"),
+            Some("task-notification"),
+            json!("Task 7 ended."),
+        ),
+        attached(
+            "older-notice",
+            Some("task-notification"),
+            None,
+            json!("Task 8 ended."),
+        ),
+    ];
+    let step = run(
+        &main_file("s1"),
+        &mut ParserState::default(),
+        &jsonl(&records),
+        0,
+    )
+    .unwrap();
+    let messages = final_messages(&[step]);
+    let read: Vec<_> = messages
+        .iter()
+        .map(|m| {
+            let text = match &m.blocks[0] {
+                Block::Text { text } => text.as_str(),
+                other => panic!("{other:?}"),
+            };
+            (
+                m.id.native().as_str(),
+                m.role,
+                WrittenBy::of(m),
+                m.prompt_kind,
+                text,
+            )
+        })
+        .collect();
+    let wrapped = |n: u8| {
+        format!(
+            "<system-reminder>\nThe user sent a new message while you were working:\nTask {n} ended.\n</system-reminder>"
+        )
+    };
+    let (seven, eight) = (wrapped(7), wrapped(8));
+    let context = Some(PromptKind::InjectedContext);
+    assert_eq!(
+        read,
+        [
+            (
+                "typed",
+                Role::User,
+                WrittenBy::Human,
+                Some(PromptKind::Prose),
+                "Stop and explain."
+            ),
+            (
+                "older",
+                Role::User,
+                WrittenBy::Human,
+                Some(PromptKind::Prose),
+                "Use the old name."
+            ),
+            (
+                "command",
+                Role::User,
+                WrittenBy::Human,
+                Some(PromptKind::Command),
+                "/compact"
+            ),
+            (
+                "pasted",
+                Role::User,
+                WrittenBy::Human,
+                Some(PromptKind::Prose),
+                "What is this?"
+            ),
+            (
+                "peer",
+                Role::User,
+                WrittenBy::Model,
+                Some(PromptKind::Model),
+                "The build is green."
+            ),
+            (
+                "coordinator",
+                Role::User,
+                WrittenBy::Model,
+                Some(PromptKind::Model),
+                "Also update the page."
+            ),
+            ("unnamed", Role::User, WrittenBy::Unknown, None, "Go on."),
+            (
+                "notice",
+                Role::System,
+                WrittenBy::Harness,
+                context,
+                seven.as_str()
+            ),
+            (
+                "older-notice",
+                Role::System,
+                WrittenBy::Harness,
+                context,
+                eight.as_str()
+            ),
+        ]
+    );
+    assert_eq!(messages[3].blocks.len(), 2);
+    assert_eq!(
+        messages[0].attrs,
+        json!({"entrypoint":"cli"}).as_object().unwrap().clone()
+    );
+}
+
 /// A user record of session `s1` entered at the terminal, with further
 /// fields.
 fn prompt_record(uuid: &str, text: &str, extra: Json) -> Json {
