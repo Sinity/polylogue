@@ -1052,10 +1052,17 @@ impl<'a> Compiler<'a> {
         kind: ColKind,
         reference: Option<ColumnReference>,
     ) {
-        let n = column_name(name);
-        if !self.shown.iter().any(|(x, _, _, _, _)| *x == n) {
-            let e = Self::display_value(expr, kind);
-            self.shown.push((n, e, kind, reference, name.to_owned()));
+        let column = Column {
+            name: column_name(name),
+            kind,
+            reference,
+        };
+        if !self.shown.iter().any(|row| row.column.name == column.name) {
+            self.shown.push(RowColumn {
+                column,
+                sql: Self::display_value(expr, kind),
+                field: name.to_owned(),
+            });
         }
     }
 

@@ -334,14 +334,9 @@ impl<'a> Compiler<'a> {
                 ("rank", rank.clone(), ColKind::Number),
                 ("found_in", contributors, ColKind::Json),
             ] {
-                relation.columns.push(RelationColumn::new(
-                    Column {
-                        name: name.into(),
-                        kind,
-                        reference: None,
-                    },
-                    slot,
-                ));
+                relation
+                    .columns
+                    .push(RelationColumn::plain(name, kind, slot));
             }
             order.splice(
                 0..0,

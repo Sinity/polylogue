@@ -335,14 +335,7 @@ impl Compiler<'_> {
             select_list.push(format!("{distance} AS {}", column_sql(&slot)));
             let name = "match.distance";
             columns.retain(|column| column.name != name);
-            columns.push(RelationColumn::new(
-                Column {
-                    name: name.into(),
-                    kind,
-                    reference: None,
-                },
-                slot,
-            ));
+            columns.push(RelationColumn::plain(name, kind, slot));
         }
         MatchColumns { columns, sources }
     }

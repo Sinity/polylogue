@@ -912,7 +912,13 @@ fn child_session_column(unit: Unit, a: &Aliases) -> String {
     a.expand(units::spec(unit).session_pk)
 }
 
-type RowColumn = (String, String, ColKind, Option<ColumnReference>, String);
+/// A column read from a unit's own rows: what it shows, its value's SQL and
+/// the field that value is.
+struct RowColumn {
+    column: Column,
+    sql: String,
+    field: String,
+}
 
 /// The key and default columns of each unit's rows.
 fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
@@ -921,17 +927,18 @@ fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
         .columns
         .iter()
         .map(|(name, e, k)| {
-            (
-                (*name).to_owned(),
-                e.render(a, now),
-                *k,
-                if *k == ColKind::Text {
-                    polylogue_query::fields::column_reference(unit, name)
-                } else {
-                    None
+            let reference = (*k == ColKind::Text)
+                .then(|| polylogue_query::fields::column_reference(unit, name))
+                .flatten();
+            RowColumn {
+                column: Column {
+                    name: (*name).to_owned(),
+                    kind: *k,
+                    reference,
                 },
-                (*name).to_owned(),
-            )
+                sql: e.render(a, now),
+                field: (*name).to_owned(),
+            }
         })
         .collect();
     (a.expand(spec.key), cols)

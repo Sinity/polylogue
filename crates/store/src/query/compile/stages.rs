@@ -357,13 +357,9 @@ impl<'a> Compiler<'a> {
         if child.fields.is_empty() {
             // No field list attaches the unit's own columns.
             let (_, own) = row_columns(unit, &sc.a, self.opts.clock.now.as_millisecond());
-            for (name, expression, kind, reference, _) in own {
-                select.push(format!("{expression} AS {}", column_sql(&name)));
-                columns.push(Column {
-                    name,
-                    kind,
-                    reference,
-                });
+            for row in own {
+                select.push(format!("{} AS {}", row.sql, column_sql(&row.column.name)));
+                columns.push(row.column);
             }
         }
         let select = select.join(", ");

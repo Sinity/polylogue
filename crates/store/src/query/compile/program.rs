@@ -519,18 +519,11 @@ impl<'a> Compiler<'a> {
                     | Unit::Deliveries
             )
         {
-            self.current_fields = Some(cols.iter().map(|col| col.4.clone()).collect());
+            self.current_fields = Some(cols.iter().map(|row| row.field.clone()).collect());
         }
         let keyed = parts.purpose.answer && parts.measure.is_none();
         if ranking.is_some() {
-            columns.push(RelationColumn::new(
-                Column {
-                    name: "rank".into(),
-                    kind: ColKind::Number,
-                    reference: None,
-                },
-                "_rank".into(),
-            ));
+            columns.push(RelationColumn::plain("rank", ColKind::Number, "_rank"));
         }
         let similarity = ranking.and_then(Ranking::similarity);
         let (count_ctes, count_from, count_where) = count_relation
@@ -747,7 +740,7 @@ impl<'a> Compiler<'a> {
         .into_iter()
         .chain(
             cols.iter()
-                .map(|(name, expression, _, _, _)| format!("{expression} AS {}", column_sql(name))),
+                .map(|row| format!("{} AS {}", row.sql, column_sql(&row.column.name))),
         )
         .chain(
             units::spec(scope.unit)
@@ -808,13 +801,15 @@ impl<'a> Compiler<'a> {
 
     fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
         let (expression, kind) = self.expr(field, scope, 0)?;
-        Ok((
-            column_name(field),
-            Self::display_value(&expression, kind),
-            kind,
-            Self::field_reference(field, scope),
-            field.to_owned(),
-        ))
+        Ok(RowColumn {
+            column: Column {
+                name: column_name(field),
+                kind,
+                reference: Self::field_reference(field, scope),
+            },
+            sql: Self::display_value(&expression, kind),
+            field: field.to_owned(),
+        })
     }
 
     // A logical root and its physical session have the same address. Keep
@@ -824,9 +819,10 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         columns: &mut [RowColumn],
     ) -> Result<(), QueryError> {
-        if let Some(column) = columns.iter_mut().find(|column| column.0 == "last_active") {
-            *column = self.output_field(scope, "logical_last_active")?;
-            column.0 = "last_active".into();
+        let name = "last_active";
+        if let Some(row) = columns.iter_mut().find(|row| row.column.name == name) {
+            *row = self.output_field(scope, "logical_last_active")?;
+            row.column.name = name.into();
         }
         Ok(())
     }
@@ -845,17 +841,8 @@ impl<'a> Compiler<'a> {
             }
             self.shown.clear();
         }
-        let declared = |(name, _, kind, reference, field): &RowColumn| {
-            RelationColumn::native(
-                Column {
-                    name: name.clone(),
-                    kind: *kind,
-                    reference: *reference,
-                },
-                scope.unit,
-                field,
-            )
-        };
+        let declared =
+            |row: &RowColumn| RelationColumn::native(row.column.clone(), scope.unit, &row.field);
         let mut columns: Vec<_> = cols.iter().map(declared).collect();
         if self.is_logical(scope) && !matches!(selection.field_selection, FieldSelection::Fields(_))
         {
@@ -888,7 +875,8 @@ impl<'a> Compiler<'a> {
             }
         }
         for row in std::mem::take(&mut self.shown) {
-            if !columns.iter().any(|c| c.name == row.0) && !attached.contains(&row.0.as_str()) {
+            let name = &row.column.name;
+            if !columns.iter().any(|c| c.name == *name) && !attached.contains(&name.as_str()) {
                 columns.push(declared(&row));
                 cols.push(row);
             }
@@ -1231,7 +1219,7 @@ pub(crate) fn native_projection(
         && cols
             .iter()
             .zip(paths)
-            .any(|(column, path)| column.0 == "last_active" && path == "logical_last_active")
+            .any(|(row, path)| row.column.name == "last_active" && path == "logical_last_active")
     {
         compiler.logical_activity(&scope, &mut cols)?;
     }
@@ -1240,14 +1228,11 @@ pub(crate) fn native_projection(
     }
     if cols.len() != paths.len()
         || columns.len() < cols.len()
-        || cols.iter().zip(paths).zip(columns).any(
-            |(((name, _, kind, reference, path), expected), column)| {
-                path != expected
-                    || column.name != *name
-                    || column.kind != *kind
-                    || column.reference != *reference
-            },
-        )
+        || cols
+            .iter()
+            .zip(paths)
+            .zip(columns)
+            .any(|((row, path), column)| row.field != *path || row.column != *column)
     {
         return Err(QueryError::Unavailable {
             reason: "the accepted native fields have changed".into(),

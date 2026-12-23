@@ -79,6 +79,16 @@ impl RelationColumn {
         }
     }
 
+    /// A column that names no entity.
+    pub(super) fn plain(name: &str, kind: ColKind, slot: impl Into<String>) -> Self {
+        let column = Column {
+            name: name.into(),
+            kind,
+            reference: None,
+        };
+        Self::new(column, slot.into())
+    }
+
     pub(super) fn native(column: Column, unit: Unit, field: &str) -> Self {
         let slot = column.name.clone();
         let mut result = Self::new(column, slot);
@@ -1853,14 +1863,9 @@ impl Compiler<'_> {
             ("new_rank", ordinal.clone(), ColKind::Number),
             ("old_rank", previous, ColKind::Number),
         ] {
-            relation.columns.push(RelationColumn::new(
-                Column {
-                    name: name.into(),
-                    kind,
-                    reference: None,
-                },
-                slot,
-            ));
+            relation
+                .columns
+                .push(RelationColumn::plain(name, kind, slot));
         }
         let final_order = self.slot();
         let sql = format!(
