@@ -1,6 +1,15 @@
 //! Output columns are a property of bound syntax, independent of a clock or SQL.
 use super::*;
 use query_language::catalog::{Catalog, Field, FieldKind, OutputSchema};
+/// What stands beside a `share`, after its name: the least and the most it
+/// could be, and for how many rows the condition is unknown. The bounds
+/// count every unknown row as false, then as true.
+pub const SHARE_EVIDENCE: [(&str, FieldKind); 3] = [
+    ("low", FieldKind::Number),
+    ("high", FieldKind::Number),
+    ("unknown", FieldKind::Integer),
+];
+
 // A daemon's origin choices validate queries; saved fields describe output types.
 pub(crate) fn output_field(info: &query_language::scope::FieldInfo) -> Field {
     use query_language::scope::{FieldInfo, Origin, TypeRule};
@@ -171,6 +180,16 @@ pub(crate) fn bound_output_metadata(
                 // The shared scope supplies the aggregate's name and type.
                 if let TransformKind::Aggregate { aggregates } = &stage.kind {
                     for aggregate in aggregates {
+                        if matches!(aggregate.function, AggregateFunction::Share(_)) {
+                            let column = column_name(&aggregate.column());
+                            for (evidence, kind) in SHARE_EVIDENCE {
+                                schema.fields.push(Field {
+                                    name: format!("{column}_{evidence}"),
+                                    kind,
+                                    ..Field::default()
+                                });
+                            }
+                        }
                         if matches!(
                             aggregate.function,
                             AggregateFunction::Sum

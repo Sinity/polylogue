@@ -504,7 +504,17 @@ pub(crate) fn walk(
                 }
             }
         }
+        // A share reads the rows entering the grouping before it.
+        let mut grouped = None;
         for stage in &mut query.transforms {
+            if let TransformKind::Aggregate { aggregates } = &mut stage.kind {
+                for aggregate in aggregates {
+                    if let AggregateFunction::Share(c) = &mut aggregate.function {
+                        visit_condition(c, grouped.unwrap_or(scope), on_query, on_condition)?;
+                    }
+                }
+            }
+            grouped = matches!(stage.kind, TransformKind::Group { .. }).then_some(scope);
             match &mut stage.kind {
                 TransformKind::Where { condition } => {
                     visit_condition(condition, scope, on_query, on_condition)?

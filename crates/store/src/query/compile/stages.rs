@@ -240,6 +240,11 @@ impl<'a> Compiler<'a> {
                 format!("pl_correlation({expr}, {})", inputs[1].0),
                 ColKind::Number,
             ),
+            // Its operand is a condition, not an argument: the relation
+            // compiles it to its own columns.
+            AggregateFunction::Share(_) => {
+                return Err(not_built("a share outside an aggregate stage"));
+            }
             AggregateFunction::Histogram => (
                 format!("pl_histogram({expr}, '{}')", column_kind_name(kind)),
                 ColKind::Json,
