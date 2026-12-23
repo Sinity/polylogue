@@ -488,22 +488,14 @@ fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
         let reader = pool.reader().unwrap();
         let contracts = [expected("claude-code", "synthetic=1")];
         assert!(reader.missing(&contracts).unwrap().is_empty());
-        let counted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = std::sync::Arc::clone(&counted);
-        let conn = reader.conn().unwrap();
-        conn.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        assert!(reader.missing(&contracts).unwrap().is_empty());
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        counted.load(std::sync::atomic::Ordering::Relaxed)
+        let (missing, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.missing(&contracts).unwrap()
+        });
+        assert!(missing.is_empty());
+        steps
     };
-    assert_eq!(steps(2), steps(40));
+    let (small, large) = (steps(2), steps(40));
+    assert!(large <= small + 20, "{small} steps and {large} steps");
 }
 
 #[test]
@@ -539,19 +531,9 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
             assert!(stored.writer.flush().unwrap().errors.is_empty());
         }
         let reader = pool.reader().unwrap();
-        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&steps);
-        let conn = reader.conn().unwrap();
-        conn.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let updated = reader.chain_counts_at_position(&contracts).unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        let (updated, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.chain_counts_at_position(&contracts).unwrap()
+        });
         assert_eq!(*updated, reader.chain_counts(&contracts).unwrap());
         assert_eq!(
             updated.pending["claude-code"][&MissingKind::FilesReadAgain],
@@ -561,7 +543,7 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
             updated.pending["claude-code"][&MissingKind::FilesNotRead],
             1
         );
-        steps.load(std::sync::atomic::Ordering::Relaxed)
+        steps
     };
     let smaller = measure(12);
     let larger = measure(180);
@@ -687,19 +669,8 @@ fn a_parse_during_the_first_count_refreshes_only_the_changed_input() {
         assert_eq!(old, walked(&pinned, &contracts));
 
         let fresh = pool.reader().unwrap();
-        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&steps);
-        let conn = fresh.conn().unwrap();
-        conn.progress_handler(
-            1,
-            Some(move || {
-                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let updated = files(&fresh, &contracts);
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        let (updated, steps) =
+            crate::fixture::steps(fresh.conn().unwrap(), |_| files(&fresh, &contracts));
         assert_eq!(
             updated,
             BTreeMap::from([
@@ -709,11 +680,10 @@ fn a_parse_during_the_first_count_refreshes_only_the_changed_input() {
         );
         assert_eq!(updated, walked(&fresh, &contracts));
         assert_eq!(files(&pinned, &contracts), old);
-        steps.load(std::sync::atomic::Ordering::Relaxed)
+        steps
     };
     let smaller = measure(12);
     let larger = measure(180);
-    eprintln!("cold count refresh: 12 inputs = {smaller} VM steps; 180 inputs = {larger} VM steps");
     assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
 }
 

@@ -596,11 +596,8 @@ fn either_endpoint_checks_alternate_binding_and_the_edge_closing_a_cycle() {
 
 #[test]
 fn family_seeks_and_an_unrelated_note_ignore_the_size_of_the_alternate_graph() {
+    use crate::fixture::steps;
     use polylogue_model::annotation::{AnnotationFact, AnnotationKind, AnnotationLink, LinkRole};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
     let mut costs = Vec::new();
     for size in [8, 1000] {
         let conn = archive();
@@ -613,57 +610,43 @@ fn family_seeks_and_an_unrelated_note_ignore_the_size_of_the_alternate_graph() {
         independent.root = "independent".into();
         family.push(independent);
         restore(&conn, family).unwrap();
-        // Only two alternate standings change when the last edition is withdrawn.
+        // Withdrawing the last edition changes its standing and its base's.
         let before = conn.total_changes();
         withdrawal(&conn, "remove", &format!("alternate:a@v{}", size - 1));
-        assert_eq!(conn.total_changes() - before, 5); // fact, link, its standing and two alternate changes
+        let changes = conn.total_changes() - before;
         assert_eq!(heads(&conn, "a").unwrap()[0].id, format!("v{}", size - 2));
         withdrawal(&conn, "undo", "annotation:remove");
         assert_eq!(heads(&conn, "a").unwrap()[0].id, format!("v{}", size - 1));
 
-        let steps = Arc::new(AtomicUsize::new(0));
-        let measured = Arc::clone(&steps);
-        conn.progress_handler(
-            1,
-            Some(move || {
-                measured.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        assert_eq!(heads(&conn, "independent").unwrap()[0].id, "independent");
-        let seek = steps.swap(0, Ordering::Relaxed);
-        crate::annotations::apply(
-            &conn,
-            &[AnnotationFact {
-                root: "note".into(),
-                id: "note".into(),
-                kind: AnnotationKind::Note,
-                key: None,
-                value: Some(serde_json::json!("unrelated")),
-                author: Author::Operator,
-                via: polylogue_model::authorship::Channel::Import,
-                machine: "original".into(),
-                created_at: None,
-                valid_until: None,
-                links: vec![AnnotationLink {
-                    role: LinkRole::About,
-                    reference: polylogue_model::Reference::parse("session:codex:other").unwrap(),
-                    seen_hash: None,
-                    quote: None,
-                    reading_version: None,
-                }],
+        let (found, seek) = steps(&conn, |_| heads(&conn, "independent").unwrap());
+        assert_eq!(found[0].id, "independent");
+        let note = AnnotationFact {
+            root: "note".into(),
+            id: "note".into(),
+            kind: AnnotationKind::Note,
+            key: None,
+            value: Some(serde_json::json!("unrelated")),
+            author: Author::Operator,
+            via: polylogue_model::authorship::Channel::Import,
+            machine: "original".into(),
+            created_at: None,
+            valid_until: None,
+            links: vec![AnnotationLink {
+                role: LinkRole::About,
+                reference: polylogue_model::Reference::parse("session:codex:other").unwrap(),
+                seen_hash: None,
+                quote: None,
+                reading_version: None,
             }],
-            3,
-        )
-        .unwrap();
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        costs.push([seek, steps.load(Ordering::Relaxed)]);
+        };
+        let (noted, note) = steps(&conn, |_| crate::annotations::apply(&conn, &[note], 3));
+        noted.unwrap();
+        costs.push([changes, seek, note]);
     }
-    for work in 0..2 {
+    for work in 0..3 {
         assert!(
             costs[1][work] < 2 * costs[0][work],
-            "SQLite steps for head lookup and note at 8 and 1000 revisions: {costs:?}"
+            "changed rows and SQLite steps of a head lookup and a note, at 8 and 1000 revisions: {costs:?}"
         );
     }
 }

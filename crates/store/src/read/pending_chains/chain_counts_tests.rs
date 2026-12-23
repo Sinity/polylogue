@@ -2,8 +2,6 @@
 //! inputs rather than temporary archive-wide sorts.
 use super::*;
 use crate::fixture::writer::{SourceStep, WriterArchive, seen};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One chain's visible contribution, sorted independently of visit order.
 type Count = (String, String, String, Option<String>, u64);
@@ -411,32 +409,7 @@ fn chain_counts_streams_keep_the_readers_pinned_snapshot() {
     assert_eq!(after[0].4, 8);
 }
 
-/// Exact opcode counts; unlike a wall-clock assertion these do not depend
-/// on another test or the machine's load.
-fn measured(reader: &Reader<'_>, run: impl FnOnce() -> Vec<Count>) -> (Vec<Count>, usize) {
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(
-            1,
-            Some(move || {
-                observed.fetch_add(1, Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-    let rows = run();
-    reader
-        .conn()
-        .unwrap()
-        .progress_handler(0, None::<fn() -> bool>)
-        .unwrap();
-    (rows, steps.load(Ordering::Relaxed))
-}
-
-fn counting_work(inputs: usize, revisions: usize, observations: usize, selected: bool) -> usize {
+fn counting_work(inputs: usize, revisions: usize, observations: usize, selected: bool) -> u64 {
     let fixture = metadata_fixture(|source, _| {
         for n in 0..inputs {
             let id = format!("input-{n:06}");
@@ -465,7 +438,9 @@ fn counting_work(inputs: usize, revisions: usize, observations: usize, selected:
     let reader = pool.reader().unwrap();
     let selected_ids = vec![format!("input-{:06}", inputs / 2)];
     let scope = selected.then_some(selected_ids.as_slice());
-    let (rows, steps) = measured(&reader, || counts(&reader, &contracts, scope));
+    let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        counts(&reader, &contracts, scope)
+    });
     assert_eq!(rows.len(), if selected { 1 } else { inputs });
     steps
 }
