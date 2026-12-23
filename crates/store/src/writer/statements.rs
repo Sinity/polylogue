@@ -239,6 +239,11 @@ pub(crate) enum Scope {
     ReplacedChain(i64, i64),
 }
 
+/// The names an input's events that end or empty an active path are shown
+/// under ([`crate::summary::is_path_marker`]).
+const PATH_MARKERS: &str = "SELECT DISTINCT coalesce(shown_as, event_id) FROM event_parse
+     WHERE input_pk = ?1 AND kind IN ('active_leaf','active_path_empty','active_path_unknown')";
+
 impl Scope {
     /// The input's row, and the chain or none for every chain of it.
     fn key(self) -> (i64, Option<i64>) {
@@ -506,7 +511,11 @@ impl Scope {
             }
             // Recency can change the choice among every chain of one input.
             // A replacement instead compares only the facts that rank rows.
-            if matches!(self, Scope::Input(_)) {
+            // An event or a link is chosen by itself, so a session is not
+            // composed whole for a file that states only those about it.
+            if matches!(self, Scope::Input(_))
+                && !matches!(declared.kind, StatementKind::Event | StatementKind::Link)
+            {
                 for column in declared.sessions {
                     for (session, _) in declared.read(tx, self, &format!("{column}, NULL"))? {
                         if let Some(session) = text(session) {
@@ -533,21 +542,33 @@ impl Scope {
                 }
                 StatementKind::CallOutcome => self.affect_call_outcomes(tx, touched)?,
                 StatementKind::Event => {
-                    for (event, session) in items()? {
-                        if session == Value::Null
-                            && let Some(id) = text(event)
-                        {
-                            touched.events.insert(id);
+                    let shown = "coalesce(t.shown_as, t.event_id), NULL";
+                    for (event, _) in declared.read(tx, self, shown)? {
+                        touched.events.extend(text(event));
+                    }
+                    // An active path ends where its input's latest chain
+                    // says, though the events that say so keep their rows.
+                    if matches!(self, Scope::Input(_)) {
+                        let markers: Vec<String> = tx
+                            .prepare_cached(PATH_MARKERS)?
+                            .query_map([input_pk], |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        let markers: Vec<_> = markers.iter().map(String::as_bytes).collect();
+                        let shown =
+                            crate::row_keys::written(tx, crate::row_keys::Keyed::Event, &markers)?;
+                        for pk in shown.into_values().flatten() {
+                            changes.event(tx, pk)?;
                         }
                     }
                 }
                 StatementKind::Link => {
                     for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
-                            // A link that another chain still states stays,
-                            // and with it the origin it decides.
-                            let stays = matches!(self, Scope::ReplacedChain(..))
-                                && tx.exists(
+                            // A link that a chain still states stays, and
+                            // with it the origin it decides: recency chooses
+                            // among its statements and withdraws none.
+                            let stays = matches!(self, Scope::Input(_))
+                                || tx.exists(
                                     "SELECT EXISTS(SELECT 1 FROM link_parse
                                      WHERE statement=?1 AND (input_pk,chain) IS NOT (?2,?3))",
                                     params![statement, input_pk, chain],

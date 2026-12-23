@@ -1,5 +1,6 @@
 //! What a live append costs in the index: rows written grow with what was
 //! appended, never with how long the session already is.
+use super::{Change, Route};
 use crate::fixture::writer::{WriterArchive, call, event, link, message, prose};
 use polylogue_model::{Block, LinkKind, Message, MessageId, Role};
 
@@ -393,5 +394,72 @@ fn the_append_cost_record_buckets_an_append_by_the_sessions_length() {
         "steps for one append: {} at 5 prompts, {} at 400",
         short.vm_steps.total,
         long.vm_steps.total
+    );
+}
+
+/// The writer's SQLite steps, the rows summaries folded and the index rows
+/// written when a small file is saved back to its earlier contents. Each of
+/// its two contents states an event of session `s` and that `s` spawned
+/// `k`, both sessions `length` prompts long.
+fn work_for_a_file_saved_back(length: u32) -> (u64, u64, i64) {
+    crate::activity::enable_writer_profile();
+    let mut w = WriterArchive::new();
+    for session in ["s", "k"] {
+        let mut messages = Vec::new();
+        for n in 0..length {
+            messages.extend(prose(session, n, 1_000 + i64::from(n) * 20, "a question"));
+        }
+        w.write(session, messages);
+    }
+    let contents = |kind: &str| {
+        let mut stated = super::batch("meta", Route::Live, 0, vec![], &[]);
+        let output = &mut stated.parse[0].output;
+        output.push_event(event(SESSION, kind, 1_000, None));
+        output
+            .links
+            .push(link(LinkKind::Spawn, SESSION, "claude-code:k"));
+        stated
+    };
+    w.store_reading(contents("first"), Some(&[b'a'; 100]))
+        .unwrap();
+    let mut second = contents("second");
+    second.change = Change::Rewritten;
+    w.store_reading(second, Some(&[b'b'; 100])).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.summarize().unwrap();
+    count_index_writes(&w);
+    let rows_before = index_writes(&w);
+    let steps_before = crate::activity::writer_profile().vm_steps;
+    let before = crate::writer::record();
+    let mut back = super::batch("meta", Route::Live, 0, vec![], &[]);
+    back.change = Change::Rewritten;
+    back.parse.clear();
+    let stored = w.store_reading(back, Some(&[b'a'; 100])).unwrap();
+    assert_eq!(stored.chain, 1);
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    w.writer.summarize().unwrap();
+    let after = crate::writer::record();
+    eprintln!(
+        "saved back at {length} prompts, rows by table: {:?}",
+        index_writes_by_table(&w)
+    );
+    (
+        // The record counts batches; this follows the archive alone.
+        crate::activity::writer_profile().vm_steps - steps_before,
+        after.fold_rows - before.fold_rows,
+        index_writes(&w) - rows_before,
+    )
+}
+
+/// A tool that saves a small file about a session back and forth costs
+/// what the file states each time, not the sessions it names.
+#[test]
+fn a_file_saved_back_costs_the_same_at_5_and_400_prompts() {
+    let short = work_for_a_file_saved_back(5);
+    let long = work_for_a_file_saved_back(400);
+    eprintln!("(steps, folded, written): {short:?} at 5 prompts, {long:?} at 400");
+    assert!(
+        short.0 > 0 && long.0 <= short.0 * 5 / 4 && long.1 <= short.1 && long.2 <= short.2,
+        "(steps, folded, written): {short:?} at 5 prompts, {long:?} at 400"
     );
 }

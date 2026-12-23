@@ -783,6 +783,72 @@ fn a_file_saved_back_to_earlier_contents_shows_them_whatever_it_states() {
     );
 }
 
+/// A file that states no message, but an event of the session and that the
+/// session spawned another, is rewritten and saved back: its events and
+/// the link are shown as in an index built once, for a session and for a
+/// copy the session records.
+#[test]
+fn a_file_saved_back_shows_its_events_and_link_as_a_build_does() {
+    for (session, header) in [("s", None), ("c", records_the_copy())] {
+        let contents = |data: u8, link| Part {
+            events: vec![event_after(Some("t0"), true, Some(1_500), data)],
+            link,
+            ..Part::default()
+        };
+        let world = World {
+            inputs: vec![input(
+                "a",
+                Route::Live,
+                vec![Part {
+                    header,
+                    ..stating(vec![
+                        turn("t0", Some(1_000), Body::Text(0)),
+                        turn("t1", Some(2_000), Body::Call),
+                    ])
+                }],
+            )],
+            rewritten: Some(Rewritten {
+                contents: vec![
+                    contents(0, Some((LinkKind::Spawn, false))),
+                    contents(1, Some((LinkKind::Spawn, true))),
+                    contents(0, None),
+                ],
+                revisions: vec![0, 1, 2, 0, 1, 0],
+                session,
+            }),
+        };
+        assert_orders_agree(
+            &world,
+            &[
+                vec![
+                    part(0, 0),
+                    Op::Revision(0),
+                    Op::Contents(0),
+                    Op::Revision(1),
+                    Op::Contents(1),
+                    Op::Revision(2),
+                    Op::Contents(2),
+                    Op::Revision(3),
+                    Op::Revision(4),
+                    Op::Revision(5),
+                ],
+                vec![
+                    Op::Revision(0),
+                    Op::Revision(1),
+                    Op::Revision(2),
+                    Op::Contents(2),
+                    Op::Contents(1),
+                    part(0, 0),
+                    Op::Revision(3),
+                    Op::Contents(0),
+                    Op::Revision(4),
+                    Op::Revision(5),
+                ],
+            ],
+        );
+    }
+}
+
 /// A file had three contents, each parsed. It is saved back to its first
 /// and then to its third before the index follows either revision: a
 /// message the first and second contents state is shown from the first,
