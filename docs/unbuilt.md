@@ -14,6 +14,7 @@ Designs for behaviour Polylogue does not have. Every other page here describes t
 | [judging](judging.md) | [Judging](#judging) |
 | [live-sessions](live-sessions.md) | [Live sessions](#live-sessions) |
 | [measures](measures.md) | [Measures](#measures) |
+| [operations](operations.md) | [Operations](#operations) |
 | [page-text](page-text.md) | [Page text](#page-text) |
 | [pages](pages.md) | [Page templates and built-in pages](#page-templates-and-built-in-pages) |
 | [page-working-copy](page-working-copy.md) | [Page working copy](#page-working-copy) |
@@ -333,6 +334,24 @@ An origin that records no tool calls shows "no tool data", never 0.
 ### Experiment
 
 `polylogue 'slots where page:exp-1 | measure experiment'` reads the page's assignment and the outcomes of its units ([experiments](#experiments)). For each arm, with n the units assigned to it, satisfied the units whose current outcome meets the declared outcome, and unresolved the units with no current outcome, an abstention or a conflict, the result is the interval `[satisfied/n, (satisfied+unresolved)/n]`. Unresolved units stay in the denominator: there is no point estimate that drops them. An arm with n = 0 is unmeasured. Units whose recorded exposure differs from their assignment are counted per arm. Causal words ("caused", "because of the arm") appear only for a page whose assignment was written before any exposure and never revised after it; otherwise the reply speaks of association.
+
+## Operations
+
+### Built-in notice rules
+
+Rules beside those in [operations.md](operations.md#notices). A rule about a stalled daemon or capture must not be evaluated by the work that stalls.
+
+| Rule | Condition | Fires | Default channel |
+|---|---|---|---|
+| daemon stalled | a unit has work pending and no committed step | `on_new`, `for: 10m` | interrupting |
+| source unreadable | a declared location cannot be read | `on_new`, `for: 1h` | interrupting |
+| capture stalled | a watched input has appended bytes not committed | `on_new`, `for: 10m` | interrupting |
+| Sinex blocked | primary mode: Sinex unreachable or refusing this producer | `on_new`, `for: 10m` | interrupting |
+| unit halted | a unit entered its halt state | `on_new` | passive |
+| stored bytes mismatch | a read or `status --verify` found a hash mismatch | `on_new` | passive |
+| new parse failures | chains failing that did not fail at the previous parser version | `on_change` (`membership`) | passive |
+| Claude Code cleanup short | Claude Code's transcript cleanup period would delete transcripts before collection | `on_new` | passive |
+| format drift | parsing met a path, type or record kind the parser does not declare ([archive.md](archive.md#format-drift)) | `on_new` | passive, in briefs of agents working in Polylogue's own repository |
 
 ## Page text
 

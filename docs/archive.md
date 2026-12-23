@@ -223,8 +223,7 @@ Providers change their formats without notice. Drift is found by field accountin
 - **The field-shape tables.** Index tables record, per format, record kind, path and JSON type, when it was first and last seen and how often: `field_shape` holds each parse's counts per path, `field_shape_type` per JSON type, `field_shape_declaration` what a parser version declares about a path, and `field_shape_occurrence` where a shape was first and last seen. Every field declaration names its own record kind, and no two declarations of an origin share one, so a parse declares each kind and path once.
 - **The counts follow the parse.** A chain's counts are of the rows its parse holds: when the parse starts again from the chain's first byte, its counts start again with it, and a step the parse takes is never refused on account of its counts. A chain whose counts do not cover its parse from its first byte is reported as partly counted, and shows no field as having stopped appearing.
 - **Read drift with `dev schema unread [ORIGIN]`.** Its report gives new paths, type changes and fields that stopped appearing, per origin and parser version, newest first. It also reports unknown record kinds and database tables, and how much of each chain the comparison counted.
-- **One built-in notice rule**, `format-drift`, is passive: it reaches the session-start brief of agents working in Polylogue's own repository ([operations.md](operations.md#notices)).
-- **Acting on a drift notice:** compare the example input with an older one, write a golden for the new format, declare the field, and raise the parser version.
+- **Acting on drift:** compare the example input with an older one, write a golden for the new format, declare the field, and raise the parser version.
 
 ### Schema tools
 

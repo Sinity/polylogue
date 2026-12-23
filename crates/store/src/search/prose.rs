@@ -439,6 +439,14 @@ impl Writer {
         // A removed entry still takes room and time until its segment merges.
         merges.set_del_docs_ratio_before_merge(0.3);
         writer.set_merge_policy(Box::new(merges));
+        // Tantivy numbers operations on from the last commit and gives the
+        // first one that commit's own number. A segment that lost entries in
+        // that commit would take a removal with this number as done already,
+        // and a merge would drop it. An empty group of operations uses the
+        // number up.
+        writer
+            .run(Vec::<tantivy::indexer::UserOperation>::new())
+            .map_err(failed)?;
         let fields = Fields::of(&prose.index.schema())?;
         let commit = commit_of(&prose.index)?;
         Ok(Self {

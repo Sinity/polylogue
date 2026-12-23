@@ -175,6 +175,47 @@ proptest! {
     }
 }
 
+/// An entry replaced by the first write after the index is opened again is
+/// gone, also when that write starts a merge of what was there before: of
+/// two segments, the smaller lost an entry in the last commit before.
+#[test]
+fn a_replacement_that_is_the_first_write_of_a_reopened_index_survives_a_merge() {
+    let (conn, mut writer) = searched();
+    let prose = Arc::clone(&writer.prose);
+    // The process ended before it merged anything.
+    writer
+        .writer
+        .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+    for (commit, blocks) in [(1, 0..4), (2, 10..13)] {
+        for n in blocks {
+            writer
+                .replace(Owner::Block(n), &[entry(n, "amber")])
+                .unwrap();
+        }
+        writer.commit(commit, None).unwrap();
+    }
+    writer.replace(Owner::Block(10), &[]).unwrap();
+    writer.commit(3, None).unwrap();
+    drop(writer);
+
+    let mut writer = Writer::new(prose).unwrap();
+    writer
+        .replace(Owner::Block(11), &[entry(11, "birch")])
+        .unwrap();
+    writer.commit(4, None).unwrap();
+    writer.writer.wait_merging_threads().unwrap();
+    let blocks = |expression| -> Vec<i64> {
+        let mut blocks: Vec<_> = found(&conn, expression, "")
+            .into_iter()
+            .map(|(block, _)| block)
+            .collect();
+        blocks.sort_unstable();
+        blocks
+    };
+    assert_eq!(blocks("\"amber\""), [0, 1, 2, 3, 12]);
+    assert_eq!(blocks("\"birch\""), [11]);
+}
+
 /// The best entries come first whatever SQL asks of them besides, and a set
 /// of values keeps the entries that have one of them.
 #[test]
