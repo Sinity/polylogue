@@ -15,7 +15,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 8);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("browser-capture", 9);
 
 mod files;
 
@@ -819,7 +819,8 @@ fn attachment_bytes(a: &Json, sink: &mut Sink<'_>) -> AttachmentBytes {
 /// earlier capture stored (`blob`), and points the matching attachment at
 /// them, the message by its provider ID, the attachment by its file ID or,
 /// failing that, its name. An attachment no block of its message holds yet
-/// is added to that message, with or without bytes.
+/// is added to that message, with or without bytes. A receipt that gives its
+/// bytes to no attachment is counted with the reason.
 fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut Sink<'_>) {
     for a in capture
         .pointer("/session/attachments")
@@ -835,12 +836,20 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             .text("message_provider_id")
             .and_then(|m| message_id(origin, m))
         else {
+            sink.records.record(
+                "attachment",
+                &RecordOutcome::skipped("the receipt names no message"),
+            );
             continue;
         };
         let Some(row) = sink.out.messages[first_message..]
             .iter_mut()
             .find(|r| r.message.id == msg_id)
         else {
+            sink.records.record(
+                "attachment",
+                &RecordOutcome::skipped("the receipt names a message this capture does not hold"),
+            );
             continue;
         };
         // The receipt names an attachment by its file ID, compared after
@@ -868,8 +877,15 @@ fn attach_files(capture: &Json, origin: &str, first_message: usize, sink: &mut S
             );
             continue;
         }
-        if let Some(x) = named.pop().filter(|x| x.blob.is_none()) {
+        if let Some(x) = named.pop() {
             match stored {
+                Ok(Some((hash, _))) if x.blob.is_some_and(|held| held != hash) => {
+                    sink.records.record(
+                        "attachment",
+                        &RecordOutcome::skipped("the attachment already holds other bytes"),
+                    );
+                }
+                _ if x.blob.is_some() => {}
                 Ok(Some((hash, size))) => {
                     x.blob = Some(hash);
                     x.size = size.or(x.size);

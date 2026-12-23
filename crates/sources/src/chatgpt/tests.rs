@@ -1197,3 +1197,29 @@ fn a_cited_conversation_is_a_link_from_the_message_citing_it() {
     assert_eq!(link.child.to_string(), "chatgpt:c0");
     assert_eq!(link.reason, Some(polylogue_model::ReferenceReason::Mention));
 }
+
+/// An answer ChatGPT worked on in the background arrives as an assistant
+/// message whose `real_author` is the web tool. It is still the answer the
+/// person reads, not output of a tool.
+#[test]
+fn an_answer_delivered_through_a_tool_stays_the_assistants_answer() {
+    let mut answer = msg("a", "assistant", 2.0, text(&["The full report."]));
+    answer["author"]["metadata"] = json!({"real_author": "tool:web"});
+    answer["channel"] = json!("final");
+    let step = export(&[conv(
+        "background",
+        "n-a",
+        vec![
+            node("n-q", None, msg("q", "user", 1.0, text(&["Look into it"]))),
+            node("n-a", Some("n-q"), answer),
+        ],
+    )]);
+    let answer = &step.output.messages[1].message;
+    assert_eq!(answer.role, Role::Assistant);
+    assert_eq!(
+        answer.blocks,
+        [Block::Text {
+            text: "The full report.".into()
+        }]
+    );
+}

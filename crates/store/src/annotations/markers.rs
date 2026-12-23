@@ -16,15 +16,17 @@ use polylogue_model::{
 /// A marker may be grammatically valid and still fail the writer's
 /// reference or value checks. Both status and the message filter use the
 /// absence of an accepted request, including while catch-up is incomplete.
+/// `CROSS JOIN` reads the few markers first: SQLite, which has no counts of
+/// the index's tables, otherwise looks for a marker of every message.
 pub(crate) const UNAPPLIED: &str = "SELECT k.message_pk FROM message_marker k
-    JOIN message source ON source.pk=k.message_pk
+    CROSS JOIN message source ON source.pk=k.message_pk
     WHERE source.duplicate_of IS NULL AND source.copy_of IS NULL AND source.in_progress=0
         AND NOT EXISTS (SELECT 1 FROM authored.request r WHERE r.id=k.id)";
 
 row! {
     struct Source { id:String, }
     statements {
-        const WITH_MARKERS="SELECT DISTINCT m.id FROM message_marker k JOIN message m ON m.pk=k.message_pk
+        const WITH_MARKERS="SELECT DISTINCT m.id FROM message_marker k CROSS JOIN message m ON m.pk=k.message_pk
             WHERE m.duplicate_of IS NULL AND m.copy_of IS NULL AND m.in_progress=0
                 AND NOT EXISTS (SELECT 1 FROM authored.request r WHERE r.id=k.id)
             ORDER BY m.session_order,m.id";

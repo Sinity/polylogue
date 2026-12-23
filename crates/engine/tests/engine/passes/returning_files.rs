@@ -317,3 +317,88 @@ fn a_rewrite_equal_to_an_earlier_chain_continues_it() {
         (one.len() + other.len()) as i64
     );
 }
+
+/// Codex continues a long thread in a second file that names the same
+/// thread. Whichever arrives first and however the two grow in turn, each is
+/// an input of its own that only grows, and the thread reads as one session.
+#[test]
+fn the_two_files_of_a_paginated_thread_only_grow_and_read_as_one_session() {
+    const THREAD: &str = "019a0000-0000-7000-8000-000000000001";
+    let record = |second: u64, ordinal: u64, kind: &str, payload: serde_json::Value| {
+        let row = serde_json::json!({"timestamp": format!("2026-03-01T10:00:{second:02}.000Z"),
+            "ordinal": ordinal, "type": kind, "payload": payload});
+        format!("{row}\n")
+    };
+    let header = |second, extra: serde_json::Value| {
+        let mut payload = serde_json::json!({"id": THREAD, "timestamp": "2026-03-01T10:00:00.000Z",
+            "cwd": "/work", "history_mode": "paginated"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        record(second, 1, "session_meta", payload)
+    };
+    let prompt = |second, ordinal, text: &str| {
+        record(
+            second,
+            ordinal,
+            "response_item",
+            serde_json::json!({"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": text}]}),
+        )
+    };
+    let first = [
+        header(0, serde_json::json!({})) + &prompt(1, 2, "one"),
+        prompt(2, 3, "two"),
+    ];
+    let base = serde_json::json!({"history_base": {"thread_id": THREAD,
+        "end_ordinal_exclusive": 4, "end_byte_offset": first.concat().len()}});
+    let page = [
+        header(3, base) + &prompt(4, 2, "three"),
+        prompt(5, 3, "four"),
+    ];
+    for page_first in [false, true] {
+        let w = ClaudeHome::new();
+        let directory = w.home.join(".codex/sessions/2026/03/01");
+        fs::create_dir_all(&directory).unwrap();
+        let file = |name: &str| directory.join(format!("rollout-2026-03-01T10-00-{name}.jsonl"));
+        let mut files = [
+            (file(&format!("00-{THREAD}")), &first),
+            (
+                file(&format!("03-{THREAD}_019a0000-0000-7000-8000-00000000ffff")),
+                &page,
+            ),
+        ];
+        if page_first {
+            files.reverse();
+        }
+        let (mut engine, _lock) = w.engine(64 << 20);
+        for part in 0..2 {
+            for (path, parts) in &files {
+                fs::write(path, parts[..=part].concat()).unwrap();
+                assert!(engine.run_until_idle().unwrap().errors.is_empty());
+            }
+        }
+        // Growth in place is a revision without an observation; a rewrite
+        // would be observed and begin a second chain.
+        let seen = ("first".to_owned(), Some(1));
+        assert_eq!(
+            observed(&w),
+            [seen.clone(), seen],
+            "page first: {page_first}"
+        );
+        assert_eq!(w.count("SELECT count(*) AS n FROM inputs.revision"), 4);
+        assert_eq!(
+            w.count("SELECT count(DISTINCT input) AS n FROM inputs.revision"),
+            2
+        );
+        assert_eq!(w.count("SELECT count(*) AS n FROM session"), 1);
+        let id = SessionId::parse(&format!("codex:{THREAD}")).unwrap();
+        let texts: Vec<_> = w
+            .read(|reader| reader.messages(&id, false))
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert_eq!(texts, ["one", "two", "three", "four"]);
+    }
+}

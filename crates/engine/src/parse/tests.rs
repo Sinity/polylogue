@@ -1296,3 +1296,129 @@ fn a_stored_side_file_is_read_again_under_its_parser_not_stored_twice() {
     );
     assert_eq!(state(&mut engine), first);
 }
+
+/// The documents of the archive: title, text, directory, session, in the
+/// order their inputs were stored.
+fn native_documents(engine: &crate::Engine) -> Vec<(String, String, String, serde_json::Value)> {
+    let reader = engine.reads.reader().unwrap();
+    let mut documents: Vec<_> = reader
+        .query("SELECT id FROM document", &[])
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let id = polylogue_model::DocumentId::parse(row["id"].as_str().unwrap()).unwrap();
+            let document = reader.document(&id).unwrap().unwrap();
+            (
+                document.metadata["directory"].as_str().unwrap().to_owned(),
+                document.metadata["chain"].as_i64().unwrap(),
+                document.title.unwrap(),
+                document.blocks[0].text().unwrap().to_owned(),
+                document.metadata["session"].clone(),
+            )
+        })
+        .collect();
+    documents.sort_by(|a, b| (&a.0, &a.2, a.1).cmp(&(&b.0, &b.2, b.1)));
+    documents
+        .into_iter()
+        .map(|(directory, _, title, text, session)| (title, text, directory, session))
+        .collect()
+}
+
+/// Global, repository and nested instructions are documents of their own
+/// directory. A rewrite is a further version; a second name for one file is
+/// no second document.
+#[test]
+fn instruction_files_are_documents_of_the_directory_they_apply_to() {
+    let home = ClaudeHome::new();
+    let root = home.home.join(".codex");
+    let repository = home.dir.path().join("work/orchard");
+    let nested = repository.join("press");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(root.join("AGENTS.override.md"), "For every project").unwrap();
+    std::os::unix::fs::symlink("AGENTS.override.md", root.join("AGENTS.md")).unwrap();
+    std::fs::write(repository.join("AGENTS.md"), "For the orchard").unwrap();
+    std::fs::write(nested.join("AGENTS.md"), "For the press").unwrap();
+    let local =
+        std::collections::BTreeSet::from([repository.join("AGENTS.md"), nested.join("AGENTS.md")]);
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    let read = |engine: &mut crate::Engine| {
+        engine.capture.instructions(local.clone());
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        native_documents(engine)
+            .into_iter()
+            .map(|(_, text, directory, _)| (directory, text))
+            .collect::<Vec<_>>()
+    };
+    let at = |directory: &std::path::Path, text: &str| {
+        (directory.to_str().unwrap().to_owned(), text.to_owned())
+    };
+    let global = at(&root, "For every project");
+    let press = at(&nested, "For the press");
+    assert_eq!(
+        read(&mut engine),
+        [
+            global.clone(),
+            at(&repository, "For the orchard"),
+            press.clone()
+        ]
+    );
+    std::fs::write(repository.join("AGENTS.md"), "Prune in winter").unwrap();
+    assert_eq!(
+        read(&mut engine),
+        [
+            global,
+            at(&repository, "For the orchard"),
+            at(&repository, "Prune in winter"),
+            press
+        ]
+    );
+}
+
+/// What an agent wrote for its conversation, rewritten: both versions stay,
+/// under one input and one conversation.
+#[test]
+fn a_rewritten_artifact_keeps_both_versions_of_its_conversation() {
+    let home = ClaudeHome::new();
+    let task = home
+        .home
+        .join(".gemini/antigravity-cli/brain/orchard/task.md");
+    std::fs::create_dir_all(task.parent().unwrap()).unwrap();
+    let (mut engine, _lock) = crate::import::tests::engine(&home, 1024);
+    for text in ["- [ ] prune", "- [x] prune"] {
+        std::fs::write(&task, text).unwrap();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+    }
+    let documents = native_documents(&engine);
+    let texts: Vec<_> = documents.iter().map(|d| d.1.as_str()).collect();
+    assert_eq!(texts, ["- [ ] prune", "- [x] prune"]);
+    for (title, _, _, session) in &documents {
+        assert_eq!(title, "task.md");
+        assert_eq!(session, "antigravity:orchard");
+    }
+    let inputs = engine
+        .reads
+        .reader()
+        .unwrap()
+        .query("SELECT count(DISTINCT input_pk) AS n FROM document", &[])
+        .unwrap();
+    assert_eq!(inputs[0]["n"], 1);
+}
+
+/// In the example archive every stored file is read or is of a kind
+/// docs/capture.md keeps as bytes: none waits for a reader.
+#[test]
+fn status_counts_no_file_without_a_reader_in_the_example_archive() {
+    use polylogue_store::read::FileState;
+    use polylogue_testkit::{Morrow, MorrowSet};
+    let morrow = Morrow::build(MorrowSet::Main);
+    let pool = morrow.reads();
+    let files = pool
+        .reader()
+        .unwrap()
+        .file_counts(&crate::parser_contracts())
+        .unwrap();
+    assert!(files.total(FileState::Read) > 0);
+    assert_eq!(files.total(FileState::NoReader), 0, "{files:?}");
+    assert_eq!(files.total(FileState::UnknownOrigin), 0, "{files:?}");
+}

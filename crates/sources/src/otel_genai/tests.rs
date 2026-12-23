@@ -549,3 +549,15 @@ fn a_missing_cache_count_leaves_uncached_input_unknown() {
     // The context size stays known.
     assert_eq!(reply.total_input(), Some(10));
 }
+
+#[test]
+fn a_trace_without_generative_ai_spans_makes_no_session() {
+    let doc = json!({"resourceSpans": [{"scopeSpans": [{"spans": [
+        {"traceId": "t1", "spanId": "a", "name": "GET /", "startTimeUnixNano": "1000000000000",
+         "attributes": [attr("http.request.method", json!("GET"))]}
+    ]}]}]});
+    let step = parse(&serde_json::to_vec(&doc).unwrap());
+    assert!(step.output.sessions.is_empty());
+    assert!(step.output.messages.is_empty());
+    assert_eq!(step.counts.skipped.values().sum::<u64>(), 1);
+}
