@@ -26,9 +26,10 @@ pub use shipped::shipped_bindings;
 mod keyed;
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-/// Fields a session reading can project together when its deadline is lifted,
-/// in the order it attempts them individually under a step allowance.
-pub const SESSION_RESPONSE_FIELDS: &[&str] = &["model", "cost", "subagent_cost", "cost_complete"];
+/// The session fields that depend on its responses.
+#[cfg(test)]
+pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
+    &["model", "cost", "subagent_cost", "cost_complete"];
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).

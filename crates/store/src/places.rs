@@ -33,6 +33,8 @@ pub(crate) const REVISION: &str = "places_revision";
 
 /// Stores a statement of the chain `(input_pk, chain)` after those it made
 /// before, extending the last one of the directory when it says the same.
+/// One instant has no end, however many statements gave it, so a chain
+/// reads the same whole and in parts.
 pub(crate) fn state(
     tx: &Connection,
     statement: &DirectoryStatement,
@@ -44,8 +46,8 @@ pub(crate) fn state(
     let at = statement.at.map(|at| at.unix_ms());
     let until = statement
         .until
-        .map(|at| at.unix_ms())
-        .filter(|_| at.is_some());
+        .map(|until| until.unix_ms())
+        .filter(|until| at.is_some_and(|at| *until > at));
     touched.insert(path.to_owned());
     let last: Option<(i64, Stated, Option<i64>)> = tx
         .prepare_cached(
@@ -64,7 +66,7 @@ pub(crate) fn state(
         if let Some(at) = at {
             tx.prepare_cached(
                 "UPDATE directory_statement SET
-                    until_at = max(from_at, coalesce(until_at, from_at), ?4),
+                    until_at = nullif(max(from_at, coalesce(until_at, from_at), ?4), min(from_at, ?5)),
                     from_at = min(from_at, ?5)
                  WHERE input_pk = ?1 AND chain = ?2 AND position = ?3",
             )?
