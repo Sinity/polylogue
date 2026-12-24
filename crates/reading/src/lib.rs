@@ -799,7 +799,7 @@ fn compiled_run(
     ),
     Error,
 > {
-    use polylogue_model::query_objects::{ExecutionPresentation, QueryRun, RunBinding};
+    use polylogue_model::query_objects::{ExecutionPresentation, RunBinding};
     let ReadRequest { delivery, .. } = request;
     let ReadSelection::Query {
         selection,
