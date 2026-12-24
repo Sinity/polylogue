@@ -93,7 +93,7 @@ impl PreparedSelection<'_> {
         self.program.ranking(reader, near)
     }
 
-    /// Transfer the executable root and its witnessed context to a paged listing.
+    /// Transfer the executable root and what its context read to a paged listing.
     pub fn into_execution(self) -> (Plan, Program, CursorContext) {
         (self.plan, self.program, self.context)
     }

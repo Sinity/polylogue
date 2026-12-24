@@ -1,5 +1,5 @@
 //! The archive writers: one thread per archive file, each with the one
-//! connection that writes it (docs/architecture.md, Durability; WRITERS.md).
+//! connection that writes it (docs/architecture.md, Durability).
 //! The inputs writer appends to the segment log and commits its catalog
 //! with the captured inputs in `inputs.db`. The authored writer commits requests, deliveries
 //! and the other acts, and restored records, to `authored.db`; the query

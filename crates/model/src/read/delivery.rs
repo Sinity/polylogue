@@ -1,7 +1,7 @@
 //! Transfer units for the same selected, projected reading. Directory and file
 //! destinations belong to the client and never cross this boundary.
 use super::{Format, ReadDocument, ReadPart};
-use crate::bundle::{Record, SelectionProof};
+use crate::bundle::{BundleSelection, Record};
 use serde::{Deserialize, Serialize};
 
 /// Paging and streaming share selection and view; only transfer changes.
@@ -65,7 +65,7 @@ impl From<&crate::bundle::ReadSnapshot> for ReadPageSnapshot {
 }
 
 /// A page commits to a fixed population without repeating it in every frame.
-/// The stream header and bundle manifest have the full ordered witness.
+/// The stream header and bundle manifest list it in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SelectionKey {
@@ -84,12 +84,12 @@ impl SelectionKey {
     }
 }
 
-impl From<&SelectionProof> for SelectionKey {
-    fn from(proof: &SelectionProof) -> Self {
+impl From<&BundleSelection> for SelectionKey {
+    fn from(proof: &BundleSelection) -> Self {
         match *proof {
-            SelectionProof::Query { query } => Self::Query { query },
-            SelectionProof::Fixed { identity, .. } => Self::Fixed { identity },
-            SelectionProof::Empty { query } => Self::Empty { query },
+            BundleSelection::Query { query } => Self::Query { query },
+            BundleSelection::Fixed { identity, .. } => Self::Fixed { identity },
+            BundleSelection::Empty { query } => Self::Empty { query },
         }
     }
 }

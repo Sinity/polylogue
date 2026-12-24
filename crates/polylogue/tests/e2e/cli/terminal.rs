@@ -57,7 +57,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        selection: bundle::SelectionProof::Query {
+        selection: bundle::BundleSelection::Query {
             query: polylogue_model::BlobHash([170; 32]),
         },
         execution: None,

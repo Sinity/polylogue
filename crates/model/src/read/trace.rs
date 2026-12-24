@@ -34,7 +34,7 @@ pub enum TraceStep {
         stated_message: Option<MessageId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stated_session: Option<SessionId>,
-        /// Displayed groups credited to this statement instead of the carrier.
+        /// Displayed groups credited to this statement instead of the one that holds them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         field_groups: Vec<FieldGroup>,
     },

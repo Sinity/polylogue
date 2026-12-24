@@ -159,7 +159,7 @@ fn read_stream() -> (Vec<u8>, polylogue_model::read::ReadDocument) {
     let begin = ReadHeader {
         options: Some(Box::new(ReadOptions::default())),
         snapshot: Some(Box::new(polylogue_model::bundle::ReadSnapshot {
-            selection: polylogue_model::bundle::SelectionProof::Query {
+            selection: polylogue_model::bundle::BundleSelection::Query {
                 query: polylogue_model::BlobHash([170; 32]),
             },
             execution: None,

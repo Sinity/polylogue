@@ -1360,7 +1360,7 @@ fn permission_output(data: &Value) -> Option<Value> {
     }))
 }
 
-mod environment;
+pub(crate) mod environment;
 pub(crate) mod event_session;
 use event_session::EventUse;
 pub(crate) mod handed_over;

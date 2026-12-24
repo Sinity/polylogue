@@ -4,7 +4,7 @@ fn manifest() -> Manifest {
     Manifest {
         format: FORMAT.into(),
         version: VERSION,
-        selection: SelectionProof::Query {
+        selection: BundleSelection::Query {
             query: BlobHash([0xaa; 32]),
         },
         execution: None,
@@ -80,17 +80,17 @@ fn fixed_bundle_proof_commits_to_exact_order_and_multiplicity() {
     let a = Reference::parse("session:codex:a").unwrap();
     let b = Reference::parse("session:codex:b").unwrap();
     let mut value = manifest();
-    let singleton = SelectionProof::fixed(vec![a.clone()]).unwrap();
+    let singleton = BundleSelection::fixed(vec![a.clone()]).unwrap();
     value.selection = singleton.clone();
     assert_eq!(value.validate(), Ok(()));
-    let ordered = SelectionProof::fixed(vec![a.clone(), b.clone(), a.clone()]).unwrap();
+    let ordered = BundleSelection::fixed(vec![a.clone(), b.clone(), a.clone()]).unwrap();
     value.selection = ordered.clone();
     let wire = serde_json::to_string(&value).unwrap();
     let decoded: Manifest = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded.selection, ordered);
     assert_eq!(decoded.validate(), Ok(()));
 
-    let SelectionProof::Fixed { identity, .. } = ordered else {
+    let BundleSelection::Fixed { identity, .. } = ordered else {
         unreachable!()
     };
     for references in [
@@ -98,7 +98,7 @@ fn fixed_bundle_proof_commits_to_exact_order_and_multiplicity() {
         vec![a.clone(), b],
         vec![a],
     ] {
-        value.selection = SelectionProof::Fixed {
+        value.selection = BundleSelection::Fixed {
             identity,
             references,
         };
@@ -108,7 +108,7 @@ fn fixed_bundle_proof_commits_to_exact_order_and_multiplicity() {
         );
     }
     for references in [vec![], vec![Reference::parse("query:some-name").unwrap()]] {
-        value.selection = SelectionProof::Fixed {
+        value.selection = BundleSelection::Fixed {
             identity,
             references,
         };

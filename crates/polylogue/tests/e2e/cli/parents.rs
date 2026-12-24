@@ -53,7 +53,7 @@ fn write_bundle(path: &Path, sessions: Vec<Vec<Record>>) -> Vec<u8> {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        selection: bundle::SelectionProof::Query {
+        selection: bundle::BundleSelection::Query {
             query: polylogue_model::BlobHash([170; 32]),
         },
         execution: None,

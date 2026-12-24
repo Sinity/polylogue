@@ -98,7 +98,7 @@ pub(super) fn prepare(
 }
 
 impl SavedQuery {
-    /// Immutable authored revisions and saved result and query IDs witness their complete
+    /// Immutable authored revisions and saved result and query IDs stand for their complete
     /// bodies. Version work follows their count, never the length of their text.
     fn version_material(&self) -> Result<Vec<u8>, Error> {
         serde_json::to_vec(&(

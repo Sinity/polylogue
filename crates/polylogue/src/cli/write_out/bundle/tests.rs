@@ -12,7 +12,7 @@ fn begin() -> ReadHeader {
         figures: vec![],
         zone: None,
         snapshot: Some(Box::new(ReadSnapshot {
-            selection: SelectionProof::Query {
+            selection: BundleSelection::Query {
                 query: polylogue_model::BlobHash([170; 32]),
             },
             execution: None,
@@ -84,7 +84,7 @@ fn bundle_selection_keeps_repeated_occurrences_when_records_are_deduplicated() {
     let destination = root.path().join("bundle");
     let mut begin = begin();
     let references = ["session:codex:b", "session:codex:a", "session:codex:b"];
-    begin.snapshot.as_mut().unwrap().selection = SelectionProof::fixed(
+    begin.snapshot.as_mut().unwrap().selection = BundleSelection::fixed(
         references
             .iter()
             .map(|text| polylogue_model::Reference::parse(text).unwrap())
@@ -101,7 +101,7 @@ fn bundle_selection_keeps_repeated_occurrences_when_records_are_deduplicated() {
         .unwrap()
         .unwrap();
     assert_eq!(manifest.counts.sessions, 2);
-    let SelectionProof::Fixed {
+    let BundleSelection::Fixed {
         references: actual, ..
     } = manifest.selection
     else {

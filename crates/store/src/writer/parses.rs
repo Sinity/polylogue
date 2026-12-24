@@ -483,7 +483,7 @@ fn write_copies(
         )?.execute(params![key,id,position[0].to_string(),position[1].to_string(),agreeing_blocks.as_ref().map(|hash| hash.0.as_slice())])?;
         if accepted == 0 {
             return Err(StoreError::Invalid(
-                "one copy witness gives conflicting block evidence".into(),
+                "one copied message gives conflicting block evidence".into(),
             ));
         }
 
