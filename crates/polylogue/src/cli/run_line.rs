@@ -139,7 +139,7 @@ pub(crate) fn terminal() -> bool {
 }
 /// `--program FILE` of an outside table: the daemon gets the file's name and
 /// the hash of its content, never the file.
-fn name_programs(parsed: &mut Line) -> io::Result<()> {
+pub(crate) fn name_programs(parsed: &mut Line) -> io::Result<()> {
     let steps = &mut parsed.request.arguments.steps;
     for (step, written) in steps.iter_mut().zip(&mut parsed.written) {
         let Step::Save(save) = step else { continue };

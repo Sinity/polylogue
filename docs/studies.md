@@ -127,3 +127,26 @@ polylogue 'orders | join (result:order-clusters) on id = id | group by match.clu
 - **`--input`** are the results, queries or query runs it read.
 
 `polylogue 'results where program:cluster.py' --fields id,program_hash,inputs,read_position` traces a table to the program, its input and the position of the archive it was kept at. The same fields of the input give the position its rows were read at. Whether the program gives the same table again is not known to Polylogue.
+
+## Comparing results
+
+Save the same question twice and compare the two:
+
+```bash
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-monday --all
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-friday --all
+polylogue 'result:orders-friday | diff (result:orders-monday)'
+```
+
+Every row that differs says how, in `change`:
+
+| `change` | The row |
+|---|---|
+| `joined` | is only in the first result |
+| `left` | is only in the second one |
+| `changed` | is in both with other values; `changed_fields` names the columns in alphabetical order |
+| `moved` | is in both with the same values, at another rank |
+
+Rows are matched by the session, message or other record they are; groups by the values that name them; a summary with the other summary. A table from outside whose lines have no `target` has nothing that names its rows, so it is refused.
+
+Above the rows stands what the two results were computed under differently: the prices, the wording of a field, or the version of a derivation. A program's table records the hash of its program there. A result kept before this was recorded says that it does not have it.

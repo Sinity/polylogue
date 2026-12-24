@@ -327,10 +327,20 @@ impl TestDaemon {
     /// its socket served. Catch-up is awaited separately ([`Self::wait_for`]),
     /// since `reset` may hold it at a fault point.
     pub(crate) fn restart_after_stop(&mut self, reset: impl FnOnce()) {
+        self.restart_deployed(reset, |_| {});
+    }
+
+    /// [`Self::restart_after_stop`] with other settings.
+    pub(crate) fn restart_deployed(
+        &mut self,
+        reset: impl FnOnce(),
+        deploy: impl FnOnce(&mut crate::config::Config),
+    ) {
         self.stop().unwrap();
         reset();
-        self.runtime =
-            start_with_deployment(Arc::clone(&self.daemon.config), self.config.clone()).unwrap();
+        let mut deployment = Arc::clone(&self.daemon.config);
+        deploy(Arc::make_mut(&mut deployment));
+        self.runtime = start_with_deployment(deployment, self.config.clone()).unwrap();
         self.daemon = Arc::clone(&self.runtime.daemon);
         self.server = server::Server::start(Arc::clone(&self.daemon)).unwrap();
     }
