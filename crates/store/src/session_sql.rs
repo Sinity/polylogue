@@ -690,9 +690,13 @@ pub(crate) fn response_boundary_unknown(m: &str) -> String {
 /// The responses whose boundaries are known: model-written assistant
 /// messages, duplicates included.
 pub(crate) fn response_rows() -> String {
+    response_row("m")
+}
+
+fn response_row(m: &str) -> String {
     format!(
-        "m.role = 'assistant' AND m.written_by = 'model' AND NOT {}",
-        response_boundary_unknown("m")
+        "{m}.role = 'assistant' AND {m}.written_by = 'model' AND NOT {}",
+        response_boundary_unknown(m)
     )
 }
 
@@ -700,7 +704,12 @@ pub(crate) fn response_rows() -> String {
 /// response once, its shown version, on and off the active path. Every
 /// cost and token figure sums over it.
 pub(crate) fn own_responses() -> String {
-    format!("m.duplicate_of IS NULL AND {}", response_rows())
+    own_response("m")
+}
+
+/// Whether the message `m` is in the `own` population.
+pub(crate) fn own_response(m: &str) -> String {
+    format!("{m}.duplicate_of IS NULL AND {}", response_row(m))
 }
 
 pub(crate) fn response_unpriced() -> String {
@@ -715,11 +724,11 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     )
 }
 
-/// Whether an own response of the sessions `sessions` has no price: the
-/// session cost is then a lower bound.
+/// How many own responses of the sessions `sessions` have no price: above
+/// zero, their cost is a lower bound.
 pub(crate) fn unpriced_in(sessions: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
+        "(SELECT count(*) FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
         response_unpriced()
     )
 }
