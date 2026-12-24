@@ -4,12 +4,12 @@ use polylogue_model::read::View;
 
 fn replace(daemon: &test_daemon::TestDaemon, source: String) {
     let status = test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon);
-    let before = status.value().unwrap()["store"]["revisions"]
+    let before = status.value().unwrap()["store"]["stored_bytes"]
         .as_u64()
         .unwrap();
     std::fs::write(daemon.home.join(".claude/projects/-p/s1.jsonl"), source).unwrap();
     daemon.wait_for(|status| {
-        status["store"]["revisions"].as_u64().unwrap() > before
+        status["store"]["stored_bytes"].as_u64().unwrap() > before
             && status["store"]["search_pending"] == 0
     });
 }

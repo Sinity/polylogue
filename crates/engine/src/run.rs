@@ -584,7 +584,7 @@ impl Engine {
                     false
                 }
             };
-            let failed = self.loop_failure.is_some();
+            let mut failed = self.loop_failure.is_some();
             let quiet = !failed && self.quiet();
             if !failed && !quiet {
                 working = true;
@@ -613,13 +613,23 @@ impl Engine {
             }
             was_building = building;
             // Session summaries and search follow the rows on their own
-            // threads: the loop stays busy for `status` until they are done.
-            let summaries_pending =
-                |engine: &Self| engine.writer.summaries_pending().unwrap_or(0) > 0;
-            let mut summarizing = quiet && summaries_pending(self);
+            // threads: the loop stays busy for `status` until they are done,
+            // and while it cannot tell whether they are.
+            let summaries_pending = |engine: &Self| {
+                polylogue_store::fault::check("loop.summaries_pending", "")
+                    .and_then(|()| engine.writer.summaries_pending())
+                    .map(|sessions| sessions > 0)
+                    .map_err(|error| Failure::new("counting the sessions to summarize", &error))
+            };
+            let mut pending = if quiet {
+                summaries_pending(self)
+            } else {
+                Ok(false)
+            };
             if quiet {
                 // A run until idle finishes them itself, below.
-                if summarizing && summaries.is_none() && lifetime == Lifetime::UntilStopped {
+                if pending != Ok(false) && summaries.is_none() && lifetime == Lifetime::UntilStopped
+                {
                     let wake = tx.clone();
                     summaries = Some(self.writer.completion_commits_with_wake(
                         polylogue_store::completion::CommittedParts::CONTENT,
@@ -630,12 +640,22 @@ impl Engine {
                     ));
                     // The last summary may have committed before the
                     // subscription began.
-                    summarizing = summaries_pending(self);
+                    pending = summaries_pending(self);
                 }
-                if !summarizing {
+                if pending == Ok(false) {
                     summaries = None;
                 }
-                status.update(|status| status.busy = summarizing);
+                status.update(|status| status.busy = pending != Ok(false));
+                if let Err(failure) = pending
+                    && !self.archive.stop().is_cancelled()
+                {
+                    // Counted again soon; the report after that is without it.
+                    failed = true;
+                    working = true;
+                    let mut errors = self.failing();
+                    errors.push(failure);
+                    status.update(|status| status.last_report.errors = errors);
+                }
                 if lifetime == Lifetime::UntilIdle
                     && inbox.is_empty()
                     && !self.capture.waits()

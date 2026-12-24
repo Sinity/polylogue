@@ -549,3 +549,29 @@ fn an_empty_chain_is_done_without_a_parse_state() {
         one("synthetic", FileState::Read)
     );
 }
+
+/// Lines added after a position do not hold it back, and neither does an
+/// updated reader; a byte the archive held by then does until it is parsed.
+#[test]
+fn a_position_is_held_once_its_bytes_are_parsed() {
+    let fixture = WriterArchive::new();
+    let chain = stored_bytes(&fixture, "growing", 0, 10);
+    let first = fixture.writer.archive_position();
+    let pool = fixture.reads().unwrap();
+    let holds = |version, position| {
+        pool.reader()
+            .unwrap()
+            .holds(&[expected("synthetic", version)], position)
+            .unwrap()
+    };
+    assert!(!holds("v1", &first));
+    parsed(&fixture, "growing", chain, 10, parsed_to(10));
+    assert!(holds("v1", &first));
+    stored_bytes(&fixture, "growing", 10, 5);
+    let second = fixture.writer.archive_position();
+    fixture.writer.flush().unwrap();
+    assert!(holds("v1", &first) && holds("v2", &first));
+    assert!(!holds("v1", &second));
+    parsed(&fixture, "growing", chain, 15, parsed_to(15));
+    assert!(holds("v1", &second));
+}

@@ -1,7 +1,8 @@
 //! One typed status constructor over current archive and runtime observations.
 use super::Daemon;
+use crate::protocol::ProductCode as _;
 use polylogue_model::LockExt as _;
-use polylogue_model::missing::Missing;
+use polylogue_model::missing::{Missing, MissingKind, folded, stages};
 use polylogue_store::activity::Stage;
 
 /// How many failed files `status` names with their reasons; the counts
@@ -32,7 +33,7 @@ struct Snapshot {
     /// The writer's commit count loaded before its reader opened: the
     /// snapshot shows at least those commits.
     commits_read: u64,
-    missing_context: Option<crate::protocol::status::MissingContext>,
+    missing_context: Result<crate::protocol::status::MissingContext, String>,
     store: Result<polylogue_store::Status, String>,
     notices: Result<crate::protocol::status::Notices, String>,
     running: Result<polylogue_store::RunningCandidates, String>,
@@ -86,7 +87,8 @@ impl Snapshot {
         };
         let files = reader.file_counts(&contracts).map_err(text);
         restart();
-        let missing_context = crate::hook::missing_context(reader).ok();
+        let missing_context =
+            crate::hook::missing_context(reader).map_err(|error| error.to_string());
         restart();
         let store = reader.status().map_err(text);
         restart();
@@ -180,7 +182,6 @@ pub(crate) struct StatusSnapshot {
 /// A stored file can still be waiting to be parsed. Until then a missing
 /// session is not evidence that it ended.
 fn shows_catch_up(missing: &[Missing]) -> bool {
-    use polylogue_model::missing::MissingKind;
     missing.iter().any(|item| {
         matches!(
             item.kind,
@@ -219,8 +220,7 @@ impl Default for StatusSnapshot {
 impl StatusSnapshot {
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap. The finished stages go to `stage_run`, and the stored runs come back for
-    /// estimates.
+    /// the swap.
     pub(crate) fn refresh(
         &self,
         d: &Daemon,
@@ -229,13 +229,6 @@ impl StatusSnapshot {
     ) {
         let started = std::time::Instant::now();
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
-        let runs = polylogue_store::activity::take_finished_runs();
-        if !runs.is_empty() {
-            d.writer().record_stage_runs(runs);
-        }
-        if let Ok(runs) = reader.stage_runs() {
-            polylogue_store::activity::set_earlier_runs(runs);
-        }
         {
             let store = snapshot.store.as_ref().ok();
             let mut progress = self.progress.locked();
@@ -250,7 +243,6 @@ impl StatusSnapshot {
                     )
                 }),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
-                &polylogue_store::activity::stages(),
                 Some(&progress),
             );
             progress.record(std::time::Instant::now(), measured);
@@ -295,9 +287,49 @@ impl StatusSnapshot {
         }
     }
 
-    /// How long the pending work will take, from the samples so far.
-    pub(crate) fn time_left(&self) -> crate::protocol::status::time_left::TimeLeft {
-        self.progress.locked().time_left(std::time::Instant::now())
+    /// One row for each piece of work in hand: every one of `stages`, with
+    /// its progress in the unit the samples measure it in, the work left with
+    /// no stage running, and on each what `missing` says replies lack until it
+    /// ends. While the index is `filling` from empty, parsing is what every
+    /// reply lacks.
+    pub(crate) fn work(
+        &self,
+        stages: Vec<Stage>,
+        missing: &[Missing],
+        filling: bool,
+        now_ms: i64,
+    ) -> Vec<Stage> {
+        let mut rows = stages;
+        let now = std::time::Instant::now();
+        for measured in self.progress.locked().rows(now, now_ms) {
+            let row = under_way(&mut rows, &measured.name);
+            if measured.total.is_some() || row.unit.is_none() {
+                *row = Stage {
+                    reason: row.reason.take(),
+                    started: row.started,
+                    last_progress: row.last_progress.or(measured.last_progress),
+                    subject: row.subject.take(),
+                    reached: row.reached,
+                    children: std::mem::take(&mut row.children),
+                    ..measured
+                };
+            }
+        }
+        for item in missing {
+            // A fill says itself that not every file is counted yet.
+            if !(filling && item.kind == MissingKind::FilesBeingCounted) {
+                let row = under_way(&mut rows, item.stage());
+                row.missing.push(item.clone());
+            }
+        }
+        if filling {
+            under_way(&mut rows, stages::PARSING);
+        }
+        for row in rows.iter_mut().filter(|row| row.ended.is_none()) {
+            let filled = (filling && row.name == stages::PARSING).then_some(row.reached);
+            row.missing = folded(std::mem::take(&mut row.missing), filled);
+        }
+        rows
     }
 
     /// The index was replaced (a new empty index, or a group emptied for
@@ -313,6 +345,14 @@ impl StatusSnapshot {
     #[cfg(test)]
     pub(crate) fn is_read(&self) -> bool {
         matches!(self.latest(), LatestSnapshot::Read(_))
+    }
+
+    /// The commits the latest snapshot shows; zero while none is read.
+    fn commits_read(&self) -> u64 {
+        match self.latest() {
+            LatestSnapshot::Read(snapshot) => snapshot.commits_read,
+            LatestSnapshot::NotRead(_) => 0,
+        }
     }
 
     fn latest(&self) -> LatestSnapshot {
@@ -371,72 +411,27 @@ struct StatusParts {
     changes: u64,
 }
 
-/// Each missing item's time left: from status's own estimate of the kind of
-/// work that ends it, else from the running stage that ends it.
-pub(crate) fn with_time_left(
-    missing: &mut [Missing],
-    stages: &[Stage],
-    left: &crate::protocol::status::time_left::TimeLeft,
-) {
-    use crate::protocol::status::time_left::WorkKind;
-    use polylogue_model::missing::MissingKind;
-    for item in missing.iter_mut() {
-        let estimate = match item.kind {
-            MissingKind::FilesNotRead
-            | MissingKind::FilesReadAgain
-            | MissingKind::NewLinesNotRead => left.of_kind(
-                if item.origin.as_deref() == Some(polylogue_sources::hook_spool::ORIGIN) {
-                    WorkKind::ParsingHooks
-                } else {
-                    WorkKind::Parsing
-                },
-            ),
-            MissingKind::IndexBuilding => left.left_seconds,
-            MissingKind::SessionDetails => left.of_kind(WorkKind::SessionDetails),
-            MissingKind::SearchText => left.of_kind(WorkKind::Search),
-            MissingKind::LiveStates => left.of_kind(WorkKind::Recompute),
-            _ => None,
-        };
-        if let Some(found) = estimate {
-            item.left_seconds = Some(found);
-        }
-    }
-    with_stage_time_left(missing, stages);
+/// The row of `rows` for the work `name` not ended yet, added when there is
+/// none.
+fn under_way<'a>(rows: &'a mut Vec<Stage>, name: &str) -> &'a mut Stage {
+    let at = rows
+        .iter()
+        .position(|row| row.name == name && row.ended.is_none())
+        .unwrap_or_else(|| {
+            rows.push(Stage {
+                name: name.to_owned(),
+                ..Stage::default()
+            });
+            rows.len() - 1
+        });
+    &mut rows[at]
 }
-
-/// Each missing item still without a time left takes the running stage's.
-fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
-    fn find<'a>(stages: &'a [Stage], name: &str) -> Option<&'a Stage> {
-        stages.iter().find_map(|stage| {
-            if stage.name == name && stage.ended.is_none() {
-                Some(stage)
-            } else {
-                find(&stage.children, name)
-            }
-        })
-    }
-    for item in missing
-        .iter_mut()
-        .filter(|item| item.left_seconds.is_none())
-    {
-        if let Some(stage) = find(stages, item.stage()) {
-            item.left_seconds = stage.left_seconds;
-        }
-    }
-}
-
-/// How long after a snapshot was read the headline still says up to date
-/// while the writer commits after it. Live sessions commit continuously, so a
-/// snapshot that shows every commit is rarely read; one is read again at
-/// most [`REFRESH_GAP`] after the last ended, and this allows that and as
-/// long again for the read itself.
-const CAUGHT_UP_WITHIN_MS: i64 = 2 * REFRESH_GAP.as_millis() as i64;
 
 /// The sessions whose details `missing` counts as still being computed.
 fn session_details(missing: &[Missing]) -> u64 {
     missing
         .iter()
-        .find(|item| item.kind == polylogue_model::missing::MissingKind::SessionDetails)
+        .find(|item| item.kind == MissingKind::SessionDetails)
         .and_then(|item| item.count)
         .unwrap_or(0)
 }
@@ -444,7 +439,6 @@ fn session_details(missing: &[Missing]) -> u64 {
 /// `missing` with the pending summaries of `due` (Unix ms) that are due by
 /// `now` counted among the session details still being computed.
 fn with_summaries_due(mut missing: Vec<Missing>, due: &[i64], now: i64) -> Vec<Missing> {
-    use polylogue_model::missing::MissingKind;
     let late = due.iter().filter(|at| **at <= now).count() as u64;
     if late == 0 {
         return missing;
@@ -515,9 +509,9 @@ fn compose(
     let loop_status = loop_status(d, details);
     let notice_rules = d.notice_rules.locked().clone();
     let (vectors, vectors_error) = split(vectors);
-    let work = shown_work(polylogue_store::activity::stages(), details);
+    let stages = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
-    let mut missing = match snapshot.map(|snapshot| (&snapshot.missing, snapshot)) {
+    let missing = match snapshot.map(|snapshot| (&snapshot.missing, snapshot)) {
         Some((Ok(missing), snapshot)) => d.missing_at(
             with_summaries_due(missing.clone(), &snapshot.summaries_due, now),
             &loop_status,
@@ -528,14 +522,6 @@ fn compose(
         }
         None => d.missing_at(Vec::new(), &loop_status),
     };
-    let time_left = snapshot
-        .map(|_| d.status_snapshot.time_left())
-        .filter(|left| !left.kinds.is_empty());
-    if let Some(left) = &time_left {
-        with_time_left(&mut missing, &work, left);
-    } else {
-        with_stage_time_left(&mut missing, &work);
-    }
     problems.extend(
         loop_status
             .last_report
@@ -562,7 +548,7 @@ fn compose(
             .map(|error| format!("price overrides refused, built-in prices in force: {error}")),
     );
     problems.extend(figures_from.words().map(str::to_owned));
-    for stage in &work {
+    for stage in &stages {
         if let Some(seconds) = stage.seconds_without_progress(now)
             && seconds >= polylogue_store::activity::STALLED_AFTER
         {
@@ -573,7 +559,28 @@ fn compose(
             ));
         }
     }
-    let index = d.archive.index_status(&d.writer()).ok();
+    let settled = snapshot.is_some_and(|snapshot| {
+        snapshot.missing.is_ok()
+            && snapshot.store.is_ok()
+            && snapshot.files.is_ok()
+            && missing.is_empty()
+            && at_rest(&loop_status)
+    });
+    // The index records why it started empty until its fill ends. The record
+    // is removed without a commit status follows, so a snapshot read before
+    // can still hold it: with nothing left to do no fill is running.
+    let filling = !settled
+        && snapshot
+            .and_then(|snapshot| snapshot.store.as_ref().ok())
+            .is_some_and(|store| store.index_start.is_some());
+    let work = d.status_snapshot.work(stages, &missing, filling, now);
+    let index = match d.archive.index_status(&d.writer()) {
+        Ok(index) => Some(index),
+        Err(error) => {
+            problems.push(format!("the installed index: {error}"));
+            None
+        }
+    };
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
@@ -602,6 +609,7 @@ fn compose(
     // hold up everything else that takes the lock, a stop included.
     let web = d.web.locked().clone();
     let pending_writes = pending_writes(d);
+    problems.extend(write_problems(&pending_writes));
     let cache = d.warm.summary();
     let memory_use = details.then(|| memory(d, &cache));
     let mut status = crate::protocol::status::Answer {
@@ -623,10 +631,7 @@ fn compose(
         figures_from,
         changes,
         caught_up: false,
-        caught_up_recently: false,
         sources: None,
-        missing: Vec::new(),
-        time_left,
         work,
         files: None,
         side_files: Vec::new(),
@@ -656,18 +661,8 @@ fn compose(
     };
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
-        let settled = !status.loop_status.busy
-            && status.loop_status.capture_stalled.is_none()
-            && snapshot.missing.is_ok()
-            && status.store.is_some()
-            && status.files.is_some()
-            && missing.is_empty();
         status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
-        status.caught_up_recently = settled
-            && !status.caught_up
-            && now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS;
     }
-    status.missing = missing;
     // First, so the headline says it whatever else is wrong.
     if let Some(stall) = &status.loop_status.capture_stalled {
         problems.insert(0, headline::capture_stalled(stall, now));
@@ -790,12 +785,15 @@ fn fill_from_snapshot(
             }
         }
     });
-    status.session_starts_without_context = snapshot.missing_context.clone();
+    match &snapshot.missing_context {
+        Ok(missing) => status.session_starts_without_context = Some(missing.clone()),
+        Err(error) => problems.push(format!("sessions started without context: {error}")),
+    }
 }
 
 /// Adds the threads, slow reads and slow statements to `status`, with each worker's
 /// problem among the problems, and gives the reply its outcome: degraded by
-/// a problem or by missing work, with the missing work's notes as notes.
+/// a problem. Work still to do is no problem: `work` lists it.
 fn finish(
     mut status: crate::protocol::status::Answer,
     whole_log: bool,
@@ -825,9 +823,6 @@ fn finish(
                     .is_some_and(|worker| worker.problem(&thread.name).is_some())
         });
     }
-    problems.extend(polylogue_model::missing::sentences(
-        &headline::said_missing(&status),
-    ));
     let mut answer = if problems.is_empty() {
         command_surface::Answer::ok(status)
     } else {
@@ -872,27 +867,73 @@ pub(crate) fn headline(d: &Daemon) -> Option<String> {
 
 /// Answers with `answer` once the status it composes has caught up after
 /// `after` changes (any, without it), or when `wait` has passed, within
-/// the request's own limit. Each look follows a change to what status
-/// reports; nothing is polled.
+/// the request's own limit. What the archive holds when the wait begins is
+/// waited for, not what live sessions add meanwhile. Each look follows a
+/// change to what status reports; nothing is polled.
 pub(super) fn wait(
     call: &crate::daemon::handler::Call<'_>,
     wait: std::time::Duration,
     after: Option<u64>,
     answer: impl Fn() -> command_surface::Answer<crate::protocol::status::Answer>,
 ) -> Result<command_surface::Answer<crate::protocol::status::Answer>, super::Failure> {
+    use polylogue_model::Code;
     use polylogue_store::read::limit::ReadLimit;
     // The rule of every wait inside a request (`super::wait`); this one wakes
     // on changes to what status reports rather than on commits.
     let until = super::wait::until(wait, Some(call.limit));
+    let through = call.daemon.writer().archive().committed_position();
+    // Read under a limit of its own: the request is not bound to the index
+    // it first looked at, which can be replaced while it waits.
+    let holds = || -> Result<bool, super::Failure> {
+        ReadLimit::at(until, call.limit.cancellation.child()).scope(|| {
+            Ok(call
+                .daemon
+                .reads
+                .reader()?
+                .holds(&polylogue_engine::parser_contracts(), &through)?)
+        })
+    };
+    // The commits made when the index was first seen to hold it: the reply's
+    // figures are to show them too.
+    let mut held = None;
     loop {
         call.limit.check()?;
+        let shown = call.daemon.status_snapshot.commits_read();
         let current = answer();
         let Some(status) = current.value() else {
             return Ok(current);
         };
         let seen = status.changes;
-        if (status.caught_up && after.is_none_or(|after| seen > after))
-            || std::time::Instant::now() >= until
+        // Lines written since are not waited for.
+        let resting = at_rest(&status.loop_status)
+            && status
+                .missing()
+                .all(|item| item.kind == MissingKind::NewLinesNotRead);
+        if held.is_none() && resting {
+            let made = call.daemon.writer().commits_made();
+            held = match holds() {
+                Ok(holds) => holds.then_some(made),
+                // These pass: it is looked at again after the next change.
+                Err(error)
+                    if matches!(
+                        error.product_code(),
+                        Some(
+                            Code::ScopeChanged
+                                | Code::DeadlineExceeded
+                                | Code::Cancelled
+                                | Code::IndexBuilding
+                                | Code::Busy
+                        )
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        let current_enough = status.caught_up || resting && held.is_some_and(|made| shown >= made);
+        if std::time::Instant::now() >= until
+            || (after.is_none_or(|after| seen > after) && current_enough)
         {
             return Ok(current);
         }
@@ -913,8 +954,8 @@ fn split<T>(read: Option<Result<T, String>>) -> (Option<T>, Option<String>) {
 }
 
 /// The daemon's log records an answer carries: every kept record with
-/// `--log`, the newest with `--details`, otherwise the newest warnings and
-/// errors, which are what the view shows (progress lines are in `work`).
+/// `--log`, the newest with `--details`, otherwise the newest warnings,
+/// errors and notices of long work, which are what the view shows (progress lines are in `work`).
 fn recent_log(whole: bool, details: bool) -> Vec<polylogue_store::log::Record> {
     use polylogue_store::log::{KEPT, Priority, recent};
     let shown = crate::protocol::status::RECENT_LOG;
@@ -1004,6 +1045,38 @@ fn memory(
             std::path::Path::new("/sys/fs/cgroup"),
         ),
     }
+}
+
+/// Whether capture and catch-up have nothing in hand and no file stands
+/// waiting to be captured.
+fn at_rest(status: &polylogue_engine::LoopStatus) -> bool {
+    !status.busy && status.capture_stalled.is_none()
+}
+
+/// The writes that failed since the daemon started, and what keeps others
+/// from being made.
+fn write_problems(pending: &crate::protocol::status::PendingWrites) -> Vec<String> {
+    [
+        (pending.delivery_write_failures, "delivery writes"),
+        (pending.mailbox_failures, "mailbox operations"),
+        (pending.host_reattachment_failures, "host reattachments"),
+    ]
+    .into_iter()
+    .filter(|(failures, _)| *failures > 0)
+    .map(|(failures, what)| {
+        format!(
+            "{} failed {what} since the daemon started",
+            polylogue_render::count_words(failures)
+        )
+    })
+    .chain(
+        pending
+            .codex_unreachable
+            .iter()
+            .map(|reason| format!("Codex's app-server does not answer: {reason}")),
+    )
+    .chain(pending.last_error.clone())
+    .collect()
 }
 
 fn loop_status(d: &Daemon, details: bool) -> polylogue_engine::LoopStatus {

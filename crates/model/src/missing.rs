@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 /// the log and the stage record spell them.
 pub mod stages {
     pub const PARSING: &str = "parsing stored files";
+    pub const PARSING_HOOKS: &str = "parsing hook event files";
     pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
     pub const LIVE_STATES: &str = "replaying live session states";
@@ -108,6 +109,11 @@ impl Missing {
         use MissingKind::*;
         match self.kind {
             FoldersBeingChecked => stages::CHECKING,
+            FilesNotRead | FilesReadAgain | NewLinesNotRead
+                if self.origin.as_deref() == Some("hook-spool") =>
+            {
+                stages::PARSING_HOOKS
+            }
             FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::PARSING,
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,

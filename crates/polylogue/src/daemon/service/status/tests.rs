@@ -960,7 +960,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
         panic!("expected an unavailable source observation: {reply:?}");
     };
     assert_eq!(value["caught_up"], true, "{value}");
-    assert_eq!(value["store"]["inputs"], 0);
+    assert_eq!(value["store"]["stored_bytes"], 0);
     assert!(value.get("totals_error").is_none());
     assert_eq!(value["sources"]["walks"]["state"], "unavailable");
     assert!(
@@ -1174,21 +1174,71 @@ fn stage(name: &str, ended: bool) -> polylogue_store::activity::Stage {
     let at = polylogue_model::Timestamp::from_unix_ms(1_000).expect("time");
     polylogue_store::activity::Stage {
         name: name.into(),
-        reason: None,
-        unit: None,
-        done: 0,
-        total: None,
         started: Some(at),
         ended: ended.then_some(at),
-        last_progress: None,
-        subject: None,
-        reached: None,
-        per_second: None,
-        rate_seconds: None,
-        left_seconds: None,
-        estimate_from: None,
-        children: Vec::new(),
+        ..Default::default()
     }
+}
+
+/// Each piece of work is one row: the running stage of its name, with what
+/// replies lack until it ends, or a row of its own when none runs. A fill
+/// from empty is said once, by parsing.
+#[test]
+fn what_replies_lack_stands_with_the_work_that_ends_it() {
+    let missing = [
+        Missing::files(MissingKind::FilesNotRead, "codex", 3),
+        Missing::files(MissingKind::FilesNotRead, "claude-code", 4),
+        Missing::files(MissingKind::FilesNotRead, "hook-spool", 5),
+        Missing::new(MissingKind::FilesBeingCounted),
+    ];
+    let snapshot = StatusSnapshot::default();
+    let rows = |filling| {
+        let running = vec![stage(stages::PARSING, true), stage(stages::PARSING, false)];
+        let rows = snapshot.work(running, &missing, filling, 1_000);
+        rows.into_iter()
+            .map(|row| {
+                let lacking = row.missing.iter().map(|item| (item.kind, item.count));
+                (row.name, row.ended.is_some(), lacking.collect())
+            })
+            .collect::<Vec<(String, bool, Vec<_>)>>()
+    };
+    let row = |name: &str, ended, lacking| (name.to_owned(), ended, lacking);
+    let hooks = || {
+        row(
+            stages::PARSING_HOOKS,
+            false,
+            vec![(MissingKind::FilesNotRead, Some(5))],
+        )
+    };
+    assert_eq!(
+        rows(false),
+        [
+            row(stages::PARSING, true, Vec::new()),
+            row(
+                stages::PARSING,
+                false,
+                vec![(MissingKind::FilesNotRead, Some(7))]
+            ),
+            hooks(),
+            row(
+                stages::CAPTURE_FACTS,
+                false,
+                vec![(MissingKind::FilesBeingCounted, None)]
+            ),
+        ]
+    );
+    assert_eq!(
+        rows(true),
+        [
+            row(stages::PARSING, true, Vec::new()),
+            row(
+                stages::PARSING,
+                false,
+                vec![(MissingKind::IndexBuilding, Some(7))]
+            ),
+            hooks(),
+        ]
+    );
 }
 
 #[test]

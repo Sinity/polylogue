@@ -26,6 +26,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "index.install.before_rename",
     "index.new.before_reading",
     "index.new.finished",
+    "loop.summaries_pending",
     "parse",
     "parser.checkpoint",
     "pool.give_way",

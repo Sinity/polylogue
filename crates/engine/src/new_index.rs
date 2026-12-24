@@ -272,6 +272,9 @@ impl Engine {
             Ok(Some(through)) => index.answer(Ok(through)),
             Err(error) if index.prepared() => return Err(error),
             Err(error) => {
+                if polylogue_model::HasCause::cause(&error) != polylogue_model::Cause::Stopping {
+                    polylogue_store::log!(error, "rebuilding the index failed: {error}");
+                }
                 index.answer(Err(error));
             }
         }

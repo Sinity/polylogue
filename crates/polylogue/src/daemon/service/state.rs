@@ -344,10 +344,23 @@ impl Daemon {
     ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
         let loop_status = self.status.get();
         let mut missing = self.missing_at(missing, &loop_status);
-        let stages = polylogue_store::activity::stages();
-        super::status::with_time_left(&mut missing, &stages, &self.status_snapshot.time_left());
-        let rebuilding = reader.index_filling()?.then(|| walk_reached(&stages));
-        Ok(polylogue_model::missing::folded(missing, rebuilding))
+        let filling = reader.index_filling()?;
+        let work = self.status_snapshot.work(
+            polylogue_store::activity::stages(),
+            &missing,
+            filling,
+            self.clock.now_ms(),
+        );
+        let doing = |name: &str| {
+            work.iter()
+                .find(|row| row.name == name && row.ended.is_none())
+        };
+        for item in &mut missing {
+            item.left_seconds = doing(item.stage()).and_then(|row| row.left_seconds);
+        }
+        let filling = filling
+            .then(|| doing(polylogue_model::missing::stages::PARSING).and_then(|row| row.reached));
+        Ok(polylogue_model::missing::folded(missing, filling))
     }
 
     /// `missing` with what the index cannot count: the watched folders not
@@ -364,21 +377,6 @@ impl Daemon {
         }
         missing
     }
-}
-
-/// The activity time the running newest-first parse walk has reached, if
-/// it has read a page yet: how far back a reply says the index reaches
-/// while it is filled from empty.
-pub(crate) fn walk_reached(
-    stages: &[polylogue_store::activity::Stage],
-) -> Option<polylogue_model::Timestamp> {
-    stages.iter().find_map(|stage| {
-        if stage.name == polylogue_model::missing::stages::PARSING && stage.ended.is_none() {
-            stage.reached
-        } else {
-            walk_reached(&stage.children)
-        }
-    })
 }
 
 impl Daemon {
