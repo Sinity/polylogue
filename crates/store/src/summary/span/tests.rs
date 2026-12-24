@@ -106,6 +106,8 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         block_pk,
                         tool: Some(if c.code { "run" } else { "Bash" }.into()),
                         action: Some(if c.code { "code" } else { "shell" }.into()),
+                        directory: None,
+                        path: None,
                         command: (!c.code).then(|| format!("cmd{}", n % 2)),
                         command_norm: (!c.code).then(|| format!("cmd{}", n % 2)),
                         run_by_script: c.script,
