@@ -168,9 +168,11 @@ fn a_reverted_file_that_grows_shows_every_branch() {
             assert_eq!(home.count("SELECT count(*) AS n FROM parse_state"), 3);
             assert_eq!(
                 home.count(
-                    "SELECT chain AS n FROM message_parse WHERE message_id='claude-code:different'"
+                    "SELECT count(*) AS n FROM message_parse WHERE chain=(
+                       SELECT chain FROM message_parse WHERE message_id='claude-code:different')"
                 ),
-                2
+                3,
+                "the two shared messages and its own"
             );
             let session = home.read(|reader| {
                 reader.query(
