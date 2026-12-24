@@ -51,6 +51,8 @@ pub(super) struct Roots {
     watcher: RecommendedWatcher,
     active: BTreeMap<PathBuf, bool>,
     changes: Arc<Mutex<Changes>>,
+    /// The files that changed, for the check that capture stores them.
+    pub(super) growth: Arc<crate::growth::Growth>,
     retry: bool,
     /// What a test does each time the watches have been made.
     #[cfg(test)]
@@ -68,12 +70,22 @@ impl Roots {
     ) -> notify::Result<Self> {
         let changes = Arc::new(Mutex::new(Changes::default()));
         let recorded = Arc::clone(&changes);
+        let growth = Arc::new(crate::growth::Growth::default());
+        let grown = Arc::clone(&growth);
+        let clock = config.clock.clone();
         let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
             #[cfg(feature = "faults")]
             let subject = match &result {
                 Ok(event) => format!("{:?} {:?}", event.kind, event.paths),
                 Err(_) => String::new(),
             };
+            if let Ok(event) = &result
+                && collect::requires_scan(event)
+            {
+                for path in &event.paths {
+                    grown.changed(path, clock.now().into());
+                }
+            }
             {
                 let mut changes = recorded.locked();
                 let pending = changes.pending();
@@ -93,6 +105,7 @@ impl Roots {
             watcher,
             active: BTreeMap::new(),
             changes,
+            growth,
             retry: false,
             #[cfg(test)]
             watched: None,
