@@ -30,6 +30,8 @@ pub struct Case {
     pub orders: Orders,
     /// The writer starts again halfway through the inputs' own order.
     pub restarts: bool,
+    /// How many inputs each variant has, for a case of variants.
+    pub variants: Vec<usize>,
     /// Asserts the answer, written by hand.
     pub shows: Shows,
     /// What a reader is shown when only these have arrived, in this order.
@@ -58,26 +60,67 @@ impl Case {
             world,
             orders: Orders::Few,
             restarts: false,
+            variants: Vec::new(),
             shows: Box::new(shows),
             on_the_way: Vec::new(),
         }
     }
 
     /// Variants of one rule in one world, each under names of its own
-    /// ([`Input::numbered`]): an archive costs more than its rows.
+    /// ([`Input::numbered`]): an archive costs more than its rows. The first
+    /// arrivals of every variant are committed together, then the second.
     pub fn variants(name: &'static str, variants: Vec<(Vec<Input>, Shows)>) -> Self {
         let (inputs, shows): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+        let sizes = inputs.iter().map(Vec::len).collect();
         let world = World {
             inputs: inputs.concat(),
             ..World::default()
         };
-        Self::new(name, world, move |r| {
+        let case = Self::new(name, world, move |r| {
             for (n, shows) in shows.iter().enumerate() {
                 // Shown with a failed answer: the variant it is of.
                 eprintln!("variant {n}");
                 shows(r);
             }
-        })
+        });
+        Self {
+            variants: sizes,
+            ..case
+        }
+    }
+
+    /// The inputs' own order, committed after each arrival; of variants,
+    /// after each has had its next one.
+    fn own_order(&self) -> (Vec<Op>, Schedule) {
+        let ops = self.world.ops();
+        if self.variants.is_empty() {
+            return (ops, Schedule::committed(true));
+        }
+        let of_input: Vec<usize> = (0..)
+            .zip(&self.variants)
+            .flat_map(|(variant, inputs)| std::iter::repeat_n(variant, *inputs))
+            .collect();
+        let mut arrived = vec![0; self.variants.len()];
+        let mut rounds: Vec<Vec<Op>> = Vec::new();
+        for op in ops {
+            let (Op::Part { input, .. } | Op::Replace { input }) = op else {
+                unreachable!("variants have no rewritten file");
+            };
+            let round = &mut arrived[of_input[input]];
+            if *round == rounds.len() {
+                rounds.push(Vec::new());
+            }
+            rounds[*round].push(op);
+            *round += 1;
+        }
+        let ends = |round: &Vec<Op>| (1..=round.len()).map(|n| n == round.len()).collect();
+        let flush: Vec<bool> = rounds.iter().flat_map::<Vec<bool>, _>(ends).collect();
+        let schedule = Schedule {
+            derive: flush.clone(),
+            flush,
+            ..Schedule::committed(true)
+        };
+        (rounds.concat(), schedule)
     }
 
     /// With this answer when only `arrived` have, in their order.
@@ -106,7 +149,7 @@ pub fn check(case: &Case) {
     let mut builds = match &case.orders {
         Orders::Few => {
             let reversed: Vec<u32> = (0..ops.len() as u32).rev().collect();
-            let mut builds = vec![(ops.clone(), Schedule::committed(true))];
+            let mut builds = vec![case.own_order()];
             if ops.len() > 1 {
                 builds.push((case.world.ops_by(&reversed), Schedule::committed(false)));
             }
