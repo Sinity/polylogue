@@ -191,6 +191,12 @@ pub(crate) struct CallRow {
     pub outcome: String,
     /// A result names the call.
     pub paired: bool,
+    /// Whether it counts as an action ([`crate::session_sql::counts_as_action`]).
+    #[cfg_attr(
+        not(any(test, feature = "fixture")),
+        expect(dead_code, reason = "only the comparison of the figures reads it yet")
+    )]
+    pub counted: bool,
     /// The result's message, when the call has a result and it is stored.
     pub result: Option<ResultRow>,
 }
@@ -220,7 +226,15 @@ pub(crate) struct Context<'c> {
     reader: RefCell<crate::content::Reader>,
 }
 
-impl Context<'_> {
+impl<'c> Context<'c> {
+    pub(super) fn new(conn: &'c Connection, session_pk: i64) -> Self {
+        Self {
+            conn,
+            session_pk,
+            reader: RefCell::default(),
+        }
+    }
+
     pub(crate) fn text(&self, at: crate::content::ContentRange) -> Result<String> {
         self.reader.borrow_mut().text(self.conn, at)
     }
@@ -532,11 +546,7 @@ impl OrderedSummaryDriver<'_> {
             Some((after, rows, state)) => (read_state(&state)?, after, rows),
             None => (States::default(), Key::start(), 0),
         };
-        let cx = Context {
-            conn: self.conn,
-            session_pk,
-            reader: RefCell::default(),
-        };
+        let cx = Context::new(self.conn, session_pk);
         let mut output = super::Output::default();
         let mut kept = Vec::new();
         let mut dense_from = None;
@@ -722,7 +732,7 @@ const PAGE: i64 = 256;
 /// A session's rows after a key, messages and events merged in key order,
 /// read a page at a time. The narrow columns of a page are read at once; a
 /// message's blocks, calls and parses when it is reached.
-struct Rows {
+pub(super) struct Rows {
     session_pk: i64,
     after: Key,
     messages: Page<MessageRow>,
@@ -748,7 +758,7 @@ impl<R> Page<R> {
 }
 
 impl Rows {
-    fn after(session_pk: i64, after: &Key) -> Self {
+    pub(super) fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
             after: after.clone(),
@@ -878,7 +888,15 @@ impl Rows {
         if !message_first {
             return Ok(self.events.rows.pop_front().map(SessionRow::Event));
         }
-        let mut message = self.messages.rows.pop_front().expect("looked at");
+        Ok(self.next_message(conn)?.map(SessionRow::Message))
+    }
+
+    /// The next message, whatever events come before it.
+    pub(super) fn next_message(&mut self, conn: &Connection) -> Result<Option<Box<MessageRow>>> {
+        self.fill_messages(conn)?;
+        let Some(mut message) = self.messages.rows.pop_front() else {
+            return Ok(None);
+        };
         message.blocks = conn
             .prepare_cached("SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position")?
             .query_map([message.pk], |r| {
@@ -889,7 +907,7 @@ impl Rows {
             })?
             .collect::<rusqlite::Result<_>>()?;
         self.fold_fields(conn, &mut message)?;
-        Ok(Some(SessionRow::Message(Box::new(message))))
+        Ok(Some(Box::new(message)))
     }
 
     fn fold_fields(&self, conn: &Connection, m: &mut MessageRow) -> Result<()> {
@@ -902,12 +920,13 @@ impl Rows {
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
                             CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
-                            t.result_message_id IS NOT NULL, t.directory, t.path
+                            t.result_message_id IS NOT NULL, t.directory, t.path, {}
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
                      ORDER BY b.position, t.call_id, t.command_norm, t.tool",
-                    crate::session_sql::own_messages("rm", None)
+                    crate::session_sql::own_messages("rm", None),
+                    crate::session_sql::counts_as_action("t"),
                 ))?
                 .query_map(params![m.pk, m.at, self.session_pk], |r| {
                     let order: Option<Vec<u8>> = r.get(9)?;
@@ -924,6 +943,7 @@ impl Rows {
                         at: r.get(7)?,
                         outcome: r.get(8)?,
                         paired: r.get(12)?,
+                        counted: r.get(15)?,
                         result: match order {
                             Some(order) => Some(ResultRow {
                                 order,

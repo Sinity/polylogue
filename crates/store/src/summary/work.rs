@@ -35,7 +35,7 @@ pub(crate) enum Basis {
 }
 
 impl Basis {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Stated => "stated",
             Self::Command => "command",
@@ -49,9 +49,9 @@ impl Basis {
 /// How often calls named one directory, and when first.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Use {
-    calls: i64,
-    mentions: i64,
-    at: Option<i64>,
+    pub(super) calls: i64,
+    pub(super) mentions: i64,
+    pub(super) at: Option<i64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -69,10 +69,10 @@ pub(crate) struct State {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct Span {
-    from: Vec<u8>,
-    places: Places,
-    basis: Basis,
+pub(super) struct Span {
+    pub(super) from: Vec<u8>,
+    pub(super) places: Places,
+    pub(super) basis: Basis,
 }
 
 /// What a run found: the spans from the first place it may change, and the
@@ -80,8 +80,8 @@ struct Span {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Found {
     from: Option<Vec<u8>>,
-    spans: Vec<Span>,
-    used: BTreeMap<String, Use>,
+    pub(super) spans: Vec<Span>,
+    pub(super) used: BTreeMap<String, Use>,
 }
 
 impl State {
@@ -171,6 +171,51 @@ impl State {
     }
 }
 
+impl State {
+    pub(super) fn add(&mut self, m: &MessageRow, found: &mut Found) {
+        if m.duplicate {
+            return;
+        }
+        // A turn starts where the `turns` unit starts one.
+        match m.written_by.as_str() {
+            "human" if m.own => {
+                if !self.after_prompt || m.prompt_kind.as_deref() == Some("command") {
+                    self.end_turn(found);
+                }
+                self.after_prompt = true;
+            }
+            "model" if m.own => self.after_prompt = false,
+            _ => {}
+        }
+        let (named, basis) = self.count(m);
+        if !named.is_empty() {
+            if let Some(open) = self.open.take() {
+                self.say(open, &named, Basis::SameTurn, found);
+            }
+            self.say(m.order.clone(), &named, basis, found);
+            self.turn = named;
+        } else if m.written_by == "model" && self.open.is_none() {
+            self.open = Some(m.order.clone());
+        }
+    }
+
+    /// Answers what is open after the last row and gives the session's
+    /// directories.
+    pub(super) fn end(&self, found: &mut Found) {
+        found.used.clone_from(&self.used);
+        // What the open responses answer while nothing more is known. A
+        // stored state keeps them open.
+        State {
+            turn: self.turn.clone(),
+            carried: self.carried.clone(),
+            open: self.open.clone(),
+            last: self.last.clone(),
+            ..State::default()
+        }
+        .settle(found);
+    }
+}
+
 impl OrderedSummary for Work {
     type State = State;
     const NAME: &'static str = "work";
@@ -189,30 +234,7 @@ impl OrderedSummary for Work {
             from: Some(state.open.clone().unwrap_or_else(|| m.order.clone())),
             ..Found::default()
         });
-        if m.duplicate {
-            return Ok(ResumeCheck::Continue);
-        }
-        // A turn starts where the `turns` unit starts one.
-        match m.written_by.as_str() {
-            "human" if m.own => {
-                if !state.after_prompt || m.prompt_kind.as_deref() == Some("command") {
-                    state.end_turn(found);
-                }
-                state.after_prompt = true;
-            }
-            "model" if m.own => state.after_prompt = false,
-            _ => {}
-        }
-        let (named, basis) = state.count(m);
-        if !named.is_empty() {
-            if let Some(open) = state.open.take() {
-                state.say(open, &named, Basis::SameTurn, found);
-            }
-            state.say(m.order.clone(), &named, basis, found);
-            state.turn = named;
-        } else if m.written_by == "model" && state.open.is_none() {
-            state.open = Some(m.order.clone());
-        }
+        state.add(m, found);
         Ok(ResumeCheck::Continue)
     }
 
@@ -221,17 +243,7 @@ impl OrderedSummary for Work {
             from: state.open.clone(),
             ..Found::default()
         });
-        found.used.clone_from(&state.used);
-        // What the open responses answer while nothing more is known. The
-        // stored state keeps them open.
-        State {
-            turn: state.turn.clone(),
-            carried: state.carried.clone(),
-            open: state.open.clone(),
-            last: state.last.clone(),
-            ..State::default()
-        }
-        .settle(found);
+        state.end(found);
         Ok(())
     }
 }

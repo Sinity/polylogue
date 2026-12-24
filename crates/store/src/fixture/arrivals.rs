@@ -886,6 +886,7 @@ pub fn bytes(input: &str, start: u64) -> Vec<u8> {
 pub fn flushed(w: &TestArchive) {
     let report = w.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
+    crate::fixture::assert_figures(&w.archive.paths);
 }
 
 /// Every text is held by a block or a statement, every statement

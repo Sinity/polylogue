@@ -22,6 +22,8 @@ pub(crate) mod ask;
 pub(crate) mod counts;
 pub(crate) mod duplicates;
 mod event_order;
+#[cfg(any(test, feature = "fixture"))]
+pub(crate) mod figures;
 mod lineage;
 pub(crate) mod lines;
 pub(crate) mod links;

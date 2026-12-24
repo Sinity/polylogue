@@ -98,6 +98,7 @@ pub fn every_session(home: &ClaudeHome) -> Vec<Vec<Record>> {
     let pool = home.reads();
     let reader = pool.reader().unwrap();
     assert_references_hold(&reader);
+    polylogue_store::fixture::assert_figures(&polylogue_store::paths::HomePaths::of(&home.root));
     let ids = reader
         .query("SELECT id FROM session ORDER BY id", &[])
         .unwrap();

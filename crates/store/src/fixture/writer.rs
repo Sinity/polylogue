@@ -954,6 +954,9 @@ impl WriterArchive {
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
         self.assert_statements_apart();
+        if derive {
+            crate::fixture::assert_figures(&self.archive.paths);
+        }
     }
 
     /// Each statement's stored `apart` is what its message row says now:

@@ -81,7 +81,7 @@ impl OrderedSummary for Live {
     }
 }
 
-const SESSION_END: &str = "hook_session_end";
+pub(super) const SESSION_END: &str = "hook_session_end";
 
 /// Writes a run's live rows: those the events after `after` wrote before
 /// are replaced by the run's, and the facts are stored when they changed.

@@ -23,6 +23,7 @@ pub mod blobs;
 pub(crate) mod bytes;
 pub(crate) mod calendar;
 pub mod cancellation;
+mod cell;
 mod change_summary;
 pub(crate) mod chat_turns;
 mod commit_positions;

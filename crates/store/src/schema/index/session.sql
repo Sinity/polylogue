@@ -416,6 +416,7 @@ CREATE TABLE event (
 -- An event's row is found by the ID it is shown as through event_key
 -- (row_keys.rs).
 CREATE INDEX event_session_order ON event(session_pk, session_order) WHERE session_pk IS NOT NULL;
+CREATE INDEX event_compaction ON event(session_pk) WHERE kind = 'compaction';
 CREATE INDEX event_path_marker ON event(session_pk) WHERE kind IN ('active_leaf', 'active_path_empty', 'active_path_unknown');
 CREATE INDEX event_session ON event(session_pk, position);
 CREATE INDEX event_after_id ON event(after_message_id) WHERE after_message_id IS NOT NULL;
