@@ -1331,9 +1331,17 @@ impl IndexWriterThread {
                 // archive files, whose state the batch would then keep for
                 // its whole length.
                 self.follow_and_report();
-                self.committed(batch.after);
+                let summaries_due = self.committed(batch.after);
+                if let Err(error) = crate::fault::check("write.batch_answered", "") {
+                    crate::log!(error, "writer: {error}");
+                }
                 for owed in batch.owed {
                     owed(None);
+                }
+                // The summaries in this batch held their sessions until
+                // here, and a pass leaves out a session that is held.
+                if summaries_due {
+                    self.ask_for_summaries();
                 }
                 self.merge_row_keys();
                 self.copy_index_log();
@@ -1437,7 +1445,9 @@ impl IndexWriterThread {
             Some(batch) => batch.after.merge(after),
             None => {
                 record::committed(&self.index, after.commit_time, after.wrote);
-                self.committed(after);
+                if self.committed(after) {
+                    self.ask_for_summaries();
+                }
             }
         }
     }
@@ -1457,7 +1467,15 @@ impl IndexWriterThread {
         crate::index::file::IndexStart::recorded(&self.index).is_ok_and(|start| start.is_some())
     }
 
-    fn committed(&mut self, after: AfterCommit) {
+    /// Asks for a pass over the due sessions, without waiting for it.
+    fn ask_for_summaries(&self) {
+        self.summaries
+            .request(summary_thread::SummaryWaiter::Nobody);
+    }
+
+    /// Tells those who follow commits. Whether a pass is now to be asked for.
+    #[must_use]
+    fn committed(&mut self, after: AfterCommit) -> bool {
         if let Some(followed) = after.followed {
             self.published.publish(followed);
         }
@@ -1488,13 +1506,11 @@ impl IndexWriterThread {
         // Publish the newest committed sessions once so that date-filtered
         // readings work even when an older parse blocks the serving fill.
         let first = after.messages > 0 && std::mem::take(&mut self.first_serving_batch);
-        if after.derived_from && (first || !self.filling()) {
-            self.summaries
-                .request(summary_thread::SummaryWaiter::Nobody);
-        }
+        let summaries_due = after.derived_from && (first || !self.filling());
         self.report.transactions += after.units;
         self.report.batches += after.parse_batches;
         self.report.messages += after.messages;
+        summaries_due
     }
 
     /// One step of merging the rows found by their hashes into their key
@@ -1919,6 +1935,11 @@ impl IndexWriterThread {
                     }
                     Err(error) => self.after_failed_unit("session summaries", error, &[]),
                 }
+                // Moved on since it was read, and a pass asked for meanwhile
+                // may have left it out because this write held it.
+                let outdated = result
+                    .as_ref()
+                    .is_ok_and(|applied| applied.accepted.contains(&false));
                 let claims = std::mem::take(&mut write.claims);
                 // Counted once the outer transaction holding them commits.
                 let finished = match &result {
@@ -1960,6 +1981,9 @@ impl IndexWriterThread {
                     batch.owed.push(Box::new(publish_cache));
                 } else {
                     publish_cache(None);
+                    if outdated && !self.filling() {
+                        self.ask_for_summaries();
+                    }
                 }
                 // A stopped summary worker no longer needs its answer.
                 reply.send(result).ok();
