@@ -770,7 +770,7 @@ fn record_compiled(
             None,
         );
     }
-    let (object, run) = compiled_run(reader, operation, request, reading, compiled)?;
+    let (objects, run) = compiled_run(reader, operation, request, reading, compiled)?;
     let outcome = QueryRunOutcome {
         run: run.id.clone(),
         binding_hash: run.binding_hash().map_err(Error::internal)?,
@@ -781,9 +781,7 @@ fn record_compiled(
         exact: false,
         next: None,
     };
-    history
-        .record(Some(object), run, outcome)
-        .map_err(Error::from)
+    history.record(objects, run, outcome).map_err(Error::from)
 }
 
 fn compiled_run(
@@ -794,7 +792,7 @@ fn compiled_run(
     compiled: &CompiledTarget<'_>,
 ) -> Result<
     (
-        polylogue_model::query_objects::QueryObject,
+        Vec<polylogue_model::query_objects::QueryObject>,
         polylogue_model::query_objects::QueryRun,
     ),
     Error,
@@ -811,7 +809,7 @@ fn compiled_run(
             "an accepted population cannot record a query execution",
         ));
     };
-    let object = selection.query_object()?;
+    let objects = selection.query_objects()?;
     let query_options = polylogue_store::query::execute::options_snapshot(
         options,
         false,
@@ -843,7 +841,7 @@ fn compiled_run(
             execution: Box::new(binding),
         },
     );
-    Ok((object, run))
+    Ok((objects, run))
 }
 
 /// A read execution acknowledges its inputs before producing its records.
@@ -859,12 +857,12 @@ fn record_read<T>(
     let writer = services
         .writer()
         .ok_or_else(|| Error::not_yet_available("the read's run record is unavailable"))?;
-    let (object, run) = compiled_run(reader, operation, request, reading, compiled)?;
+    let (objects, run) = compiled_run(reader, operation, request, reading, compiled)?;
     let hash = run.binding_hash().map_err(Error::internal)?;
     execution::record(
         &writer,
         operation.invocation().parent_lifetime(),
-        Some(object),
+        objects,
         run,
         hash,
         || services.requests().now(),
@@ -989,7 +987,7 @@ fn record_fixed(
         next,
     };
     reader.scope_token().check()?;
-    slot.record(None, run, outcome)?;
+    slot.record(vec![], run, outcome)?;
     reader.scope_token().check()?;
     Ok(())
 }

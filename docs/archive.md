@@ -51,9 +51,10 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 
 | Table | One row is |
 |---|---|
-| `query` | one query object, by the hash of its normal form, with its definition; its first run is the run with the least start time, then the least run ID |
-| `query_dependency` | one dependency of a query object on another query, a saved name or a result |
+| `query` | one query, by the hash of its normal form, with the text it is planned again from and the declarations of the archive's fields it reads; its first run is the run with the least start time, then the least run ID |
+| `query_dependency` | one dependency of a query on another query or a result |
 | `query_run` | one query execution: its begin record and, once it ended, its outcome, in either order ([saved queries](saved-queries.md#query-objects)) |
+| `query_before_text`, `query_run_before_text` | the bytes of one record as it was before queries were stored as text (format 2). A record that could not be converted says why in `unreadable`, and reading it is refused with that reason |
 
 **`vectors.db`**, paid embeddings. One row is:
 

@@ -460,7 +460,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         opts = options;
         plan
     } else if let Some(run) = waiting_run {
-        let (plan, options) = history::rerun_inputs(run, &ask, &opts)?;
+        let (plan, options) = history::rerun_inputs(reader, run, &ask, &opts)?;
         opts = options;
         plan
     } else {

@@ -262,6 +262,38 @@ fn a_saved_query_keeps_the_field_it_was_written_over() {
     );
 }
 
+#[test]
+fn the_next_page_of_a_listing_keeps_the_asked_columns() {
+    let d = two_sessions();
+    asked(&d);
+    by(
+        &d,
+        agent("codex"),
+        "fill",
+        json!({"steps":[{"verb":"fill","answers":[answer("s1", "yes"), answer("s2", "no")]}]}),
+    );
+    // The query names no asked field: only the listing's columns do.
+    let page = |cursor: Option<&str>| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":"sessions | sort by id","fields":["id","work/done"],"page_size":1}),
+        )
+        .cursor(cursor)
+        .answer(&d.daemon);
+        crate::test_answers::ok(crate::test_answers::listing(answer))
+    };
+    let first = page(None);
+    assert_eq!(
+        first["rows"],
+        json!([{"id":"claude-code:s1","work/done":"yes"}])
+    );
+    let second = page(first["next"].as_str());
+    assert_eq!(
+        second["rows"],
+        json!([{"id":"claude-code:s2","work/done":"no"}])
+    );
+}
+
 /// One session of one priced response, as its log holds it.
 fn priced(session: &str) -> String {
     let mut record: Value = serde_json::from_str(

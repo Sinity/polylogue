@@ -338,7 +338,7 @@ fn a_stored_and_an_earlier_pending_question_make_the_prefix_ambiguous() {
     let sender = store.writer.sender();
     let stored = sample_object(FIRST);
     let exact = format!("query:{}", stored.id);
-    sender.query_object(stored, None).unwrap();
+    sender.query_objects(vec![stored], None).unwrap();
     let error = sender
         .submit(store.question(SECOND, PREFIX), None)
         .unwrap_err();
@@ -352,7 +352,9 @@ fn a_stored_and_an_earlier_pending_question_make_the_prefix_ambiguous() {
 fn a_later_matching_denominator_cannot_rebind_the_accepted_question() {
     let store = Store::new(0, 0);
     let sender = store.writer.sender();
-    sender.query_object(sample_object(FIRST), None).unwrap();
+    sender
+        .query_objects(vec![sample_object(FIRST)], None)
+        .unwrap();
     sender.submit(store.question(PREFIX, SECOND), None).unwrap();
     store.check(1, 2, 3, 1);
 }
@@ -362,7 +364,7 @@ fn concurrent_history_does_not_rebind_a_prefix_or_wait_for_the_authored_writer()
     let store = Store::new(0, 0);
     let sender = store.writer.sender();
     let first = sample_object(FIRST);
-    sender.query_object(first.clone(), None).unwrap();
+    sender.query_objects(vec![first.clone()], None).unwrap();
     let pool = crate::ReadPool::open(&store.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
     let second = sample_object(SECOND);
@@ -378,7 +380,7 @@ fn concurrent_history_does_not_rebind_a_prefix_or_wait_for_the_authored_writer()
     let history = std::thread::spawn(move || {
         let result = (|| -> Result<()> {
             handoff.reserve_history()?.record(
-                Some(second),
+                vec![second],
                 recorded.clone(),
                 outcome(&recorded, 3),
             )?;
@@ -386,7 +388,7 @@ fn concurrent_history_does_not_rebind_a_prefix_or_wait_for_the_authored_writer()
                 .finish_query_run(outcome(&detached, 7))?
                 .recv()
                 .unwrap()?;
-            handoff.begin_query_run(None, detached, None)
+            handoff.begin_query_run(vec![], detached, None)
         })();
         send.send(result).unwrap();
     });

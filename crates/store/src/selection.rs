@@ -1,10 +1,11 @@
 //! Prepared queries and streaming rows bound to one Reader and access scope.
 pub use crate::query::{Param, Program, RowKind};
 use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
+use polylogue_model::query_objects::ResolvedDefinition;
 use polylogue_model::{DocumentId, MessageId, Reference, RevisionReference, SessionId};
 use polylogue_model::{query_objects::FixedReadPopulation, read::ReadTarget};
 use polylogue_query::catalog::{reference_unit, target_unit};
-pub use polylogue_query::plan::{Plan, ResolvedDefinition};
+pub use polylogue_query::plan::Plan;
 use polylogue_query::{
     Options, QueryError, Shape,
     ast::{ConditionKind, Unit},
@@ -19,7 +20,7 @@ use serde_json::Value;
 mod execution;
 pub use execution::bind_execution;
 mod prepare;
-pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id};
+pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id, stored_plan};
 mod shipped;
 pub use shipped::shipped_bindings;
 
@@ -73,8 +74,10 @@ pub struct PreparedSelection<'read> {
     execution_options: polylogue_model::query_objects::QueryExecutionOptions,
 }
 impl PreparedSelection<'_> {
-    pub fn query_object(&self) -> Result<polylogue_model::query_objects::QueryObject, StoreError> {
-        Ok(self.plan.query_object()?)
+    pub fn query_objects(
+        &self,
+    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>, StoreError> {
+        Ok(self.plan.query_objects()?)
     }
     pub fn plan(&self) -> &Plan {
         &self.plan
@@ -360,28 +363,12 @@ impl Reader<'_> {
         let (query_id, saved_definition) = match (references.is_empty(), accepted) {
             (false, _) => (FixedReadPopulation::identity(references)?, None),
             (true, Some(accepted)) => {
-                let ast = &accepted.bound_ast;
-                let root = match &ast.source {
-                    polylogue_query::ast::Source::Saved {
-                        name,
-                        condition: None,
-                        ..
-                    } if ast.attach.is_empty() && ast.transforms.is_empty() => Some(name.as_str()),
-                    _ => None,
-                };
-                let definition = root
-                    .and_then(|root| {
-                        accepted
-                            .definitions
-                            .iter()
-                            .find(|definition| definition.query_id.to_string() == root)
-                    })
-                    .map(|definition| ResolvedDefinition {
-                        name: definition.name.clone(),
-                        revision: definition.revision.clone(),
-                        root: definition.root.clone(),
-                        query_id: definition.query_id,
-                    });
+                let asked = polylogue_query::parse(&accepted.original_text).ok();
+                let definition = asked
+                    .as_ref()
+                    .and_then(polylogue_query::plan::whole_saved_name)
+                    .and_then(|name| accepted.definitions.iter().find(|d| d.name == name))
+                    .cloned();
                 (accepted.context.query, definition)
             }
             (true, None) => {
@@ -396,6 +383,23 @@ impl Reader<'_> {
             }
         };
         self.fixed_selection(references, query_id, saved_definition, &options.clock)
+    }
+
+    /// The query the run `binding` ran, as it asked it, with the columns
+    /// `options` names. Only a run accepted under this build's declarations
+    /// continues.
+    pub fn rerun(
+        &self,
+        binding: &polylogue_model::query_objects::RerunBinding,
+        options: &Options,
+    ) -> Result<Plan, StoreError> {
+        polylogue_query::plan::check_declarations(binding)?;
+        let conn = self.conn()?;
+        let id = binding.context.query;
+        let plan = stored_plan(conn, conn, None, id)?.ok_or_else(|| QueryError::StaleCursor {
+            reason: format!("query:{id} of this run is not stored; run the query again"),
+        })?;
+        self.with_columns(plan.asked_by(binding), options)
     }
 
     /// Compose an already accepted population using the current reader.

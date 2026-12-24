@@ -11,7 +11,7 @@ use query_language::cursor::{AuthenticatedCursor, CursorContext};
 pub(in crate::daemon) struct RecordedQuery<'a> {
     daemon: &'a crate::daemon::service::Daemon,
     context: std::sync::Arc<polylogue_reading::operation::Context>,
-    object: QueryObject,
+    objects: Vec<QueryObject>,
     run: QueryRun,
 }
 
@@ -70,7 +70,7 @@ impl<'a> RecordedQuery<'a> {
         Ok(Self::from_binding(
             call.daemon,
             ask,
-            plan.query_object()?,
+            plan.query_objects()?,
             binding,
             read_position,
         ))
@@ -79,13 +79,13 @@ impl<'a> RecordedQuery<'a> {
     pub(in crate::daemon) fn from_binding(
         daemon: &'a crate::daemon::service::Daemon,
         ask: &QueryRequest<'_>,
-        object: QueryObject,
+        objects: Vec<QueryObject>,
         binding: ExecutionBinding,
         read_position: ReadPosition,
     ) -> Self {
         let run = ask.context.invocation().begin_run(
             polylogue_reading::operation::new_run_id(),
-            Some(object.id),
+            Some(binding.replay.context.query),
             read_position,
             RunBinding::Original {
                 execution: Box::new(binding),
@@ -94,7 +94,7 @@ impl<'a> RecordedQuery<'a> {
         Self {
             daemon,
             context: ask.context.clone(),
-            object,
+            objects,
             run,
         }
     }
@@ -118,7 +118,7 @@ impl<'a> RecordedQuery<'a> {
         let hash = self.run.binding_hash().map_err(Failure::internal)?;
         context.invocation().check_parent_lifetime()?;
         writer.archive().begin_query_run(
-            Some(self.object),
+            self.objects,
             self.run.clone(),
             context.invocation().parent_lifetime(),
         )?;
@@ -156,7 +156,7 @@ pub(super) fn rerun(
     let outcome = reader
         .query_run_outcome(&run.id)?
         .ok_or_else(|| Failure::stale_cursor("the original query run has no recorded outcome"))?;
-    let (plan, options) = rerun_inputs(&run, ask, current_options)?;
+    let (plan, options) = rerun_inputs(reader, &run, ask, current_options)?;
     Ok(ResumedQuery {
         plan,
         options,
@@ -165,6 +165,7 @@ pub(super) fn rerun(
 }
 
 pub(super) fn rerun_inputs(
+    reader: &polylogue_store::Reader<'_>,
     run: &QueryRun,
     ask: &QueryRequest<'_>,
     current_options: &Options,
@@ -210,8 +211,6 @@ pub(super) fn rerun_inputs(
     );
     options.origins.clone_from(&current_options.origins);
     options.conversation_session = current_options.conversation_session;
-    Ok((
-        polylogue_query::plan::rerun_binding(&binding.replay)?,
-        options,
-    ))
+    let plan = reader.rerun(&binding.replay, &options)?;
+    Ok((plan, options))
 }

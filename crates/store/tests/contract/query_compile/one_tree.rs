@@ -112,8 +112,9 @@ fn alike(
     options: &Options,
 ) -> serde_json::Value {
     let live = outcome(fixture, program);
-    let object = plan.query_object().unwrap();
-    let rerun = polylogue_query::plan::rerun(&object).unwrap();
+    let stored = plan.query_objects().unwrap();
+    let results = plan.bindings().saved_results.clone();
+    let rerun = polylogue_query::plan::rerun(&stored, results).unwrap();
     assert_eq!(rerun.query_id(), plan.query_id(), "{text}");
     assert_eq!(
         outcome(fixture, &lower(&rerun, options).unwrap()),
@@ -121,10 +122,9 @@ fn alike(
         "{text}: re-run"
     );
     let mut saved = opts().bindings();
-    saved.saved = polylogue_query::plan::CheckedQuery::check(object.clone())
-        .and_then(|checked| checked.saved_queries())
-        .unwrap();
-    let spliced = polylogue_query::plan::prepare(&format!("query:{}", object.id), &saved).unwrap();
+    saved.add_stored(&stored).unwrap();
+    let spliced =
+        polylogue_query::plan::prepare(&format!("query:{}", plan.query_id()), &saved).unwrap();
     assert_eq!(
         outcome(fixture, &lower(&spliced, &opts()).unwrap()),
         live,
@@ -247,8 +247,8 @@ fn a_spliced_prose_term_keeps_the_callers_same_position_filter() {
     // of their own source. Only the ranked term leaves the scope.
     let definitions = named(&[("by-reply", r#"messages where "a reply""#)]);
     let plan = polylogue_query::plan::prepare("query:by-reply role:user", &definitions).unwrap();
-    let object = plan.query_object().unwrap();
-    let frozen = polylogue_query::plan::rerun(&object).unwrap();
+    let stored = plan.query_objects().unwrap();
+    let frozen = polylogue_query::plan::rerun(&stored, Default::default()).unwrap();
     for plan in [plan, frozen] {
         let mut program = lower(&plan, &opts()).unwrap();
         let rows = &program.statements;

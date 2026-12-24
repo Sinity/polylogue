@@ -247,7 +247,7 @@ fn run_cards_keep_pending_missing_and_incomplete_states_distinct() {
     d.daemon
         .writer()
         .archive()
-        .begin_query_run(None, run.clone(), None)
+        .begin_query_run(vec![], run.clone(), None)
         .unwrap();
     let pending = crate::test_answers::read(call(&run, "transcript", 100_000).answer(&d.daemon));
     assert!(matches!(
@@ -291,14 +291,12 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
         panic!("query execution")
     };
     execution.replay.context.query = object.id;
-    execution.replay.bound_ast = object.query.clone();
-    execution.replay.source_outputs = object.source_outputs.clone();
     execution.replay.original_text = "messages".into();
     execution.replay.definitions.clear();
     d.daemon
         .writer()
         .archive()
-        .begin_query_run(None, run.clone(), None)
+        .begin_query_run(vec![], run.clone(), None)
         .unwrap();
     let unavailable =
         crate::test_answers::read(call(&run, "transcript", 100_000).answer(&d.daemon));
@@ -313,7 +311,7 @@ fn run_card_suppresses_an_unresolved_question_until_its_object_arrives() {
     d.daemon
         .writer()
         .archive()
-        .query_object(object, None)
+        .query_objects(vec![object], None)
         .unwrap();
     let available = crate::test_answers::read(call(&run, "transcript", 100_000).answer(&d.daemon));
     let next = available.document.footer.next.as_ref().unwrap();
@@ -334,7 +332,7 @@ fn raw_run_pages_replay_after_restart_and_reject_changed_completion() {
     d.daemon
         .writer()
         .archive()
-        .begin_query_run(None, run.clone(), None)
+        .begin_query_run(vec![], run.clone(), None)
         .unwrap();
     let first = crate::test_answers::read(call(&run, "raw", 512).answer(&d.daemon));
     let next = first

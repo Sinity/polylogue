@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::query_objects::QueryEdge;
 use query_language::identity;
 
 fn bindings() -> Bindings {
@@ -28,6 +29,16 @@ fn bindings() -> Bindings {
     }
     bindings
 }
+
+/// The plan of what is stored for `plan`, and of nothing else.
+fn stored_again(plan: &Plan) -> Plan {
+    rerun(
+        &plan.query_objects().unwrap(),
+        plan.bindings().saved_results.clone(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
     let options = Bindings {
@@ -38,24 +49,31 @@ fn origin_prefixed_session_reference_replays_as_a_canonical_reference() {
     let typed = prepare("session:codex:019d0f2a", &options).unwrap();
     assert_eq!(compact.query_id(), typed.query_id());
 
-    let stored = compact.query_object().unwrap();
-    let replayed = rerun(&stored).unwrap();
-    assert_eq!(replayed.query_id(), typed.query_id());
+    assert_eq!(stored_again(&compact).query_id(), typed.query_id());
 }
 
 #[test]
-fn saved_object_replays_names_and_shapes_without_a_clock() {
-    let plan = prepare("query:nested | where count > 1", &bindings()).unwrap();
-    let object = plan.query_object().unwrap();
-    assert_eq!(object.definitions.len(), 2);
+fn stored_queries_replay_names_and_shapes_without_a_clock() {
+    let bindings = bindings();
+    let plan = prepare("query:nested | where count > 1", &bindings).unwrap();
+    let objects = plan.query_objects().unwrap();
+    let ids = [
+        "sessions where repo:morrow",
+        "query:project | group by origin",
+    ]
+    .map(|text| prepare(text, &bindings).unwrap().query_id());
+    // Each saved query has a row of its own, and a text names them by identity.
+    let stored: Vec<_> = objects.iter().map(|o| (o.id, o.text.clone())).collect();
     assert_eq!(
-        object.source_outputs[0]
-            .schema
-            .fields
-            .iter()
-            .map(|f| f.name.as_str())
-            .collect::<Vec<_>>(),
-        ["count", "origin"]
+        stored,
+        [
+            (ids[0], "sessions where repo:\"morrow\"".to_owned()),
+            (ids[1], format!("query:{} | group by origin", ids[0])),
+            (
+                plan.query_id(),
+                format!("query:{} | where count > \"1\"", ids[1])
+            ),
+        ]
     );
     assert_eq!(
         plan.output_schema()
@@ -66,17 +84,13 @@ fn saved_object_replays_names_and_shapes_without_a_clock() {
             .collect::<Vec<_>>(),
         ["origin", "count"]
     );
-    let restored = rerun(&object).unwrap();
+    let restored = stored_again(&plan);
     assert_eq!(restored.query_id(), plan.query_id());
+    assert!(restored.definitions().is_empty());
     assert_eq!(
         identity::normal_form(restored.expanded_query().query(), restored.catalog()).unwrap(),
         identity::normal_form(plan.expanded_query().query(), plan.catalog()).unwrap()
     );
-    let bytes = serde_json::to_vec(&object).unwrap();
-    let decoded: polylogue_model::query_objects::QueryObject =
-        serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(decoded, object);
-    validate_object(&decoded).unwrap();
 }
 #[test]
 fn saved_object_ignores_alias_labels_and_registry_help() {
@@ -89,110 +103,49 @@ fn saved_object_ignores_alias_labels_and_registry_help() {
         .query_object()
         .unwrap();
     assert_eq!(a, b);
-    assert!(!serde_json::to_string(&a).unwrap().contains("revision-a"));
-    assert!(!serde_json::to_string(&a).unwrap().contains("root-a"));
+    assert!(!format!("{a:?}").contains("revision-a"));
+    assert!(!format!("{a:?}").contains("root-a"));
 }
 #[test]
-fn object_validation_refuses_forged_or_missing_dependencies() {
-    let object = prepare("query:nested | where count > 1", &bindings())
+fn a_stored_query_that_reads_as_another_one_is_refused() {
+    let objects = prepare("query:nested | where count > 1", &bindings())
         .unwrap()
-        .query_object()
+        .query_objects()
         .unwrap();
-    let mut changed = object.clone();
-    changed.query.transforms.push(Transform {
-        span: Span::default(),
-        kind: TransformKind::Limit { count: 1 },
-    });
-    assert_eq!(
-        refusal(&changed),
-        "question identity, normal form and typed syntax disagree"
-    );
-    let mut changed = object.clone();
-    changed.definitions.clear();
-    assert!(refusal(&changed).starts_with("missing saved question "));
-    let mut changed = object.clone();
-    changed.source_outputs[0]
-        .schema
-        .fields
-        .push(query_language::catalog::Field {
-            name: "invented".into(),
-            ..Default::default()
-        });
-    assert_eq!(
-        refusal(&changed),
-        "saved output schema differs from its saved definition"
-    );
-    let valid = prepare("sessions | sort by id", &Bindings::default())
-        .unwrap()
-        .query_object()
-        .unwrap();
-    validate_object(&valid).unwrap();
-    let mut changed = valid.clone();
-    let TransformKind::Sort { keys } = &mut changed.query.transforms[0].kind else {
-        panic!("expected a sort");
+    let id = objects.last().unwrap().id;
+    let refusal = |objects: &[QueryObject]| match rerun(objects, BTreeMap::new()) {
+        Err(QueryError::Unavailable { reason }) => reason
+            .strip_prefix(&format!("query:{id} cannot be run again: "))
+            .unwrap_or_else(|| panic!("{reason}"))
+            .to_owned(),
+        other => panic!("expected an Unavailable refusal, got {other:?}"),
     };
+    let mut changed = objects.clone();
+    changed[2].text.push_str(" | limit 1");
     assert_eq!(
-        keys.as_slice(),
-        &[SortKey {
-            expression: Expression::field("id"),
-            descending: false,
-        }]
+        refusal(&changed),
+        "its text means something else in this version"
     );
-    keys[0].expression = Expression::field("invented");
-    let catalog = crate::catalog::catalog(&[]);
-    changed.normal_form = identity::normal_form(&changed.query, &catalog).unwrap();
-    changed.id =
-        identity::query_id_from_normal_form(&changed.normal_form, &changed.parameters).unwrap();
-    assert_eq!(
-        validate_object(&changed).unwrap_err().kind(),
-        polylogue_model::Code::UnknownField
-    );
-}
-
-fn validate_object(object: &polylogue_model::query_objects::QueryObject) -> Result<(), QueryError> {
-    CheckedQuery::check(object.clone()).map(drop)
-}
-
-fn refusal(object: &polylogue_model::query_objects::QueryObject) -> String {
-    match validate_object(object) {
-        Err(QueryError::Invalid { message, .. }) => message,
-        other => panic!("expected an Invalid refusal, got {other:?}"),
-    }
+    // A definition whose text means another query is refused where it is named.
+    let mut changed = objects.clone();
+    changed[0].text = "sessions where repo:other".into();
+    assert!(refusal(&changed).contains("declared hash"));
+    // A unit or field this build does not have.
+    let mut changed = objects.clone();
+    changed[2].text = "sessions | sort by invented".into();
+    assert!(refusal(&changed).contains("invented"));
+    let missing = refusal(&objects[1..]);
+    assert!(missing.contains(&objects[0].id.to_string()), "{missing}");
 }
 #[test]
-fn object_validation_refuses_duplicate_and_unrelated_definitions() {
-    let object = prepare("query:nested | where count > 1", &bindings())
-        .unwrap()
-        .query_object()
-        .unwrap();
-    let mut duplicated = object.clone();
-    duplicated.definitions.push(object.definitions[0].clone());
-    assert_eq!(refusal(&duplicated), "duplicate saved question body");
-
-    let other = prepare(
-        "sessions where id in (sessions where repo:other)",
-        &Bindings::default(),
-    )
-    .unwrap()
-    .query_object()
-    .unwrap();
-    let mut unrelated = object.clone();
-    unrelated.definitions.push(other.definitions[0].clone());
-    assert_eq!(
-        refusal(&unrelated),
-        "question contains an unrelated saved definition"
-    );
-}
-#[test]
-fn inline_composition_has_complete_saved_bodies() {
+fn inline_composition_is_part_of_one_stored_query() {
     for text in [
         "sessions | union (sessions where repo:morrow)",
         "sessions where id in (sessions where repo:morrow)",
     ] {
         let plan = prepare(text, &Bindings::default()).unwrap();
-        let object = plan.query_object().unwrap();
-        assert_eq!(object.definitions.len(), 1, "{text}");
-        rerun(&object).unwrap();
+        assert_eq!(plan.query_objects().unwrap().len(), 1, "{text}");
+        assert_eq!(stored_again(&plan).query_id(), plan.query_id());
     }
 }
 #[test]
@@ -243,16 +196,36 @@ fn kept_replay_keeps_its_typed_columns() {
         },
     );
     let plan = prepare("result:kept-one | where ready:true", &bindings).unwrap();
-    let object = plan.query_object().unwrap();
-    let restored = rerun(&object).unwrap();
-    // The saved object stores the schema the rows were read with; a kept
-    // result without a declaration reads with its physical column types, so
-    // replay restores that schema as the declaration.
-    let mut expected = bindings.saved_results.clone();
-    let saved_result = expected.get_mut("kept-one").unwrap();
-    saved_result.output_metadata.rows = Some(saved_result.output_schema(ResultPart::Rows));
-    assert_eq!(restored.bindings().saved_results, expected);
+    let restored = stored_again(&plan);
+    assert_eq!(
+        restored.output_schema().unwrap(),
+        plan.output_schema().unwrap()
+    );
     assert_eq!(restored.query_id(), plan.query_id());
+}
+
+#[test]
+fn a_stored_query_records_the_results_its_conditions_read() {
+    let mut bindings = Bindings::default();
+    bindings.saved_results.insert(
+        "kept-one".into(),
+        crate::SavedResultSource {
+            output_metadata: Default::default(),
+            shape: None,
+            row_identity: true,
+            unit: "sessions".into(),
+            columns: vec![],
+            match_columns: vec![],
+        },
+    );
+    let plan = prepare("sessions where in:result:kept-one", &bindings).unwrap();
+    assert_eq!(
+        plan.query_object().unwrap().edges,
+        [QueryEdge::Result {
+            result: "result:kept-one".into()
+        }]
+    );
+    assert_eq!(stored_again(&plan).query_id(), plan.query_id());
 }
 
 #[test]
@@ -268,8 +241,7 @@ fn typed_addresses_bind_in_their_row_domains() {
             panic!("unit source")
         };
         assert_eq!(unit, expected);
-        let object = plan.query_object().unwrap();
-        assert_eq!(rerun(&object).unwrap().query_id(), plan.query_id());
+        assert_eq!(stored_again(&plan).query_id(), plan.query_id());
     }
     let plan = prepare("deliveries where event:session_start", &Bindings::default()).unwrap();
     let Source::Unit {
@@ -296,8 +268,8 @@ fn saved_names_keep_their_dependencies_after_renames() {
     let after = prepare("query:nested | where count > 1", &original).unwrap();
     assert_eq!(before.query_id(), after.query_id());
     assert_eq!(
-        before.query_object().unwrap(),
-        after.query_object().unwrap()
+        before.query_objects().unwrap(),
+        after.query_objects().unwrap()
     );
     let mut forged = original;
     forged.saved.get_mut("nested").unwrap()[0].hash = changed.query_id();
@@ -427,85 +399,6 @@ fn saved_name_requirements_follow_typed_nodes_without_rebinding_payloads() {
 mod metadata;
 
 #[test]
-fn recorded_definitions_do_not_reinterpret_live_search_words() {
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("tests/fixtures/recorded-unit-objects.json")).unwrap();
-    let object: polylogue_model::query_objects::QueryObject =
-        serde_json::from_str(fixture["objects"][0]["original_json"].as_str().unwrap()).unwrap();
-    let old = rerun(&object).unwrap();
-    let mut loaded = Bindings::default();
-    loaded
-        .add_saved("recorded", &old, "revision", "root")
-        .unwrap();
-    // `links` names the unit of annotation links; the other two are words.
-    for (words, source) in [
-        ("\"annotations\"", "sessions"),
-        ("links", "links"),
-        ("changes", "sessions"),
-    ] {
-        let before = prepare(words, &Bindings::default()).unwrap();
-        let after = prepare(words, &loaded).unwrap();
-        assert_eq!(before.query_id(), after.query_id(), "{words}");
-        assert_eq!(
-            identity::normal_form(before.expanded_query().query(), before.catalog()).unwrap(),
-            identity::normal_form(after.expanded_query().query(), after.catalog()).unwrap(),
-            "{words}"
-        );
-        assert!(
-            matches!(after.expanded_query().query().source, Source::Unit{ref unit,..} if unit==source),
-            "{words}"
-        );
-    }
-}
-
-#[test]
-fn an_original_authored_binding_keeps_identity_across_catalog_changes() {
-    use polylogue_model::{query_objects::ExecutionBinding, user::UserRequest};
-    let fixture: serde_json::Value =
-        serde_json::from_str(include_str!("tests/pre-sinex-binding.json")).unwrap();
-    let original: serde_json::Value =
-        serde_json::from_str(fixture["original_request"].as_str().unwrap()).unwrap();
-    let request: UserRequest = serde_json::from_value(original.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&request).unwrap(), original);
-    let intent = canonical_json::canonical_json(&(
-        &request.machine,
-        &request.authorship,
-        request.write.intent(),
-    ))
-    .unwrap();
-    assert_eq!(
-        blake3::hash(&intent).to_hex().as_str(),
-        fixture["request_hash"].as_str().unwrap(),
-    );
-    let execution: ExecutionBinding =
-        serde_json::from_value(original["write"]["retained"]["binding"].clone()).unwrap();
-    assert_ne!(
-        catalog_fingerprint(),
-        execution.replay.context.versions["catalog"],
-        "F4 changes live unit and field declarations, not the original binding",
-    );
-    let object: polylogue_model::query_objects::QueryObject =
-        serde_json::from_str(fixture["original_object"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        object.id.to_string(),
-        fixture["query_hash"].as_str().unwrap()
-    );
-    let stale = rerun_binding(&execution.replay).unwrap_err();
-    assert_eq!(
-        stale,
-        QueryError::StaleCursor {
-            reason: "the query declarations changed since this run; run the query again".into()
-        }
-    );
-    let restored = rerun(&object).unwrap();
-    assert_eq!(restored.query_object().unwrap(), object);
-    assert_eq!(
-        serde_json::to_value(&execution).unwrap(),
-        original["write"]["retained"]["binding"],
-    );
-}
-
-#[test]
 fn human_reference_spellings_bind_the_existing_stored_query_identity() {
     let catalog = crate::catalog::catalog(&[]);
     for (surface, stored) in [
@@ -548,9 +441,10 @@ fn human_reference_spellings_bind_the_existing_stored_query_identity() {
         let expected =
             query_language::identity::query_id(&old, &catalog, &BTreeMap::new()).unwrap();
         assert_eq!(plan.query_id(), expected, "{surface}");
-        let object = plan.query_object().unwrap();
-        let restored = rerun(&object).unwrap();
-        assert_eq!(restored.query_object().unwrap(), object);
+        assert_eq!(
+            stored_again(&plan).query_object().unwrap(),
+            plan.query_object().unwrap()
+        );
     }
     let plan = prepare(
         "annotations where root:alternate:opaque",
@@ -656,18 +550,29 @@ fn annotation_history_roots_bind_natural_references_to_the_stored_family_identit
     }
 }
 
-/// How often preparing a query parses, binds and formats it: an ordinary
-/// query, one that splices a saved body, and a re-run of a stored object.
+/// `bindings` as a request loads it, with none of its saved texts read yet. A
+/// name and the identity it stands for hold one text.
+fn unread(bindings: &Bindings) -> Bindings {
+    let mut bindings = bindings.clone();
+    let mut texts = BTreeMap::new();
+    for definition in bindings.saved.values_mut().flatten() {
+        if let crate::SavedQueryBody::Available { parsed, .. } = &mut definition.body {
+            *parsed = Arc::clone(texts.entry(definition.hash.to_string()).or_default());
+        }
+    }
+    bindings
+}
+
+/// How often preparing and binding a query parses, binds and formats it. A
+/// query is parsed once, and so is each saved query it is composed of: the
+/// count follows how many different definitions are named, not how often, how
+/// deep, under which name, or for how many rows. Binding is before and after
+/// the values are resolved, once more where a saved source is spliced in.
+/// A stored query is its text, so running it again costs what an ordinary one
+/// does.
 #[test]
 fn preparing_a_query_reads_it_this_often() {
     use crate::reads::counted;
-    let bindings = bindings();
-    let (ordinary, ordinary_reads) =
-        counted(|| prepare("sessions where repo:morrow origin:codex", &bindings).unwrap());
-    let (_, spliced_reads) =
-        counted(|| prepare("query:project | group by origin", &bindings).unwrap());
-    // A saved query named as a condition is bound in place from its body,
-    // which its definition parsed once; only the caller's text is parsed.
     let clock = crate::time::Clock::new(
         jiff::Timestamp::from_millisecond(1_790_000_000_000).unwrap(),
         crate::time::DaySetting::new(
@@ -676,31 +581,63 @@ fn preparing_a_query_reads_it_this_often() {
         )
         .unwrap(),
     );
-    let (_, relation_reads) = counted(|| {
-        prepare("sessions where query:project origin:codex", &bindings)
-            .unwrap()
-            .bound(&crate::Options::fixture(clock, vec!["codex".into()]))
-            .unwrap()
-    });
-    assert_eq!(
-        relation_reads.parses, 1,
-        "saved condition: {relation_reads:?}"
-    );
-    let object = ordinary.query_object().unwrap();
-    let (_, rerun_reads) = counted(|| objects::rerun(&object).unwrap());
-    // An ordinary query is parsed once, bound before and after its values
-    // are resolved, and never formatted. A spliced source parses only
-    // the caller's line, and a frozen object needs no parser. Displaying
-    // those trees only renders their syntax. Upper bounds let preparation
-    // get cheaper without changing this test.
-    for (reads, most, what) in [
-        (ordinary_reads, (1, 2, 0), "ordinary"),
-        (spliced_reads, (1, 4, 1), "spliced"),
-        (rerun_reads, (0, 2, 1), "re-run"),
-    ] {
-        assert!(
-            reads.parses <= most.0 && reads.binds <= most.1 && reads.formats <= most.2,
-            "{what}: {reads:?}, at most {most:?}"
-        );
+    let mut bindings = bindings();
+    // Each definition names the one before it twice: written out, the last
+    // one repeats the first 64 times.
+    for level in 1..=6 {
+        let inner = match level {
+            1 => "project".to_owned(),
+            _ => format!("twice-{}", level - 1),
+        };
+        let text = format!("sessions where (query:{inner} OR origin:codex) query:{inner}");
+        let plan = prepare(&text, &bindings).unwrap();
+        let name = format!("twice-{level}");
+        bindings.add_saved(&name, &plan, &name, &name).unwrap();
     }
+    for (text, definitions) in [
+        ("sessions where repo:morrow origin:codex", 0),
+        ("query:project | group by origin", 1),
+        ("sessions where query:project origin:codex", 1),
+        (
+            "sessions where (query:project OR origin:codex) query:project",
+            1,
+        ),
+        (
+            "sessions where (query:alias OR origin:codex) query:project",
+            1,
+        ),
+        ("sessions where query:twice-1 query:project", 2),
+        ("sessions where query:twice-6", 7),
+        (
+            "sessions where query:twice-6 query:twice-3 query:project",
+            7,
+        ),
+    ] {
+        for page_size in [1, 500] {
+            let bindings = unread(&bindings);
+            let options = crate::Options {
+                page_size: Some(page_size),
+                ..crate::Options::fixture(clock.clone(), vec!["codex".into()])
+            };
+            let (_, reads) = counted(|| prepare(text, &bindings).unwrap().bound(&options).unwrap());
+            assert_eq!(reads.parses, 1 + definitions, "{text}: {reads:?}");
+            // Two binds for the query and for each definition, two for the
+            // spliced query, whose text is written once; the execution writes
+            // its own twice. Upper bounds let preparation get cheaper without
+            // changing this test.
+            assert!(
+                reads.binds <= 2 * (1 + definitions) + 2 && reads.formats <= 3,
+                "{text}: {reads:?}"
+            );
+        }
+    }
+    let objects = prepare("sessions where repo:morrow origin:codex", &bindings)
+        .unwrap()
+        .query_objects()
+        .unwrap();
+    let (_, reads) = counted(|| rerun(&objects, BTreeMap::new()).unwrap());
+    assert!(
+        reads.parses == 1 && reads.binds <= 2 && reads.formats == 0,
+        "re-run: {reads:?}"
+    );
 }

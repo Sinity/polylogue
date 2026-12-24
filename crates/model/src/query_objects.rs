@@ -1,69 +1,32 @@
 //! Immutable queries and the bindings of their executions.
 
 use crate::{ReadPosition, Timestamp, authorship::Authorship};
-use query_language::{
-    ast::Query,
-    catalog::{OutputSchema, OutputSource},
-    cursor::CursorContext,
-    identity::QueryId,
-    time::ClockWire,
-};
+use query_language::{cursor::CursorContext, identity::QueryId, time::ClockWire};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Semantic source declaration captured with a query.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct SourceOutput {
-    pub source: OutputSource,
-    pub schema: OutputSchema,
-}
-impl SourceOutput {
-    pub fn catalog_output(&self) -> query_language::catalog::SourceOutput {
-        query_language::catalog::SourceOutput {
-            source: self.source.clone(),
-            schema: self.schema.clone(),
-        }
-    }
-}
-
-/// Semantic identity excludes display names and the clock of an execution.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One stored query. Its identity covers what it means, not the names it was
+/// asked with or when it ran. The saved queries it names are stored queries of
+/// their own.
+#[derive(Debug, Clone, PartialEq)]
 pub struct QueryObject {
     pub id: QueryId,
+    /// The canonical text, which names saved queries by their identity. It is
+    /// the only stored form of the query: running it again reads this text.
+    pub text: String,
     pub normal_form: serde_json::Value,
     pub parameters: BTreeMap<String, String>,
-    /// The canonical tree. Its text is formatted from it and parsed again
-    /// wherever positions in it are needed; its own spans are never read.
-    pub query: Query,
-    pub source_outputs: Vec<SourceOutput>,
-    pub definitions: Vec<SavedQueryDefinition>,
-    pub dependencies: Vec<QueryId>,
     pub edges: Vec<QueryEdge>,
 }
 
-/// The complete semantic body of a dependency, addressed by its own hash.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The revision a saved name stood for when a query was bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SavedQueryDefinition {
-    pub query_id: QueryId,
-    pub normal_form: serde_json::Value,
-    pub parameters: BTreeMap<String, String>,
-    /// The canonical tree, as in [`QueryObject::query`].
-    pub query: Query,
-    pub source_outputs: Vec<SourceOutput>,
-}
-
-/// A saved definition as it was bound, including its actual syntax.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FrozenDefinition {
+pub struct ResolvedDefinition {
     pub name: String,
-    pub root: String,
     pub revision: String,
+    pub root: String,
     pub query_id: QueryId,
-    pub ast: Query,
 }
 
 /// Repository paths and the keys of the repositories recorded there, captured
@@ -94,26 +57,20 @@ pub struct QueryExecutionOptions {
     pub ranking_identity: Option<String>,
 }
 
-/// Rebinding uses these captured inputs, never current names or the wall clock.
+/// What a run was asked and resolved. Running it again reads the stored query
+/// `context.query` names, and never current names or the wall clock.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RerunBinding {
-    pub bound_ast: Query,
-    pub source_outputs: Vec<SourceOutput>,
-    pub definitions: Vec<FrozenDefinition>,
+    pub definitions: Vec<ResolvedDefinition>,
     pub context: CursorContext<ClockWire>,
     pub access_fingerprint: Option<String>,
     pub original_text: String,
-    /// The archive's fields the query names, as they were at the run.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub asked: BTreeMap<String, crate::annotation::fields::Shape>,
 }
 
 impl PartialEq for RerunBinding {
     fn eq(&self, other: &Self) -> bool {
-        self.bound_ast == other.bound_ast
-            && self.source_outputs == other.source_outputs
-            && self.definitions == other.definitions
+        self.definitions == other.definitions
             && self.context.query == other.context.query
             && self.context.clock == other.context.clock
             && self.context.resolved_times == other.context.resolved_times
@@ -122,7 +79,6 @@ impl PartialEq for RerunBinding {
             && self.context.versions == other.context.versions
             && self.access_fingerprint == other.access_fingerprint
             && self.original_text == other.original_text
-            && self.asked == other.asked
     }
 }
 
@@ -213,6 +169,10 @@ run_outcomes! {
 }
 
 /// One accepted execution. Authorship is computed at the daemon boundary.
+///
+/// `binding_hash` and `record_hash` cover the record as it was accepted. A run
+/// from before queries were stored as text was hashed with its syntax tree, so
+/// its hashes are read from their columns and never computed again.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QueryRun {
@@ -348,6 +308,30 @@ fn metadata_hash(tag: &str, value: &impl Serialize) -> Result<crate::BlobHash, s
     canonical_json::canonical_hash(tag, value)
         .map(|hash| crate::BlobHash(*hash.as_bytes()))
         .map_err(serde::ser::Error::custom)
+}
+
+stored_names! {
+    /// Why a record of an earlier form could not be brought to this one. Its
+    /// original bytes are kept.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Unreadable {
+        /// The record is damaged or of a form no release wrote.
+        Damaged => "damaged",
+        /// The query names something that is gone, so it has no text now.
+        NoText => "no_text",
+        /// The declarations changed, so its text is another query now.
+        OtherMeaning => "other_meaning",
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Damaged => "its record is damaged",
+            Self::NoText => "it uses a unit or field that no longer exists",
+            Self::OtherMeaning => "its text means something else in this version",
+        })
+    }
 }
 
 /// Composition is recorded in semantic query coordinates, not mutable names.

@@ -5,7 +5,7 @@ use crate::{
     selection::{Plan, ProvisionalQueries},
     user_writes::PreparationContext,
 };
-use polylogue_query::{QueryError, plan::CheckedQuery};
+use polylogue_query::QueryError;
 use query_language::identity::QueryId;
 
 pub(crate) struct SavedPreparation<'a> {
@@ -41,18 +41,13 @@ impl<'a> SavedPreparation<'a> {
         Ok(plan)
     }
     fn saved_plan(&mut self, hash: QueryId) -> Result<Plan> {
-        let stored = crate::query_objects::query_object_on(self.original, &hash.to_string())?;
-        let checked = match stored {
-            Some(object) => CheckedQuery::check(object)?,
-            None => self.pending.object(hash).cloned().ok_or_else(|| {
-                StoreError::ReferenceUnavailable {
-                    reference: format!("query:{hash}"),
-                    reason: "the saved query object is missing".into(),
-                }
-            })?,
-        };
-        self.pending.keep(checked.clone())?;
-        Ok(checked.into_plan())
+        let (original, authored) = (self.original, self.authored);
+        crate::selection::stored_plan(original, authored, Some(self.pending), hash)?.ok_or_else(
+            || StoreError::ReferenceUnavailable {
+                reference: format!("query:{hash}"),
+                reason: "the saved query object is missing".into(),
+            },
+        )
     }
     fn denominator(&mut self, reference: Option<&str>) -> Result<Option<QueryId>> {
         reference

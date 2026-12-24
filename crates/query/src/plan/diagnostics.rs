@@ -75,11 +75,6 @@ impl Diagnostics {
     }
 }
 
-/// A stored tree has semantic syntax and no original source coordinates.
-pub(crate) fn clear_spans(query: &mut Query) {
-    map_spans(query, |span| *span = Span::default());
-}
-
 fn map_spans(query: &mut Query, map: impl Fn(&mut Span)) {
     walk(
         query,

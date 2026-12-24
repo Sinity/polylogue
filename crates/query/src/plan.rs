@@ -1,32 +1,24 @@
 //! A bound query keeps its source references instead of replacing identity with a plan hash.
 use crate::{Bindings, QueryError, ast::*};
+use polylogue_model::query_objects::{QueryObject, RerunBinding, ResolvedDefinition};
 use query_language::{
     bind::BoundQuery,
     catalog::{Catalog, OutputSource, SourceOutput},
     identity::QueryId,
 };
-use serde::Serialize;
 use std::collections::BTreeMap;
 mod diagnostics;
 mod objects;
 mod values;
 pub(crate) use diagnostics::Diagnostics;
 pub use objects::{
-    CheckedQuery, catalog_fingerprint, query_id_from_reference, referenced_query_ids,
-    referenced_saved_names, referenced_saved_results, rerun, rerun_binding,
+    catalog_fingerprint, check_declarations, edges, query_id_from_reference, referenced_query_ids,
+    referenced_saved_names, referenced_saved_results, rerun,
 };
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize)]
-pub struct ResolvedDefinition {
-    pub name: String,
-    pub revision: String,
-    pub root: String,
-    pub query_id: QueryId,
-}
 #[derive(Clone, Debug)]
 pub struct Plan {
-    saved_object: Option<Arc<polylogue_model::query_objects::QueryObject>>,
     original: Arc<BoundQuery>,
     expanded: Arc<BoundQuery>,
     expanded_text: String,
@@ -36,7 +28,8 @@ pub struct Plan {
     catalog: Arc<Catalog>,
     definitions: Vec<ResolvedDefinition>,
     bindings: Bindings,
-    saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition>,
+    /// The saved queries it names, each after those it names itself.
+    saved_definitions: Vec<Arc<Plan>>,
     identity_catalog: Arc<Catalog>,
     query_id: QueryId,
 }
@@ -60,8 +53,24 @@ impl Plan {
     pub fn bindings(&self) -> &Bindings {
         &self.bindings
     }
-    pub fn query_object(&self) -> Result<polylogue_model::query_objects::QueryObject, QueryError> {
+    pub fn query_object(&self) -> Result<QueryObject, QueryError> {
         objects::from_plan(self)
+    }
+    /// What is stored to run this query again: the saved queries it names,
+    /// then the query itself.
+    pub fn query_objects(&self) -> Result<Vec<QueryObject>, QueryError> {
+        self.saved_definitions
+            .iter()
+            .map(|saved| saved.query_object())
+            .chain([self.query_object()])
+            .collect()
+    }
+    /// This stored query as the run `binding` asked it: in its own words, with
+    /// the names it resolved then.
+    pub fn asked_by(mut self, binding: &RerunBinding) -> Self {
+        self.text.clone_from(&binding.original_text);
+        self.definitions.clone_from(&binding.definitions);
+        self
     }
     /// The expanded query bound whole for one execution: times resolved
     /// against its clock, its columns, origins and conversation resolver.
@@ -173,19 +182,7 @@ impl Plan {
     }
     /// The saved query invoked as a whole, including typed arguments.
     pub fn saved_source(&self) -> Option<&str> {
-        let query = self.original.query();
-        if query.transforms.is_empty()
-            && query.attach.is_empty()
-            && let Source::Saved {
-                name,
-                condition: None,
-                ..
-            } = &query.source
-        {
-            Some(name)
-        } else {
-            None
-        }
+        whole_saved_name(self.original.query())
     }
     pub fn catalog(&self) -> &Arc<Catalog> {
         &self.catalog
@@ -206,6 +203,18 @@ impl Plan {
     }
 }
 
+/// The saved name a query consists of, arguments aside.
+pub fn whole_saved_name(query: &Query) -> Option<&str> {
+    match &query.source {
+        Source::Saved {
+            name,
+            condition: None,
+            ..
+        } if query.transforms.is_empty() && query.attach.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
 pub fn prepare(text: &str, options: &Bindings) -> Result<Plan, QueryError> {
     let query = crate::parse::with_catalog(text, &options.catalog())?;
     prepare_parsed(text, query, options)
@@ -214,13 +223,16 @@ pub fn prepare(text: &str, options: &Bindings) -> Result<Plan, QueryError> {
 /// Bind the syntax whose names were resolved on the supplying snapshot.
 /// Keep the original text for diagnostics, including inside saved definitions.
 pub fn prepare_parsed(text: &str, query: Query, options: &Bindings) -> Result<Plan, QueryError> {
-    prepare_inner(text, query, options, &mut Vec::new())
+    prepare_inner(text, query, options, &mut Vec::new(), &mut BTreeMap::new())
 }
 fn prepare_inner(
     text: &str,
     mut query: Query,
     options: &Bindings,
     stack: &mut Vec<String>,
+    // The definitions already planned for this query: each is planned once,
+    // however many others name it.
+    planned: &mut BTreeMap<String, Arc<Plan>>,
 ) -> Result<Plan, QueryError> {
     query_language::depth::deeper(|| {
         let mut catalog = options.catalog();
@@ -248,8 +260,7 @@ fn prepare_inner(
             },
         )?;
         let mut definitions = Vec::new();
-        let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =
-            Vec::new();
+        let mut saved_definitions: Vec<Arc<Plan>> = Vec::new();
         let mut identities = BTreeMap::<String, QueryId>::new();
         let mut splices_saved_source = false;
         walk(
@@ -307,65 +318,51 @@ fn prepare_inner(
             }
             crate::compile::source::refuse_cycle(&name, stack, 0)?;
             let definition = crate::compile::saved_definition(&name, &options.saved)?;
-            if let crate::SavedQueryBody::Available {
-                object: Some(object),
-                ..
-            } = &definition.body
-            {
-                let (node, dependency_nodes) =
-                    object.definition_with_dependencies(definition.hash)?;
-                for node in std::iter::once(node).chain(dependency_nodes) {
-                    if !saved_definitions
-                        .iter()
-                        .any(|existing| existing.query_id == node.query_id)
-                    {
-                        saved_definitions.push(node);
+            let hash = definition.hash.to_string();
+            let nested = match planned.get(&hash) {
+                Some(nested) => nested.clone(),
+                None => {
+                    stack.push(name.clone());
+                    let body = definition.executable_text()?;
+                    let syntax = definition.tree(&options.catalog())?;
+                    let nested = prepare_inner(body, syntax, options, stack, planned)?;
+                    stack.pop();
+                    if nested.query_id != definition.hash {
+                        return Err(QueryError::invalid(format!(
+                            "saved query {name:?} differs from its declared hash"
+                        )));
                     }
+                    let nested = Arc::new(nested);
+                    planned.insert(hash, nested.clone());
+                    nested
                 }
-                definitions.push(ResolvedDefinition {
-                    name: name.clone(),
-                    revision: definition.revision.clone(),
-                    root: definition.root.clone(),
-                    query_id: definition.hash,
-                });
-                identities.insert(name, definition.hash);
-                continue;
-            }
-            stack.push(name.clone());
-            let body = definition.executable_text()?;
-            let syntax = crate::parse::with_catalog(body, &options.catalog())?;
-            let nested = prepare_inner(body, syntax, options, stack)?;
-            stack.pop();
-            if nested.query_id != definition.hash {
-                return Err(QueryError::invalid(format!(
-                    "saved query {name:?} differs from its declared hash"
-                )));
-            }
-            let object = nested.query_object()?;
-            saved_definitions.push(objects::root_definition(&object));
-            for dependency in object.definitions {
-                if !saved_definitions
-                    .iter()
-                    .any(|known| known.query_id == dependency.query_id)
-                {
-                    saved_definitions.push(dependency);
-                }
-            }
+            };
             definitions.push(ResolvedDefinition {
                 name: name.clone(),
                 revision: definition.revision.clone(),
                 root: definition.root.clone(),
                 query_id: nested.query_id,
             });
-            for definition in nested.definitions {
-                if !definitions
-                    .iter()
-                    .any(|d| d.name == definition.name && d.revision == definition.revision)
+            for definition in &nested.definitions {
+                // A stored text names its dependencies by identity: no name
+                // was resolved there.
+                if definition.name != definition.query_id.to_string()
+                    && !definitions
+                        .iter()
+                        .any(|d| d.name == definition.name && d.revision == definition.revision)
                 {
-                    definitions.push(definition);
+                    definitions.push(definition.clone());
                 }
             }
             identities.insert(name, nested.query_id);
+            for saved in nested.saved_definitions.iter().chain([&nested]) {
+                if !saved_definitions
+                    .iter()
+                    .any(|known| known.query_id == saved.query_id)
+                {
+                    saved_definitions.push(saved.clone());
+                }
+            }
         }
         walk(
             &mut identity,
@@ -422,7 +419,6 @@ fn prepare_inner(
             .saved_results
             .retain(|name, _| !aliases.contains_key(name));
         Ok(Plan {
-            saved_object: None,
             expanded,
             expanded_text,
             diagnostics,
