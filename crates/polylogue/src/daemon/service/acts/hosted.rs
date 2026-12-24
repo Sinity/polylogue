@@ -1,6 +1,6 @@
 //! Messages over a control connection Polylogue holds, and what connecting
 //! to surviving hosts at start settles.
-use super::record::{Waiting, hosted_facts, now, record_outcome, report_outcome, worker};
+use super::record::{hosted_facts, now, record_outcome, report_outcome, worker};
 use super::running::{Reach, session_state};
 use crate::daemon::service::{Daemon, Failure};
 use crate::hosting::SendFailure;
@@ -10,7 +10,7 @@ use polylogue_model::live::channel::Channel;
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, SessionId};
 use polylogue_reading::operation::Invocation;
 
-pub(crate) fn check_hosted_send(
+pub(super) fn check_hosted_send(
     d: &Daemon,
     session: &SessionId,
     reach: Option<&Reach>,
@@ -50,7 +50,6 @@ pub(super) fn check_send_deadline(
 /// Submits a new hosted message and records the result before confirming
 /// a direct submission. On loss of the connection after writing began,
 /// the prepared record still prevents a retry from submitting it again.
-/// Answers where the message waits when the connection queued it.
 pub(super) fn protocol_send(
     d: &Daemon,
     invocation: &Invocation,
@@ -58,7 +57,7 @@ pub(super) fn protocol_send(
     delivery: &str,
     pack: &str,
     hosted_before: Option<polylogue_model::Timestamp>,
-) -> Result<Waiting, Failure> {
+) -> Result<(), Failure> {
     let channel = Some(Channel::Protocol);
     let check = |before| {
         invocation
@@ -83,7 +82,7 @@ pub(super) fn protocol_send(
                 delivery,
                 DeliveryFacts::not_sent(reason, channel),
             )?;
-            return Ok(Waiting::Nowhere);
+            return Ok(());
         }
     }
     let before_submit = hosted_before.map(|before| move || check(before));
@@ -94,12 +93,12 @@ pub(super) fn protocol_send(
         .acts
         .host_send(session, pack, delivery, hosted_before.zip(check))
     {
-        Ok(false) => return Ok(Waiting::HostQueue),
+        // The connection holds it behind the running prompt.
+        Ok(false) => return Ok(()),
         sent => sent.map(|_| ()),
     };
     let facts = hosted_facts(sent, "sent over the hosted connection", "submission");
-    record_outcome(d, invocation, delivery, facts)?;
-    Ok(Waiting::Nowhere)
+    record_outcome(d, invocation, delivery, facts)
 }
 
 /// Settles what the hosted sessions connected again at start can tell:
@@ -135,7 +134,7 @@ pub(super) fn settle_start(
     start: &str,
 ) -> Result<(), Failure> {
     let session = &reattached.session;
-    let Some(accepted) = d.writer().archive().accepted_delivery(start)? else {
+    let Some(accepted) = d.writer().archive().accepted_act(start)? else {
         if reattached.submitted.is_some_and(|count| count > 0) {
             return Err(Failure::internal(format!(
                 "the host for {session} has submitted work without a matching start"
@@ -149,7 +148,8 @@ pub(super) fn settle_start(
         return Ok(());
     };
     let unresolved = accepted
-        .delivery
+        .deliveries
+        .first()
         .is_some_and(|record| record.outcome().is_none());
     if unresolved
         && !reattached.accepted.iter().any(|id| id == start)
@@ -182,12 +182,7 @@ pub(super) fn recover_host_submission(
     session: &SessionId,
     delivery: &str,
 ) -> Result<(), Failure> {
-    let Some(prepared) = d
-        .writer()
-        .archive()
-        .accepted_delivery(delivery)?
-        .and_then(|accepted| accepted.delivery)
-    else {
+    let Some(prepared) = d.writer().archive().delivery(delivery)? else {
         return Ok(());
     };
     if prepared.prepared.sender == DeliverySender::Act

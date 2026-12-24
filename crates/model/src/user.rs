@@ -291,6 +291,13 @@ pub enum UserWrite {
         targets: Vec<crate::Reference>,
         reason: Option<String>,
     },
+    /// A message with its delivery to every recipient, refused and missing
+    /// ones included. The message annotation has the request's own ID and
+    /// the deliveries [`UserWrite::sent_id`], so each text can name both.
+    Send {
+        message: Box<crate::annotation::NewAnnotation>,
+        deliveries: Vec<Delivery>,
+    },
     /// Text queued for a recipient before it is handed over (a message in
     /// the mailbox, an act about to be sent), with its exact text.
     Deliver(Delivery),
@@ -403,6 +410,11 @@ pub struct LeftOut {
 }
 
 impl UserWrite {
+    /// The ID of delivery `n`, from zero, of the [`UserWrite::Send`] `request`.
+    pub fn sent_id(request: &str, n: usize) -> String {
+        format!("{request}-{n}")
+    }
+
     /// One event on the delivery `delivery`.
     pub fn delivery_event(
         delivery: impl Into<String>,

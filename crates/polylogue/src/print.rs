@@ -403,39 +403,77 @@ pub fn brief(answer: &crate::brief::BriefReply, _style: TextStyle) -> String {
     polylogue_render::terminal::escape(&answer.prepared.text)
 }
 
-/// One session's delivery of an act: where it went and what came of it.
-fn delivered(out: &mut String, act: &str, delivered: &protocol::acts::DeliveredSession) {
-    write!(out, "{act} {}", delivered.session).expect("writing to a String");
-    if let Some(delivery) = &delivered.delivery {
-        write!(out, " (delivery:{delivery})").expect("writing to a String");
+/// What came of one act on one session, without its undo line.
+fn act_report(out: &mut String, report: &protocol::acts::ActReport) {
+    use protocol::acts::{Act, ActOutcome::*};
+    let session = &report.session;
+    let mut line = match (report.act, &report.briefed_from) {
+        (Act::Message, _) => {
+            let action = match report.outcome {
+                Delivered => "sent to",
+                InConversation => "seen in the conversation of",
+                Started => "started a run for",
+                Prepared | Queued => "held message for",
+                NotSent => "could not send to",
+                Unknown => "could not confirm delivery to",
+                Cancelled => "cancelled message to",
+            };
+            format!("{action} {session}")
+        }
+        (Act::Answer, _) => format!("answered {}", report.request.as_deref().unwrap_or_default()),
+        (Act::Interrupt, _) => format!("interrupted {session}"),
+        (Act::Start, None) => format!("started {session}"),
+        (Act::Start, Some(source)) => format!("continued {source} in {session}"),
+    };
+    line.push_str(&format!(
+        " (delivery:{}): {}",
+        report.delivery,
+        name_of(&report.outcome)
+    ));
+    if let Some(channel) = &report.channel {
+        line.push_str(&format!(" through {}", name_of(channel)));
     }
-    write!(out, ": {}", name_of(&delivered.outcome)).expect("writing to a String");
-    if let Some(channel) = &delivered.channel {
-        write!(out, " through {}", name_of(channel)).expect("writing to a String");
+    if let Some(role) = &report.role {
+        line.push_str(&format!(", a new instance of the role {role}"));
     }
-    if let Some(role) = &delivered.started {
-        write!(out, ", a new instance of the role {role}").expect("writing to a String");
+    if let Some(at) = &report.at {
+        line.push_str(&format!(", from {at}"));
     }
-    if let Some(reason) = &delivered.reason {
-        write!(out, "; {reason}").expect("writing to a String");
+    if let Some(cancellation) = &report.cancellation {
+        line.push_str(&format!(
+            "; no matching permission option (offered: {})",
+            if cancellation.options.is_empty() {
+                "none".into()
+            } else {
+                cancellation.options.join(", ")
+            }
+        ));
     }
-    if let Some(note) = &delivered.note {
-        write!(out, "; {note}").expect("writing to a String");
+    if let Some(reason) = &report.reason {
+        line.push_str(&format!("; {reason}"));
     }
-    out.push('\n');
+    if let Some(note) = &report.note {
+        line.push_str(&format!("; {note}"));
+    }
+    writeln!(out, "{line}").expect("writing to a String");
+    match (
+        report.stop_source.as_ref().map(|answer| &answer.outcome),
+        &report.briefed_from,
+    ) {
+        (Some(command_surface::Outcome::Ok(stopped)), _) => act_report(out, stopped),
+        (Some(command_surface::Outcome::Error(error)), Some(source)) => {
+            writeln!(out, "interrupting {source} failed: {}", error.message)
+                .expect("writing to a String");
+        }
+        _ => {}
+    }
 }
 
 /// A web chat's turn, held as a chat action.
-fn chat_turn(out: &mut String, act: &str, answer: &protocol::browser::ChatAnswer) {
-    writeln!(
-        out,
-        "{act} a web chat turn: {}",
-        polylogue_render::terminal::json(
-            &serde_json::to_value(answer).expect("typed answer serializes"),
-            false
-        )
-    )
-    .expect("writing to a String");
+fn chat_turn(out: &mut String, answer: &protocol::browser::ChatAnswer) {
+    let turn = serde_json::to_value(answer).expect("typed answer serializes");
+    let turn = polylogue_render::terminal::json(&turn, false);
+    writeln!(out, "web chat turn: {turn}").expect("writing to a String");
 }
 
 /// `send`: each session reached and each skipped, with its line.
@@ -446,24 +484,16 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
         match reached {
             SendTarget::Session(sent) => {
                 for one in &sent.deliveries {
-                    use protocol::acts::ActOutcome::*;
-                    let action = match one.outcome {
-                        Delivered => "sent to",
-                        InConversation => "seen in the conversation of",
-                        Started => "started a run for",
-                        Prepared | Queued => "held message for",
-                        NotSent => "could not send to",
-                        Unknown => "could not confirm delivery to",
-                        Cancelled => "cancelled message to",
-                    };
-                    delivered(&mut out, action, one);
+                    act_report(&mut out, one);
                 }
                 if let Some(message) = &sent.message {
                     writeln!(out, "message annotation:{message}").expect("writing to a String");
                 }
-                writeln!(out, "undo: {}", sent.undo).expect("writing to a String");
+                if let Some(one) = sent.deliveries.first() {
+                    writeln!(out, "undo: {}", one.undo).expect("writing to a String");
+                }
             }
-            SendTarget::WebChat(answer) => chat_turn(&mut out, "sent", answer),
+            SendTarget::WebChat(answer) => chat_turn(&mut out, answer),
         }
     }
     for skipped in &report.skipped {
@@ -481,118 +511,16 @@ pub fn sent(report: &protocol::acts::SendReport, _style: TextStyle) -> String {
     polylogue_render::terminal::escape(&out)
 }
 
-/// What `answer`, `interrupt` or `resume --in` did to one session.
+/// What `start`, `answer`, `interrupt` or `resume --in` did to one session.
 pub fn act(acted: &protocol::acts::ActReply, _style: TextStyle) -> String {
     use protocol::acts::ActReply;
     let mut out = String::new();
     match acted {
-        ActReply::Answered(answered) => {
-            write!(
-                out,
-                "answered {} (delivery:{}): {}",
-                answered.request,
-                answered.delivery,
-                name_of(&answered.outcome),
-            )
-            .expect("writing to a String");
-            if let Some(channel) = &answered.channel {
-                write!(out, " through {}", name_of(channel)).expect("writing to a String");
-            }
-            if let Some(cancellation) = &answered.cancellation {
-                write!(
-                    out,
-                    "; no matching permission option (offered: {})",
-                    if cancellation.options.is_empty() {
-                        "none".into()
-                    } else {
-                        cancellation.options.join(", ")
-                    }
-                )
-                .expect("writing to a String");
-            }
-            if let Some(note) = &answered.note {
-                write!(out, "; {note}").expect("writing to a String");
-            }
-            writeln!(out, "\nundo: {}", answered.undo).expect("writing to a String");
+        ActReply::Session(report) => {
+            act_report(&mut out, report);
+            writeln!(out, "undo: {}", report.undo).expect("writing to a String");
         }
-        ActReply::Interrupted(interrupted) => {
-            write!(
-                out,
-                "interrupted {} (delivery:{}): {} through {}",
-                interrupted.session,
-                interrupted.delivery,
-                name_of(&interrupted.outcome),
-                name_of(&interrupted.channel),
-            )
-            .expect("writing to a String");
-            if let Some(note) = &interrupted.note {
-                write!(out, "; {note}").expect("writing to a String");
-            }
-            writeln!(out, "\nundo: {}", interrupted.undo).expect("writing to a String");
-        }
-        ActReply::Continued(continued) => {
-            write!(
-                out,
-                "continued {} in {} (delivery:{}): {}, hosted",
-                continued.briefed_from,
-                continued.session,
-                continued.delivery,
-                name_of(&continued.outcome)
-            )
-            .expect("writing to a String");
-            if let Some(at) = &continued.at {
-                write!(out, ", from {at}").expect("writing to a String");
-            }
-            if let Some(note) = &continued.note {
-                write!(out, "; {note}").expect("writing to a String");
-            }
-            out.push('\n');
-            match continued.stop_source.as_ref().map(|answer| &answer.outcome) {
-                Some(command_surface::Outcome::Ok(interrupted)) => {
-                    writeln!(out, "interrupted {}", interrupted.session)
-                        .expect("writing to a String");
-                }
-                Some(command_surface::Outcome::Error(error)) => {
-                    writeln!(
-                        out,
-                        "interrupting {} failed: {}",
-                        continued.briefed_from, error.message
-                    )
-                    .expect("writing to a String");
-                }
-                _ => {}
-            }
-            writeln!(out, "undo: {}", continued.undo).expect("writing to a String");
-        }
-        ActReply::WebChat(answer) => chat_turn(&mut out, "answered", answer),
-    }
-    polylogue_render::terminal::escape(&out)
-}
-
-/// `start`: the session started, or the web chat's new conversation.
-pub fn start(reply: &protocol::acts::StartReply, _style: TextStyle) -> String {
-    use protocol::acts::StartReply;
-    let mut out = String::new();
-    match reply {
-        StartReply::Hosted(started) => {
-            write!(
-                out,
-                "started {} (delivery:{}): {}, hosted through {}",
-                started.session,
-                started.delivery,
-                name_of(&started.outcome),
-                name_of(&started.channel)
-            )
-            .expect("writing to a String");
-            if let Some(role) = &started.role {
-                write!(out, " as the role {role}").expect("writing to a String");
-            }
-            if let Some(note) = &started.note {
-                write!(out, "; {note}").expect("writing to a String");
-            }
-            writeln!(out, "\nundo: {}", started.undo).expect("writing to a String");
-        }
-        StartReply::WebChat(answer) => chat_turn(&mut out, "started", answer),
+        ActReply::WebChat(answer) => chat_turn(&mut out, answer),
     }
     polylogue_render::terminal::escape(&out)
 }

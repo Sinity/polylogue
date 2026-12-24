@@ -1,7 +1,7 @@
 //! Headless resumes: one run per session at a time, each queued run decided
 //! from whether its session runs by then.
 use super::mailbox::transfer;
-use super::record::{Waiting, consume, record_outcome, report_outcome, worker};
+use super::record::{consume, record_outcome, report_outcome, worker};
 use super::running::{Running, running};
 use crate::daemon::service::{Daemon, Failure};
 use crate::live_acts::ResumeRun;
@@ -22,7 +22,7 @@ pub(super) fn resume_send(
     session: &SessionId,
     delivery: &str,
     pack: &str,
-) -> Result<Waiting, Failure> {
+) -> Result<(), Failure> {
     let argv = crate::live_acts::headless_resume(session, pack);
     let cwd = d
         .reads
@@ -62,12 +62,12 @@ pub(super) fn resume_send(
                 ),
             )?;
             match d.acts.resume(run) {
-                Ok(None) => return Ok(Waiting::Resume),
+                Ok(None) => return Ok(()),
                 Ok(Some(started)) => match started.recv() {
-                    Ok(Ok(())) => return Ok(Waiting::Nowhere),
+                    Ok(Ok(())) => return Ok(()),
                     Ok(Err(message)) => NotSentReason::Failed { message },
                     Err(error) => {
-                        record_outcome(
+                        return record_outcome(
                             d,
                             invocation,
                             delivery,
@@ -78,8 +78,7 @@ pub(super) fn resume_send(
                                     "the resume worker stopped before confirming launch: {error}"
                                 ),
                             ),
-                        )?;
-                        return Ok(Waiting::Nowhere);
+                        );
                     }
                 },
                 Err(message) => NotSentReason::Failed { message },
@@ -91,8 +90,7 @@ pub(super) fn resume_send(
         invocation,
         delivery,
         DeliveryFacts::not_sent(reason, Some(Channel::Resume)),
-    )?;
-    Ok(Waiting::Nowhere)
+    )
 }
 
 /// Runs a session's resumed run, then each run queued behind it.

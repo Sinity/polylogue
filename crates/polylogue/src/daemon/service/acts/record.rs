@@ -1,11 +1,10 @@
 //! What an act's delivery records: accepting it, the outcome its channel
 //! reported, and the reply every act and every repeat of it derives from that
 //! record.
-use super::control::STANDING_NOTE;
-use super::start::FirstTurn;
+use super::recipients::role_of;
 use crate::daemon::service::{Daemon, Failure, authored_preparation};
 use crate::hosting::SendFailure;
-use crate::protocol::acts::{ActOutcome, AnswerCancellation, DeliveredSession, NotSentReason};
+use crate::protocol::acts::{Act, ActOutcome, ActReport, AnswerCancellation, NotSentReason};
 use command_surface::Answer;
 use polylogue_model::authored::{DeliveryFacts, DeliveryRecord};
 use polylogue_model::delivery::Control;
@@ -130,19 +129,40 @@ pub(super) fn accepted_act(
     request_id: &str,
     event: DeliveryEvent,
 ) -> Result<Option<DeliveryRecord>, Failure> {
-    let Some(accepted) = d.writer().archive().accepted_delivery(request_id)? else {
+    let Some(accepted) = d.writer().archive().accepted_act(request_id)? else {
         return Ok(None);
     };
-    if accepted.request.authorship != invocation.authorship
-        || !matches!(accepted.request.write, UserWrite::Deliver(_))
-    {
+    if accepted.request.authorship != invocation.authorship {
         return Err(conflict(request_id));
     }
-    accepted
-        .delivery
-        .filter(|record| record.prepared.event == event)
-        .map(Some)
-        .ok_or_else(|| conflict(request_id))
+    match (
+        accepted.request.write,
+        accepted.deliveries.into_iter().next(),
+    ) {
+        (UserWrite::Deliver(_), Some(record)) if record.prepared.event == event => Ok(Some(record)),
+        _ => Err(conflict(request_id)),
+    }
+}
+
+/// The deliveries of the message a request ID already accepted. Sends
+/// accepted before a message and its deliveries were one request have none
+/// under the ID itself; their deliveries are found by theirs.
+pub(super) fn accepted_send(
+    d: &Daemon,
+    invocation: &Invocation,
+    request_id: &str,
+) -> Result<Option<Vec<DeliveryRecord>>, Failure> {
+    let writer = d.writer();
+    let archive = writer.archive();
+    Ok(match archive.accepted_act(request_id)? {
+        Some(accepted) if accepted.request.authorship != invocation.authorship => {
+            return Err(conflict(request_id));
+        }
+        Some(accepted) => {
+            matches!(accepted.request.write, UserWrite::Send { .. }).then_some(accepted.deliveries)
+        }
+        None => Some(archive.separate_deliveries(request_id)?).filter(|sent| !sent.is_empty()),
+    })
 }
 
 /// The record of a delivery this act has just accepted, read back with
@@ -150,20 +170,8 @@ pub(super) fn accepted_act(
 pub(super) fn act_record(d: &Daemon, delivery: &str) -> Result<DeliveryRecord, Failure> {
     d.writer()
         .archive()
-        .accepted_delivery(delivery)?
-        .and_then(|accepted| accepted.delivery)
+        .delivery(delivery)?
         .ok_or_else(|| Failure::internal(format!("the accepted act {delivery} has no record")))
-}
-
-/// The note a repeated request's reply carries beside its outcome's own.
-pub(super) fn repeat_note(at: polylogue_model::Timestamp, note: Option<String>) -> Option<String> {
-    let repeat = format!(
-        "repeats the act this request ID accepted at {at}; nothing was sent again (a new request ID acts again)"
-    );
-    Some(match note {
-        Some(note) => format!("{note}; {repeat}"),
-        None => repeat,
-    })
 }
 
 pub(super) fn outcome_request(
@@ -219,220 +227,191 @@ pub(super) fn refused(
     }
 }
 
-/// Where an act with no deciding event waits now, which says what its lack
-/// of events means.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waiting {
-    /// In the session's mailbox until its hook claims it.
-    Mailbox,
-    /// In a hosted connection's queue behind the running prompt.
-    HostQueue,
-    /// Behind the session's running headless resume.
-    Resume,
-    /// Nowhere: it was handed toward its channel and the daemon stopped
-    /// before the answer was committed.
-    Nowhere,
-}
-
-/// Only committed routing evidence can transfer an unspent resume. A
-/// missing child or empty queue does not establish that it never ran.
-pub(super) fn waiting_now(d: &Daemon, record: &DeliveryRecord) -> Waiting {
-    let session = record
-        .prepared
-        .recipient_id
-        .as_deref()
-        .and_then(|id| SessionId::parse(id).ok());
-    match record.prepared.channel {
-        Some(Channel::Hook) => Waiting::Mailbox,
-        Some(Channel::Resume) => {
-            let routed = |channel| {
-                record.events.iter().any(|e| {
-                    e.facts.outcome == DeliveryOutcome::Routed && e.facts.channel == Some(channel)
-                })
-            };
-            if routed(Channel::Hook) {
-                Waiting::Mailbox
-            } else if routed(Channel::Resume) {
-                Waiting::Resume
-            } else {
-                Waiting::Nowhere
-            }
-        }
-        Some(Channel::Protocol)
-            if session.is_some_and(|session| d.acts.host_queued(&session, &record.id)) =>
-        {
-            Waiting::HostQueue
-        }
-        _ => Waiting::Nowhere,
+/// What the act's record says came of it now. `repeated` marks the reply as
+/// the repeat of an accepted request.
+pub(super) fn act_report(
+    d: &Daemon,
+    record: &DeliveryRecord,
+    repeated: bool,
+) -> Result<ActReport, Failure> {
+    let mut report = report(record, |session| d.acts.host_queued(session, &record.id))?;
+    if repeated {
+        let repeat = format!(
+            "repeats the act this request ID accepted at {}; nothing was sent again (a new request ID acts again)",
+            record.at
+        );
+        report.note = Some(match report.note {
+            Some(note) => format!("{note}; {repeat}"),
+            None => repeat,
+        });
     }
+    Ok(report)
 }
 
-/// What an act's record says came of it: the channel, the outcome and its
-/// reason, cancellation or note. Every reply to an act, the first and any
-/// repeat, is derived here from the one stored record.
-pub(super) struct ActState {
-    pub(super) channel: Option<Channel>,
-    pub(super) outcome: ActOutcome,
-    pub(super) reason: Option<NotSentReason>,
-    pub(super) cancellation: Option<AnswerCancellation>,
-    pub(super) note: Option<String>,
-}
-
-pub(super) fn act_state(record: &DeliveryRecord, waiting: Waiting) -> Result<ActState, Failure> {
-    let events = &record.events;
+/// `host_queued` says whether the delivery waits in the session's hosted
+/// connection, which no record shows.
+pub(super) fn report(
+    record: &DeliveryRecord,
+    host_queued: impl Fn(&SessionId) -> bool,
+) -> Result<ActReport, Failure> {
+    let prepared = &record.prepared;
+    let session = SessionId::parse(prepared.recipient_id.as_deref().unwrap_or_default())
+        .map_err(Failure::internal)?;
+    let (act, undo) = match (&prepared.control, prepared.event) {
+        (Some(Control::Answer { .. }), _) => (Act::Answer, "none: an answer cannot be taken back"),
+        (Some(Control::Interrupt), _) => {
+            (Act::Interrupt, "none: an interrupted turn is not resumed")
+        }
+        (None, DeliveryEvent::FirstTurn) => (Act::Start, "none: interrupt it, or let it finish"),
+        (None, _) => (Act::Message, "none: a sent message cannot be taken back"),
+    };
     let deciding = record.deciding_event();
-    let state = deciding.map(|event| event.facts.outcome);
     let detail = deciding.and_then(|event| event.facts.detail.clone());
-    // The channel that last handed it over, else the one it was accepted
-    // for; one still pending in the mailbox waits for the session's hook.
-    let transferred = record.events.iter().any(|e| {
-        e.facts.outcome == DeliveryOutcome::Routed && e.facts.channel == Some(Channel::Hook)
-    });
-    let channel = match (state, waiting) {
-        _ if transferred => Some(Channel::Hook),
-        (None, Waiting::Mailbox) => Some(Channel::Hook),
-        _ => events
-            .iter()
-            .rev()
-            .find_map(|event| event.facts.channel)
-            .or(record.prepared.channel),
+    // The channel that last handed it over, else the one it was accepted for.
+    let channel = record
+        .events
+        .iter()
+        .rev()
+        .find_map(|event| event.facts.channel)
+        .or(prepared.channel);
+    let routed = |to| {
+        record.events.iter().any(|event| {
+            event.facts.outcome == DeliveryOutcome::Routed && event.facts.channel == Some(to)
+        })
+    };
+    let mailed = match prepared.channel {
+        Some(Channel::Hook) => true,
+        Some(Channel::Resume) => routed(Channel::Hook),
+        _ => false,
     };
     let resumed = channel == Some(Channel::Resume);
     let inbox = channel == Some(Channel::Inbox);
-    let answer = matches!(record.prepared.control, Some(Control::Answer { .. }));
-    let mut out = ActState {
-        channel,
-        outcome: ActOutcome::Unknown,
-        reason: None,
-        cancellation: None,
-        note: None,
-    };
-    match state {
-        Some(DeliveryOutcome::Delivered) if resumed => out.outcome = ActOutcome::Started,
-        Some(DeliveryOutcome::Delivered) => out.outcome = ActOutcome::Delivered,
-        Some(DeliveryOutcome::InConversation) => {
-            out.outcome = ActOutcome::InConversation;
-            out.note = inbox.then(|| {
+    let mut reason = None;
+    let mut cancellation = None;
+    let (outcome, note) = match deciding.map(|event| event.facts.outcome) {
+        Some(DeliveryOutcome::Delivered) if resumed => (ActOutcome::Started, None),
+        Some(DeliveryOutcome::Delivered) => (ActOutcome::Delivered, None),
+        Some(DeliveryOutcome::InConversation) => (
+            ActOutcome::InConversation,
+            inbox.then(|| {
                 "written to the session's inbox; its transcript shows the turn the harness made of it".into()
-            });
-        }
-        Some(DeliveryOutcome::Failed) => {
-            out.outcome = if resumed {
+            }),
+        ),
+        Some(DeliveryOutcome::Failed) => (
+            if resumed {
                 ActOutcome::Started
             } else {
                 ActOutcome::Delivered
-            };
-            out.note = Some(format!(
+            },
+            Some(format!(
                 "the run it started then failed: {}",
                 detail.unwrap_or_default()
-            ));
-        }
+            )),
+        ),
         Some(DeliveryOutcome::NotSent) => {
             match deciding.and_then(|event| event.facts.reason.clone()) {
                 Some(NotSentReason::Cancelled { options }) => {
-                    out.outcome = ActOutcome::Cancelled;
-                    out.cancellation = Some(AnswerCancellation { options });
+                    cancellation = Some(AnswerCancellation { options });
+                    (ActOutcome::Cancelled, None)
                 }
-                Some(reason) => {
-                    out.outcome = ActOutcome::NotSent;
-                    out.reason = Some(reason);
+                Some(why) => {
+                    reason = Some(why);
+                    (ActOutcome::NotSent, None)
                 }
                 // Recorded before reasons were typed, with text that names
                 // none exactly.
-                None => {
-                    out.outcome = ActOutcome::NotSent;
-                    out.note = Some(match detail {
+                None => (
+                    ActOutcome::NotSent,
+                    Some(match detail {
                         Some(detail) => {
                             format!("why it was not sent is not recorded; its note says: {detail}")
                         }
                         None => "why it was not sent is not recorded".into(),
-                    });
-                }
+                    }),
+                ),
             }
         }
-        Some(DeliveryOutcome::Unknown) => {
-            out.note = match (detail, inbox) {
+        Some(DeliveryOutcome::Unknown) => (
+            ActOutcome::Unknown,
+            match (detail, inbox) {
                 (Some(detail), true) => Some(format!(
                     "{detail}; the harness gives it to the session (an idle one starts a turn) as its inbound setting allows, and it is recorded in_conversation once the session's transcript shows it"
                 )),
                 (detail, _) => detail,
-            };
-        }
-        // `state` never answers `used`: no event decided it.
-        None
-        | Some(
-            DeliveryOutcome::Used
-            | DeliveryOutcome::Routed
-            | DeliveryOutcome::Tracking
-            | DeliveryOutcome::Closed
-            | DeliveryOutcome::Progress,
-        ) => match waiting {
-            Waiting::Mailbox => {
-                out.outcome = ActOutcome::Prepared;
-                out.note = Some(
-                    if answer {
-                        STANDING_NOTE
+            },
+        ),
+        // No other outcome decides a delivery. Only committed routing evidence
+        // moves an unspent resume: a missing child or an empty queue does not
+        // establish that it never ran.
+        _ => match prepared.channel {
+            _ if mailed => (
+                ActOutcome::Prepared,
+                Some(
+                    if act == Act::Answer {
+                        "applies when the session next asks for the same tool and input"
                     } else {
                         "reaches the session at its next tool result or prompt"
                     }
                     .into(),
-                );
-            }
-            Waiting::HostQueue => {
-                out.outcome = ActOutcome::Prepared;
-                out.note = Some("waits for the running prompt; recorded when it is sent".into());
-            }
-            Waiting::Resume => out.outcome = ActOutcome::Queued,
-            Waiting::Nowhere => {
-                out.note = Some(
+                ),
+            ),
+            Some(Channel::Resume) if routed(Channel::Resume) => (ActOutcome::Queued, None),
+            Some(Channel::Protocol) if host_queued(&session) => (
+                ActOutcome::Prepared,
+                Some("waits for the running prompt; recorded when it is sent".into()),
+            ),
+            _ => (
+                ActOutcome::Unknown,
+                Some(
                     "accepted and handed toward the harness, but no outcome was recorded: the daemon stopped before the harness's answer was committed"
                         .into(),
-                );
+                ),
+            ),
+        },
+    };
+    Ok(ActReport {
+        act,
+        session,
+        delivery: record.id.clone(),
+        channel,
+        outcome,
+        reason,
+        cancellation,
+        note: match note {
+            // Every answer had a channel, so the record lacks it.
+            Some(note) if act == Act::Answer && channel.is_none() => {
+                Some(format!("its channel is not recorded; {note}"))
             }
+            note => note,
         },
+        request: match &prepared.control {
+            Some(Control::Answer { request, .. }) => Some(request.clone()),
+            _ => None,
+        },
+        role: role_of(&prepared.refs).filter(|_| act == Act::Start),
+        briefed_from: None,
+        at: None,
+        stop_source: None,
+        undo: undo.into(),
+    })
+}
+
+/// The reply to a session's start, degraded (exit 5) when its first turn was
+/// not confirmed.
+pub(super) fn started(report: ActReport) -> Answer<ActReport> {
+    if report.outcome == ActOutcome::Delivered {
+        return Answer::ok(report);
     }
-    Ok(out)
-}
-
-/// One recipient's row of a send, from its delivery's record.
-pub(super) fn delivered_session(
-    session: &SessionId,
-    record: &DeliveryRecord,
-    waiting: Waiting,
-) -> Result<DeliveredSession, Failure> {
-    let state = act_state(record, waiting)?;
-    Ok(DeliveredSession {
-        session: session.clone(),
-        delivery: Some(record.id.clone()),
-        channel: state.channel,
-        outcome: state.outcome,
-        reason: state.reason,
-        note: state.note,
-        started: None,
-    })
-}
-
-/// What a first turn's reply lacks when its delivery is not confirmed.
-pub(super) fn unconfirmed(first: &FirstTurn) -> Option<String> {
-    (first.outcome != ActOutcome::Delivered).then(|| {
-        format!(
-            "the first turn of {} is {}",
-            first.session,
-            first.outcome.as_str()
-        )
-    })
-}
-
-/// A reply, degraded (exit 5) when what it reports was not confirmed.
-pub(super) fn confirmed_or_degraded<T>(reply: T, missing: Option<String>) -> Answer<T> {
-    match missing {
-        None => Answer::ok(reply),
-        Some(missing) => Answer {
-            outcome: command_surface::Outcome::Degraded {
-                value: reply,
-                missing: vec![missing],
-            },
-            envelope: Default::default(),
+    let missing = format!(
+        "the first turn of {} is {}",
+        report.session,
+        report.outcome.as_str()
+    );
+    Answer {
+        outcome: command_surface::Outcome::Degraded {
+            value: report,
+            missing: vec![missing],
         },
+        envelope: Default::default(),
     }
 }
