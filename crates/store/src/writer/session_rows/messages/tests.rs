@@ -21,6 +21,7 @@ fn parent_selection_uses_structural_and_credit_order_after_withdrawal() {
     let source = |input: &str, hash: u8, start: i64| MessageStatement {
         pk: i64::from(hash),
         message_pk: None,
+        apart: None,
         input_pk: i64::from(hash),
         input: input.to_owned(),
         chain: 1,

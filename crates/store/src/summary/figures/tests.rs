@@ -1,6 +1,8 @@
 //! Figures against answers worked out by hand.
-use crate::fixture::writer::{WriterArchive, event, message, result_block};
-use polylogue_model::{Block, ErrorReason, Json, Output, Role, ToolAction, ToolOutcome};
+use crate::fixture::writer::{WriterArchive, event, message, result_block, sid};
+use polylogue_model::{
+    Block, ErrorReason, Json, Output, Role, Session, SessionKind, ToolAction, ToolOutcome,
+};
 use serde_json::json;
 
 const MINUTE: i64 = 60_000;
@@ -98,6 +100,7 @@ fn live_lines(w: &mut WriterArchive, lines: &[(&str, i64, Json)]) {
         "/spool",
         lines.len() as u64,
         |start| Output {
+            sessions: vec![Session::new(sid("p"), SessionKind::Main)],
             events: lines
                 .into_iter()
                 .zip(start..)
@@ -105,7 +108,7 @@ fn live_lines(w: &mut WriterArchive, lines: &[(&str, i64, Json)]) {
                     let mut event = event("claude-code:p", kind, at * MINUTE, None);
                     event.range = Some((offset, offset + 1));
                     event.data = data;
-                    event
+                    event.into()
                 })
                 .collect(),
             ..Output::default()
