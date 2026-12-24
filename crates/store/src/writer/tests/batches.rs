@@ -426,7 +426,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
     let w = test_archive();
     let pending = group(&w, &["first", "refused", "last"]);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
+    let before = facts().log;
     fault::arm("write.unit_rows", "refused", Action::Refuse, 0, 1);
     let answers = w.writer.store_group(pending).unwrap();
     fault::clear();
@@ -446,7 +446,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
         read(&w),
         BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
     );
-    let after = record();
+    let after = facts().log;
     assert_eq!(after.units_refused - before.units_refused, 1);
     assert_eq!(after.batches_lost - before.batches_lost, 1);
 }
@@ -841,9 +841,9 @@ fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let record = crate::writer::record();
-    assert!(record.copies_stopped_short > 0);
-    assert!(record.log_held > Duration::ZERO);
+    let log = facts().log;
+    assert!(log.copies_stopped_short > 0);
+    assert!(log.held_seconds > 0.0);
 }
 
 /// A reader that outlasts the hold does not stop the writer: past the hold
@@ -866,6 +866,6 @@ fn the_writer_goes_on_after_the_hold() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(crate::writer::record().largest_log_bytes > LIMIT);
+    assert!(facts().log.largest_log_bytes > LIMIT);
     reader.execute_batch("COMMIT").unwrap();
 }

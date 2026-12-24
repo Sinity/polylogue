@@ -158,7 +158,7 @@ impl IndexWriterThread {
     fn fill_step(
         &mut self,
         stage: Stage,
-        write: impl FnOnce(&session_rows::Context<'_>) -> Result<record::MessageWork>,
+        write: impl FnOnce(&session_rows::Context<'_>) -> Result<u64>,
     ) -> std::result::Result<(), StepFailed> {
         self.fill_step_to(|context| Ok((stage, write(context)?)))
     }
@@ -166,34 +166,28 @@ impl IndexWriterThread {
     /// One transaction of the fill's composition, with the stage it reaches.
     fn fill_step_to(
         &mut self,
-        write: impl FnOnce(&session_rows::Context<'_>) -> Result<(Stage, record::MessageWork)>,
+        write: impl FnOnce(&session_rows::Context<'_>) -> Result<(Stage, u64)>,
     ) -> std::result::Result<(), StepFailed> {
         let steps = Steps::new(&self.index, INDEX_WRITER, "index start");
         steps.step("stop", self.stop.check())?;
-        let mut meter = record::WorkMeter::compose(&self.index);
         let tx = steps.step("begin", crate::unit::Unit::begin(&self.index))?;
         let written = (|| {
             let changes = crate::change_summary::ChangeSummary::of(&tx)?;
             let counter = bump_counter(&tx)?;
-            let (stage, work) = write(&session_rows::Context {
+            let (stage, messages) = write(&session_rows::Context {
                 tx: &tx,
                 counter,
                 changes: &changes,
             })?;
             unread_fill::set_stage(&tx, stage)?;
             crate::fault::check("write.fill_step", "")?;
-            Ok(work)
+            Ok(messages)
         })();
-        meter.messages = steps.step("composition", written)?;
-        meter.composed();
-        let committing = std::time::Instant::now();
+        let messages = steps.step("composition", written)?;
         steps.step("commit", tx.commit())?;
-        let messages = meter.messages.written_messages;
-        drop(meter);
         self.after_commit(AfterCommit {
             units: 1,
             messages,
-            commit_time: committing.elapsed(),
             ..AfterCommit::default()
         });
         Ok(())

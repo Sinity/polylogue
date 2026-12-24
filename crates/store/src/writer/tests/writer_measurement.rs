@@ -166,7 +166,8 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let building = private.then(|| w.writer.start_replacement().unwrap());
     let writer = building.as_ref().unwrap_or(&w.writer);
     assert!(writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
+    let before = facts();
+    let batches = counted::BATCHES.get();
     for (i, batch) in parts.into_iter().enumerate() {
         commit_unit(writer, batch).unwrap();
         // Exercise successful commit boundaries even on a fast host.
@@ -177,12 +178,12 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
     let report = writer.flush_rows().unwrap();
     assert!(report.errors.is_empty(), "{report:?}");
     if private {
-        assert_eq!(record().messages, before.messages, "a batch composed");
+        assert_eq!(facts().messages, before.messages, "a batch composed");
         writer.index_filled();
         assert!(writer.flush_rows().unwrap().errors.is_empty());
     }
-    let after = record();
-    let batches = after.batches - before.batches;
+    let after = facts();
+    let batches = counted::BATCHES.get() - batches;
     let evaluated = after.messages - before.messages;
     let shown = if shared { WIDTH } else { inputs * WIDTH };
     // Each message is decided once per commit that changes it: with
@@ -268,7 +269,11 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
     step.output.sessions[0].cwd = vec![path.into()];
     let mut replacement = Replacement::new().unwrap();
     replacement.push(step).unwrap();
-    let before = record();
+    let before = (
+        facts().messages,
+        counted::WHOLE_SESSIONS.get(),
+        crate::summary::rows_summarized(),
+    );
     w.writer
         .replace_chain(
             header.input.clone(),
@@ -278,13 +283,12 @@ fn replacing_only_the_working_directory_keeps_the_transcript_and_search() {
         )
         .unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let after = record();
-    assert_eq!(after.composed_messages, before.composed_messages);
-    assert_eq!(
-        after.sessions_composed_whole,
-        before.sessions_composed_whole
+    let after = (
+        facts().messages,
+        counted::WHOLE_SESSIONS.get(),
+        crate::summary::rows_summarized(),
     );
-    assert_eq!(after.fold_rows, before.fold_rows);
+    assert_eq!(after, before);
     let r = pool.reader().unwrap();
     let headers = r
         .query(

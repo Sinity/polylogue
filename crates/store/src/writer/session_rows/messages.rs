@@ -431,12 +431,17 @@ fn statements_in(
     Ok(standing)
 }
 
+/// A message's header was read from content rather than from what is prepared.
+fn header_decoded() {
+    #[cfg(any(test, feature = "fixture"))]
+    super::super::counted::HEADERS_DECODED.add(1);
+}
+
 /// The distinct raw parent edges the session's statements supply, with
 /// their names resolved in that session.
 fn stated_parents(
     tx: &Connection,
     reader: &mut crate::content::Reader,
-    reads: &mut super::super::record::MessageReadWork,
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
@@ -447,7 +452,7 @@ fn stated_parents(
         if !read.insert(existing.hash) {
             continue;
         }
-        reads.header_decodes += 1;
+        header_decoded();
         let (message, _) =
             crate::encoding::read_message_fields(reader.bytes(tx, existing.stored)?)?;
         if let Some(parent) = &message.parent {
@@ -2112,7 +2117,6 @@ struct Member {
 pub(in crate::writer) struct ResolvedMessage {
     pub(super) shown: String,
     standing: Vec<Member>,
-    contested: bool,
     rows: Vec<ResolvedRow>,
 }
 
@@ -2195,7 +2199,6 @@ impl<'c> Reducer<'c> {
                     retracted,
                 })
                 .collect(),
-            contested: !selected.candidates.is_empty(),
             rows,
         })
     }
@@ -2227,7 +2230,8 @@ impl<'c> Reducer<'c> {
         existing: &MessageStatement,
         versions: &SparseVersions<'_>,
     ) -> Result<parses::StoredParse> {
-        self.reads.full_values += 1;
+        #[cfg(any(test, feature = "fixture"))]
+        super::super::counted::VALUES_READ.add(1);
         if !existing.layout.is_complete() {
             return parses::merge_version(
                 self.conn,
@@ -2510,13 +2514,10 @@ impl<'c> Reducer<'c> {
                 };
                 use std::collections::hash_map::Entry;
                 let header = match headers.entry((existing.session.as_str(), source)) {
-                    Entry::Occupied(slot) => {
-                        self.reads.header_hits += 1;
-                        Rc::clone(slot.get())
-                    }
+                    Entry::Occupied(slot) => Rc::clone(slot.get()),
                     Entry::Vacant(slot) => {
                         let (mut message, blocks, sparse) = if existing.layout.is_complete() {
-                            self.reads.header_decodes += 1;
+                            header_decoded();
                             let (message, blocks) = crate::encoding::read_message_fields(
                                 self.reader.bytes(tx, range)?,
                             )?;
@@ -2566,7 +2567,6 @@ impl<'c> Reducer<'c> {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = std::cell::RefCell::new(&mut self.reader);
-                let reads = &mut self.reads;
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
                 let mut main_texts = None;
@@ -2624,7 +2624,6 @@ impl<'c> Reducer<'c> {
                         let parents = stated_parents(
                             tx,
                             &mut reader.borrow_mut(),
-                            reads,
                             &mut ids.borrow_mut(),
                             session,
                             id,
@@ -2649,7 +2648,6 @@ impl<'c> Reducer<'c> {
         // Selection already composed a header for multiple statements. A
         // singleton takes the fields its parse prepared with its blocks.
         let (mut message, value) = if let Some(mut value) = self.prepared.take(content) {
-            self.reads.prepared_values += 1;
             let prepared = value.measured.header.take();
             let message = match (header, prepared) {
                 (Some(message), _) => message,
@@ -2665,7 +2663,7 @@ impl<'c> Reducer<'c> {
                     *message
                 }
                 (None, None) => {
-                    self.reads.header_decodes += 1;
+                    header_decoded();
                     let (message, count) = crate::encoding::read_message_fields(
                         self.reader.bytes(tx, content.stored)?,
                     )?;
@@ -3042,17 +3040,12 @@ impl CompositionWork<'_, '_> {
         let ResolvedMessage {
             shown,
             standing,
-            contested,
             rows,
         } = resolved;
         if standing.is_empty() && row.is_none() && copies.is_empty() {
             return Ok(Vec::new());
         }
-        if row.is_none() && contested {
-            self.counts.inserted_messages += 1;
-        } else {
-            self.counts.composed_messages += 1;
-        }
+        self.composed += 1;
         let mut sessions = Vec::new();
         let mut produced: Vec<(Vec<usize>, i64)> = Vec::new();
         for resolved in rows {
@@ -3095,7 +3088,7 @@ impl CompositionWork<'_, '_> {
                 .execute(params![pk, copy_of])?
                 > 0
             {
-                self.counts.written_messages += 1;
+                self.written += 1;
             }
             produced.push((members, pk));
         }
@@ -3121,7 +3114,7 @@ impl CompositionWork<'_, '_> {
                     sessions.push(session);
                 }
                 self.remove_message(*pk, *session_pk, id)?;
-                self.counts.written_messages += 1;
+                self.written += 1;
             }
         }
         for (i, existing) in standing.iter().enumerate() {
@@ -3156,7 +3149,7 @@ impl CompositionWork<'_, '_> {
                 ids: &mut self.reducer.ids,
             },
         )?;
-        self.counts.written_messages += fresh.len() as u64;
+        self.written += fresh.len() as u64;
         fresh.clear();
         Ok(())
     }
@@ -3227,7 +3220,7 @@ impl CompositionWork<'_, '_> {
             }
             written = true;
         }
-        self.counts.written_messages += u64::from(written);
+        self.written += u64::from(written);
         Ok(pk)
     }
 

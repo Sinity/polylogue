@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::writer::counted::{BATCHES, WHOLE_SESSIONS};
 
 /// More messages than SQLite takes parameters in one statement.
 const PAST_THE_PARAMETER_LIMIT: usize = 32_767 + 233;
@@ -46,7 +47,7 @@ fn a_session_past_the_parameter_limit_exports_whole() {
 
 /// Give the parsers room for two parts. The ready queue can drain
 /// repeatedly as hundreds of short chains finish alongside the two
-/// copies. Only the final drain can ask for a commit. Identical source
+/// copies, and none of these drains commits. Identical source
 /// claims need no whole-session composition.
 #[test]
 fn refilling_parse_workers_keeps_a_multipart_session_in_the_open_batch() {
@@ -82,19 +83,17 @@ fn refilling_parse_workers_keeps_a_multipart_session_in_the_open_batch() {
     config.bytes_in_flight = 2 * CHUNK;
     let (archive, _lock) = Archive::open_or_create(&w.root).unwrap();
     let mut e = Engine::new(config, archive).unwrap();
-    let before = polylogue_store::writer::record();
+    let before = (WHOLE_SESSIONS.get(), BATCHES.get());
     let pass = e.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
-    let after = polylogue_store::writer::record();
-    let composed = after.sessions_composed_whole - before.sessions_composed_whole;
-    // Batches ended because nothing more was coming (`Ended::NothingComing`).
-    let idle_ends = after.batches_ended[3] - before.batches_ended[3];
+    let composed = WHOLE_SESSIONS.get() - before.0;
+    let batches = BATCHES.get() - before.1;
     let parts = lines.len() as u64 / CHUNK;
     assert!(parts >= 24, "{parts} parts of each file");
     assert_eq!(composed, 0);
     assert!(
-        idle_ends <= 1,
-        "{idle_ends} batches ended as if nothing more were coming, over {parts} parts of each file"
+        batches < parts / 2,
+        "{batches} batches committed {parts} parts of each file"
     );
     assert_eq!(w.texts("copied"), expected);
 }

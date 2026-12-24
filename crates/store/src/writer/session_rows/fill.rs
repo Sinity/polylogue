@@ -97,14 +97,15 @@ impl<'a, 'c> FillStep<'a, 'c> {
 
     /// Composes what the step's rows reach: messages they displaced, the
     /// calls they make or answer and the events that follow them.
-    pub(in crate::writer) fn finish(mut self) -> Result<super::super::record::MessageWork> {
+    pub(in crate::writer) fn finish(mut self) -> Result<u64> {
         let work = &mut self.0;
         let displaced = std::mem::take(&mut work.displaced);
         work.compose_messages(displaced)?;
         work.pair_calls(BTreeSet::new())?;
         work.compose_events(BTreeSet::new())?;
         parses::remove_released_texts(work.context.tx, &work.released_texts)?;
-        Ok(self.0.counts)
+        super::super::facts::messages_composed(work.composed);
+        Ok(work.written)
     }
 
     /// Composes every link and document and settles every session, once

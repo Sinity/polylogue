@@ -1298,8 +1298,8 @@ fn threads(status: &Answer, view: &View<'_>) -> Vec<String> {
 const THREAD_KINDS_SHOWN: usize = 8;
 
 /// With `--details`, the daemon process since it started: its CPU,
-/// seconds per pipeline stage, CPU per kind of thread, and what
-/// appends cost the index writer per message by the size of the session.
+/// seconds per pipeline stage, CPU per kind of thread, and the index
+/// writer's work.
 fn counters(status: &Answer) -> Vec<String> {
     let Some(counters) = &status.counters else {
         return Vec::new();
@@ -1364,27 +1364,8 @@ fn counters(status: &Answer) -> Vec<String> {
         };
         lines.push(format!("thread CPU {}{more}", shown.join(" · ")));
     }
-    let appends = &counters.append_cost;
-    for bucket in &appends.buckets {
-        let median = |figure: &polylogue_store::writer::PerMessage| {
-            figure.median.map_or_else(|| "?".to_owned(), decimal)
-        };
-        lines.push(format!(
-            "appends to sessions of {} messages: {} batches, {} messages; median per message {} steps, {} pages read, {} rows written",
-            bucket.session_messages,
-            count_words(bucket.batches),
-            count_words(bucket.messages),
-            median(&bucket.vm_steps),
-            median(&bucket.pages_read),
-            median(&bucket.rows_written),
-        ));
-    }
-    if appends.several_sessions + appends.new_sessions > 0 {
-        lines.push(format!(
-            "appends not by session size: {} batches to several sessions, {} to new sessions",
-            count_words(appends.several_sessions),
-            count_words(appends.new_sessions),
-        ));
+    if counters.writer.messages > 0 {
+        lines.push(format!("index writer {}", counters.writer));
     }
     lines
 }

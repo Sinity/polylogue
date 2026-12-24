@@ -89,6 +89,14 @@ fn index_rows_written_per_live_append() {
     );
 }
 
+/// The writer's SQLite steps and the session rows summaries folded, so far.
+fn work() -> (u64, u64) {
+    (
+        crate::activity::writer_profile().vm_steps,
+        crate::summary::rows_summarized(),
+    )
+}
+
 /// The writer's SQLite steps and the session rows summaries fold for one
 /// appended prompt to a session already `length` prompts long, once its
 /// summaries are current.
@@ -101,7 +109,7 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
     }
     w.write("s", messages);
     w.writer.summarize().unwrap();
-    let before = crate::writer::record();
+    let before = work();
     let initial = crate::activity::writer_profile()
         .statements
         .into_iter()
@@ -109,7 +117,7 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
         .collect::<std::collections::HashMap<_, _>>();
     w.write("s", prose("s", length, 900_000, "one more question"));
     w.writer.summarize().unwrap();
-    let after = crate::writer::record();
+    let after = work();
     let mut by: Vec<_> = crate::activity::writer_profile()
         .statements
         .into_iter()
@@ -125,10 +133,7 @@ fn work_for_one_append(length: u32) -> (u64, u64) {
             &sql[..sql.len().min(160)]
         );
     }
-    (
-        after.vm_steps - before.vm_steps,
-        after.fold_rows - before.fold_rows,
-    )
+    (after.0 - before.0, after.1 - before.1)
 }
 
 /// A long live session is appended to many times an hour: summarizing
@@ -268,7 +273,7 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
     w.writer.summarize().unwrap();
     count_index_writes(&w);
     let rows_before = index_writes(&w);
-    let before = crate::writer::record();
+    let before = work();
     let messages = turn(shape, appended, length + 1, 900_000, &mut previous);
     if matches!(shape, Shape::Events) {
         let last = messages.last().unwrap().id.to_string();
@@ -277,14 +282,14 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
     }
     w.write(appended, messages);
     w.writer.summarize().unwrap();
-    let after = crate::writer::record();
+    let after = work();
     eprintln!(
         "{shape:?} at {length} turns, rows by table: {:?}",
         index_writes_by_table(&w)
     );
     (
-        after.vm_steps - before.vm_steps,
-        after.fold_rows - before.fold_rows,
+        after.0 - before.0,
+        after.1 - before.1,
         index_writes(&w) - rows_before,
     )
 }
@@ -320,83 +325,6 @@ fn an_append_costs_the_same_at_5_and_400_turns_in_every_session_shape() {
     );
 }
 
-/// The writer's record of one appended prompt to a session already
-/// `length` prompts long, with summaries current: the bucket it counted
-/// and what that bucket gained.
-fn recorded_append(length: u32) -> crate::writer::AppendBucket {
-    let mut w = WriterArchive::new();
-    let mut messages = Vec::new();
-    for n in 0..length {
-        messages.extend(prose("s", n, 1_000 + i64::from(n) * 20, "a question"));
-    }
-    w.write("s", messages);
-    w.writer.summarize().unwrap();
-    let before = crate::writer::append_cost();
-    w.write("s", prose("s", length, 900_000, "one more question"));
-    let after = crate::writer::append_cost();
-    assert_eq!(after.several_sessions, before.several_sessions);
-    let gained: Vec<_> = after
-        .buckets
-        .into_iter()
-        .filter_map(|bucket| {
-            let earlier = before
-                .buckets
-                .iter()
-                .find(|b| b.session_messages == bucket.session_messages)
-                .cloned()
-                .unwrap_or_default();
-            (bucket.batches > earlier.batches).then(|| {
-                let minus = |now: &crate::writer::PerMessage, then: &crate::writer::PerMessage| {
-                    crate::writer::PerMessage {
-                        total: now.total - then.total,
-                        median: None,
-                        bins: Vec::new(),
-                    }
-                };
-                crate::writer::AppendBucket {
-                    batches: bucket.batches - earlier.batches,
-                    messages: bucket.messages - earlier.messages,
-                    vm_steps: minus(&bucket.vm_steps, &earlier.vm_steps),
-                    pages_read: minus(&bucket.pages_read, &earlier.pages_read),
-                    rows_written: minus(&bucket.rows_written, &earlier.rows_written),
-                    session_messages: bucket.session_messages,
-                }
-            })
-        })
-        .collect();
-    assert_eq!(gained.len(), 1, "one bucket counts the append: {gained:?}");
-    gained.into_iter().next().unwrap()
-}
-
-/// Status's append cost puts an append in the bucket of the session's
-/// length before it, with the one message appended, and shows the same
-/// flat cost the index counts above establish.
-#[test]
-fn the_append_cost_record_buckets_an_append_by_the_sessions_length() {
-    let short = recorded_append(5);
-    let long = recorded_append(400);
-    assert_eq!(
-        (
-            short.session_messages.as_str(),
-            short.batches,
-            short.messages
-        ),
-        ("1-10", 1, 1)
-    );
-    assert_eq!(
-        (long.session_messages.as_str(), long.batches, long.messages),
-        ("100-1k", 1, 1)
-    );
-    assert!(short.vm_steps.total > 0 && short.pages_read.total > 0);
-    assert_eq!(long.rows_written.total, short.rows_written.total);
-    assert!(
-        long.vm_steps.total <= short.vm_steps.total * 2,
-        "steps for one append: {} at 5 prompts, {} at 400",
-        short.vm_steps.total,
-        long.vm_steps.total
-    );
-}
-
 /// The writer's SQLite steps, the rows summaries folded and the index rows
 /// written when a small file is saved back to its earlier contents. Each of
 /// its two contents states an event of session `s` and that `s` spawned
@@ -429,8 +357,7 @@ fn work_for_a_file_saved_back(length: u32) -> (u64, u64, i64) {
     w.writer.summarize().unwrap();
     count_index_writes(&w);
     let rows_before = index_writes(&w);
-    let steps_before = crate::activity::writer_profile().vm_steps;
-    let before = crate::writer::record();
+    let before = work();
     let mut back = super::batch("meta", Route::Live, 0, vec![], &[]);
     back.change = Change::Rewritten;
     back.parse.clear();
@@ -438,15 +365,14 @@ fn work_for_a_file_saved_back(length: u32) -> (u64, u64, i64) {
     assert_eq!(stored.chain, 1);
     assert!(w.writer.flush().unwrap().errors.is_empty());
     w.writer.summarize().unwrap();
-    let after = crate::writer::record();
+    let after = work();
     eprintln!(
         "saved back at {length} prompts, rows by table: {:?}",
         index_writes_by_table(&w)
     );
     (
-        // The record counts batches; this follows the archive alone.
-        crate::activity::writer_profile().vm_steps - steps_before,
-        after.fold_rows - before.fold_rows,
+        after.0 - before.0,
+        after.1 - before.1,
         index_writes(&w) - rows_before,
     )
 }

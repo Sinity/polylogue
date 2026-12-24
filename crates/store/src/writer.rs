@@ -80,6 +80,7 @@ mod batch;
 pub(crate) mod capture;
 pub(crate) mod chain;
 mod compare;
+mod facts;
 mod fill;
 mod summary_thread;
 pub use summary_thread::SummaryJob;
@@ -88,17 +89,17 @@ pub(crate) mod identity;
 mod log_copy;
 pub(crate) mod parses;
 mod recompute;
-mod record;
 pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
 pub(crate) use batch::{EventFacts, MessageFacts, ParsedChain, PreparedPart};
 pub use chain::Replacement;
+#[cfg(any(test, feature = "fixture"))]
+pub use facts::counted;
+pub use facts::{IndexLog, WriterFacts, facts};
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
-pub use record::{AppendBucket, AppendCost, PerMessage, WriterRecord, append_cost, record};
-pub(crate) use record::{content_decoded, folded, records_summary};
 pub(crate) use session_rows::messages::key_ranges;
 
 use crate::archive::writer::Position;
@@ -135,6 +136,7 @@ enum IndexWriterMessage {
     Follow,
     /// The current parses finished or need a published checkpoint.
     ParsesDrained {
+        #[expect(dead_code, reason = "the caller still states it")]
         resumes: bool,
     },
     /// The copy of the index log into the index ended, with what it did,
@@ -1140,10 +1142,6 @@ struct AfterCommit {
     /// once here, after all the units have succeeded or rolled back.
     parse_batches: u64,
     messages: u64,
-    /// What a transaction of its own held.
-    wrote: record::Wrote,
-    /// The time the standalone transaction spent committing.
-    commit_time: std::time::Duration,
 }
 
 impl AfterCommit {
@@ -1154,9 +1152,6 @@ impl AfterCommit {
         self.units += other.units;
         self.parse_batches += other.parse_batches;
         self.messages += other.messages;
-        if self.wrote == record::Wrote::Other {
-            self.wrote = other.wrote;
-        }
     }
 }
 
@@ -1192,9 +1187,6 @@ struct OpenBatch {
     continues: bool,
     after: AfterCommit,
     owed: Vec<Owed>,
-    /// The writer's counters when the batch's first unit started, for the
-    /// append cost; none for a batch that replaces chains.
-    appends_from: Option<record::append_cost::Counters>,
 }
 
 impl OpenBatch {
@@ -1202,7 +1194,6 @@ impl OpenBatch {
         progress: Arc<WriterPublication>,
         foreground_before: HashSet<i64>,
         started: std::time::Instant,
-        appends_from: Option<record::append_cost::Counters>,
     ) -> Self {
         Self {
             publisher: batch::Publisher {
@@ -1222,7 +1213,6 @@ impl OpenBatch {
             continues: false,
             after: AfterCommit::default(),
             owed: Vec::new(),
-            appends_from,
         }
     }
 
@@ -1252,29 +1242,19 @@ impl OpenBatch {
 impl IndexWriterThread {
     /// Commits the open batch, tells those who wait for it, and starts the
     /// index log over when it has grown.
-    fn commit_batch(&mut self, ended: record::Ended) {
+    fn commit_batch(&mut self) {
         let Some(mut batch) = self.batch.take() else {
             return;
         };
-        // The message rows before composition: those after are the batch's.
-        let last_message = batch
-            .appends_from
-            .filter(|_| batch.pending.is_some())
-            .and_then(|_| record::append_cost::last_message(&self.index));
         if let Some(pending) = batch.pending.take() {
             // Composition stays in the open transaction. The file count
             // locks protect its publication, which starts only at the
             // outer commit.
             let compose = |writer: &mut Self| {
-                let mut meter = record::WorkMeter::compose(&writer.index);
-                let foreground = pending.finish(
-                    &writer.index,
-                    &mut meter.messages,
-                    &writer.foreground_summaries,
-                )?;
-                meter.composed();
+                let (messages, foreground) =
+                    pending.finish(&writer.index, &writer.foreground_summaries)?;
                 writer.foreground_summaries.extend(foreground);
-                Ok(meter.messages.written_messages)
+                Ok(messages)
             };
             let composed = if batch.cancellable {
                 self.until_stopped(compose)
@@ -1301,7 +1281,6 @@ impl IndexWriterThread {
             debug_assert!(batch.owed.is_empty() && self.index.is_autocommit());
             return;
         }
-        let started = std::time::Instant::now();
         let committed = self.files.counts.commit_parsing(&batch.parsed, || {
             crate::fault::check("write.batch_commit", "")?;
             Ok(self.index.execute_batch("COMMIT")?)
@@ -1309,22 +1288,12 @@ impl IndexWriterThread {
         match committed {
             Ok(()) => {
                 batch.publisher.resolve(PublicationOutcome::Visible);
-                if let Some(start) = batch.appends_from {
-                    record::append_cost::committed(&self.index, start, last_message);
-                }
-                let pages = record::committed(
-                    &self.index,
-                    started.elapsed(),
-                    if batch.rows > 0 {
-                        record::Wrote::Batch
-                    } else {
-                        batch.after.wrote
-                    },
-                );
-                record::log_left(crate::archive::log_bytes(self.page_bytes));
+                let pages = facts::committed(&self.index);
+                facts::log_left(crate::archive::log_bytes(self.page_bytes));
                 if batch.rows > 0 {
                     self.log_per_row = (pages * self.page_bytes) as f64 / batch.rows as f64;
-                    record::batch_ended(ended);
+                    #[cfg(any(test, feature = "fixture"))]
+                    counted::BATCHES.add(1);
                 }
                 // The archive is followed between batches, in a transaction
                 // of its own: inside a batch nothing reads the attached
@@ -1412,7 +1381,7 @@ impl IndexWriterThread {
     fn after_lost_unit(&mut self, step: &'static str, error: &StoreError, inputs: &[&str]) {
         let unit_rolled_back = crate::unit::take_rolled_back();
         if error.is_refusal() {
-            record::unit_refused();
+            facts::unit_refused();
         }
         if self.index.is_autocommit()
             && let Some(batch) = self.batch.take_if(|batch| batch.pending.is_some())
@@ -1420,7 +1389,7 @@ impl IndexWriterThread {
             let refused = unit_rolled_back && error.is_refusal();
             self.lost_batch = Some(refused);
             if refused {
-                record::batch_lost();
+                facts::batch_lost();
                 self.isolated
                     .extend(inputs.iter().map(|&input| input.to_owned()));
                 self.lose_batch_reporting(batch, step, &error.beside_failed_unit(), false);
@@ -1436,7 +1405,7 @@ impl IndexWriterThread {
         match &mut self.batch {
             Some(batch) => batch.after.merge(after),
             None => {
-                record::committed(&self.index, after.commit_time, after.wrote);
+                facts::committed(&self.index);
                 self.committed(after);
             }
         }
@@ -1505,7 +1474,7 @@ impl IndexWriterThread {
         }
         match crate::row_keys::merge_step(&self.index) {
             Ok(under_way) => {
-                record::committed(&self.index, std::time::Duration::ZERO, record::Wrote::Other);
+                facts::committed(&self.index);
                 under_way
             }
             Err(error) => {
@@ -1557,7 +1526,7 @@ impl IndexWriterThread {
         if done.whole() && self.index.is_autocommit() && crate::archive::log_bytes(1) == done.log {
             match log_copy::truncate_copied(&self.index, TRUNCATE_WAIT) {
                 Ok(true) => truncated = true,
-                Ok(false) => record::truncation_refused(),
+                Ok(false) => facts::truncation_refused(),
                 Err(error) => crate::log!(warning, "writer: truncating the index log: {error}"),
             }
         }
@@ -1589,7 +1558,7 @@ impl IndexWriterThread {
             );
         }
         if let Some(since) = self.log_held.take() {
-            record::log_held(since.elapsed());
+            facts::log_held(since.elapsed());
         }
     }
 
@@ -1672,7 +1641,7 @@ impl IndexWriterThread {
                 match rx.recv_timeout(batch.wait()) {
                     Ok(first) => first,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        self.commit_batch(record::Ended::Idle);
+                        self.commit_batch();
                         continue;
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1716,7 +1685,7 @@ impl IndexWriterThread {
             // could not enter a full queue. Do not let bulk replay keep
             // a newly stored input invisible until its last parse.
             let mut follow_now = self.follow.try_recv().is_ok();
-            let mut parse_end = None;
+            let mut parses_ended = false;
             let mut group = Vec::new();
             let mut rows = 0;
             let mut bytes = 0;
@@ -1802,12 +1771,8 @@ impl IndexWriterThread {
                     follow_now = true;
                     false
                 }
-                IndexWriterMessage::ParsesDrained { resumes } => {
-                    parse_end = Some(if resumes {
-                        record::Ended::Sender
-                    } else {
-                        record::Ended::NothingComing
-                    });
+                IndexWriterMessage::ParsesDrained { .. } => {
+                    parses_ended = true;
                     false
                 }
                 IndexWriterMessage::Batch(parsed) => {
@@ -1887,7 +1852,7 @@ impl IndexWriterThread {
             }
             if let Some((done, time)) = copied {
                 self.copying = None;
-                record::checkpointed(done.frames, time, done.busy);
+                facts::log_copied(done.busy);
                 self.after_log_copy(done);
             }
             if !group.is_empty() {
@@ -1912,7 +1877,6 @@ impl IndexWriterThread {
                         if applied.accepted.iter().any(|&applied| applied) {
                             self.after_commit(AfterCommit {
                                 content: true,
-                                wrote: record::Wrote::Summaries,
                                 ..AfterCommit::default()
                             });
                         }
@@ -1934,7 +1898,7 @@ impl IndexWriterThread {
                 let end_states = Arc::clone(&self.summaries.end_states);
                 let publish_cache = move |lost: Option<&StoreError>| {
                     if lost.is_none() {
-                        record::summaries_finished(finished);
+                        facts::summaries_finished(finished);
                         if let Some(update) = cache_update {
                             update(&mut end_states.locked());
                         }
@@ -1999,7 +1963,6 @@ impl IndexWriterThread {
                     Ok(applied) if *applied > 0 => {
                         self.after_commit(AfterCommit {
                             content: true,
-                            wrote: record::Wrote::SearchSettles,
                             ..AfterCommit::default()
                         });
                     }
@@ -2032,28 +1995,20 @@ impl IndexWriterThread {
                     && coverage.is_empty()
                     && live_clock.is_empty()
                     && flushes.is_empty());
-            let ended = self.batch.as_ref().and_then(|batch| {
-                use record::Ended;
-                if stopping || batch.waited_for {
-                    Some(Ended::Reader)
-                } else if parse_end.is_some() {
-                    parse_end
-                } else if waits {
-                    Some(Ended::Request)
-                } else if !batch.unwaited {
-                    Some(Ended::NotHeld)
-                } else if batch.continues && drained {
-                    Some(Ended::Sender)
-                } else if batch.idle() {
-                    Some(Ended::Idle)
-                } else if batch.full(self.log_per_row) {
-                    Some(Ended::Full)
-                } else {
-                    None
-                }
+            // It stays open only for work nobody waits for, while more may
+            // come and it is neither old nor full.
+            let ended = self.batch.as_ref().is_some_and(|batch| {
+                stopping
+                    || batch.waited_for
+                    || parses_ended
+                    || waits
+                    || !batch.unwaited
+                    || (batch.continues && drained)
+                    || batch.idle()
+                    || batch.full(self.log_per_row)
             });
-            if let Some(ended) = ended {
-                self.commit_batch(ended);
+            if ended {
+                self.commit_batch();
                 follow_now |= self.unread_fill && self.archive_behind;
             }
             if follow_now {
@@ -2142,11 +2097,11 @@ impl IndexWriterThread {
                     .as_ref()
                     .is_some_and(|batch| batch.full(self.log_per_row))
                 {
-                    self.commit_batch(record::Ended::Full);
+                    self.commit_batch();
                 }
             }
             if replaced {
-                self.commit_batch(record::Ended::Request);
+                self.commit_batch();
                 // Replacement replies, including refusals and no-ops,
                 // are now readable by the scheduler.
                 self.published.wake();
@@ -2245,7 +2200,7 @@ impl IndexWriterThread {
                 break;
             }
         }
-        self.commit_batch(record::Ended::Reader);
+        self.commit_batch();
         self.log_copier.stop();
         // A summary pass waiting for a write this loop will not apply ends.
         drop(held_back);
@@ -2259,9 +2214,9 @@ impl IndexWriterThread {
         if let Err(error) = closed {
             crate::log!(error, "writer: following the archive: {error}");
         }
-        let work = record();
-        if work.transactions > 0 {
-            crate::log!(info, "writer: {}", work.line());
+        let work = facts();
+        if work.pages_written > 0 {
+            crate::log!(info, "writer: {work}");
         }
     }
 
@@ -2391,7 +2346,6 @@ impl IndexWriterThread {
             derived_from: counter.is_some(),
             content,
             units: 1,
-            wrote: record::Wrote::ArchiveFollowed,
             ..AfterCommit::default()
         });
         Ok(())
@@ -2893,15 +2847,14 @@ impl IndexWriterThread {
                 .as_ref()
                 .is_some_and(|batch| batch.pending.is_some())
         {
-            self.commit_batch(record::Ended::Request);
+            self.commit_batch();
         }
         match self.write_parse_rows(inputs, reparsed, settling, preflight, write) {
-            Ok((messages, commit_time)) => {
+            Ok(messages) => {
                 self.after_commit(AfterCommit {
                     content: true,
                     derived_from: true,
                     units: 1,
-                    commit_time,
                     ..AfterCommit::default()
                 });
                 Ok(messages)
@@ -2913,7 +2866,7 @@ impl IndexWriterThread {
         }
     }
 
-    /// Writes one unit and returns its message row changes and commit time.
+    /// Writes one unit and returns its message row changes.
     /// `preflight` reads the index and the archive before the unit changes
     /// a row: the races it refuses leave an open batch whole.
     fn write_parse_rows(
@@ -2928,10 +2881,8 @@ impl IndexWriterThread {
             &crate::change_summary::ChangeSummary,
             &mut parses::ChangedNames,
         ) -> Result<()>,
-    ) -> Result<(u64, std::time::Duration)> {
+    ) -> Result<u64> {
         let scope = self.location.scope_token().ok();
-        let mut meter = record::WorkMeter::parse(&self.index);
-        let appends_from = record::append_cost::Counters::now(&self.index);
         let started = std::time::Instant::now();
         let tx = crate::unit::Unit::begin(&self.index)?;
         crate::fault::check("write.catch_up_rows", "")?;
@@ -2973,38 +2924,30 @@ impl IndexWriterThread {
             through: counter,
             inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
         });
-        let commit_time = if reparsed.is_none() || self.batch.is_some() {
+        if reparsed.is_none() || self.batch.is_some() {
             tx.release_into_batch()?;
             let batch = self.batch.get_or_insert_with(|| {
                 OpenBatch::new(
                     self.published.clone(),
                     self.foreground_summaries.clone(),
                     started,
-                    Some(appends_from),
                 )
             });
-            if reparsed.is_some() {
-                batch.appends_from = None;
-            }
             if let Some(pending) = &mut batch.pending {
                 pending.merge(unit);
             } else {
                 batch.pending = Some(unit);
             }
             batch.parsed.extend(parsed);
-            std::time::Duration::ZERO
+            Ok(0)
         } else {
-            meter.composing();
-            let foreground = unit.finish(&tx, &mut meter.messages, &self.foreground_summaries)?;
-            meter.composed();
-            let started = std::time::Instant::now();
+            let (messages, foreground) = unit.finish(&tx, &self.foreground_summaries)?;
             self.files
                 .counts
                 .commit_parsing(parsed.as_slice(), || tx.commit())?;
             self.foreground_summaries.extend(foreground);
-            started.elapsed()
-        };
-        Ok((meter.messages.written_messages, commit_time))
+            Ok(messages)
+        }
     }
 }
 

@@ -1006,7 +1006,6 @@ impl Fold {
             end_states,
         }
         .resume(pk, &from, resume_at)?;
-        crate::writer::folded(run.read);
         drop(doing);
         let from_start = if run.after.is_start() { run.read } else { 0 };
         let mut output = run.output;

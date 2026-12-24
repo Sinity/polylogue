@@ -353,87 +353,23 @@ pub fn cut_to_start(home: &Path, plan: &Plan) -> Result<(), String> {
     Ok(())
 }
 
-/// The bins of one append-cost figure, `[lowest, highest, batches]` each,
-/// by their lowest figure.
-fn bins(figure: &Value) -> BTreeMap<u64, (f64, f64, u64)> {
-    figure["bins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|bin| {
-            let low = bin[0].as_f64()?;
-            Some((low.to_bits(), (low, bin[1].as_f64()?, bin[2].as_u64()?)))
-        })
-        .collect()
-}
-
-/// The median of binned figures: the geometric middle (of one plus the
-/// figure) of the bin holding the middle batch, as status computes it.
-pub fn binned_median(bins: &[(f64, f64, u64)]) -> Option<f64> {
-    let count: u64 = bins.iter().map(|(_, _, n)| n).sum();
-    let middle = count.div_ceil(2);
-    let mut seen = 0;
-    for &(low, high, n) in bins {
-        seen += n;
-        if count > 0 && seen >= middle {
-            return Some(((1.0 + low) * (1.0 + high)).sqrt() - 1.0);
-        }
-    }
-    None
-}
-
-/// What appends cost the writer between two `status --details` replies, by
-/// the size of the session appended to (`counters.append_cost`): batches,
-/// messages, and per appended message the mean and median of VM steps,
-/// pages read and rows written, from the bins each reply holds.
-pub fn append_cost_figures(figures: &mut Figures, before: &Value, after: &Value) {
-    let cost = |status: &Value| status["counters"]["append_cost"].clone();
-    let (before, after) = (cost(before), cost(after));
-    let number = |value: &Value, name: &str| value[name].as_u64().unwrap_or(0);
-    for bucket in after["buckets"].as_array().into_iter().flatten() {
-        let Some(name) = bucket["session_messages"].as_str() else {
-            continue;
-        };
-        let earlier = before["buckets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|b| b["session_messages"] == name)
-            .cloned()
-            .unwrap_or(Value::Null);
-        let batches = number(bucket, "batches").saturating_sub(number(&earlier, "batches"));
-        if batches == 0 {
-            continue;
-        }
-        let messages = number(bucket, "messages").saturating_sub(number(&earlier, "messages"));
-        let prefix = format!("append_cost.{name}");
-        figures.work(format!("{prefix}.batches"), Some(batches as f64));
-        figures.work(format!("{prefix}.messages"), Some(messages as f64));
-        for figure in ["vm_steps", "pages_read", "rows_written"] {
-            let total =
-                number(&bucket[figure], "total").saturating_sub(number(&earlier[figure], "total"));
-            figures.work(
-                format!("{prefix}.{figure}_per_message"),
-                (messages > 0).then(|| total as f64 / messages as f64),
-            );
-            let then = bins(&earlier[figure]);
-            let gained: Vec<_> = bins(&bucket[figure])
-                .into_iter()
-                .filter_map(|(key, (low, high, n))| {
-                    let n = n.saturating_sub(then.get(&key).map_or(0, |b| b.2));
-                    (n > 0).then_some((low, high, n))
-                })
-                .collect();
-            figures.work(
-                format!("{prefix}.{figure}_per_message_median"),
-                binned_median(&gained),
-            );
-        }
-    }
-    for name in ["several_sessions", "new_sessions"] {
+/// The index writer's work between two `status --details` replies
+/// (`counters.writer`), and each figure per message composed.
+pub fn writer_figures(figures: &mut Figures, before: &Value, after: &Value) {
+    let gained = |name: &str| {
+        let count = |status: &Value| status["counters"]["writer"][name].as_u64();
+        Some(count(after)?.checked_sub(count(before)?)? as f64)
+    };
+    let messages = gained("messages");
+    figures.work("writer.messages", messages);
+    for name in ["statements", "vm_steps", "pages_written"] {
+        let gained = gained(name);
+        figures.work(format!("writer.{name}"), gained);
         figures.work(
-            format!("append_cost.batches_to_{name}"),
-            Some(number(&after, name).saturating_sub(number(&before, name)) as f64),
+            format!("writer.{name}_per_message"),
+            gained
+                .zip(messages.filter(|m| *m > 0.0))
+                .map(|(n, m)| n / m),
         );
     }
 }
@@ -665,7 +601,7 @@ pub fn run(
             figures.work(format!("product.{name}"), Some(value - before));
         }
     }
-    append_cost_figures(&mut figures, &before_append, &after_append);
+    writer_figures(&mut figures, &before_append, &after_append);
     cold::counter_figures(&mut figures, &after_append);
     let reads = cold::read_figures(&mut figures, &timings);
     let (p50, p95, max) = results::percentiles(&seen)
@@ -705,7 +641,6 @@ pub fn run(
             "changes_left_out": plan.left_out, "never_read": delays.len() - seen.len(),
             "appended_bytes": appended, "most_behind_schedule_seconds": lag,
             "reads": reads,
-            "append_cost_after": after_append["counters"]["append_cost"],
             "exports": "not imported: this workload measures watched files",
         }),
     };

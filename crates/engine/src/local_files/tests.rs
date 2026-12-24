@@ -214,15 +214,11 @@ fn a_loop_without_sources_reads_no_referenced_file() {
     std::fs::remove_file(&image).unwrap();
     let (mut e, _lock) = engine(&w, 64);
     e.config.captures = false;
-    let before = polylogue_store::writer::record();
+    let before = polylogue_store::writer::facts();
     let p = e.run_until_idle().unwrap();
     assert!(p.errors.is_empty(), "{p:?}");
-    let after = polylogue_store::writer::record();
-    assert!(after.batches > before.batches, "the rollout was parsed");
-    assert_eq!(
-        after.batches_ended[0], before.batches_ended[0],
-        "stored catch-up did not request a foreground commit"
-    );
+    let after = polylogue_store::writer::facts();
+    assert!(after.messages > before.messages, "the rollout was parsed");
     assert_eq!(
         w.count("SELECT count(*) AS n FROM inputs.input WHERE id='codex:rollout:no-sources-native@test-machine'"),
         1
