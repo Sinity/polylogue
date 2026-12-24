@@ -156,6 +156,9 @@ impl Parameters {
                     }
                     TransformKind::Aggregate { aggregates } => {
                         for aggregate in aggregates {
+                            if let AggregateFunction::Share(c) = &mut aggregate.function {
+                                self.cond(c, used, position)?;
+                            }
                             for expression in &mut aggregate.arguments {
                                 self.expression(expression, used, position)?;
                             }

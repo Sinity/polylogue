@@ -380,12 +380,13 @@ impl Catalog {
         if let Some(p) = self.models.get(name) {
             return Some(p);
         }
-        // A reasoning effort chosen for a Claude request changes how many
-        // tokens it uses, not what one token costs. Other vendors' suffixed
-        // names are chat-app models without token counts (prices.json).
+        // A reasoning effort chosen for a request changes how many tokens it
+        // uses, not what one token costs. Claude and Gemini tools append it
+        // to the name; OpenAI's suffixed names are chat-app models without
+        // token counts (prices.json).
         EFFORTS
             .iter()
-            .filter(|_| name.starts_with("claude-"))
+            .filter(|_| name.starts_with("claude-") || name.starts_with("gemini-"))
             .find_map(|effort| name.strip_suffix(effort))
             .and_then(|base| self.models.get(base))
     }
