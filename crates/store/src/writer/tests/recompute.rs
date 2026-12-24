@@ -450,6 +450,7 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
         &[crate::source::ArchiveSchema::Inputs],
     )
     .unwrap();
+    crate::sql_functions::register(&conn).unwrap();
     let through: u64 = conn
         .query_row(
             "SELECT max(n) FROM (SELECT max(commit_number) AS n FROM inputs.observation
@@ -461,8 +462,10 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
     assert!(through > 3, "the fixture spans several commits");
     let taken = |conn: &mut rusqlite::Connection, steps: &[(u64, u64)]| -> Vec<String> {
         let tx = conn.transaction().unwrap();
-        tx.execute_batch("DELETE FROM catch_up_order; DELETE FROM side_file;")
-            .unwrap();
+        tx.execute_batch(
+            "DELETE FROM catch_up_order; DELETE FROM side_file; DELETE FROM stored_chain;",
+        )
+        .unwrap();
         for &(after, upto) in steps {
             crate::writer::capture::take_in_inputs(&tx, after, upto, through).unwrap();
         }
@@ -471,7 +474,12 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
                 "SELECT 'order ' || input || ' ' || format || ' ' || ifnull(observed_at, '-')
                  FROM catch_up_order
                  UNION ALL SELECT 'side ' || input || ' ' || origin || ' ' || kind || ' ' || ifnull(session_id, '-')
-                 FROM side_file ORDER BY 1",
+                 FROM side_file
+                 UNION ALL SELECT 'chain ' || input || ' ' || chain || ' ' || format || ' ' || reads || refused || finished
+                     || ' ' || stored || ' ' || parsed || ' ' || parser_version || ' ' || parsed_to || ' ' || seen_to
+                 FROM stored_chain
+                 UNION ALL SELECT 'total ' || format || ' ' || parser_version || ' ' || grew || waits || ' ' || chains || ' ' || stored
+                 FROM chain_total ORDER BY 1",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -483,10 +491,9 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
     };
     let once = taken(&mut conn, &[(0, through)]);
     assert!(once.iter().any(|row| row.starts_with("side ")), "{once:#?}");
-    assert!(
-        once.iter().any(|row| row.starts_with("order ")),
-        "{once:#?}"
-    );
+    for kind in ["order ", "chain ", "total "] {
+        assert!(once.iter().any(|row| row.starts_with(kind)), "{once:#?}");
+    }
     let newest_first: Vec<(u64, u64)> = (1..=through).rev().map(|k| (k - 1, k)).collect();
     assert_eq!(taken(&mut conn, &newest_first), once);
     let oldest_first: Vec<(u64, u64)> = (1..=through).map(|k| (k - 1, k)).collect();

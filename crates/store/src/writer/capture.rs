@@ -179,7 +179,8 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// was read; never later than the time it was read, so a file time in the
 /// future is no newer than what is written after it was seen), and, for an
 /// input whose path is a side file of its origin, the
-/// file's kind and the session its path names. Upserts only, so taking a
+/// file's kind and the session its path names, and its chains
+/// ([`crate::stored_chains`]). Upserts only, so taking a
 /// commit in again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
     debug_assert!(through <= newest);
@@ -258,7 +259,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         )?
         .execute([crate::read::SIDE_FILES_POSITION])?;
     }
-    Ok(())
+    crate::stored_chains::take_in(tx, after, through)
 }
 
 /// Sets an input's place in the catch-up order from what its most recent

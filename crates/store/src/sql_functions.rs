@@ -26,6 +26,9 @@
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
+//! - `pl_reads(origin, path)`: whether the origin reads an input at `path`
+//!   ([`crate::read::reads_path`]); true with no path for an origin that
+//!   reads every input it stores;
 //! - `pl_directories_above(path)`: a JSON array of the directory and each
 //!   one above it, in the stored `repository.path` form;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
@@ -66,6 +69,15 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
+    })?;
+    conn.create_scalar_function("pl_reads", 2, FLAGS, |ctx| {
+        let origin: String = ctx.get(0)?;
+        let path: Option<Vec<u8>> = ctx.get(1)?;
+        let path = path.map(|bytes| {
+            let path: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
+            std::path::PathBuf::from(path)
+        });
+        Ok(crate::read::reads_path(&origin, path.as_deref()))
     })?;
     conn.create_scalar_function("pl_directories_above", 1, FLAGS, |ctx| {
         Ok(ctx.get::<Option<String>>(0)?.map(|path| {

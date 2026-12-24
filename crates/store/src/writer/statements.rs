@@ -850,6 +850,14 @@ mod tests {
             "a file beside an origin's sessions, by the input observed at its path",
         ),
         (
+            "stored_chain",
+            "how far each archived chain is parsed, beside parse_state",
+        ),
+        (
+            "chain_total",
+            "how many chains are alike: its column chains is a count",
+        ),
+        (
             "catch_up_order",
             "an input's place in the catch-up order, taken from inputs.db",
         ),

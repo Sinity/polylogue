@@ -30,8 +30,9 @@ pub const PARSE_ROWS_VERSION: u32 = 17;
 pub const SUMMARY_TABLES_VERSION: u32 = 5;
 /// `summary/live.rs`: what live events make of running sessions.
 pub const LIVE_VERSION: u32 = 1;
-/// `writer/capture.rs`: what catch-up takes from inputs.db rows and paths.
-pub const CAPTURE_FACTS_VERSION: u32 = 3;
+/// `writer/capture.rs`, `stored_chains.rs`: what catch-up takes from
+/// inputs.db rows and paths, including which paths an origin reads.
+pub const CAPTURE_FACTS_VERSION: u32 = 4;
 /// `search/files.rs`, `text_rows`: search membership and the full-text files.
 pub const SEARCH_VERSION: u32 = 4;
 
@@ -81,7 +82,7 @@ pub const GROUPS: &[Group] = &[
         name: "capture_facts",
         sql: include_str!("index/capture_facts.sql"),
         rule: CAPTURE_FACTS_VERSION,
-        depends_on: &["base"],
+        depends_on: &["parse"],
     },
     Group {
         name: "search",
@@ -204,7 +205,7 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
             recompute.insert(group.name);
         }
     }
-    // Every group but `base` and `capture_facts` depends on `parse`, so
+    // Every group but `base` depends on `parse`, so
     // recreating it leaves only rows computed again from inputs.db, while
     // dropping its tables frees every page of most of the index, one by one
     // (minutes at a few GB). An empty index file costs nothing and fills

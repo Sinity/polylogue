@@ -87,6 +87,7 @@ pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
 pub mod storage_failure;
+mod stored_chains;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;

@@ -408,6 +408,11 @@ fn caught_up_equals_a_full_walk() {
         for contracts in &contract_sets {
             let answer = files(&reader, contracts);
             assert_eq!(answer, walked(&reader, contracts), "{stage}: {contracts:?}");
+            assert_eq!(
+                crate::stored_chains::file_counts(reader.conn().unwrap(), contracts).unwrap(),
+                reader.file_counts(contracts).unwrap(),
+                "{stage}: {contracts:?}"
+            );
             answers.push(answer);
         }
     };

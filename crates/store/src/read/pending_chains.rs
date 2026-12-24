@@ -189,7 +189,7 @@ fn chain_facts(stored: u64, parser: Option<&str>, imported: bool) -> ChainFacts 
 }
 
 /// Pure side-file origins still keep non-document inputs without a parser.
-fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
+pub(crate) fn reads_path(origin: &str, path: Option<&std::path::Path>) -> bool {
     polylogue_sources::origin::by_name(origin)
         .is_none_or(|spec| !spec.documents_only() || path.is_some_and(|path| spec.reads(path)))
 }
