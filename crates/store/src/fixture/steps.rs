@@ -21,8 +21,6 @@ pub enum Change {
     Unchanged,
     /// It holds this stored revision.
     Observed { revision: i64, chain: i64 },
-    /// It holds only the first bytes of this chain.
-    Shorter { chain: i64 },
     /// It is gone.
     Disappeared,
     /// Stored bytes of this chain are parsed.
@@ -181,7 +179,8 @@ impl crate::archive::writer::ArchiveSender {
                     (Op::Append { to, body }, None)
                 }
                 Change::Unchanged if head.is_some() => {
-                    (Op::Seen(head.expect("matched")), batch.observation)
+                    let point = head.expect("matched");
+                    (Op::Seen { over: point, point }, batch.observation)
                 }
                 Change::Observed { revision, chain } => {
                     let point = RevisionPoint {
@@ -189,13 +188,14 @@ impl crate::archive::writer::ArchiveSender {
                         chain,
                         length: batch.length,
                     };
-                    (Op::Seen(point), batch.observation)
+                    let over = head.unwrap_or(point);
+                    (Op::Seen { over, point }, batch.observation)
                 }
-                Change::Shorter { chain } => {
-                    let length = batch.length;
-                    (Op::Prefix { chain, length }, batch.observation)
+                Change::Disappeared => {
+                    let over = head
+                        .ok_or_else(|| StoreError::invalid("an input never stored is not gone"))?;
+                    (Op::Gone { over }, batch.observation)
                 }
-                Change::Disappeared => (Op::Gone, batch.observation),
                 Change::Reparse { .. } => {
                     return Err(StoreError::invalid("a parse stores no bytes"));
                 }

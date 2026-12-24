@@ -349,12 +349,18 @@ impl FileWork {
             .into());
         }
         let op = match held {
-            Held::Newest => Op::Seen(self.head.expect("compared")),
-            Held::Earlier(point) => Op::Seen(point),
-            Held::Within(length) => Op::Prefix {
-                chain: self.head.expect("compared").chain,
-                length,
-            },
+            Held::Newest => {
+                let over = self.head.expect("compared");
+                Op::Seen { over, point: over }
+            }
+            Held::Earlier(point) => {
+                let over = self.head.expect("compared");
+                Op::Seen { over, point }
+            }
+            Held::Within(length) => {
+                let over = self.head.expect("compared");
+                Op::Prefix { over, length }
+            }
             Held::Beginning { after_newline } => {
                 self.file.at_once = true;
                 let next = Next {

@@ -85,9 +85,10 @@ pub struct Store {
     pub release: InFlight,
 }
 
-/// What a step does to its input. A step that adds bytes names the newest
-/// revision they were compared with, and is refused when that is no longer
-/// the newest.
+/// What a step does to its input. Every step names the newest revision the
+/// input was compared with, and is refused when that is no longer the newest:
+/// the latest observation says what a location holds now, so a look made
+/// before that revision must not be recorded after it.
 pub enum Op {
     /// Bytes after the end of the newest revision. Without an observation
     /// they are a later range of the read that stored it, and it grows.
@@ -101,19 +102,23 @@ pub enum Op {
         over: Option<RevisionPoint>,
         body: PreparedBody,
     },
-    /// Found holding exactly this stored revision.
-    Seen(RevisionPoint),
-    /// Found holding only the first `length` bytes of a chain.
-    Prefix { chain: i64, length: u64 },
+    /// Found holding exactly the stored revision `point`, the newest or an
+    /// earlier one.
+    Seen {
+        over: RevisionPoint,
+        point: RevisionPoint,
+    },
+    /// Found holding only the first `length` bytes of the newest revision.
+    Prefix { over: RevisionPoint, length: u64 },
     /// Gone from its location.
-    Gone,
+    Gone { over: RevisionPoint },
 }
 
 impl Op {
     pub(crate) fn body(&self) -> Option<&PreparedBody> {
         match self {
             Self::Append { body, .. } | Self::Replace { body, .. } => Some(body),
-            Self::Seen(_) | Self::Prefix { .. } | Self::Gone => None,
+            Self::Seen { .. } | Self::Prefix { .. } | Self::Gone { .. } => None,
         }
     }
 }

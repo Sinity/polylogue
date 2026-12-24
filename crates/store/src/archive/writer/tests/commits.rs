@@ -1045,6 +1045,74 @@ fn an_append_against_an_older_head_changes_no_stored_fact() {
     assert_eq!(held(&w.archive, w.head("file").unwrap()), b"abcdefghi");
 }
 
+/// A look made before a newer revision was stored says nothing of it: written
+/// after it, it would give the location older facts or mark it gone.
+#[test]
+fn a_look_made_before_a_newer_revision_is_not_recorded_after_it() {
+    let looks: [fn(RevisionPoint) -> Op; 3] = [
+        |over| Op::Seen { over, point: over },
+        |over| Op::Prefix { over, length: 2 },
+        |over| Op::Gone { over },
+    ];
+    for look in looks {
+        let (w, [older, newest]) = grown();
+        let known = || {
+            let reads = crate::ReadPool::open(&w.archive).unwrap();
+            let reader = reads.reader().unwrap();
+            let at = reader.known_watched_input_at("test-machine", b"/home/op/file");
+            at.unwrap().unwrap()
+        };
+        let facts_at = |size, mtime_ns| crate::FileFacts {
+            device: 1,
+            inode: 2,
+            size,
+            mtime_ns,
+            ctime_ns: mtime_ns,
+        };
+        let record = |op, facts| {
+            let batch = source_observation("file", b"");
+            let mut seen = batch.observation.unwrap();
+            seen.facts = facts;
+            let step = Store::new(batch.input, op, Some(seen));
+            w.writer.archive().commit_group(vec![step]).unwrap().one()
+        };
+        let now = Some(facts_at(6, 20));
+        let seen = Op::Seen {
+            over: newest,
+            point: newest,
+        };
+        record(seen, now).unwrap();
+        let before = facts(&w.archive);
+        assert_eq!(known().facts, now);
+
+        let refused = record(look(older), None);
+        assert!(
+            matches!(refused, Err(StoreError::SourceChanged(_))),
+            "{refused:?}"
+        );
+        assert_eq!(facts(&w.archive), before);
+        assert_eq!((known().facts, known().stored), (now, 6));
+        // The same look at the newest revision is recorded.
+        record(look(newest), Some(facts_at(6, 30))).unwrap();
+        assert_ne!(facts(&w.archive), before);
+    }
+}
+
+#[test]
+fn a_return_to_an_earlier_revision_is_recorded_under_the_newest() {
+    let (w, [older, newest]) = grown();
+    let batch = source_observation("file", b"");
+    let back = Op::Seen {
+        over: newest,
+        point: older,
+    };
+    let step = Store::new(batch.input, back, batch.observation);
+    let committed = w.writer.archive().commit_group(vec![step]).unwrap();
+    let stored = committed.one().unwrap().outcome;
+    assert_eq!((stored.revision, stored.length), (older.number, 3));
+    assert_eq!(w.head("file"), Some(newest));
+}
+
 /// The newest revision can only name another length than its chain holds in a
 /// damaged archive. Bytes placed by it would leave a gap in the chain or lie
 /// over stored bytes, so none are stored, equal ones neither.

@@ -316,7 +316,10 @@ impl<'a> InputWriter<'a> {
     fn enqueue(&mut self) -> Result<(), DatabaseError> {
         let body = std::mem::take(&mut self.body);
         let op = match self.head {
-            Some(head) if self.bytes == 0 => Op::Seen(head),
+            Some(head) if self.bytes == 0 => Op::Seen {
+                over: head,
+                point: head,
+            },
             Some(to) => Op::Append { to, body },
             None => Op::Replace { over: None, body },
         };

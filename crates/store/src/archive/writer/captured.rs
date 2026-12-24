@@ -64,16 +64,6 @@ impl ArchiveSender {
             .map_err(|std::sync::mpsc::RecvError| self.0.gone())
     }
 
-    /// Queue a step that brings no bytes. A refusal is reported at the next
-    /// flush.
-    pub fn observe(&self, step: Store) -> Result<()> {
-        self.send_capture(Capture::Admit(Submission::Originals {
-            units: vec![vec![step]],
-            live: false,
-            reply: None,
-        }))
-    }
-
     /// Queue originals without occupying a worker while they commit.
     /// A live change closes the current turn at its own position.
     pub fn enqueue_originals(
@@ -91,11 +81,7 @@ impl ArchiveSender {
                 })
                 .expect("the local receiver has not yet been returned");
         } else {
-            self.send_capture(Capture::Admit(Submission::Originals {
-                units,
-                live,
-                reply: Some(reply),
-            }))?;
+            self.send_capture(Capture::Admit(Submission::Originals { units, live, reply }))?;
         }
         Ok(wait)
     }
@@ -105,7 +91,7 @@ pub(super) enum Submission {
     Originals {
         units: Vec<Vec<Store>>,
         live: bool,
-        reply: Option<SyncSender<StoredGroup>>,
+        reply: SyncSender<StoredGroup>,
     },
     Blobs(Vec<PreparedBytes>, SyncSender<Result<()>>),
 }
@@ -194,23 +180,13 @@ impl WriterThread {
                     };
                     // Release encodings and memory charges before the result.
                     drop(units);
-                    if let Some(reply) = reply {
-                        // Capture commits survive the submission thread exiting.
-                        reply
-                            .send(Committed {
-                                position,
-                                outcome: stored,
-                            })
-                            .ok();
-                    } else {
-                        for result in stored {
-                            if let Err(error) = result {
-                                self.shared.report.locked().errors.push(
-                                    polylogue_model::Failure::new("storing observation", &error),
-                                );
-                            }
-                        }
-                    }
+                    // Capture commits survive the submission thread exiting.
+                    reply
+                        .send(Committed {
+                            position,
+                            outcome: stored,
+                        })
+                        .ok();
                 }
             }
         }
@@ -478,7 +454,8 @@ fn store_item(
             bytes = same.is_none().then_some((0, body));
             (point, Some(Found::Stored(kind, point)))
         }
-        Op::Seen(point) => {
+        Op::Seen { over, point } => {
+            newest_is(latest, Some(*over))?;
             let stored: bool = tx.scalar(
                 "SELECT EXISTS(SELECT 1 FROM inputs.revision
                  WHERE input=?1 AND number=?2 AND chain=?3 AND length=?4)",
@@ -489,19 +466,16 @@ fn store_item(
             }
             (*point, Some(Found::Back(*point)))
         }
-        Op::Prefix { chain, length } => {
-            let point = RevisionPoint {
-                number: latest.map_or(0, |latest| latest.number),
-                chain: *chain,
-                length: *length,
-            };
-            let (chain, length) = (*chain, *length);
+        Op::Prefix { over, length } => {
+            newest_is(latest, Some(*over))?;
+            let (chain, length) = (over.chain, *length);
+            let point = RevisionPoint { length, ..*over };
             (point, Some(Found::Prefix { chain, length }))
         }
-        Op::Gone => (
-            latest.or_invalid("an input never stored cannot be gone")?,
-            Some(Found::Deleted),
-        ),
+        Op::Gone { over } => {
+            newest_is(latest, Some(*over))?;
+            (*over, Some(Found::Deleted))
+        }
     };
     if let Some(kind) = new {
         input_rows::input(tx, input, &item.input.format)?;
@@ -540,8 +514,8 @@ fn store_item(
     ))
 }
 
-/// A step's bytes were compared with `expected`; they say nothing of a
-/// revision stored since.
+/// A step was compared with `expected`; it says nothing of a revision stored
+/// since.
 fn newest_is(latest: Option<RevisionPoint>, expected: Option<RevisionPoint>) -> Result<()> {
     if latest == expected {
         return Ok(());

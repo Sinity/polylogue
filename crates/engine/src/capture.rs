@@ -29,6 +29,7 @@ use polylogue_store::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Every source is walked again at this interval, in case the watcher
@@ -202,6 +203,16 @@ enum Captured {
     },
 }
 
+/// A look at a location that brought no bytes, handed to the archive.
+struct Sighting {
+    path: PathBuf,
+    input: String,
+    /// The location's facts before the look, and those it took.
+    before: Option<FileFacts>,
+    facts: Option<FileFacts>,
+    answer: Receiver<polylogue_store::archive::writer::StoredGroup>,
+}
+
 pub(crate) struct Capture {
     pub(crate) config: Config,
     pub(crate) archive: Archive,
@@ -238,6 +249,8 @@ pub(crate) struct Capture {
         crossbeam_channel::Sender<Captured>,
         crossbeam_channel::Receiver<Captured>,
     ),
+    /// Looks that brought no bytes and wait for the archive's answer.
+    sightings: Vec<Sighting>,
     /// The files and steps that fail, by path or by name.
     pub(crate) retries: Retries<About>,
     /// Referenced local files read again by later scans.
@@ -284,6 +297,7 @@ impl Capture {
             unreadable: BTreeSet::new(),
             dispatched: 0,
             captured: crossbeam_channel::unbounded(),
+            sightings: Vec::new(),
             retries: Retries::default(),
             references: Default::default(),
             databases: BTreeMap::new(),
@@ -396,6 +410,7 @@ impl Capture {
             && self.walked.is_none()
             && self.waiting.by_key.is_empty()
             && self.in_flight.is_empty()
+            && self.sightings.is_empty()
             && !self.captures.pending()
             && !self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
     }
@@ -460,6 +475,7 @@ impl Capture {
     /// Takes the captures that ended and starts nothing: capture is held
     /// while a new index is selected, so the archive stands still for it.
     pub(crate) fn take_results(&mut self, report: &mut Report) {
+        self.take_sightings(report);
         for (step, failures) in self.background.ended() {
             if failures.is_empty() {
                 self.works(&step);
@@ -769,18 +785,20 @@ impl Capture {
         for path in unseen {
             activity::progressed();
             let location = &self.locations[&path];
+            if location.facts.is_none() {
+                continue;
+            }
+            // Read before the look: bytes stored after it are not judged gone.
+            let head = self
+                .reads
+                .reader()?
+                .latest_stored_chain(&location.input_id)?;
             let gone = path.try_exists().is_ok_and(|exists| !exists)
                 || (location.origin.native_documents
                     && path.is_symlink()
                     && collect::instruction_target(&self.config, &path)?.is_none());
-            if location.facts.is_some() && gone {
-                let step = Store::new(
-                    input_key(location.input_id.clone(), location.origin, false),
-                    Op::Gone,
-                    Some(self.config.observation(&path, None)),
-                );
-                self.writer.archive().observe(step)?;
-                self.locations.get_mut(&path).expect("known").facts = None;
+            if let (Some(over), true) = (head, gone) {
+                self.sighted(&path, Op::Gone { over }, None)?;
             }
         }
         Ok(())
@@ -1059,18 +1077,85 @@ impl Capture {
         now: FileFacts,
         point: RevisionPoint,
     ) -> Result<(), EngineError> {
-        let known = &self.locations[path];
-        let step = Store::new(
-            input_key(known.input_id.clone(), known.origin, false),
-            Op::Seen(point),
-            Some(self.config.observation(path, Some(now))),
-        );
-        self.writer.archive().observe(step)?;
-        let known = self.locations.get_mut(path).expect("a tracked location");
-        known.facts = Some(now);
-        known.unread = None;
+        self.sighted(path, Op::Seen { over: point, point }, Some(now))?;
+        self.locations
+            .get_mut(path)
+            .expect("a tracked location")
+            .unread = None;
         self.refresh_instruction_aliases(path, now);
         Ok(())
+    }
+
+    /// Queues a look at `path` that brings no bytes and takes its facts; the
+    /// archive's answer is taken later ([`Self::take_sightings`]).
+    fn sighted(
+        &mut self,
+        path: &Path,
+        op: Op,
+        facts: Option<FileFacts>,
+    ) -> Result<(), EngineError> {
+        let seen = self.config.observation(path, facts);
+        let known = self.locations.get_mut(path).expect("a tracked location");
+        let input = input_key(known.input_id.clone(), known.origin, false);
+        let step = Store::new(input, op, Some(seen));
+        let answer = self
+            .writer
+            .archive()
+            .enqueue_originals(vec![vec![step]], false)?;
+        self.sightings.push(Sighting {
+            path: path.to_path_buf(),
+            input: known.input_id.clone(),
+            before: known.facts,
+            facts,
+            answer,
+        });
+        known.facts = facts;
+        Ok(())
+    }
+
+    /// Takes the archive's answers to the looks that brought no bytes. The
+    /// location of a refused one is known as before it, so the next look at
+    /// the file compares it again. One made against a revision that is no
+    /// longer the newest is no failure.
+    fn take_sightings(&mut self, report: &mut Report) {
+        for sighting in std::mem::take(&mut self.sightings) {
+            let answer = match sighting.answer.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.sightings.push(sighting);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => Err(polylogue_store::StoreError::WriterGone),
+                Ok(group) => group.one(),
+            };
+            let Sighting {
+                path,
+                input,
+                before,
+                facts,
+                ..
+            } = sighting;
+            let error = match answer {
+                Ok(_) => {
+                    self.works(path);
+                    continue;
+                }
+                Err(error) => EngineError::from(error),
+            };
+            if let Some(known) = self.locations.get_mut(&path)
+                && known.input_id == input
+                && known.facts == facts
+            {
+                known.facts = before;
+            }
+            if error.source_changed() {
+                self.look_again(path);
+                continue;
+            }
+            let failure = Failure::new(path.display(), &error).doing("record a look at a file");
+            report.errors.push(failure.clone());
+            let after = Instant::now() + crate::retry::RETRY_AFTER;
+            self.retries.failed(path.into(), failure, Some(after));
+        }
     }
 
     fn refresh_instruction_aliases(&mut self, path: &Path, facts: FileFacts) {
