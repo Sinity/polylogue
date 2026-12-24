@@ -175,6 +175,9 @@ struct ChainRead {
     parsed: Seen,
 }
 
+/// By input key and chain.
+type Chains = HashMap<(i64, i64), ChainRead>;
+
 /// One field within a group: record kind, path and table.
 type FieldKey = (usize, String, String, String);
 
@@ -319,10 +322,7 @@ fn read(conn: &Connection, origin: Option<&str>) -> Result<Report> {
 }
 
 /// The parses of the selected origin's chains, by origin and parser version.
-fn chains(
-    conn: &Connection,
-    origin: Option<&str>,
-) -> Result<(Vec<Group>, HashMap<(i64, i64), ChainRead>)> {
+fn chains(conn: &Connection, origin: Option<&str>) -> Result<(Vec<Group>, Chains)> {
     let mut groups: Vec<Group> = Vec::new();
     let mut chains = HashMap::new();
     let mut statement = conn.prepare_cached(
@@ -390,7 +390,7 @@ fn chains(
 fn unexpected(
     conn: &Connection,
     origin: Option<&str>,
-    chains: &HashMap<(i64, i64), ChainRead>,
+    chains: &Chains,
 ) -> Result<BTreeMap<FieldKey, Unexpected>> {
     let mut fields = BTreeMap::<FieldKey, Unexpected>::new();
     let mut statement = conn.prepare_cached(
@@ -454,7 +454,7 @@ fn unexpected(
 fn held(
     conn: &Connection,
     origin: Option<&str>,
-    chains: &HashMap<(i64, i64), ChainRead>,
+    chains: &Chains,
     latest: &impl Fn(&ChainRead) -> bool,
 ) -> Result<(BTreeMap<FieldKey, Held>, BTreeSet<(usize, String, String)>)> {
     let mut declarations: HashMap<Vec<u8>, Vec<(String, Vec<JsonType>)>> = conn
