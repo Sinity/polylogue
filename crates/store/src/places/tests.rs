@@ -83,7 +83,7 @@ fn ids(w: &WriterArchive, text: &str) -> Vec<String> {
     ids
 }
 
-/// The rows `text` selects, without the columns that only order them.
+/// The rows `text` selects, as a reply gives them.
 fn rows(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Json> {
     let opts = crate::query::Options {
         page_size: Some(100),
@@ -95,9 +95,7 @@ fn rows(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Json> {
     let plan = crate::query::compile(text, &opts).unwrap_or_else(|e| panic!("{text}: {e}"));
     let mut rows = reader.query_rows(&plan).unwrap();
     for row in &mut rows {
-        row.as_object_mut()
-            .unwrap()
-            .retain(|key, _| !key.starts_with('_'));
+        crate::query::execute::present(&plan, row).unwrap();
     }
     rows
 }
@@ -264,8 +262,8 @@ fn a_session_in_two_repositories_is_in_both_and_mostly_in_one() {
         rows(&w, "sessions | sort by id", &["repo", "project"]),
         [
             serde_json::json!({"repo": "example.org/acme/web", "project": "web"}),
-            serde_json::json!({"repo": "example.org/acme/api", "project": "api"}),
             serde_json::json!({"repo": null, "project": null}),
+            serde_json::json!({"repo": "example.org/acme/api", "project": "api"}),
         ]
     );
 }

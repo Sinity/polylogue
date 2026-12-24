@@ -177,15 +177,20 @@ impl MeasuredBlocks {
             Block::ToolCall {
                 call_id,
                 tool,
+                action,
                 input,
                 written_text,
                 command,
                 path,
                 ..
             } => {
-                *input = Json::Null;
+                // The call's row still reads its working directory.
+                let directory =
+                    polylogue_model::place::stated_directory(*action, input).map(str::to_owned);
+                let kept = bytes(&directory);
+                *input = directory.map_or(Json::Null, |at| serde_json::json!({"workdir": at}));
                 *written_text = None;
-                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path)
+                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path) + kept
             }
             Block::ToolResult {
                 call_id,

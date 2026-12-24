@@ -340,7 +340,7 @@ fn path_under_agrees_in_every_read() {
     opts.fields.clear();
     let program = crate::query::compile("sessions | measure facets:repositories", &opts).unwrap();
     let page = Page::default();
-    let counts: Vec<(String, i64)> = r
+    let counts: Vec<(Option<String>, i64)> = r
         .with_measure(
             &program,
             Grain::Sessions,
@@ -353,12 +353,19 @@ fn path_under_agrees_in_every_read() {
         .into_iter()
         .map(|row| {
             (
-                row["value"].as_str().unwrap().to_owned(),
+                row["value"].as_str().map(str::to_owned),
                 row["selected_count"].as_i64().unwrap(),
             )
         })
         .collect();
-    assert_eq!(counts, [("b".into(), 3), ("root:root".into(), 1)]);
+    assert_eq!(
+        counts,
+        [
+            (Some("b".into()), 3),
+            (None, 1),
+            (Some("root:root".into()), 1)
+        ]
+    );
 }
 
 #[test]
