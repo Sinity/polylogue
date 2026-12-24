@@ -138,11 +138,16 @@ impl State {
                 call.path.as_deref(),
                 call.command.as_deref(),
             );
-            for (directories, ran, named) in [
-                (worked, true, &mut stated),
-                (mentioned, false, &mut stated),
-                (arguments, false, &mut in_arguments),
+            for (directories, ran, argument) in [
+                (worked, true, false),
+                (mentioned, false, false),
+                (arguments, false, true),
             ] {
+                let named = if argument {
+                    &mut in_arguments
+                } else {
+                    &mut stated
+                };
                 for directory in directories {
                     let used = self.used.entry(directory.clone()).or_default();
                     if ran {
