@@ -102,7 +102,7 @@ pub(super) fn message_text(
     ));
     let mut pack = format!(
         "{}\n{text}\n",
-        crate::hook::handed_over::message_header(author, delivery, &family)
+        polylogue_model::delivery::message_header(author, delivery, &family)
     );
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
@@ -347,7 +347,10 @@ pub(super) fn new_instance_message_text(
     text: &str,
     about: Option<&str>,
 ) -> String {
-    let mut pack = format!("Message from {author}:\n{text}\n");
+    let mut pack = format!(
+        "{}\n{text}\n",
+        polylogue_model::delivery::first_turn_message_header(author)
+    );
     if let Some(about) = about {
         pack.push_str(&format!("About: {about}\n"));
     }

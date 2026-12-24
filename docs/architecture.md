@@ -656,7 +656,7 @@ open path does only that work:
 | Group | Holds | Depends on |
 |---|---|---|
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
-| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
+| `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |

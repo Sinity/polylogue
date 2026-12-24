@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 6);
+    crate::origin::ParserPart::new("codex-rollout", 7);
 
 mod fields;
 mod header;

@@ -479,7 +479,7 @@ impl Operation for SchemaInfer {
 pub(crate) struct SchemaUnread;
 impl Operation for SchemaUnread {
     type Arguments = protocol::schema::UnreadArguments;
-    type Reply = polylogue_store::wire_shapes::Report;
+    type Reply = polylogue_store::unexpected_fields::Report;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy::READ)
     }

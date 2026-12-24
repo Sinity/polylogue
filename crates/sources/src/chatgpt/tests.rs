@@ -911,13 +911,9 @@ fn read_browsing_and_screenshot_fields_are_accounted_with_their_types() {
             .any(|path| path.contains("screenshot") || path.ends_with("content.content")),
         "{unread:?}"
     );
-    let tether = step
-        .counts
-        .wire_shapes
-        .values()
-        .find(|shape| shape.path == "/content/tether_id")
-        .unwrap();
-    assert!(tether.expected.iter().any(|kind| kind == "number"));
+    // The number is one of the types the declaration names.
+    let tether = |field: &polylogue_model::UnexpectedField| field.path == "/content/tether_id";
+    assert!(!step.counts.unexpected_fields.iter().any(tether));
     let Block::ToolResult { attachments, .. } = &step.output.messages[1].message.blocks[0] else {
         panic!("a browsing tool message is a result")
     };

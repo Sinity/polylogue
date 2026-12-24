@@ -252,6 +252,39 @@ fn deep_json_parsing_merging_finishing_and_cleanup_survive_in_a_subprocess() {
 }
 
 #[test]
+fn deep_nesting_is_read_without_recursion() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let bytes = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+            let mut observer = Observer::default();
+            observer.json(bytes.as_bytes()).unwrap();
+            assert_eq!(observer.counts(), (1, 0));
+            assert_eq!(observer.root.nodes.len(), 100_000);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Each byte of a long value is looked at a fixed number of times, however
+/// the value is framed.
+#[test]
+fn a_long_string_is_read_in_every_framing() {
+    let text = "x".repeat(2 * 1024 * 1024);
+    let record = format!("{{\"text\":\"{text}\"}}");
+    let row = format!("{{\"t\":\"facts\",\"r\":{record}}}");
+    for (bytes, framing) in [
+        (record.clone(), Framing::Lines),
+        (record.clone(), Framing::Json),
+        (format!("[{record}]"), Framing::Array),
+        (row, Framing::RowDump),
+    ] {
+        assert_eq!(infer(bytes.as_bytes(), framing).records, 1);
+    }
+}
+
+#[test]
 fn blank_lines_and_invalid_leading_spaces_keep_record_counts() {
     let schema = infer(b"\x0b\x0c\n\n\t \r\n\x0b{}\n{}", Framing::Lines);
     // Vertical tabs make both lines unreadable.
