@@ -11,8 +11,38 @@ struct Batch {
     refused: Vec<LineRefusal>,
 }
 
-fn statement(text: &str) -> Result<NewAnnotation, String> {
-    let mut statement: NewAnnotation = serde_json::from_str(text).map_err(|e| e.to_string())?;
+/// One line's statement. A link to `line:N` is to the record an earlier
+/// line of the same input becomes; `written` gives that record.
+fn statement(
+    text: &str,
+    written: &dyn Fn(usize) -> Option<String>,
+) -> Result<NewAnnotation, String> {
+    let mut statement: NewAnnotation = if text.contains("\"line:") {
+        let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let links = value
+            .get_mut("links")
+            .and_then(|links| links.as_array_mut());
+        for reference in links
+            .into_iter()
+            .flatten()
+            .filter_map(|link| link.get_mut("reference"))
+        {
+            let Some(number) = reference
+                .as_str()
+                .and_then(|reference| reference.strip_prefix("line:"))
+            else {
+                continue;
+            };
+            let record = number.parse().ok().and_then(written).ok_or_else(|| {
+                format!("line:{number} is no earlier line of this input that can be written")
+            })?;
+            *reference = record.into();
+        }
+        serde_json::from_value(value)
+    } else {
+        serde_json::from_str(text)
+    }
+    .map_err(|e| e.to_string())?;
     // A record of a study that names nothing else is about the study, as a
     // note on it is.
     if !statement
@@ -33,14 +63,20 @@ fn statement(text: &str) -> Result<NewAnnotation, String> {
     Ok(statement)
 }
 
-pub(super) type Read = (usize, Result<NewAnnotation, String>);
+/// What one line of an input gives.
+pub(super) enum Input {
+    Text(String),
+    Statement(Result<NewAnnotation, String>),
+}
+
+pub(super) type Read = (usize, Input);
 
 fn read(input: &str) -> Vec<Read> {
     input
         .lines()
         .enumerate()
         .filter(|(_, text)| !text.trim().is_empty())
-        .map(|(index, text)| (index + 1, statement(text)))
+        .map(|(index, text)| (index + 1, Input::Text(text.to_owned())))
         .collect()
 }
 
@@ -48,8 +84,18 @@ fn read(input: &str) -> Vec<Read> {
 fn check(read: Vec<Read>, call: &Call<'_>) -> Result<Batch, Failure> {
     let reader = call.reader()?;
     let mut batch = Batch::default();
-    for (line, statement) in read {
-        let statement = match statement {
+    for (line, input) in read {
+        // The writer numbers the records of a request from 1.
+        let written = |earlier: usize| {
+            let at = batch.accepted.iter().position(|line| *line == earlier)?;
+            let id = format!("{}.{}", call.request_id, at + 1);
+            Some(format!("annotation:{id}@{id}"))
+        };
+        let read = match input {
+            Input::Text(text) => statement(&text, &written),
+            Input::Statement(read) => read,
+        };
+        let statement = match read {
             Ok(statement) => statement,
             Err(reason) => {
                 batch.refused.push(LineRefusal { line, reason });

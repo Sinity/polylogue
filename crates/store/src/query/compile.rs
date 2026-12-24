@@ -538,9 +538,10 @@ fn compile_plan(
     compiler.methods = methods;
     compiler.counts = true;
     compiler.explains = explains;
-    let relation = compiler
+    let mut relation = compiler
         .lower_relation(bound, RowPurpose::answer())
         .map_err(|error| plan.locate_diagnostic(error))?;
+    relation.show_kept(&opts.fields)?;
     let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
     let mut program = compiler.finish_answer(relation);
     program.asked = plan.bindings().asked.keys().cloned().collect();
