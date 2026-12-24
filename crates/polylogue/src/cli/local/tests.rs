@@ -40,7 +40,6 @@ fn install_zsh_dry_run_prints_completion_script() {
 /// identity (`/etc/machine-id`), so the preview loads only the client.
 #[test]
 fn an_install_preview_loads_no_deployment_and_drive_does() {
-    use crate::commands::{CommandRunner, Prepared};
     let directory = tempfile::tempdir().unwrap();
     let startup = crate::config::Startup::for_test(
         crate::test_daemon::engine_config(directory.path().join("home")),
@@ -65,14 +64,44 @@ fn an_install_preview_loads_no_deployment_and_drive_does() {
         );
         assert_eq!(exit, ExitCode::SUCCESS, "{words:?}");
     }
-    let (row, parsed) = crate::cli::parse(&["polylogue", "install", "drive", "--dry-run"]).unwrap();
-    let CommandRunner::Local(local) = row.run else {
-        panic!("install runs locally")
+    let run = |words: &[&str]| {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let matches = crate::cli::command()
+            .try_get_matches_from(std::iter::once("polylogue".to_owned()).chain(words.clone()))
+            .unwrap();
+        crate::cli::run_command(
+            &words,
+            &matches,
+            startup.client.output,
+            || panic!("{words:?} loaded only the client"),
+            || Err(ExitCode::from(42)),
+        )
     };
-    assert!(matches!(
-        local.prepare(row, &parsed).unwrap(),
-        Prepared::Deployment(_)
-    ));
+    assert_eq!(run(&["install", "drive", "--dry-run"]), ExitCode::from(42));
+}
+
+#[test]
+fn a_local_command_decodes_its_arguments_before_it_loads_a_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let startup = crate::config::Startup::for_test(
+        crate::test_daemon::engine_config(directory.path().join("home")),
+        &directory.path().join("archive"),
+    );
+    // The schema of `--request` is checked by the command's own decode.
+    for command in ["install", "web", "daemon"] {
+        let words = [command, "--request", r#"{"unknown":1}"#].map(str::to_owned);
+        let matches = crate::cli::command()
+            .try_get_matches_from(std::iter::once("polylogue".to_owned()).chain(words.clone()))
+            .unwrap();
+        let exit = crate::cli::run_command(
+            &words,
+            &matches,
+            startup.client.output,
+            || panic!("{command} loaded the client"),
+            || panic!("{command} loaded the deployment"),
+        );
+        assert_eq!(exit, ExitCode::from(2), "{command}");
+    }
 }
 
 #[test]

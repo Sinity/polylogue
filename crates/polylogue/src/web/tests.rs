@@ -205,7 +205,7 @@ fn command_request(command: &str) -> RunnableRequest {
         .collect::<Vec<_>>();
     assert_eq!(words[0], "polylogue");
     let parsed = crate::cli::line::parse(&words[1..], false).unwrap();
-    crate::cli::run_line::request(&parsed).unwrap()
+    parsed.sent().unwrap()
 }
 
 fn assert_read_command(html: &str, selection: &str) {

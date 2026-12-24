@@ -17,11 +17,7 @@ fn assert_shell_round_trip(request: &RunnableRequest) {
     let parsed = crate::cli::line::parse(&words, false).unwrap_or_else(|error| {
         panic!("{line}: {}", error.message);
     });
-    assert_eq!(
-        crate::cli::run_line::request(&parsed).unwrap(),
-        *request,
-        "{line}"
-    );
+    assert_eq!(parsed.sent().unwrap(), *request, "{line}");
 }
 
 #[test]
