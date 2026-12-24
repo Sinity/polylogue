@@ -36,6 +36,7 @@ pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
+mod export_cursor;
 pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
@@ -90,6 +91,7 @@ pub mod storage_failure;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;
+pub mod unexpected_fields;
 mod unit;
 pub(crate) mod user_state;
 pub mod write_failure;
@@ -99,7 +101,6 @@ mod snapshot_lock;
 pub mod user_writes;
 pub mod vectors;
 pub mod verify;
-pub mod wire_shapes;
 pub mod writer;
 
 pub use archive::{Archive, ArchiveLock};

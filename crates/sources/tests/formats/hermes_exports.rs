@@ -1,6 +1,6 @@
 use crate::support::{events, messages, parse, sessions};
 use polylogue_sources::origin::by_name;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 
 #[test]
@@ -44,15 +44,15 @@ fn hermes_atof_reports_are_observations_on_the_session_they_name() {
     assert_eq!(approval[0]["data"]["timestamp"], "not-a-time");
     assert!(!events(&parsed, "hermes_import_diagnostic").is_empty());
     // The version is written as a string; reading it is not format drift.
-    let version = &parsed["counts"]["wire_shapes"]
-        [serde_json::to_string(&("atof", "/atof_version")).unwrap()];
-    let expected = version["expected"].as_array().unwrap();
-    for kind in version["types"].as_object().unwrap().keys() {
-        assert!(
-            expected.contains(&json!(kind)),
-            "atof_version written as {kind}"
-        );
-    }
+    let named = |fields: &Value, path: Option<&str>| {
+        let mut fields = fields.as_array().into_iter().flatten();
+        fields.any(|field| {
+            field["record_kind"] == "atof" && path.is_none_or(|path| field["path"] == path)
+        })
+    };
+    let counts = &parsed["counts"];
+    assert!(named(&counts["held_fields"], None));
+    assert!(!named(&counts["unexpected_fields"], Some("/atof_version")));
 }
 
 #[test]

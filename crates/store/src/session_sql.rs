@@ -106,6 +106,18 @@ pub static LIVE_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::n
     )
 });
 
+/// The sessions that can be waiting at `now`: a live root holds the state
+/// until an event ends it, hook events alone hold it for the live window
+/// ([`polylogue_model::live::view`]).
+pub(crate) fn can_wait(now: i64) -> String {
+    format!(
+        "SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= {}
+         UNION SELECT id FROM session r INDEXED BY session_live_root WHERE {}",
+        now.saturating_sub(polylogue_model::live::LIVE_WINDOW_MS),
+        live_root("r")
+    )
+}
+
 /// The columns of `session_triage` that follow from a session's own rows,
 /// each with the SQL that computes it for a session key: the summary
 /// stores these values, and a read of a session whose summary is not
