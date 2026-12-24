@@ -100,3 +100,30 @@ fn conflicting_authored_titles_are_both_shown() {
     );
     assert_eq!(matches(&fixture, "sessions where title:second"), 1);
 }
+
+/// Naming a unit's own fields in a last `fields` stage asks for what the
+/// listing's `fields` asks for, and reads its rows the same way: a page of
+/// keys, then those rows.
+#[test]
+fn a_last_fields_stage_reads_a_page_like_the_listings_fields() {
+    let mut listed = opts();
+    listed.fields = vec!["id".into(), "tool".into()];
+    for (stages, listing) in [
+        ("| fields id, tool", ""),
+        ("| fields id, tool | limit 5", "| limit 5"),
+        (
+            "| sort by tool | limit 5 | fields id, tool",
+            "| sort by tool | limit 5",
+        ),
+    ] {
+        let source = "tool_calls where command:cargo";
+        let written = compile(&format!("{source} {stages}"), &opts()).unwrap();
+        let asked = compile(&format!("{source} {listing}"), &listed).unwrap();
+        assert!(asked.statements.hydration.is_some());
+        assert_eq!(written.statements, asked.statements, "{stages}");
+        assert_eq!(written.columns, asked.columns, "{stages}");
+    }
+    // An expression is a column of its own: its rows are computed.
+    let computed = compile("tool_calls | fields text(id) as id", &opts()).unwrap();
+    assert!(computed.statements.hydration.is_none());
+}
