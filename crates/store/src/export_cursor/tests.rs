@@ -305,5 +305,12 @@ fn a_parse_that_starts_again_starts_its_deliveries_again() {
     assert!(apply_step(&mut conn, 2, &header).unwrap());
     let mut later = header.clone();
     later.parse_version = "later".into();
+    later
+        .seal_export(
+            0,
+            ExportDeliverySource::ContainerHeader,
+            ExportDelivery::seed(),
+        )
+        .unwrap();
     assert!(apply_step(&mut conn, 2, &later).unwrap());
 }
