@@ -137,10 +137,17 @@ fn grouped_aggregate_keeps_partial_count_and_nullable_key_order() {
                     .keys()
                     .cloned()
                     .collect::<std::collections::BTreeSet<_>>(),
-                ["repo", "count", "sum_cost", "unknown_cost", "partial_cost"]
-                    .map(str::to_owned)
-                    .into_iter()
-                    .collect()
+                [
+                    "repo",
+                    "count",
+                    "sum_cost",
+                    "unknown_cost",
+                    "partial_cost",
+                    "unpriced_cost"
+                ]
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
             );
         }
         let east = expected.iter().find(|row| row["repo"] == "east").unwrap();
