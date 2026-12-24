@@ -129,6 +129,25 @@ fn pasted_mentions_share_one_brief_and_report_unresolved_prefixes() {
     );
 }
 
+/// A commit's short hash is not a question about a session; a full
+/// reference that names none is answered.
+#[test]
+fn a_bare_id_that_names_no_session_prepares_nothing() {
+    let daemon = test_daemon::start("a clock discussion");
+    let prepared = |mentions: &[&str]| {
+        let rows = json!({"steps": [{"verb": "brief", "mentions": mentions}]});
+        let answer = crate::test_answers::line(Call::new("rows", rows).answer(&daemon.daemon));
+        answer["reply"]["steps"][0]["outcome"]["reply"]["reply"]["prepared"].clone()
+    };
+    assert_eq!(prepared(&["badc0dea", "f00ba123"])["empty"], true);
+    let named = prepared(&["badc0dea", "session:codex:none"]);
+    assert_eq!(named["empty"], false);
+    assert_eq!(
+        named["text"],
+        "session codex:none is not in the archive (yet)"
+    );
+}
+
 #[test]
 fn brief_keeps_envelope_budget_until_step_overrides_it() {
     let d = test_daemon::start("a clock discussion");
