@@ -388,3 +388,48 @@ fn queries_inside_queries_give_their_rows() {
         ],
     );
 }
+
+/// A row's snippet beside its cells, live and kept alike.
+#[test]
+fn combined_words_give_each_row_its_snippet() {
+    let snippet = |session: &str, message: &str, text: &str, marks: Value| {
+        json!({
+            "id": format!("claude-code:{message}"),
+            "snippet": {
+                "text": text, "marks": marks,
+                "session": format!("claude-code:{session}"),
+                "message": format!("claude-code:{message}"),
+            },
+        })
+    };
+    let asked = || snippet("talk", "t1", "why chrono", json!([[4, 10]]));
+    let both = |marks| snippet("talk", "t2", "chrono has the parser we need", marks);
+    let parser = || snippet("work", "w1", "please fix the parser", json!([[15, 21]]));
+    check(
+        &Ingested::new(&two_sessions()),
+        &[
+            (
+                "messages where parser | union (messages where chrono) | sort by id",
+                Cells(json!([asked(), both(json!([[0, 6], [15, 21]])), parser()])),
+            ),
+            (
+                "messages where parser | except (messages where chrono)",
+                Cells(json!([parser()])),
+            ),
+            // Only the left query's words are looked for.
+            (
+                "messages where parser | except (messages where please) | sort by id",
+                Cells(json!([both(json!([[15, 21]]))])),
+            ),
+            // The tool call holds no word that was looked for.
+            (
+                "messages where parser | union (messages where role:assistant) | sort by id",
+                Cells(json!([
+                    both(json!([[15, 21]])),
+                    parser(),
+                    {"id": "claude-code:w2", "snippet": null},
+                ])),
+            ),
+        ],
+    );
+}

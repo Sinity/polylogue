@@ -1728,6 +1728,7 @@ impl Compiler<'_> {
             TransformBinding::Query(other),
         ) = (&stage.kind, binding)
         {
+            let sides = self.snippet_terms.len();
             let other = self.other_query(
                 other.as_ref().map_err(Clone::clone)?,
                 stage.span.start,
@@ -1740,6 +1741,10 @@ impl Compiler<'_> {
                     ..
                 }
             );
+            if !yes {
+                // No row left holds what the other query looked for.
+                self.snippet_terms.truncate(sides);
+            }
             let predicate = format!(
                 "r._pk {} IN (SELECT _pk FROM ({}))",
                 if yes { "" } else { "NOT" },

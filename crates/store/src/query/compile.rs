@@ -177,8 +177,8 @@ pub struct Program {
     /// Relevance participates in the ordering used to select or page rows.
     #[serde(skip)]
     pub order_uses_rank: bool,
-    /// What a ranked row's snippet looks for: the positive top-level prose
-    /// terms, all of them required.
+    /// What a row's snippet looks for: the positive top-level terms of each
+    /// query that this one combines.
     pub snippet_terms: Vec<SnippetTerms>,
     pub id_checks: Vec<IdCheck>,
     pub annotation_cutoffs: Vec<i64>,

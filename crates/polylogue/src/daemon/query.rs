@@ -396,17 +396,11 @@ fn describe_saved(
     // values later, before presentation, so keep their declarations as well.
     let mut columns = program.columns.clone();
     let mut schema = program.output_schema().clone();
-    let snippet = program.shape == Shape::Rows
-        && !program.snippet_terms.is_empty()
-        && matches!(
-            program.unit,
-            polylogue_query::ast::Unit::Sessions | polylogue_query::ast::Unit::Messages
-        );
     for name in program
         .attach
         .iter()
         .map(|attachment| attachment.name.as_str())
-        .chain(snippet.then_some("snippet"))
+        .chain(program.gives_snippets().then_some("snippet"))
     {
         if columns.iter().any(|column| column.name == name) {
             continue;

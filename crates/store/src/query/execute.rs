@@ -1079,6 +1079,14 @@ impl Program {
         self.shape == super::Shape::Rows
             && (!self.snippet_terms.is_empty() || !self.attach.is_empty())
     }
+
+    /// Whether the query's rows have a snippet beside their columns.
+    pub fn gives_snippets(&self) -> bool {
+        use polylogue_query::ast::Unit;
+        self.shape == super::Shape::Rows
+            && !self.snippet_terms.is_empty()
+            && matches!(self.unit, Unit::Sessions | Unit::Messages)
+    }
 }
 
 /// Attach the evidence of this page while its raw hit and parent keys exist.
@@ -1098,35 +1106,39 @@ pub fn enrich(
 /// Native evidence by page index, independent of projected column names.
 pub type PageHits = std::collections::BTreeMap<usize, polylogue_model::Reference>;
 
-/// One snippet per row when the query has positive text terms, ranked or
-/// not (an `OR` of words selects without ranking).
+/// Each row's snippet, ranked or not (an `OR` of words selects without
+/// ranking): from text holding the terms of every side the query combines,
+/// else from the first side with a text of the row. A row with no such text
+/// has a null snippet.
 pub fn snippets(
     reader: &Reader<'_>,
     program: &Program,
     rows: &mut [Value],
 ) -> Result<PageHits, StoreError> {
     let mut hits = PageHits::new();
-    let queries = [SnippetIndex::Prose, SnippetIndex::Output]
-        .into_iter()
-        .filter(|&index| {
-            program
-                .snippet_terms
-                .iter()
-                .any(|terms| terms.fts(index).is_some())
+    if !program.gives_snippets() {
+        return Ok(hits);
+    }
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        // A column the query names `snippet` keeps its value.
+        row.entry("snippet").or_insert(Value::Null);
+    }
+    let scope: fn(i64) -> HitScope = match program.unit {
+        polylogue_query::ast::Unit::Sessions => HitScope::Session,
+        _ => HitScope::Message,
+    };
+    let sides = &program.snippet_terms;
+    let alone = if sides.len() > 1 { sides.len() } else { 0 };
+    let queries = std::iter::once(sides.as_slice())
+        .chain(sides.chunks(1).take(alone))
+        .flat_map(|terms| {
+            [SnippetIndex::Prose, SnippetIndex::Output].map(|index| SnippetQuery { index, terms })
         })
-        .map(|index| SnippetQuery {
-            index,
-            terms: &program.snippet_terms,
-        })
+        .filter(|query| query.fts().is_some())
         .collect::<Vec<_>>();
     if queries.is_empty() {
         return Ok(hits);
     }
-    let scope: fn(i64) -> HitScope = match program.unit {
-        polylogue_query::ast::Unit::Sessions => HitScope::Session,
-        polylogue_query::ast::Unit::Messages => HitScope::Message,
-        _ => return Ok(hits),
-    };
     let reuse = program.statements.search.as_ref().is_some_and(|search| {
         queries[0].index == search.index
             && queries[0].fts().as_deref() == Some(search.expression.as_str())
