@@ -8,7 +8,7 @@ use polylogue_model::{
 };
 
 row! {
-    pub(super) struct Witness {
+    pub(super) struct CopySource {
         parent_id: SessionId,
         child_id: SessionId,
         mode: CopyMode,
@@ -37,7 +37,7 @@ impl Lookup {
     // Restrict every arm at its indexed end. In particular a child can
     // declare a run without sending any members, and a member can name
     // a message that does not currently resolve.
-    pub(super) fn statement(&self, chatgpt: bool) -> Statement<Witness> {
+    pub(super) fn statement(&self, chatgpt: bool) -> Statement<CopySource> {
         let (join, stored, chain, restated) = match self {
             Self::Child => (
                 "LEFT JOIN",
@@ -111,7 +111,7 @@ impl Lookup {
     }
 }
 
-impl Witness {
+impl CopySource {
     fn run(&self) -> CopyRun<PrefixSource> {
         CopyRun {
             parent: self.parent_id.clone(),

@@ -65,11 +65,7 @@ pub(super) async fn read(
             Map::from_iter([("arguments".into(), rows)]),
             deadline_ms(&context),
             &context.ct,
-            context
-                .meta
-                .get("claudecode/toolUseId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            super::tool_call_id(&context.meta),
             &connection,
         )
         .await

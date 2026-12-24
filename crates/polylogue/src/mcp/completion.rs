@@ -66,15 +66,7 @@ pub(super) async fn answer(
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
         let mismatch = failure.is(polylogue_model::Code::DaemonProtocolMismatch);
         if mismatch && relaunched {
-            // The installed program was refused too: the daemon is not
-            // the installed build, as a tool call says.
-            let failure = serde_json::to_value(&failure).expect("failure serializes");
-            let daemon = failure["reason"]["fields"]["daemon"]
-                .as_str()
-                .unwrap_or("not recorded")
-                .to_owned();
-            let refusal =
-                crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled { daemon });
+            let refusal = super::daemon_not_installed(&failure);
             return McpError::new(rmcp::model::ErrorCode(-32000), refusal.message, None);
         }
         let mut error = McpError::new(
