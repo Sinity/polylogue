@@ -37,3 +37,9 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [[profile.default.overrides]]
 filter = 'package(polylogue-engine) & test(=faults::large_originals::a_large_original_survives_a_kill_at_each_step)'
 slow-timeout = { period = "60s", terminate-after = 6 }
+
+# These start and kill a daemon or a writer at every point in turn: 50 to 60 s
+# on a free machine, over two minutes beside other builds.
+[[profile.default.overrides]]
+filter = '(package(polylogue-engine) & test(/^faults::write_failures::restart_after_kill_at_/)) | (package(polylogue-store) & test(=writer::tests::segments::crash_leaves_only_a_tail_at_each_product_commit_boundary))'
+slow-timeout = { period = "60s", terminate-after = 6 }

@@ -77,7 +77,10 @@ pub(super) fn split(kind: &ItemKind, format: Format) -> Option<Split> {
             raw_line(record),
             std::str::from_utf8(&record.bytes).ok()?.to_owned(),
         ),
-        ItemKind::Other { type_name, data } => titled(type_name.clone(), pretty(data)),
+        ItemKind::Other { type_name, data } => titled(
+            type_name.clone(),
+            crate::note::text(type_name, data).unwrap_or_else(|| pretty(data)),
+        ),
         ItemKind::Slot { slot } if format != Format::Markdown => {
             let mut first = slot.clone();
             let text = match &mut first.shows {

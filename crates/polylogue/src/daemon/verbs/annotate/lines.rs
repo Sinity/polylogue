@@ -12,7 +12,23 @@ struct Batch {
 }
 
 fn statement(text: &str) -> Result<NewAnnotation, String> {
-    let statement: NewAnnotation = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut statement: NewAnnotation = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    // A record of a study that names nothing else is about the study, as a
+    // note on it is.
+    if !statement
+        .links
+        .iter()
+        .any(|link| link.role == LinkRole::About)
+        && let Some(study) = statement.links.iter().find(|link| {
+            link.role == LinkRole::Scope && matches!(link.reference, Reference::Study(_))
+        })
+    {
+        let reference = study.reference.clone();
+        statement.links.push(NewAnnotationLink {
+            role: LinkRole::About,
+            reference,
+        });
+    }
     polylogue_store::annotations::check_statement(&statement).map_err(|e| e.to_string())?;
     Ok(statement)
 }

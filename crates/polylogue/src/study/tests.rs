@@ -320,3 +320,30 @@ fn a_half_finished_run_shows_how_far_its_rows_are_answered() {
     let brief = shown(&d, "brief", "study:morrow/tides", "brief");
     assert!(brief.contains(&one), "{brief}");
 }
+
+#[test]
+fn an_imported_line_of_a_study_is_about_the_study() {
+    let d = test_daemon::start("first prompt");
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study"}),
+    );
+    let line = json!({"kind":"claim","value":"The moon moves it",
+                      "links":[{"role":"scope","reference":"study:morrow/tides"}]});
+    let answer = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"import-lines","lines":line.to_string()}]}),
+    )
+    .id("import")
+    .answer(&d.daemon);
+    let outcome = crate::test_answers::line(answer)["reply"]["steps"][0]["outcome"].clone();
+    assert_eq!(
+        outcome["reply"]["reply"]["accepted"],
+        json!([1]),
+        "{outcome}"
+    );
+    let kept = references(&d, "annotations where scope:study:morrow/tides open:false");
+    assert_eq!(kept, ["annotation:import-1@import-1"], "{kept:?}");
+}

@@ -4150,3 +4150,28 @@ fn transcript_fragment_charges_only_the_remaining_tokens_and_completes_on_resume
     assert_eq!(interval.completed, [next]);
     assert!(interval.more.is_none());
 }
+
+#[test]
+fn a_note_reads_as_its_words_and_links_without_its_neighbours() {
+    let note = |id: &str, value: &str| {
+        json!({"id": id, "root": id, "kind": "finding", "key": null, "value": value,
+               "author": "operator", "created_at": "2026-10-07T10:00:00Z",
+               "links": [{"role": "derived_from", "reference": "annotation:n0@n0"}]})
+    };
+    let record = ReadItem {
+        source: Source::record("request:n"),
+        kind: ItemKind::Other {
+            type_name: "authored".into(),
+            data: json!({
+                "record": {"prepared": {"effect": {"annotations": [
+                    note("n1", "The tide is late."), note("n2", "The moon is early.")]}}},
+                "selection": {"selected": "annotation:n2@n2"},
+            }),
+        },
+    };
+    let shown = encode(&document(vec![record]), Format::Markdown);
+    assert!(shown.contains("The moon is early."), "{shown}");
+    assert!(shown.contains("derived from: annotation:n0@n0"), "{shown}");
+    assert!(!shown.contains("The tide is late."), "{shown}");
+    assert!(!shown.contains("prepared"), "{shown}");
+}

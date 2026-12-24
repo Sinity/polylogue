@@ -259,6 +259,11 @@ names its own targets. For example,
 polylogue import-lines '{"kind":"finding","value":"Clock drift","links":[{"role":"about","reference":"session:codex:example"}]}'
 ```
 
+A line that belongs to a study (a `scope` link to `study:NAME`) and names no
+target is about the study. Line N of a request becomes
+`annotation:REQUEST.N` (`annotation:REQUEST` when it is the only line), so a
+later request can link to it.
+
 The reply lists accepted line numbers and individual input errors. The
 line request binds the input digest. Only valid statements enter the
 authored step. They share the caller's authorship, one request ID and one

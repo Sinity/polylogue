@@ -54,6 +54,7 @@ mod encode;
 pub mod html;
 mod layout;
 pub mod measures;
+mod note;
 pub mod pager;
 pub mod ready;
 pub mod results;
