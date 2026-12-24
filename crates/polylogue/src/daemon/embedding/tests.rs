@@ -541,6 +541,45 @@ fn stored(daemon: &crate::test_daemon::TestDaemon) -> Vec<(String, u64, u64)> {
         .collect()
 }
 
+/// A daemon start continues after the last text a finished walk covers.
+/// Under other models, or before a walk has finished, it walks.
+#[test]
+fn a_start_continues_where_a_finished_walk_ended() {
+    let provider = SyntheticProvider::start();
+    let daemon = voyage_daemon(
+        &provider,
+        &seed,
+        5,
+        &[
+            ("embed.free_tokens.voyage-4-large", "1000000"),
+            ("embed.free_tokens.voyage-4-lite", "1000000"),
+        ],
+    );
+    let space = "voyage/voyage-4-large/0/document/unit";
+    let first_page = |space: &str| {
+        let reader = daemon.daemon.reads.reader().unwrap();
+        Stage::default().page(&reader, space.to_owned()).unwrap()
+    };
+    assert!(matches!(first_page(space), Page::Walked { .. }));
+
+    let mut stage = Stage::default();
+    assert_eq!(fill(&mut stage, &daemon), Turn::Current);
+    let walked = stage.walk.as_ref().unwrap().space.clone();
+    assert!(matches!(first_page(&walked), Page::Nothing));
+    assert!(matches!(first_page(space), Page::Walked { .. }));
+
+    append(&daemon, &["the ferry leaves at noon"], 7);
+    let Page::Arrived { texts, .. } = first_page(&walked) else {
+        panic!("the text that arrived is looked at first");
+    };
+    assert_eq!(texts.len(), 1);
+    assert_eq!(fill(&mut Stage::default(), &daemon), Turn::Current);
+    assert_eq!(
+        sent(&provider).last().unwrap().2,
+        ["the ferry leaves at noon"]
+    );
+}
+
 #[test]
 fn an_answer_that_cannot_be_stored_is_counted_and_not_asked_for_again() {
     use polylogue_store::fault::{self, Action};
