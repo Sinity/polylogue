@@ -119,7 +119,7 @@ enum Woke {
 
 impl Engine {
     /// Whether neither half has anything found, pending or in flight, the
-    /// serving index's walk has reached the oldest input, and no table
+    /// serving index has parsed every input that lagged, and no table
     /// group waits to be recomputed.
     pub(crate) fn quiet(&self) -> bool {
         (!self.config.captures || self.capture.quiet())
@@ -196,7 +196,7 @@ impl Engine {
         if waiting && self.new_index.is_none() {
             self.apply_markers(report)?;
         }
-        if waiting && self.recomputing {
+        if self.recomputing && !stopping && (waiting || self.catch_up.waits_for_tables()) {
             self.recompute()?;
             // The next step follows at once.
             again |= self.recomputing;
@@ -205,7 +205,8 @@ impl Engine {
     }
 
     /// One step of the index's queued table-group recomputes, which run
-    /// when no input waits. Each step is newest first and commits on its
+    /// when no input waits, or when the list of lagging inputs waits for
+    /// them. Each step is newest first and commits on its
     /// own, so a stop loses at most one step.
     fn recompute(&mut self) -> Result<(), EngineError> {
         self.phases.enter("recomputing index tables");

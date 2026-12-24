@@ -7,11 +7,16 @@ use crate::daemon::service::handlers;
 use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::SaveStep;
 
+mod table;
+
 pub(crate) struct Save;
 impl Verb for Save {
     type Step = SaveStep;
     const ROWS: RowRule = RowRule::Any;
     fn run(step: SaveStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+        if step.table.is_some() {
+            return table::save(&step, call);
+        }
         if on_page(&step)? {
             return super::page::save(&step, selection, call);
         }
@@ -77,7 +82,11 @@ impl Verb for Save {
         )
     }
 
-    fn would(step: &SaveStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
+    fn would(step: &SaveStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
+        if let Some(text) = &step.table {
+            let kept = table::Table::read(step, text, &call.reader()?)?;
+            return Ok(format!("would keep a table of {} rows", kept.rows.len()));
+        }
         if on_page(step)? {
             return Ok(format!(
                 "would place {} on {}",
@@ -133,6 +142,11 @@ fn on_page(step: &SaveStep) -> Result<bool, Failure> {
 }
 
 fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
+    if step.program.is_some() || !step.input.is_empty() {
+        return Err(Failure::bad_request(
+            "save --program and --input belong to a table made outside: save NAME --table - --program FILE --input result:ID",
+        ));
+    }
     if let Some(name) = &step.name {
         let catalog = polylogue_query::catalog::catalog(&[]);
         let captured = if crate::commands::is_cli_command(name) {

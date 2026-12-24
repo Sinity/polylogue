@@ -559,13 +559,9 @@ fn details_missing(w: &TestArchive, leaving_out: Option<&str>) -> Option<u64> {
     use polylogue_model::missing::MissingKind;
     let reads = ReadPool::open(&w.archive).unwrap();
     let read = reads.reader().unwrap();
-    let missing = match leaving_out {
-        Some(session) => read
-            .missing_during_catch_up_leaving_out(&[], &sid(session))
-            .unwrap(),
-        None => read.missing(&[]).unwrap(),
-    };
-    missing
+    let own = leaving_out.map(sid);
+    read.missing(&[], own.as_ref())
+        .unwrap()
         .into_iter()
         .find(|item| item.kind == MissingKind::SessionDetails)
         .and_then(|item| item.count)
@@ -618,12 +614,7 @@ fn a_live_capture_counts_only_once_its_session_stops_changing() {
     assert_eq!(waiting_since(&w), None, "a live capture settles its mark");
     assert_eq!(details_missing(&w, None), None);
     let reads = ReadPool::open(&w.archive).unwrap();
-    let due = reads
-        .reader()
-        .unwrap()
-        .missing_and_summaries_due(&[])
-        .unwrap()
-        .summaries_due;
+    let due = reads.reader().unwrap().summaries_due().unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0] > now, "{due:?}");
     drop(reads);

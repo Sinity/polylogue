@@ -24,8 +24,8 @@ CREATE TABLE request (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX request_commit_number ON request(commit_number, id);
 
--- One annotation revision: a note, tag, setting, saved query name, rubric
--- value or any other annotation kind.
+-- One annotation revision: a note, tag, setting, saved query name, answer
+-- to a field or any other annotation kind.
 CREATE TABLE annotation (
   id            TEXT PRIMARY KEY,            -- the request ID, or '<request>.<n>' for the n-th write of one request
   root          TEXT NOT NULL,               -- the family's first revision; equals id for a first revision

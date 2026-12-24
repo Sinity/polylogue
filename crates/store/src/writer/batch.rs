@@ -131,8 +131,10 @@ impl std::ops::DerefMut for ParsePart {
 /// Parser controls are editable until the intact callback is consumed.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PartControl {
+    /// Which of an export's deliveries this is, counted from 0. An export's
+    /// items are not in byte order, so its parse goes on by this number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<polylogue_model::batch::ExportDelivery>,
+    pub delivery: Option<u64>,
     /// For an export's delivery, the newest activity time its whole scan
     /// found: the same on every delivery, so the export's place and its
     /// rank between exports are settled before its first conversation.
@@ -165,7 +167,6 @@ pub struct PartControl {
     pub failure: Option<polylogue_model::ChainFailure>,
 }
 
-mod export;
 mod prepared;
 pub(crate) use prepared::{EventFacts, InputEvents, MessageFacts, PreparedPart};
 
@@ -458,22 +459,14 @@ impl ParseCheckpoint {
             .optional()?)
     }
 
-    pub(super) fn accepted(
-        mut self,
-        parse: Option<ParseCommitted>,
-        receipt: Option<CommitResult>,
-    ) -> Self {
-        if let Some(parse) = parse
-            && self.state.map(|state| state.stamp) != parse.incarnation
-        {
+    pub(super) fn accepted(mut self, parse: ParseCommitted, receipt: Option<CommitResult>) -> Self {
+        if self.state.map(|state| state.stamp) != parse.incarnation {
             self.state = parse.incarnation.map(|stamp| CheckpointState {
                 stamp,
                 parsed_to: parse.parsed_length,
             });
             self.receipt = receipt;
         }
-        // A duplicate export delivery proves only the predecessor. It
-        // inherits that result, independent of an unrelated open batch.
         self
     }
 

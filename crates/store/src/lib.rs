@@ -36,7 +36,6 @@ pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
-mod export_cursor;
 pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
@@ -87,6 +86,7 @@ pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
 pub mod storage_failure;
+mod stored_chains;
 mod text_rows;
 pub mod timing;
 pub mod tool_databases;
@@ -110,9 +110,9 @@ pub use context::{
 #[cfg(any(test, feature = "fixture"))]
 pub use fixture::changes::{Batch, Change};
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCounts, ConnectionClass,
-    ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
-    Reader, SqlValue, Status, scope::ReadScopeToken,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ConnectionClass, ImportedInput,
+    KnownInput, LatestChain, ParserContract, PendingChain, ReadPool, Reader, SqlValue, Status,
+    scope::ReadScopeToken,
 };
 pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{

@@ -66,6 +66,7 @@ fn save(writer: &WriterSender, name: &str, text: &str) {
         writer,
         &format!("save-{name}"),
         UserWrite::Save(Box::new(Save {
+            origin: None,
             name: Some(name.into()),
             query: text.into(),
             denominator: None,

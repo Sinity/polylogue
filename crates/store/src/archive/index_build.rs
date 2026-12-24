@@ -89,7 +89,6 @@ pub(crate) fn same_cut(left: Position, right: Position) -> bool {
 pub(crate) struct IndexFiles {
     pub(crate) path: PathBuf,
     pub(crate) identity: (u64, u64),
-    pub(crate) counts: crate::read::completeness::CountsCache,
     pub(crate) summaries: crate::summary::ask::SummaryWorkerHandle,
     pub(crate) resident: Arc<crate::resident::ResidentSet>,
     _pin: File,
@@ -193,7 +192,6 @@ impl Archive {
         let files = Arc::new(IndexFiles {
             path,
             identity,
-            counts: Default::default(),
             summaries: Default::default(),
             resident: Default::default(),
             _pin: pin,

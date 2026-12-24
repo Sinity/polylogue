@@ -183,7 +183,6 @@ fn a_part_that_does_not_start_where_the_parse_ends_is_refused_and_leaves_the_cha
 #[test]
 fn an_imported_last_record_is_due_in_both_the_chain_counts_and_the_planner() {
     use crate::fixture::writer::{SourceStep, WriterArchive, seen, step};
-    use polylogue_model::chain::ChainStatusName;
     let fixture = WriterArchive::new();
     let bytes = b"one\ntwo";
     let input = polylogue_model::BlobHash::of(bytes).to_string();
@@ -223,26 +222,22 @@ fn an_imported_last_record_is_due_in_both_the_chain_counts_and_the_planner() {
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let counts = reader
-        .chain_counts(&[crate::ParserContract::Expected {
+        .file_counts(&[crate::ParserContract::Expected {
             origin: "claude-code".into(),
             version: "synthetic=1".into(),
         }])
         .unwrap();
     assert_eq!(
-        counts.chains[&("claude-code".into(), ChainStatusName::Parsing)],
-        1
-    );
-    assert_eq!(
-        counts.pending_bytes["claude-code"]
-            [&polylogue_model::missing::MissingKind::NewLinesNotRead],
-        3
+        counts.counts,
+        [crate::read::FileCount {
+            origin: "claude-code".into(),
+            state: crate::read::FileState::NewLines,
+            count: 1,
+            bytes: 3,
+        }]
     );
     let pending = reader
-        .pending_chains_for(
-            &[&input],
-            &[("claude-code".into(), "synthetic=1".into())],
-            fixture.writer.archive_position().inputs,
-        )
+        .pending_chains_for(&[&input], &[("claude-code".into(), "synthetic=1".into())])
         .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].parse_from, 4);

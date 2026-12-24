@@ -126,7 +126,11 @@ macro_rules! polylogue_field_declarations {
             RunsUntil = sp(Runs,"until","Time of this row") => Rule::NONE.custom(custom::until),
             ResultsId = f(Results,"id",Prefix,"") => Rule::NONE.sql("'result:'||{r}.id"),
             ResultsName = f(Results,"name",Match,"") => Rule::NONE.sql("{r}.name"),
-            ResultsQuery = f(Results,"query",Match,"") => Rule::NONE.sql("{r}.query"),
+            ResultsQuery = f(Results,"query",Match,"unknown for a table made outside") => Rule::NONE.sql("nullif({r}.query,'')"),
+            ResultsProgram = f(Results,"program",Match,"the program outside that made the table") => Rule::NONE.sql("{r}.origin_json->>'$.program.name'"),
+            ResultsProgramHash = f(Results,"program_hash",Prefix,"BLAKE3 of that program") => Rule::NONE.sql("{r}.origin_json->>'$.program.blake3'"),
+            ResultsInputs = f(Results,"inputs",Match,"what that program read") => Rule::NONE.sql("(SELECT group_concat(value,' ') FROM json_each({r}.origin_json,'$.inputs'))"),
+            ResultsReadPosition = f(Results,"read_position",Match,"the archive position its rows were read at") => Rule::NONE.sql("{r}.read_position"),
             ResultsRanAt = f(Results,"ran_at",Time,"") => Rule::NONE.sql("{r}.ran_at"),
             ResultsRows = f(Results,"rows",Number,"") => Rule::NONE.sql("{r}.row_count"),
             ResultsSince = sp(Results,"since","Time of this row") => Rule::NONE.custom(custom::since),
@@ -1318,8 +1322,6 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{r}.kind"),
             AnnotationsOn = f(Annotations,"on",Match,"dimension of a comparison")
                 => Rule::NONE.sql("CASE WHEN {r}.kind='comparison' THEN {r}.key END"),
-            AnnotationsRubricRun = f(Annotations,"rubric_run",Match,"run that produced a rubric value")
-                => Rule::NONE.sql("(SELECT a.id FROM authored.annotation_link l JOIN authored.annotation a ON l.ref=pl_reference('annotation',a.root,a.id) WHERE l.annotation={r}.id AND l.role='origin' AND a.kind='rubric_run')"),
             AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
             AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
             AnnotationsAuthor = f(

@@ -71,3 +71,13 @@ fn root_commits_that_are_not_a_list_of_strings_are_unreadable_not_empty() {
         );
     }
 }
+
+#[test]
+fn a_lookup_of_the_first_form_keeps_its_one_root() {
+    let doc = br#"{"path":"/work/local","remote":null,"root_commit":"def","read_at":"2026-10-19T00:00:00Z"}"#;
+    let out = crate::parse::run_document(&Lookup, doc).unwrap().output;
+    let DirectoryWas::Checkout { repository, .. } = &out.directories[0].was else {
+        panic!("{:?}", out.directories);
+    };
+    assert_eq!(repository.key().as_deref(), Some("root:def"));
+}

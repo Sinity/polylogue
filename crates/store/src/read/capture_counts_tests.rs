@@ -318,7 +318,7 @@ fn capture_counts_rank_shared_items_after_a_change_and_reopen() {
             most_common_reason: "a".into(),
         }]
     );
-    let status = reader.status(&[]).unwrap();
+    let status = reader.status().unwrap();
     assert_eq!(
         (status.unused_fields, status.unused, status.capture_faults),
         after

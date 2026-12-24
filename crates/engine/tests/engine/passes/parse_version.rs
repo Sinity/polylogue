@@ -210,22 +210,14 @@ fn waiting(root: &Path) -> Vec<(String, i64, String)> {
         .collect();
     let reads = ReadPool::observe(&polylogue_store::paths::HomePaths::of(root)).unwrap();
     let reader = reads.reader().unwrap();
-    let mut after = None;
-    let mut waiting = Vec::new();
-    loop {
-        let page = reader
-            .pending_chains(&versions, after.as_ref(), u64::MAX >> 1, 64)
-            .unwrap();
-        waiting.extend(
-            page.chains
-                .into_iter()
-                .map(|chain| (chain.input, chain.chain, chain.format)),
-        );
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break waiting,
-        }
-    }
+    let inputs = reader.pending_at_start(&versions).unwrap().unwrap();
+    let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
+    reader
+        .pending_chains_for(&inputs, &versions)
+        .unwrap()
+        .into_iter()
+        .map(|chain| (chain.input, chain.chain, chain.format))
+        .collect()
 }
 
 /// With every parse marked as another version's, each chain waits; after

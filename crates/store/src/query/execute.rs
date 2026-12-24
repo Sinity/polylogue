@@ -142,6 +142,33 @@ impl Reader<'_> {
         })
     }
 
+    /// The rows a program selects, as references, each once and in order;
+    /// `None` when it does not select rows of a unit.
+    pub fn query_references(
+        &self,
+        program: &Program,
+    ) -> Result<Option<Vec<polylogue_model::Reference>>, StoreError> {
+        self.validate_selection(program)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Some(Vec::new());
+        self.with_query_context(program, || {
+            self.visit_page(program, None, None, false, -1, |row| {
+                let Some(reference) = crate::selection::row_reference(program, &row) else {
+                    found = None;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                };
+                if let Some(found) = &mut found
+                    && seen.insert(reference.to_string())
+                {
+                    found.push(reference);
+                }
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .map(drop)
+        })?;
+        Ok(found)
+    }
+
     pub fn query_page(
         &self,
         program: &Program,
@@ -1035,8 +1062,11 @@ impl Reader<'_> {
     ) -> Result<(), E> {
         let scope = self.scope_token();
         scope.check()?;
-        let (projection, params) = super::compile::native_projection(unit, paths, columns, options)
-            .map_err(StoreError::from)?;
+        let conn = self.conn()?;
+        let asked = crate::annotations::fields::named_in(conn, &paths.join(" "))?;
+        let (projection, params) =
+            super::compile::native_projection(unit, paths, columns, options, asked)
+                .map_err(StoreError::from)?;
         let mut values = values(&params);
         self.with_clock(&options.clock, || {
             for (ordinal, reference) in references.iter().enumerate() {

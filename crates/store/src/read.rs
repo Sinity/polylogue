@@ -32,7 +32,7 @@ mod object;
 pub use object::{ObjectRead, ObjectRecord};
 pub(crate) mod completeness;
 mod pending_chains;
-pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, MissingNow, ParserContract};
+pub use completeness::{COUNT_BOUND, FileCount, FileCounts, FileState, ParserContract};
 mod captured;
 mod cursor_index_instance;
 pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor};
@@ -51,7 +51,8 @@ pub use revisions::RevisionPoint;
 mod tool_outcomes;
 mod tool_pairs;
 pub use captured::CapturedSession;
-pub use pending_chains::{ChainCounts, FailedChain, OrderKey, Page, PendingChain};
+pub(crate) use pending_chains::reads_path;
+pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
 mod record_seek;
@@ -543,10 +544,6 @@ pub struct Status {
     /// Bytes of input content stored, decoded: what the inputs hold, not
     /// what the segment log takes on disk.
     pub stored_bytes: u64,
-    /// Input chains by how they are shown (`model::chain::ChainStatusName`:
-    /// `parsing`, `repeated`, `no_parser`, `done`, `waiting`, `refused`,
-    /// `failed`). Empty in totals read before the chains were counted.
-    pub parse_states: BTreeMap<String, u64>,
     /// The 20 most frequent unread fields.
     pub unused: Vec<(String, u64)>,
     /// The number of distinct unread fields.
@@ -1879,22 +1876,9 @@ impl Reader<'_> {
         })
     }
 
-    /// Totals for `status`, with every chain shown as the model judges it
-    /// against the origins' parser versions in `contracts`.
-    pub fn status(&self, contracts: &[ParserContract]) -> Result<Status> {
+    /// Totals for `status`.
+    pub fn status(&self) -> Result<Status> {
         limit::ReadLimit::set_stage("status counts");
-        let parse_states = self.chain_counts_at_position(contracts)?.by_status();
-        self.totals(parse_states)
-    }
-
-    /// [`Self::status`] without counting the chains by state, which after a
-    /// start reads every stored file's rows.
-    pub fn status_before_counting(&self) -> Result<Status> {
-        limit::ReadLimit::set_stage("status counts");
-        self.totals(BTreeMap::new())
-    }
-
-    fn totals(&self, parse_states: BTreeMap<String, u64>) -> Result<Status> {
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
@@ -1919,7 +1903,6 @@ impl Reader<'_> {
             inputs: inputs.inputs,
             revisions: inputs.revisions,
             stored_bytes: inputs.stored_bytes,
-            parse_states,
             unused: capture.top,
             unused_fields: capture.fields,
             capture_faults: capture.faults,

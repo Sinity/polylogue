@@ -1,7 +1,6 @@
 //! A whole export, stored, then split into records and ordered before its items are written.
 use super::*;
-use polylogue_model::batch::{ExportCursor, ExportDelivery, ExportDeliverySource};
-use polylogue_model::{BlobHash, Output, RecordCounts};
+use polylogue_model::{Output, RecordCounts};
 use polylogue_sources::chain_names::{ChainNames, NoEarlierRows, settle};
 use polylogue_sources::export::{self, ExportParser, ExportState};
 use polylogue_store::{ParsePart, export_items::ExportItems};
@@ -132,16 +131,18 @@ impl ExportState for StateLookup<'_> {
     }
 }
 
+/// One delivery of an export: the container's header, an item or its end.
 pub(crate) struct ExportStep {
     pub(crate) output: Output,
-    pub(crate) counts: RecordCounts,
-    pub(crate) order_from: u64,
-    pub(crate) reset: bool,
+    counts: RecordCounts,
+    order_from: u64,
+    /// Which delivery this is, counted from 0. The same bytes under the same
+    /// parser version always give the same deliveries in the same order.
+    pub(crate) number: u64,
+    /// The bytes of the stored export this item was read from.
+    pub(crate) bytes: u64,
     pub(crate) done: bool,
-    pub(crate) repeats: bool,
-    ordinal: u64,
-    source: Option<ExportDeliverySource>,
-    previous_prefix: BlobHash,
+    repeats: bool,
     /// The scanner declined the container, for this reason.
     refused: Option<String>,
     /// The export's newest activity time, from the whole scan.
@@ -149,49 +150,23 @@ pub(crate) struct ExportStep {
 }
 
 impl ExportStep {
-    /// Bytes of the stored export this delivery was read from.
-    pub(crate) fn source_bytes(&self) -> u64 {
-        match self.source {
-            Some(ExportDeliverySource::Item { start, end }) => end.saturating_sub(start),
-            _ => 0,
-        }
-    }
-
-    /// Extracted blobs are prepared by the caller before sealing. Delivery
-    /// metadata is identical for a first parse and a re-parse.
-    pub(crate) fn into_parse(
-        self,
-        due: &crate::parse::Pending,
-    ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
-        self.sealed(due.stored, due.origin.parse_version())
-    }
-
-    /// The delivery as a parse part with its export cursor, for an export
-    /// of `size` bytes.
-    fn sealed(
-        self,
-        size: u64,
-        parse_version: String,
-    ) -> Result<(ParsePart, Option<ExportCursor>), EngineError> {
-        let mut step = ParsePart::new(
-            self.output,
-            self.counts,
-            0..if self.done { size } else { 0 },
-            self.done,
-        );
+    pub(crate) fn into_parse(self, due: &crate::parse::Pending) -> ParsePart {
+        let end = if self.done { due.stored } else { 0 };
+        let mut step = ParsePart::new(self.output, self.counts, 0..end, self.done);
         step.order_from = Some(self.order_from);
         step.repeats_whole_conversations = self.repeats;
-        step.reset = self.reset;
-        step.export_newest_at = self.newest;
-        step.parse_version = parse_version;
-        if let Some(reason) = self.refused {
-            step.failure = Some(polylogue_model::ChainFailure::refused(reason));
+        step.reset = self.number == 0;
+        step.parse_version = due.origin.parse_version();
+        match self.refused {
+            Some(reason) => {
+                step.failure = Some(polylogue_model::ChainFailure::refused(reason));
+            }
+            None => {
+                step.delivery = Some(self.number);
+                step.export_newest_at = self.newest;
+            }
         }
-        let cursor = self
-            .source
-            .map(|source| step.seal_export(self.ordinal, source, self.previous_prefix))
-            .transpose()?;
-        Ok((step, cursor))
+        step
     }
 }
 
@@ -204,19 +179,11 @@ pub(crate) struct ExportSource<'a> {
     pub(crate) stored_length: u64,
 }
 
-/// What a delivery handed out changes once it is sealed.
-enum Handed {
-    Refusal,
-    Header { messages: u64 },
-    Item { messages: u64 },
-    Complete,
-}
-
 /// The one export parse, as steps: [`Self::begin`] scans the source whole
 /// into items and orders them; [`Self::next`] then gives one delivery at a
-/// time, and [`Self::delivered`] takes the cursor it was sealed with. What
-/// it keeps between two deliveries is the scanned items and the counts the
-/// next delivery goes on from, so the parse can wait between any two.
+/// time. What it keeps between two deliveries is the scanned items and the
+/// counts the next delivery goes on from, so the parse can wait between any
+/// two.
 pub(crate) struct ExportScan {
     scratch: ExportItems,
     path: std::path::PathBuf,
@@ -224,17 +191,14 @@ pub(crate) struct ExportScan {
     refusal: Option<String>,
     next: Option<ExportRecord>,
     order_from: u64,
-    first: bool,
     repeats_whole_conversations: bool,
-    ordinal: u64,
-    item_count: u64,
-    previous_prefix: BlobHash,
+    /// The number of the next delivery.
+    number: u64,
     // An export is read whole in one run, so the rows its earlier items
     // settled are all the chain's earlier rows.
     names: ChainNames<NoEarlierRows>,
     began: bool,
     completed: bool,
-    handed: Option<Handed>,
     read: u64,
     /// The newest activity time the scanned records' headers state, known
     /// before the first delivery and carried by every one.
@@ -306,15 +270,11 @@ impl ExportScan {
             refusal,
             next,
             order_from: 0,
-            first: true,
             repeats_whole_conversations: false,
-            ordinal: 0,
-            item_count: 0,
-            previous_prefix: ExportDelivery::seed(),
+            number: 0,
             names: ChainNames::new(NoEarlierRows),
             began: false,
             completed: false,
-            handed: None,
             read: reader.count,
             newest,
         })
@@ -331,32 +291,18 @@ impl ExportScan {
         &mut self,
         parser: &mut dyn ExportParser,
     ) -> Result<Option<ExportStep>, EngineError> {
-        if self.handed.is_some() {
-            return Err(EngineError::internal(
-                "an export delivery was not sealed before the next",
-            ));
-        }
         if self.completed {
             return Ok(None);
         }
-        if let Some(error) = self.refusal.clone() {
-            let step = export::refused(error.clone(), self.size);
+        if let Some(error) = self.refusal.take() {
             // A refusal has no complete source range or parser checkpoint.
             // Staged prefix items are not delivered until the entire scan
             // succeeds.
-            self.handed = Some(Handed::Refusal);
+            let step = export::refused(error.clone(), self.size);
+            self.completed = true;
             return Ok(Some(ExportStep {
-                newest: self.newest,
-                output: step.output,
-                counts: step.counts,
-                order_from: 0,
-                reset: true,
-                done: false,
-                repeats: false,
-                ordinal: 0,
-                source: Some(ExportDeliverySource::ContainerHeader),
-                previous_prefix: ExportDelivery::seed(),
                 refused: Some(error),
+                ..self.step(step.output, step.counts, 0)
             }));
         }
         if !self.began {
@@ -372,42 +318,14 @@ impl ExportScan {
                 self.names
                     .settle(&mut step.output)
                     .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
-                self.handed = Some(Handed::Header {
-                    messages: step.output.messages.len() as u64,
-                });
-                return Ok(Some(ExportStep {
-                    newest: self.newest,
-                    output: step.output,
-                    counts: step.counts,
-                    order_from: 0,
-                    reset: true,
-                    done: false,
-                    repeats: self.repeats_whole_conversations,
-                    ordinal: self.ordinal,
-                    source: Some(ExportDeliverySource::ContainerHeader),
-                    previous_prefix: self.previous_prefix,
-                    refused: None,
-                }));
+                return Ok(Some(self.step(step.output, step.counts, 0)));
             }
         }
         let Some(ExportRecord { range, bytes }) = self.next.take() else {
-            self.handed = Some(Handed::Complete);
+            self.completed = true;
             return Ok(Some(ExportStep {
-                newest: self.newest,
-                output: Output::default(),
-                counts: RecordCounts::default(),
-                order_from: self.order_from,
-                reset: self.first,
                 done: true,
-                repeats: self.repeats_whole_conversations,
-                ordinal: self.ordinal,
-                source: Some(ExportDeliverySource::Complete {
-                    length: self.size,
-                    item_count: self.item_count,
-                    delivery_count: self.ordinal,
-                }),
-                previous_prefix: self.previous_prefix,
-                refused: None,
+                ..self.step(Output::default(), RecordCounts::default(), 0)
             }));
         };
         // A stop ends a long export between items; what was delivered
@@ -431,64 +349,35 @@ impl ExportScan {
             self.names.settle(&mut step.output)
         }
         .map_err(|error| polylogue_model::ChainFailure::malformed(error.problem()))?;
-        self.handed = Some(Handed::Item {
-            messages: step.output.messages.len() as u64,
-        });
-        Ok(Some(ExportStep {
-            newest: self.newest,
-            output: step.output,
-            counts: step.counts,
-            order_from: self.order_from,
-            reset: self.first,
-            done: false,
-            repeats: self.repeats_whole_conversations,
-            ordinal: self.ordinal,
-            source: Some(ExportDeliverySource::Item {
-                start: range.start,
-                end: range.end,
-            }),
-            previous_prefix: self.previous_prefix,
-            refused: None,
-        }))
+        // A delivery's part names no bytes, so its fields name their item's.
+        for field in &mut step.counts.unexpected_fields {
+            field.last_end.get_or_insert(range.end);
+        }
+        self.next = next_record(&mut self.scratch)?;
+        Ok(Some(self.step(
+            step.output,
+            step.counts,
+            range.end.saturating_sub(range.start),
+        )))
     }
 
-    /// The delivery [`Self::next`] gave was sealed with `cursor`: the
-    /// next one goes on from it.
-    pub(crate) fn delivered(&mut self, cursor: Option<ExportCursor>) -> Result<(), EngineError> {
-        let handed = self
-            .handed
-            .take()
-            .ok_or_else(|| EngineError::internal("no export delivery to seal"))?;
-        let ordinal = if matches!(handed, Handed::Refusal) {
-            0
-        } else {
-            self.ordinal
+    /// The next delivery, of `bytes` of the export.
+    fn step(&mut self, output: Output, counts: RecordCounts, bytes: u64) -> ExportStep {
+        let messages = output.messages.len() as u64;
+        let step = ExportStep {
+            output,
+            counts,
+            order_from: self.order_from,
+            number: self.number,
+            bytes,
+            done: false,
+            repeats: self.repeats_whole_conversations,
+            refused: None,
+            newest: self.newest,
         };
-        let cursor = delivered(cursor, ordinal)?;
-        match handed {
-            Handed::Refusal | Handed::Complete => self.completed = true,
-            Handed::Header { messages } => {
-                self.order_from = messages.max(1);
-                self.ordinal = cursor.next_ordinal().map_err(EngineError::internal)?;
-                self.previous_prefix = cursor.prefix_hash;
-                self.first = false;
-            }
-            Handed::Item { messages } => {
-                self.ordinal = cursor.next_ordinal().map_err(EngineError::internal)?;
-                self.previous_prefix = cursor.prefix_hash;
-                self.item_count = self
-                    .item_count
-                    .checked_add(1)
-                    .ok_or_else(|| EngineError::internal("export item count overflow"))?;
-                self.first = false;
-                self.order_from = self
-                    .order_from
-                    .checked_add(messages.max(1))
-                    .ok_or_else(|| EngineError::internal("export message order overflow"))?;
-                self.next = next_record(&mut self.scratch)?;
-            }
-        }
-        Ok(())
+        self.order_from += messages.max(1);
+        self.number += 1;
+        step
     }
 }
 
@@ -499,24 +388,13 @@ pub(crate) fn parse_export(
     chain: &polylogue_store::blobs::StoredChain,
     parser: &mut dyn ExportParser,
     blobs: &Arc<polylogue_store::blobs::Blobs>,
-    mut emit: impl FnMut(ExportStep) -> Result<Option<ExportCursor>, EngineError>,
+    mut emit: impl FnMut(ExportStep) -> Result<(), EngineError>,
 ) -> Result<u64, EngineError> {
     let mut scan = ExportScan::of(due, chain, parser, blobs)?;
     while let Some(step) = scan.next(parser)? {
-        let cursor = emit(step)?;
-        scan.delivered(cursor)?;
+        emit(step)?;
     }
     Ok(scan.read())
-}
-
-fn delivered(cursor: Option<ExportCursor>, ordinal: u64) -> Result<ExportCursor, EngineError> {
-    let cursor = cursor
-        .filter(|cursor| cursor.last_ordinal == ordinal)
-        .ok_or_else(|| {
-            EngineError::internal("export callback did not seal its delivery ordinal")
-        })?;
-    cursor.validate().map_err(EngineError::internal)?;
-    Ok(cursor)
 }
 
 struct ExportRecord {

@@ -504,7 +504,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
         s["last_report"]["inputs_seen"].as_u64() == Some(2)
     });
     assert_eq!(status["store"]["messages"], 2);
-    assert_eq!(status["store"]["parse_states"]["waiting"], 1);
+    assert_eq!(files_in(&status, "growing"), 1);
     assert_eq!(status["last_report"]["bytes_read"], 0, "{status}");
     for generation in 0..3 {
         // An irrelevant path under the watched tree wakes a real pass without
@@ -540,7 +540,18 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
                 .as_u64()
                 .is_some_and(|n| n > 0)
     });
-    assert_eq!(status["store"]["parse_states"]["done"], 2);
+    assert_eq!(files_in(&status, "read"), 2);
+}
+
+/// How many stored files `status` counts in `state`.
+fn files_in(status: &serde_json::Value, state: &str) -> u64 {
+    status["files"]["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|count| count["state"] == state)
+        .map(|count| count["count"].as_u64().unwrap())
+        .sum()
 }
 
 fn command(env: &crate::Fixture) -> Command {

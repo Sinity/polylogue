@@ -990,29 +990,15 @@ pub fn reading(
     read
 }
 
-/// A part as an export's callbacks deliver it: the container's header, then
+/// A part as an export's parse delivers it: the container's header, then
 /// the part as one item of it.
 pub fn delivered(mut item: ParsePart) -> Vec<ParsePart> {
-    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
     let mut header = ParsePart::new(Output::default(), RecordCounts::default(), 0..0, false);
     header.parse_version = item.parse_version.clone();
-    header.reset = true;
-    header
-        .seal_export(
-            0,
-            ExportDeliverySource::ContainerHeader,
-            ExportDelivery::seed(),
-        )
-        .unwrap();
+    header.delivery = Some(0);
     // An item moves no byte cursor: the container's end does.
-    item.reset = false;
     (item.start, item.parsed_upto, item.at_end) = (0, 0, false);
-    item.seal_export(
-        1,
-        ExportDeliverySource::Item { start: 0, end: 100 },
-        header.delivery.as_ref().unwrap().prefix_hash,
-    )
-    .unwrap();
+    (item.reset, item.delivery) = (false, Some(1));
     vec![header, item]
 }
 

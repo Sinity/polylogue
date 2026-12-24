@@ -1,5 +1,5 @@
 //! Structural authored policy shared by commands, markup and the Python Polylogue import.
-//! Existence, current revisions, quoted text and configured rubric checks belong to
+//! Existence, current revisions, quoted text and the checks of a field belong to
 //! the accepting store snapshot; this module never resolves a reference.
 use super::{About, AnnotationKind, KeyShape, LinkRole, NewAnnotation};
 use crate::{Reference, RevisionReference};
@@ -209,6 +209,14 @@ pub fn validate_links<'a>(
     let expected = match kind.spec().about {
         About::Anything if about.is_empty() => Some("one or more references"),
         About::One if about.len() != 1 => Some("exactly one reference"),
+        About::Population
+            if !matches!(
+                about.as_slice(),
+                [Reference::Query { .. } | Reference::Result { row: None, .. }]
+            ) =>
+        {
+            Some("the rows it covers: one saved result or query")
+        }
         About::OptionalOne if about.len() > 1 => Some("at most one reference"),
         About::Span if !matches!(about.as_slice(), [Reference::Span { .. }]) => {
             Some("exactly one span")

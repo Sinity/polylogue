@@ -49,8 +49,12 @@ fn references(d: &TestDaemon, selection: &str) -> Vec<String> {
 
 /// The text a verb's reply shows, as one string.
 #[track_caller]
-fn shown(d: &TestDaemon, id: &str, selection: &str, verb: &str) -> String {
-    let outcome = act(d, id, selection, json!({"verb": verb}));
+fn shown(d: &TestDaemon, id: &str, selection: &str, step: impl Into<Value>) -> String {
+    let step = match step.into() {
+        Value::String(verb) => json!({"verb": verb}),
+        step => step,
+    };
+    let outcome = act(d, id, selection, step);
     assert_eq!(outcome["status"], "done", "{outcome}");
     outcome["reply"].to_string()
 }
@@ -239,4 +243,107 @@ fn wording_a_question_anew_keeps_the_study_and_what_an_answer_is() {
     assert!(text.contains("What moves the gauge at Morrow?"), "{text}");
     assert!(text.contains("one cause with a measurement"), "{text}");
     assert!(text.contains("The moon moves it"), "{text}");
+}
+
+#[test]
+fn a_half_finished_run_shows_how_far_its_rows_are_answered() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study"}),
+    );
+    let asked = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"field","name":"gauge/read","instruction":"Was the gauge read?",
+                         "type":"bool","on":["sessions"]}]}),
+    )
+    .id("define")
+    .answer(&d.daemon);
+    crate::test_answers::line(asked);
+    let sessions: Vec<String> = rows(&d, "sessions | sort by id", &["id"])
+        .iter()
+        .map(|row| format!("session:{}", row["id"].as_str().unwrap()))
+        .collect();
+    assert!(sessions.len() >= 2, "{sessions:?}");
+    let kept = Call::new(
+        "rows",
+        json!({"selection":"sessions","steps":[{"verb":"save"}],"all":true}),
+    )
+    .id("keep")
+    .answer(&d.daemon);
+    let kept = crate::test_answers::line(kept)["reply"]["steps"][0]["outcome"].clone();
+    let population = kept["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{kept}"))
+        .to_owned();
+
+    let refused = act(
+        &d,
+        "no-rows",
+        "study:morrow/tides",
+        json!({"verb":"note","text":"Read them all","as":"run","fields":["gauge/read"]}),
+    );
+    assert!(refused.to_string().contains("--population"), "{refused}");
+    note(
+        &d,
+        "open",
+        "study:morrow/tides",
+        json!({"text":"Read them all","as":"run","population":population,"fields":["gauge/read"]}),
+    );
+    let outline = shown(&d, "before", "study:morrow/tides", "read");
+    let none = format!("gauge/read: 0 of {} answered", sessions.len());
+    assert!(outline.contains(&none), "{outline}");
+
+    let sheet = shown(
+        &d,
+        "sheet",
+        &population,
+        json!({"verb":"sheet","fields":["gauge/read"]}),
+    );
+    assert!(
+        sheet.contains(&format!("\"left\":{}", sessions.len())),
+        "{sheet}"
+    );
+
+    let answered = act(
+        &d,
+        "answer",
+        &sessions[0],
+        json!({"verb":"set","answer":"gauge/read=yes"}),
+    );
+    assert_eq!(answered["status"], "done", "{answered}");
+    let outline = shown(&d, "after", "study:morrow/tides", "read");
+    let one = format!("gauge/read: 1 of {} answered · 1 by ", sessions.len());
+    assert!(outline.contains(&one), "{outline}");
+    let brief = shown(&d, "brief", "study:morrow/tides", "brief");
+    assert!(brief.contains(&one), "{brief}");
+}
+
+#[test]
+fn an_imported_line_of_a_study_is_about_the_study() {
+    let d = test_daemon::start("first prompt");
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study"}),
+    );
+    let line = json!({"kind":"claim","value":"The moon moves it",
+                      "links":[{"role":"scope","reference":"study:morrow/tides"}]});
+    let answer = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"import-lines","lines":line.to_string()}]}),
+    )
+    .id("import")
+    .answer(&d.daemon);
+    let outcome = crate::test_answers::line(answer)["reply"]["steps"][0]["outcome"].clone();
+    assert_eq!(
+        outcome["reply"]["reply"]["accepted"],
+        json!([1]),
+        "{outcome}"
+    );
+    let kept = references(&d, "annotations where scope:study:morrow/tides open:false");
+    assert_eq!(kept, ["annotation:import-1@import-1"], "{kept:?}");
 }

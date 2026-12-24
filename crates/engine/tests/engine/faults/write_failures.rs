@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_store::read::FileState;
 use polylogue_testkit::{ClaudeHome, claude_user};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -199,7 +200,11 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
         assert_eq!(engine.run_until_idle().unwrap().errors, []);
     }
 
-    let status = || w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
+    let status = || w.read(|reader| reader.status());
+    let files = |state| {
+        w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts()))
+            .total(state)
+    };
     let figures = |status: &polylogue_store::read::Status| {
         (
             status.sessions,
@@ -216,15 +221,14 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
     interrupt_write(&w, "write.index_commit", false);
 
     let (mut engine, _lock) = w.engine(64 << 20);
-    let mut reopened = status();
+    let reopened = status();
     assert_eq!(figures(&reopened), figures(&before));
-    assert_eq!(reopened.parse_states.remove("parsing"), Some(1));
-    assert_eq!(reopened.parse_states, before.parse_states);
+    assert_eq!((files(FileState::Read), files(FileState::NotRead)), (1, 1));
 
     assert_eq!(engine.run_until_idle().unwrap().errors, []);
     let after = status();
     assert_eq!(figures(&after), (2, 2, 2, 0, 0));
-    assert_eq!(after.parse_states.get("done"), Some(&2));
+    assert_eq!((files(FileState::Read), files(FileState::NotRead)), (2, 0));
     assert_eq!(w.texts("second"), ["second body"]);
 }
 
@@ -289,7 +293,7 @@ struct ScenarioRecord {
     revisions: Vec<(i64, i64, i64)>,
     blobs: Vec<Vec<u8>>,
     counts: (u64, u64, u64, u64),
-    parse_states: std::collections::BTreeMap<String, u64>,
+    files: polylogue_store::read::FileCounts,
 }
 
 fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
@@ -346,7 +350,7 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             polylogue_store::blobs::read(&catalog, &store, &hash).unwrap()
         })
         .collect();
-    let status = w.read(|reader| reader.status(&polylogue_engine::parser_contracts()));
+    let status = w.read(|reader| reader.status());
     ScenarioRecord {
         commit_numbers,
         revisions,
@@ -357,7 +361,7 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
             status.documents,
             status.tool_calls,
         ),
-        parse_states: status.parse_states,
+        files: w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts())),
     }
 }
 
@@ -415,6 +419,7 @@ fn restart_after_kill_at_write_points() {
         &[
             "write.archive_commit",
             "write.archive_sync",
+            "write.batch_answered",
             "write.batch_commit",
             "write.catch_up_rows",
             "write.coverage",
@@ -440,7 +445,7 @@ fn restart_after_kill_at_other_points() {
         |point| !write_point(point) && !capture_point(point) && !contended_point(point),
         &[
             "bytes.rows",
-            "catch_up.walk_page",
+            "catch_up.list",
             "export.delivery",
             "import.rows",
             "parse",

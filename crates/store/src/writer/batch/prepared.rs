@@ -144,7 +144,6 @@ impl ParsePart {
         mut available: impl FnMut(BlobHash) -> Result<Option<u64>>,
         mut remaining: usize,
     ) -> Result<PreparedPart> {
-        self.validate_export()?;
         self.counts.check()?;
         let Self { control, output } = self;
         if control.failure.is_some() && (output != Output::default() || control.resume.is_some()) {

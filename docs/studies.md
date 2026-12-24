@@ -1,6 +1,6 @@
 # Studies
 
-A study is a question worked on over many sessions: the claims, findings, questions and decisions recorded while answering it, and the answers so far. Its outline and its brief are computed from those records when they are read, so there is no summary to keep up to date, and another agent can continue from the brief alone. The records are ordinary annotations ([annotations.md](annotations.md)).
+A study is a question worked on over many sessions: the claims, findings, questions and decisions recorded while answering it, and the answers so far. This page also owns fields, the questions asked of many rows and answered once per row ([Fields and values](#fields-and-values)). A study's outline and its brief are computed from those records when they are read, so there is no summary to keep up to date, and another agent can continue from the brief alone. The records are ordinary annotations ([annotations.md](annotations.md)).
 
 ## A study and its records
 
@@ -48,3 +48,105 @@ The outline takes the reading formats and destinations of any read ([reading.md]
 ## Continuing a study
 
 `polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
+
+## Fields and values
+
+A field is a question asked of rows, such as “How did this order end?”, with the answers it takes. A value is one author's answer for one row. A field works in every query beside the built-in ones.
+
+```bash
+polylogue field order/end 'How did the order end? Read to its last message.' --type enum --values report,stopped,none --on orders
+polylogue 'orders where repo:morrow since:7d' sheet --fields order/end
+polylogue message:codex:01a20000-0005:msg_01a20000a11 set order/end=report --why 'the last message is the report'
+polylogue fill '{"target":"message:codex:01a20000-0005:msg_01a20000a11","field":"order/end","value":"report"}'
+polylogue 'orders where order/end:known | group by order/end | agg count(), sum(cost)'
+```
+
+- **The name** is `GROUP/NAME`. The slash keeps it apart from every built-in field and from `relation.field`.
+- **The type** is `bool`, `integer`, `number`, `enum`, `set` (several of the listed values), `text`, `time`, `money` (dollars) or `ref`. Numbers can have a `--minimum` and `--maximum`.
+- **`--on`** names the units whose rows it is asked of: sessions, messages, orders, blocks, tool_calls, documents, deliveries or annotations. An order is named by the message that gave it.
+- **`--needs-evidence`** refuses an answer that links nothing it rests on.
+- **New words.** `polylogue field order/end 'NEW INSTRUCTION' --meaning same` words the field anew and keeps its answers. With `--meaning changed` the earlier answers stay readable and no longer count. The program refuses new words that do not say which, and refuses `same` when the type changes or a listed answer goes. What the command does not name stays as it was.
+- **Shipped fields.** The classifications of the earlier program come as fields: `delegation/…`, `activity/primary`, `goal/…`, `outcome/…`, `knowledge/…` and `reuse/…`. The first answer to one records its definition in the archive.
+
+### Answering
+
+- **`set`** answers one field for the selected rows: `polylogue REF set order/end=report --why 'the last message is the report'`. `--cannot-say REASON` records that you looked and there is no answer.
+- **`sheet`** gives the rows of a selection that you have not answered: the instruction, what the rows hold, and one line to complete for each answer. It never shows what others answered unless asked with `--with-answers`. The answers are themselves the record of progress, so the same call continues after a pause or a compaction, and rows that join the selection later are the only ones offered then.
+- **`--part 2/5`** gives one of five disjoint parts, the same for everyone who asks, so five agents can share the rows without arranging anything. Two agents who take the same part give a second opinion.
+- **`fill`** takes many answers, as JSON lines or over MCP as a list. Each has `target`, `field` and `value`, or `cannot_say` with the reason; `why` and `evidence` are optional. Good answers are kept, and each bad one is named by its number with what is wrong.
+
+An answer is an annotation of kind `value`: it has an author, can be cited, judged, challenged and withdrawn, and links the exact wording it was made under. Answering again revises your own answer.
+
+### Fields in queries
+
+A field is written like a built-in one: in conditions, `group by`, totals, sorting and columns, also through a relation (`session.outcome/type`) and on the messages of a session it is asked of. Its value for a row is the settled answer:
+
+1. the operator's answer, if there is one;
+2. otherwise the answer all authors who answered share;
+3. otherwise unknown.
+
+`GROUP/NAME.why` says which: `answered`, `not_asked`, `cannot_say`, `disagree` or `earlier_wording`. `polylogue 'orders where order/end.why:disagree'` lists what the operator could settle. An unknown answer matches neither a condition nor its opposite, and groups under no value.
+
+A saved query keeps the type and units of the fields it names. If a field gets another type or other units, the saved query is refused with the field's name until it is saved again; more values to choose from change nothing.
+
+`measure agreement` compares answers with a reference judge ([measures.md](measures.md#rankings-and-agreement)).
+
+The table `value_cell` in `authored.db` holds the current answers by field and row. It is the lookup queries read, derived from the annotations and written in the same transaction.
+
+## Runs
+
+A run is one time that work was done over a set of rows: which rows, and which fields it answers. Several agents and days can go into one run.
+
+```bash
+polylogue 'orders where repo:morrow | sample 300 seed 7' save order-sample --all
+polylogue study:morrow/orders note 'Read each order to its last message' --as run --population result:order-sample --fields order/end,order/landed
+polylogue result:order-sample sheet --fields order/end,order/landed --part 1/3
+```
+
+- **`--population`** is one saved result, which stays the same, or a saved query, which follows its rows.
+- **`--fields`** are the fields the run answers. A run without fields records work of another kind, such as a measurement.
+- **`--derived-from`** links the method it follows, a `method` annotation.
+- **Coverage** is computed when the study is read or briefed: how many of the rows are answered for each field, and by whom, with what they could not say. A half-finished run says so. When the rows cannot be read, the outline gives the reason instead of a figure.
+
+A run is an annotation of kind `run`, about its population and in the scope of its study.
+
+## Work done outside
+
+A Python script or a notebook reads a kept result and gives values or a table back. The archive is never copied.
+
+```bash
+polylogue result:order-sample read --format jsonl
+polylogue save order-clusters --table - --program ./cluster.py --input result:order-sample
+polylogue 'orders | join (result:order-clusters) on id = id | group by match.cluster | agg count(), sum(cost)'
+```
+
+- **Values** about rows go through `fill`.
+- **A table** goes through `save NAME --table -`: JSON lines from standard input, one object per row. A column holds one type; the line that breaks this is named and nothing is kept.
+- **`target`** in every line names the session, message, document, block or tool call the line is about. The table is then also a set of those rows: `in:result:order-clusters` selects them, and `id` is added for joining when the lines have none.
+- **`--program`** names the program by its file name and the BLAKE3 hash of its content. The command line computes the hash; over MCP give `NAME@HASH`. The file itself is not stored.
+- **`--input`** are the results, queries or query runs it read.
+
+`polylogue 'results where program:cluster.py' --fields id,program_hash,inputs,read_position` traces a table to the program, its input and the position of the archive it was kept at. The same fields of the input give the position its rows were read at. Whether the program gives the same table again is not known to Polylogue.
+
+## Comparing results
+
+Save the same question twice and compare the two:
+
+```bash
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-monday --all
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-friday --all
+polylogue 'result:orders-friday | diff (result:orders-monday)'
+```
+
+Every row that differs says how, in `change`:
+
+| `change` | The row |
+|---|---|
+| `joined` | is only in the first result |
+| `left` | is only in the second one |
+| `changed` | is in both with other values; `changed_fields` names the columns in alphabetical order |
+| `moved` | is in both with the same values, at another rank |
+
+Rows are matched by the session, message or other record they are; groups by the values that name them; a summary with the other summary. A table from outside whose lines have no `target` has nothing that names its rows, so it is refused.
+
+Above the rows stands what the two results were computed under differently: the prices, the wording of a field, or the version of a derivation. A program's table records the hash of its program there. A result kept before this was recorded says that it does not have it.

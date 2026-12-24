@@ -179,7 +179,8 @@ pub(crate) const ACTIVITY_AT: &str = "min(coalesce(file_mtime_ns / 1000000, seen
 /// was read; never later than the time it was read, so a file time in the
 /// future is no newer than what is written after it was seen), and, for an
 /// input whose path is a side file of its origin, the
-/// file's kind and the session its path names. Upserts only, so taking a
+/// file's kind and the session its path names, and its chains
+/// ([`crate::stored_chains`]). Upserts only, so taking a
 /// commit in again changes nothing.
 pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: u64) -> Result<()> {
     debug_assert!(through <= newest);
@@ -258,7 +259,7 @@ pub(crate) fn take_in_inputs(tx: &Connection, after: u64, through: u64, newest: 
         )?
         .execute([crate::read::SIDE_FILES_POSITION])?;
     }
-    Ok(())
+    crate::stored_chains::take_in(tx, after, through)
 }
 
 /// Sets an input's place in the catch-up order from what its most recent
@@ -350,15 +351,6 @@ pub(crate) fn take_in_revisions(tx: &Connection, after: u64, through: u64) -> Re
 }
 
 impl WriterSender {
-    /// Replaces the stored file counts with `counts` ([`crate::run_state`]):
-    /// replies use it, marked as from the previous run, after a start until
-    /// the first new count is in. Sent without waiting; a failure is logged.
-    pub fn record_file_counts(&self, counts: crate::read::FileCounts) {
-        if self.index.send(IndexWriterMessage::Counts(counts)).is_err() {
-            crate::log!(warning, "writer: file counts: the writer has stopped");
-        }
-    }
-
     /// Tells the writer that catch-up has walked every input with nothing
     /// pending, so the index's first fill has finished
     /// ([`crate::index::file::clear_start`]). Sent without waiting.
