@@ -3240,7 +3240,7 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     assert_eq!(events, ["unknown", "unknown"]);
     let (refused, events) = send("refuse this");
     assert_eq!(refused.outcome, ActOutcome::NotSent);
-    assert_eq!(events, ["not_sent"]);
+    assert_eq!(events, ["unknown", "not_sent"]);
 }
 
 #[test]
@@ -3930,6 +3930,60 @@ fn a_message_is_stored_with_all_its_deliveries_or_not_at_all() {
         .unwrap();
     let sent = serde_json::to_value(send()).unwrap();
     assert_eq!(stored(), (1, 2), "{sent}");
+}
+
+/// A dry run refuses an allow by the same rule as the answer itself.
+#[test]
+fn a_dry_run_refuses_an_allow_as_the_answer_does() {
+    let d = test_daemon::start("allow in a dry run");
+    let host = crate::hosting::fixture::SurvivingHost::start(&d.daemon.acts.hosts, None);
+    super::recover_host_submissions(&d.daemon);
+    d.daemon
+        .acts
+        .host_send(&host.session, "first", "delivery:a", None)
+        .unwrap();
+    until(&d, || {
+        d.daemon.acts.host_request(&host.session).unwrap().is_some()
+    });
+    let mut agent = invocation(&d);
+    agent.authorship.author =
+        polylogue_model::Author::Agent(Some(SessionId::parse("codex:other").unwrap()));
+    let refused = super::answer(
+        &d.daemon,
+        &agent,
+        "allow-agent",
+        &host.session,
+        true,
+        None,
+        false,
+    )
+    .err()
+    .expect("only the operator or the starter allows")
+    .error;
+    let dry = |authorship| {
+        crate::test_answers::ok(
+            crate::test_daemon::Call::new(
+                "rows",
+                json!({"references": [format!("session:{}", host.session)], "dry_run": true,
+                    "steps": [{"verb": "answer", "value": "allow"}]}),
+            )
+            .id("allow-dry")
+            .authorship(authorship)
+            .answer(&d.daemon),
+        )["reply"]["steps"][0]["outcome"]["would"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let would = format!("would answer allow for {}: ", host.session);
+    assert_eq!(
+        dry(agent.authorship.clone()),
+        format!("{would}refused: {}", refused.message)
+    );
+    assert_eq!(
+        dry(crate::test_daemon::operator()),
+        format!("{would}waiting on a permission")
+    );
 }
 
 /// A send accepted when its message and each delivery were requests of their

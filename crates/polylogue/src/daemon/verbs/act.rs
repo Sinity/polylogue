@@ -334,7 +334,7 @@ impl Verb for Answer {
         })
     }
     fn would(step: &AnswerStep, selection: &Selection, call: &Call<'_>) -> Result<String, Failure> {
-        approves(step)?;
+        let approve = approves(step)?;
         sessions("answer", selection)?
             .iter()
             .map(|session| {
@@ -349,15 +349,30 @@ impl Verb for Answer {
                     ));
                 }
                 let result = would_reach(call, session, SessionAct::Answer, |facts, way| {
-                    let waiting = if way==Channel::Protocol {
-                        call.daemon.acts.host_request(session).map_err(Failure::io)?.is_some()
-                    }else{facts.pending_request.is_some()};
-                    Ok(match way {
-                        Channel::Hook if !step.standing => "refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing",
-                        _ if waiting => "waiting on a permission",
-                        _ => "not waiting on a permission",
+                    let acts = &call.daemon.acts;
+                    let shown = match way {
+                        Channel::Protocol => acts.host_request(session).map_err(Failure::io)?,
+                        _ => None,
+                    };
+                    let waiting = match way {
+                        Channel::Protocol => shown.is_some(),
+                        _ => facts.pending_request.is_some(),
+                    };
+                    if way == Channel::Hook && !step.standing {
+                        return Ok("refused: the harness already shows its own prompt for this request; answer it in the terminal or use --standing".to_owned());
                     }
-                    .to_owned())
+                    if !waiting {
+                        return Ok("not waiting on a permission".to_owned());
+                    }
+                    let allowed = if approve {
+                        acts::check_allow(call.daemon, call.invocation, session, shown.as_ref())
+                    } else {
+                        Ok(())
+                    };
+                    Ok(match allowed {
+                        Ok(()) => "waiting on a permission".to_owned(),
+                        Err(refusal) => format!("refused: {}", refusal.error.message),
+                    })
                 })?;
                 Ok(format!("would answer {} for {session}: {result}", step.value))
             })

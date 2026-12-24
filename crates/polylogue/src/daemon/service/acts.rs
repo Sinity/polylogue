@@ -41,7 +41,7 @@ mod tests;
 pub(crate) mod web_chat;
 
 pub(crate) use continuation::{Continuation, briefing, resume_in};
-pub(crate) use control::{answer, interrupt};
+pub(crate) use control::{answer, check_allow, interrupt};
 pub(super) use hosted::recover_host_submissions;
 pub(crate) use mailbox::finish_ended;
 pub(crate) use observer::Observation;

@@ -34,6 +34,23 @@ pub(super) fn may_allow(
             && starter == Some(author))
 }
 
+/// Refuses to allow `session`'s request, `shown` when a hosted connection
+/// holds it, unless the caller may ([`may_allow`]).
+pub(crate) fn check_allow(
+    d: &Daemon,
+    invocation: &Invocation,
+    session: &SessionId,
+    shown: Option<&crate::live_acts::ShownRequest>,
+) -> Result<(), Failure> {
+    let starter = shown.and_then(|question| d.acts.host_starter(session, question));
+    if may_allow(&invocation.authorship.author, starter.as_ref()) {
+        return Ok(());
+    }
+    Err(Failure::refusal(Reason::AllowNeedsOperator {
+        session: session.to_string(),
+    }))
+}
+
 /// An answer to a session's pending permission request, or, with
 /// `standing`, to the same tool and input whenever it asks next. Accepted
 /// before it reaches the harness; a repeat of the request ID repeats the
@@ -99,13 +116,8 @@ pub(crate) fn answer(
             None,
         )
     };
-    let starter = shown
-        .as_ref()
-        .and_then(|question| d.acts.host_starter(session, question));
-    if approve && !may_allow(&invocation.authorship.author, starter.as_ref()) {
-        return Err(Failure::refusal(Reason::AllowNeedsOperator {
-            session: session.to_string(),
-        }));
+    if approve {
+        check_allow(d, invocation, session, shown.as_ref())?;
     }
     if !standing && chosen == Channel::Hook {
         return Ok(error(
