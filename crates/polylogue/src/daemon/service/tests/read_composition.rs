@@ -567,3 +567,30 @@ fn zero_budget_splits_the_opening_card_and_can_resume_under_a_new_limit() {
     }
     assert_eq!(items.finish(), streamed(d, &target, View::Dialogue));
 }
+
+/// Vectors belong to a directory's stored records. A stream, and a
+/// directory that holds a composed reading, refuse them by name.
+#[test]
+fn vectors_are_refused_where_no_stored_records_are_written() {
+    let (_archive, runtime) = morrow();
+    for (delivery, view, from) in [
+        (ReadDelivery::Stream, View::Transcript, None),
+        (ReadDelivery::Bundle, View::Context, None),
+        (ReadDelivery::Bundle, View::Transcript, Some("seen")),
+    ] {
+        let mut read = request(
+            &Reference::Session(session(1)).to_string(),
+            view,
+            delivery,
+            ReadBudget::Default,
+        );
+        read.options.with_vectors = true;
+        read.options.from = from.map(str::to_owned);
+        let (_, answer) = read_call(read).answer_with_events(&runtime.daemon);
+        let failure = crate::test_answers::refusal(answer);
+        assert!(
+            failure.message.contains("--with-vectors"),
+            "{delivery:?} {view}: {failure:?}"
+        );
+    }
+}

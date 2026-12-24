@@ -453,11 +453,8 @@ impl Reader<'_> {
             emit_at: call.source.reference.clone(),
             call,
             result,
-            running: false,
             duration_ms,
             error_line,
-            child: None,
-            edit: None,
             output_file: None,
         };
         pair.validate()

@@ -259,11 +259,8 @@ fn tool_pair_uses_declared_relationship_outside_current_record() {
                 source: Source::record("block:test:session:message#0"),
                 block: result.clone(),
             }),
-            running: false,
             duration_ms: ValueState::default(),
             error_line: Some("first reported failure".into()),
-            child: None,
-            edit: None,
         },
     );
     let options = ReadOptions {
@@ -947,11 +944,8 @@ fn declared_tool_pairs_refuse_conflicting_ids() {
             source: Source::record("block:test#1"),
             block: result,
         }),
-        running: false,
         duration_ms: ValueState::default(),
         error_line: None,
-        child: None,
-        edit: None,
     };
     assert!(pair.validate().is_err());
 }
@@ -1040,52 +1034,37 @@ fn a_single_long_output_line_is_shortened_at_unicode_boundaries() {
     ));
 }
 #[test]
-fn multiple_result_attachments_keep_individual_availability_and_source() {
-    let attachments = vec![
-        polylogue_model::Attachment {
-            name: Some("first".into()),
-            ..Default::default()
-        },
-        polylogue_model::Attachment {
-            name: Some("second".into()),
-            ..Default::default()
-        },
-    ];
+fn every_attachment_of_a_result_is_its_own_item_at_the_result() {
+    let named = |name: &str| polylogue_model::Attachment {
+        name: Some(name.into()),
+        ..Default::default()
+    };
     let record = message(vec![Block::ToolResult {
         reported_duration_ms: None,
         call_id: None,
         outcome: polylogue_model::ToolOutcome::Ok,
         output: None,
         data: None,
-        attachments,
+        attachments: vec![named("first"), named("second")],
         output_file: None,
     }]);
-    let mut facts = LayoutFacts::default();
-    facts.attachments.insert(
-        "block:test:session:message#0".into(),
-        std::collections::BTreeMap::from([(
-            0,
-            vec![
-                AttachmentFacts {
-                    availability: ValueState::known("present".into()),
-                    ..Default::default()
-                },
-                AttachmentFacts {
-                    availability: ValueState::Unavailable {
-                        reason: "source missing".into(),
-                    },
-                    ..Default::default()
-                },
-            ],
-        )]),
-    );
-    let items = layout(record, &ReadOptions::default(), &facts);
+    let items = layout(record, &ReadOptions::default(), &LayoutFacts::default());
+    assert_eq!(attached(&items[2..]), ["first", "second"]);
     assert!(
-        matches!(&items[2].kind,ItemKind::Attachment{availability:ValueState::Value{value},..} if value=="present")
+        items[2..]
+            .iter()
+            .all(|item| item.source.reference == "block:test:session:message#0")
     );
-    assert!(
-        matches!(&items[3].kind,ItemKind::Attachment{availability:ValueState::Unavailable{reason},..} if reason=="source missing")
-    );
+}
+/// The names of `items`, each of which must be an attachment.
+fn attached(items: &[ReadItem]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|item| match &item.kind {
+            ItemKind::Attachment { attachment, .. } => attachment.name.as_deref().unwrap(),
+            other => panic!("{other:?}"),
+        })
+        .collect()
 }
 #[test]
 fn inline_images_need_hash_safe_raster_type_and_size() {
@@ -1452,51 +1431,28 @@ fn a_recorded_call_with_unknown_tool_name_is_not_an_orphan_result() {
 }
 
 #[test]
-fn document_attachments_at_different_blocks_do_not_share_availability() {
+fn document_attachments_keep_their_block() {
     let mut document = polylogue_model::Document::new(
         polylogue_model::DocumentId::parse("test:document").unwrap(),
         polylogue_model::DocumentPurpose::Transcript,
     );
-    document.blocks = vec![
-        Block::File(Default::default()),
-        Block::File(Default::default()),
-    ];
+    let named = |name: &str| {
+        Block::File(polylogue_model::Attachment {
+            name: Some(name.into()),
+            ..Default::default()
+        })
+    };
+    document.blocks = vec![named("first"), named("second")];
     let record = Record::Document(polylogue_model::bundle::DocumentRecord {
         reference: "document:test:document".into(),
         commit: 1,
         document,
     });
-    let mut facts = LayoutFacts::default();
-    facts.attachments.insert(
-        "document:test:document".into(),
-        std::collections::BTreeMap::from([
-            (
-                0,
-                vec![AttachmentFacts {
-                    availability: ValueState::known("present".into()),
-                    ..Default::default()
-                }],
-            ),
-            (
-                1,
-                vec![AttachmentFacts {
-                    availability: ValueState::Unavailable {
-                        reason: "missing".into(),
-                    },
-                    ..Default::default()
-                }],
-            ),
-        ]),
-    );
-    let items = layout(record, &ReadOptions::default(), &facts);
-    assert!(
-        matches!(&items[0].kind,ItemKind::Attachment{availability:ValueState::Value{value},..} if value=="present")
-    );
-    assert!(
-        matches!(&items[1].kind,ItemKind::Attachment{availability:ValueState::Unavailable{reason},..} if reason=="missing")
-    );
+    let items = layout(record, &ReadOptions::default(), &LayoutFacts::default());
+    assert_eq!(attached(&items), ["first", "second"]);
     assert_eq!(items[0].source.reference, items[1].source.reference);
-    assert_ne!(items[0].source.block, items[1].source.block);
+    assert_eq!(items[0].source.block, Some(0));
+    assert_eq!(items[1].source.block, Some(1));
 }
 
 #[test]
@@ -1625,37 +1581,13 @@ fn paired_off_page_result_attachments_use_their_own_original_ordinal() {
                 source: result_source.clone(),
                 block: result,
             }),
-            running: false,
             duration_ms: Default::default(),
             error_line: None,
-            child: None,
-            edit: None,
         },
-    );
-    facts.attachments.insert(
-        result_source.reference.clone(),
-        std::collections::BTreeMap::from([
-            (
-                0,
-                vec![AttachmentFacts {
-                    availability: ValueState::Unavailable {
-                        reason: "wrong ordinal".into(),
-                    },
-                    ..Default::default()
-                }],
-            ),
-            (
-                7,
-                vec![AttachmentFacts {
-                    availability: ValueState::known("present".into()),
-                    ..Default::default()
-                }],
-            ),
-        ]),
     );
     let items = layout(message(vec![call]), &ReadOptions::default(), &facts);
     assert!(
-        matches!(&items[2],ReadItem{source,kind:ItemKind::Attachment{availability:ValueState::Value{value},..}} if source==&result_source && value=="present")
+        matches!(&items[2], ReadItem { source, kind: ItemKind::Attachment { .. } } if source == &result_source)
     );
 }
 
@@ -1890,11 +1822,8 @@ fn alternates_replace_thinking_and_remote_tool_output_at_their_sources() {
                     output_file: None,
                 },
             }),
-            running: false,
             duration_ms: Default::default(),
             error_line: None,
-            child: None,
-            edit: None,
         },
     );
     let options = ReadOptions {
@@ -2080,7 +2009,7 @@ fn document_overlay_uses_original_body_ordinal_and_byte_boundaries() {
 }
 
 #[test]
-fn supplied_attachment_action_survives_layout_and_all_encoders() {
+fn attachment_action_survives_all_encoders() {
     let source = Source::block(
         &MessageId::parse("test:session:message").unwrap(),
         &SessionId::parse("test:session").unwrap(),
@@ -2088,35 +2017,6 @@ fn supplied_attachment_action_survives_layout_and_all_encoders() {
         false,
     );
     let action = ready(json!({"target":"attachment:synthetic"}));
-    let mut facts = LayoutFacts::default();
-    facts
-        .attachments
-        .entry(source.reference.clone())
-        .or_default()
-        .insert(
-            9,
-            vec![AttachmentFacts {
-                open: Some(Box::new(action.clone())),
-                ..Default::default()
-            }],
-        );
-    let mut items = vec![];
-    layout::visit_source_block(
-        &SourceBlock {
-            source: source.clone(),
-            block: Block::File(Default::default()),
-        },
-        &ReadOptions::default(),
-        &facts,
-        |item| {
-            items.push(item);
-            true
-        },
-    )
-    .unwrap();
-    assert!(
-        matches!(&items[0].kind,ItemKind::Attachment{open:Some(open),..} if open.as_ref()==&action)
-    );
     let expected = document(vec![ReadItem {
         source,
         kind: ItemKind::Attachment {
@@ -2129,8 +2029,7 @@ fn supplied_attachment_action_survives_layout_and_all_encoders() {
             open: Some(Box::new(action)),
         },
     }]);
-    let doc = document(items);
-    assert_eq!(doc, expected);
+    let doc = expected.clone();
     assert_eq!(
         serde_json::from_str::<ReadDocument>(&encode(&doc, Format::Json)).unwrap(),
         expected
@@ -2209,11 +2108,8 @@ fn paired_result_header_marks_only_the_pair_emitted_here() {
                 source: result_source.clone(),
                 block: result.clone(),
             }),
-            running: false,
             duration_ms: Default::default(),
             error_line: None,
-            child: None,
-            edit: None,
         },
     );
     let options = ReadOptions {
@@ -2369,56 +2265,25 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
         0,
         false,
     );
-    let mut facts = LayoutFacts::default();
-    facts
-        .attachments
-        .entry(source.reference.clone())
-        .or_default()
-        .insert(
-            0,
-            vec![AttachmentFacts {
-                inline_bytes: Some(bytes.clone()),
-                verified_hash: Some(hash),
-                availability: ValueState::known("present".into()),
-                ..Default::default()
-            }],
-        );
-    let block = SourceBlock {
-        source: source.clone(),
-        block: Block::Image(attachment.clone()),
+    let item = ReadItem {
+        source,
+        kind: ItemKind::Attachment {
+            attachment: Box::new(attachment),
+            supplied_by: ValueState::default(),
+            availability: ValueState::known("present".into()),
+            link: None,
+            inline_bytes: Some(bytes),
+            verified_hash: Some(hash),
+            open: None,
+        },
     };
-    let render = |block: &SourceBlock, facts: &LayoutFacts| {
-        let mut items = vec![];
-        let result = visit_source_block(block, &ReadOptions::default(), facts, |item| {
-            items.push(item);
-            true
-        });
-        result.map(|()| items)
-    };
-    let items = render(&block, &facts).unwrap();
     assert_eq!(
-        items,
-        vec![ReadItem {
-            source: source.clone(),
-            kind: ItemKind::Attachment {
-                attachment: Box::new(attachment.clone()),
-                supplied_by: ValueState::default(),
-                availability: ValueState::known("present".into()),
-                link: None,
-                inline_bytes: Some(bytes),
-                verified_hash: Some(hash),
-                open: None,
-            },
-        }]
-    );
-    assert_eq!(
-        html::item(&items[0], &jiff::tz::TimeZone::UTC, Some(read_commands()))
+        html::item(&item, &jiff::tz::TimeZone::UTC, Some(read_commands()))
             .unwrap()
             .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><img src=\"data:image/png;base64,iVBORw==\" alt=\"attachment\"><p class=\"attachment\">▣ attachment (image/png, size unknown)</p></section>"
     );
-    assert_eq!(block.block, Block::Image(attachment));
-    let mut svg = items[0].clone();
+    let mut svg = item.clone();
     if let ItemKind::Attachment { attachment, .. } = &mut svg.kind {
         attachment.media_type = Some("image/svg+xml".into());
     }
@@ -2428,36 +2293,16 @@ fn bound_rasters_inline_without_overriding_stored_hashes() {
             .into_string(),
         "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#0\" data-block=\"0\"><p class=\"attachment\">▣ attachment (image/svg+xml, size unknown)</p></section>"
     );
-    let entry = facts
-        .attachments
-        .get_mut(&source.reference)
-        .unwrap()
-        .get_mut(&0)
-        .unwrap()
-        .first_mut()
-        .unwrap();
-    entry.verified_hash = Some(polylogue_model::BlobHash::of(b"wrong"));
-    assert_eq!(
-        render(&block, &facts).unwrap_err(),
-        ReadError::InvalidPreparedData(
-            "attachment inline bytes do not match the stored or verified content hash".into()
-        )
-    );
-    let entry = facts
-        .attachments
-        .get_mut(&source.reference)
-        .unwrap()
-        .get_mut(&0)
-        .unwrap()
-        .first_mut()
-        .unwrap();
-    entry.verified_hash = None;
-    assert_eq!(
-        render(&block, &facts).unwrap_err(),
-        ReadError::InvalidPreparedData(
-            "attachment inline bytes do not match the stored or verified content hash".into()
-        )
-    );
+    for wrong in [Some(polylogue_model::BlobHash::of(b"wrong")), None] {
+        let mut unproven = item.clone();
+        if let ItemKind::Attachment { verified_hash, .. } = &mut unproven.kind {
+            *verified_hash = wrong;
+        }
+        let shown = html::item(&unproven, &jiff::tz::TimeZone::UTC, Some(read_commands()))
+            .unwrap()
+            .into_string();
+        assert!(!shown.contains("<img"), "{shown}");
+    }
 }
 
 #[test]

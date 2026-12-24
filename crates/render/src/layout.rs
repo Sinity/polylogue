@@ -118,12 +118,11 @@ pub(crate) fn visit_record(
     if !visit_before(&source, facts, &mut visit) {
         return Ok(());
     }
-    let continues = match options.view {
+    match options.view {
         View::Overview => {
             if let Record::Session(row) = record {
                 visit(session_card(row, source, facts));
             }
-            return Ok(());
         }
         View::Live => {
             if facts.cards.is_empty() {
@@ -133,84 +132,25 @@ pub(crate) fn visit_record(
                     reference: reference.into(),
                 });
             }
-            return Ok(());
         }
         View::Tree => {
             if let Record::Link(row) = record {
                 visit(link_edge(row, source));
             }
-            return Ok(());
         }
-        _ => visit_content(record, source, options, facts, &mut visit)?,
-    };
-    if continues {
-        for indicator in &facts.after {
-            if !visit(indicator_item(indicator)) {
-                break;
-            }
+        _ => {
+            visit_content(record, source, options, facts, &mut visit)?;
         }
     }
     Ok(())
 }
-/// What comes before a record's content: the indicators placed before it,
-/// what its context did not record or removed, and its prepared cards.
-/// False when the visitor stopped.
+/// The prepared cards before a record's content. False when the visitor
+/// stopped.
 fn visit_before(
     source: &Source,
     facts: &LayoutFacts,
     visit: &mut impl FnMut(ReadItem) -> bool,
 ) -> bool {
-    for indicator in &facts.before {
-        if !visit(indicator_item(indicator)) {
-            return false;
-        }
-    }
-    if let Some(context) = &facts.context {
-        for reference in &context.not_recorded {
-            if !visit(ReadItem {
-                source: source.clone(),
-                kind: ItemKind::Omission {
-                    count: ValueState::NotRecorded,
-                    unit: reference.clone(),
-                    why: "not recorded in context".into(),
-                    continue_call: None,
-                },
-            }) {
-                return false;
-            }
-        }
-        for reference in &context.evicted {
-            if !visit(ReadItem {
-                source: Source::record(reference),
-                kind: ItemKind::Omission {
-                    count: ValueState::known(1),
-                    unit: "record".into(),
-                    why: "removed from context".into(),
-                    continue_call: None,
-                },
-            }) {
-                return false;
-            }
-        }
-        if !context.complete
-            && !visit(ReadItem {
-                source: source.clone(),
-                kind: ItemKind::Omission {
-                    count: ValueState::Unknown {
-                        reason: context.reason.clone(),
-                    },
-                    unit: "context".into(),
-                    why: context
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "context is incomplete".into()),
-                    continue_call: None,
-                },
-            })
-        {
-            return false;
-        }
-    }
     for card in &facts.cards {
         if !visit(ReadItem {
             source: source.clone(),
@@ -338,7 +278,7 @@ fn visit_message(
                     .chars()
                     .take(80)
                     .collect(),
-                expand: facts.expand_inherited.clone().map(Box::new),
+                expand: None,
             },
         });
         // A collapsed harness message ends its record's layout.
@@ -584,16 +524,6 @@ fn link_edge(row: &polylogue_model::bundle::LinkRecord, source: Source) -> ReadI
         },
     }
 }
-fn indicator_item(indicator: &PreparedIndicator) -> ReadItem {
-    ReadItem {
-        source: indicator.source.clone(),
-        kind: ItemKind::Indicator {
-            indicator: indicator.kind,
-            text: indicator.text.clone(),
-            expand: indicator.expand.clone().map(Box::new),
-        },
-    }
-}
 fn block_items(
     block: &Block,
     source: Source,
@@ -673,21 +603,14 @@ fn block_items(
                     &pair.call.block,
                     result.as_deref(),
                     options.tools() == Expansion::Full,
-                    pair.running,
                 );
                 if !matches!(pair.duration_ms, ValueState::Unknown { .. }) {
                     call.duration_ms = pair.duration_ms.clone();
                 }
                 call.error_line = pair.error_line.clone().or(call.error_line);
-                call.child = pair.child.clone().map(Box::new);
-                call.edit = pair.edit.clone();
                 call.output_file = pair.output_file.clone();
                 call.result_source = pair.result.as_ref().map(|r| r.source.clone());
-                excerpt_output(
-                    &mut call,
-                    options.output_lines(),
-                    facts.output_calls.get(&ordinal),
-                );
+                excerpt_output(&mut call, options.output_lines());
                 if !visit(ReadItem {
                     source: pair.call.source.clone(),
                     kind: ItemKind::Call {
@@ -697,13 +620,13 @@ fn block_items(
                     return Ok(false);
                 }
                 if let Some(result) = &pair.result {
-                    return result_extras(&result.block, &result.source, options, facts, visit);
+                    return result_extras(&result.block, &result.source, options, visit);
                 }
                 return Ok(true);
             }
             let mut call = match block {
                 Block::ToolCall { .. } => {
-                    call_item(block, None, options.tools() == Expansion::Full, false)
+                    call_item(block, None, options.tools() == Expansion::Full)
                 }
                 _ => call_item(
                     &Block::ToolCall {
@@ -718,7 +641,6 @@ fn block_items(
                     },
                     Some(block),
                     options.tools() == Expansion::Full,
-                    false,
                 ),
             };
             call.orphan = matches!(block, Block::ToolResult { .. });
@@ -726,11 +648,7 @@ fn block_items(
                 // No call was recorded, so there is no input to show.
                 call.input = None;
             }
-            excerpt_output(
-                &mut call,
-                options.output_lines(),
-                facts.output_calls.get(&ordinal),
-            );
+            excerpt_output(&mut call, options.output_lines());
             if !visit(ReadItem {
                 source: source.clone(),
                 kind: ItemKind::Call {
@@ -739,11 +657,9 @@ fn block_items(
             }) {
                 return Ok(false);
             }
-            return result_extras(block, &source, options, facts, visit);
+            return result_extras(block, &source, options, visit);
         }
-        Block::Image(attachment) | Block::File(attachment) => {
-            attachment_kind(attachment, &source, 0, facts)?
-        }
+        Block::Image(attachment) | Block::File(attachment) => attachment_item(attachment),
         // The ciphertext stays in the stored record and is no reading.
         Block::Encrypted { .. } => ItemKind::Omission {
             count: ValueState::known(1),
@@ -758,51 +674,22 @@ fn block_items(
     };
     Ok(visit(ReadItem { source, kind }))
 }
-fn attachment_kind(
-    attachment: &polylogue_model::Attachment,
-    source: &Source,
-    index: usize,
-    facts: &LayoutFacts,
-) -> Result<ItemKind, ReadError> {
-    let prepared = facts
-        .attachments
-        .get(&source.reference)
-        .and_then(|blocks| source.block.and_then(|ordinal| blocks.get(&ordinal)))
-        .and_then(|attachments| attachments.get(index));
-    let inline_bytes = prepared.and_then(|prepared| prepared.inline_bytes.clone());
-    let verified_hash = prepared.and_then(|prepared| prepared.verified_hash);
-    if attachment
-        .blob
-        .zip(verified_hash)
-        .is_some_and(|(source, verified)| source != verified)
-    {
-        return Err(ReadError::invalid(
-            "verified attachment hash disagrees with its stored blob hash",
-        ));
-    }
-    if let Some(bytes) = &inline_bytes
-        && attachment.blob.or(verified_hash) != Some(polylogue_model::BlobHash::of(bytes))
-    {
-        return Err(ReadError::invalid(
-            "attachment inline bytes do not match the stored or verified content hash",
-        ));
-    }
-    Ok(ItemKind::Attachment {
+fn attachment_item(attachment: &polylogue_model::Attachment) -> ItemKind {
+    ItemKind::Attachment {
         attachment: Box::new(attachment.clone()),
-        supplied_by: prepared.map(|p| p.supplied_by.clone()).unwrap_or_default(),
-        availability: prepared.map(|p| p.availability.clone()).unwrap_or_default(),
-        link: prepared.and_then(|p| p.link.clone()),
-        inline_bytes,
-        verified_hash,
-        open: prepared.and_then(|p| p.open.clone()),
-    })
+        supplied_by: Default::default(),
+        availability: Default::default(),
+        link: None,
+        inline_bytes: None,
+        verified_hash: None,
+        open: None,
+    }
 }
 
 fn result_extras(
     block: &Block,
     source: &Source,
     options: &ReadOptions,
-    facts: &LayoutFacts,
     visit: &mut impl FnMut(ReadItem) -> bool,
 ) -> Result<bool, ReadError> {
     if let Block::ToolResult {
@@ -821,10 +708,10 @@ fn result_extras(
         {
             return Ok(false);
         }
-        for (index, attachment) in attachments.iter().enumerate() {
+        for attachment in attachments {
             if !visit(ReadItem {
                 source: source.clone(),
-                kind: attachment_kind(attachment, source, index, facts)?,
+                kind: attachment_item(attachment),
             }) {
                 return Ok(false);
             }
@@ -832,7 +719,7 @@ fn result_extras(
     }
     Ok(true)
 }
-fn call_item(call: &Block, result: Option<&Block>, full: bool, running: bool) -> CallItem {
+fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
     let Block::ToolCall {
         call_id,
         tool,
@@ -889,12 +776,8 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool, running: bool) ->
             )
         }
         _ => (
-            if running {
-                ValueState::Pending
-            } else {
-                ValueState::Unknown {
-                    reason: Some("no result recorded".into()),
-                }
+            ValueState::Unknown {
+                reason: Some("no result recorded".into()),
             },
             None,
             ValueState::default(),
@@ -941,7 +824,7 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool, running: bool) ->
 
 /// Kept lines and each long line's kept ends remain substrings of the original.
 /// Every omitted interval names original Unicode offsets and counts.
-fn excerpt_output(call: &mut CallItem, lines: u64, open: Option<&ReadyCall>) {
+fn excerpt_output(call: &mut CallItem, lines: u64) {
     if lines == 0 {
         return;
     }
@@ -1010,10 +893,7 @@ fn excerpt_output(call: &mut CallItem, lines: u64, open: Option<&ReadyCall>) {
         offset += count;
     }
     if omitted {
-        call.output_excerpt = Some(OutputExcerpt {
-            parts,
-            open: open.cloned(),
-        });
+        call.output_excerpt = Some(OutputExcerpt { parts, open: None });
         call.output = None;
     }
 }

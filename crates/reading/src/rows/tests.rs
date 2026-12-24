@@ -22,9 +22,9 @@ fn one_message(archive: &mut WriterArchive, id: &str, message: &str, text: &str)
 fn last_record(
     reader: &Reader<'_>,
     target: &ReadTarget,
-    inherited: bool,
+    options: &ReadOptions,
 ) -> Result<Option<ReadRecordLocator>, Error> {
-    match families(reader, target, inherited)? {
+    match families(reader, target, options)? {
         Some(families) => families.before(None),
         None => Ok(None),
     }
@@ -32,10 +32,10 @@ fn last_record(
 fn previous_record(
     reader: &Reader<'_>,
     target: &ReadTarget,
-    inherited: bool,
+    options: &ReadOptions,
     from: &ReadRecordLocator,
 ) -> Result<Option<ReadRecordLocator>, Error> {
-    match families(reader, target, inherited)? {
+    match families(reader, target, options)? {
         Some(families) => families.before(Some(from)),
         None => Err(Error::stale_cursor("the session is not stored")),
     }
@@ -46,7 +46,7 @@ fn forward_records(
     target: &ReadTarget,
 ) -> Vec<(ReadRecordLocator, SelectedRecord)> {
     let mut records = Vec::new();
-    crate::records::reference(reader, target, false, None, &mut |record, _, position| {
+    crate::records::reference(reader, target, &own(), None, &mut |record, _, position| {
         records.push((position, record));
         Ok(true)
     })
@@ -55,6 +55,15 @@ fn forward_records(
 }
 fn read_target(text: &str) -> Result<ReadTarget, polylogue_model::read::NotReadTarget> {
     ReadTarget::try_from(polylogue_model::Reference::parse(text).unwrap())
+}
+fn own() -> ReadOptions {
+    ReadOptions::default()
+}
+fn with_inherited() -> ReadOptions {
+    ReadOptions {
+        show: vec!["inherited".into()],
+        ..ReadOptions::default()
+    }
 }
 fn at(kind: ReadRecordKind, ordinal: u64) -> ReadRecordLocator {
     ReadRecordLocator { kind, ordinal }
@@ -143,11 +152,11 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
     let pool = ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
     let reference = ReadTarget::Session(SessionId::parse("test:target").unwrap());
-    let mut current = last_record(&reader, &reference, false).unwrap();
+    let mut current = last_record(&reader, &reference, &own()).unwrap();
     let mut seen = Vec::new();
     while let Some(position) = current {
         seen.push(position);
-        current = previous_record(&reader, &reference, false, &position).unwrap();
+        current = previous_record(&reader, &reference, &own(), &position).unwrap();
     }
     assert_eq!(
         seen,
@@ -181,7 +190,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
     crate::records::reference(
         &reader,
         &reference,
-        false,
+        &own(),
         None,
         &mut |record, _, position| {
             if let SelectedRecord::Original(record) = record {
@@ -210,7 +219,7 @@ fn previous_coordinates_invert_the_existing_session_family_order() {
     );
     for stale in [at(Message, 2), at(ReadRecordKind::Blob, 0)] {
         assert_eq!(
-            previous_record(&reader, &reference, false, &stale)
+            previous_record(&reader, &reference, &own(), &stale)
                 .unwrap_err()
                 .code(),
             polylogue_model::Code::StaleCursor
@@ -231,22 +240,27 @@ fn singleton_and_empty_session_edges_have_no_shifted_fallback() {
     let reader = pool.reader().unwrap();
     let reference = read_target("session:test:empty").unwrap();
     assert_eq!(
-        last_record(&reader, &reference, false).unwrap(),
+        last_record(&reader, &reference, &own()).unwrap(),
         Some(at(Session, 0))
     );
     assert_eq!(
-        previous_record(&reader, &reference, false, &at(Session, 0)).unwrap(),
+        previous_record(&reader, &reference, &own(), &at(Session, 0)).unwrap(),
         None
     );
     assert_eq!(
-        last_record(&reader, &read_target("session:test:absent").unwrap(), false).unwrap(),
+        last_record(
+            &reader,
+            &read_target("session:test:absent").unwrap(),
+            &own()
+        )
+        .unwrap(),
         None
     );
     assert_eq!(
         previous_record(
             &reader,
             &read_target("session:test:absent").unwrap(),
-            false,
+            &own(),
             &at(Session, 0)
         )
         .unwrap_err()
@@ -255,15 +269,15 @@ fn singleton_and_empty_session_edges_have_no_shifted_fallback() {
     );
     let direct = read_target("message:test:present").unwrap();
     assert_eq!(
-        last_record(&reader, &direct, false).unwrap(),
+        last_record(&reader, &direct, &own()).unwrap(),
         Some(at(Message, 0))
     );
     assert_eq!(
-        previous_record(&reader, &direct, false, &at(Message, 0)).unwrap(),
+        previous_record(&reader, &direct, &own(), &at(Message, 0)).unwrap(),
         None
     );
     assert_eq!(
-        previous_record(&reader, &direct, false, &at(Message, 1))
+        previous_record(&reader, &direct, &own(), &at(Message, 1))
             .unwrap_err()
             .code(),
         polylogue_model::Code::StaleCursor
@@ -282,21 +296,21 @@ fn lineage_issue_coordinates_resume_and_reverse_at_both_family_boundaries() {
     let reader = pool.reader().unwrap();
     let reference = read_target("session:test:child").unwrap();
     assert_eq!(
-        previous_record(&reader, &reference, true, &at(Message, 0)).unwrap(),
+        previous_record(&reader, &reference, &with_inherited(), &at(Message, 0)).unwrap(),
         Some(at(LinkIssue, 0))
     );
     assert_eq!(
-        previous_record(&reader, &reference, true, &at(LinkIssue, 0)).unwrap(),
+        previous_record(&reader, &reference, &with_inherited(), &at(LinkIssue, 0)).unwrap(),
         Some(at(Session, 0))
     );
     assert_eq!(
-        previous_record(&reader, &reference, false, &at(LinkIssue, 0))
+        previous_record(&reader, &reference, &own(), &at(LinkIssue, 0))
             .unwrap_err()
             .code(),
         polylogue_model::Code::StaleCursor
     );
     let mut observed = Vec::new();
-    crate::records::reference(&reader, &reference, true, Some(&at(LinkIssue, 0)), &mut |record, _, position| {
+    crate::records::reference(&reader, &reference, &with_inherited(), Some(&at(LinkIssue, 0)), &mut |record, _, position| {
         let SelectedRecord::LinkIssue { session, issue } = record else { panic!("issue coordinate resolved another family") };
         assert_eq!(session.to_string(), "test:child");
         assert!(matches!(*issue, polylogue_model::read::ParentIssue::MissingBranchPoint { parent, branch_point: None, .. } if parent.to_string() == "test:missing"));
@@ -408,7 +422,7 @@ fn walk_back(
         let reader = pool.reader().unwrap();
         let mut records = Vec::new();
         let finished =
-            crate::records::backward(&reader, target, false, start, &mut |record, _, at| {
+            crate::records::backward(&reader, target, &own(), start, &mut |record, _, at| {
                 if let SelectedRecord::Original(record) = record {
                     records.push((at, *record));
                 }
