@@ -44,25 +44,25 @@ row! {
         pub resumes: bool,
         pub failure_kind: Option<ChainFailureKind>,
         pub failure_detail: Option<String>,
-        pub incarnation: i64,
+        pub commit_number: i64,
     }
     statements {
         pub(crate) const OF_CHAIN = concat!("SELECT input_pk, chain, state, ",
             checkpoint_version!(), " AS parser_version, parsed_length,
-            waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, incarnation
+            waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, commit_number
             FROM parse_state p WHERE input_pk = ?1 AND chain = ?2");
         pub(crate) const OF_INPUT_CHAIN = "SELECT p.input_pk, p.chain, p.state, p.parser_version,
             p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.resumes, p.failure_kind,
-            p.failure_detail, p.incarnation
+            p.failure_detail, p.commit_number
             FROM parse_state p JOIN input_key r ON r.pk = p.input_pk WHERE r.id = ?1 AND p.chain = ?2";
         pub(crate) const UPSERT = "INSERT INTO parse_state(input_pk, chain, state, parser_version,
-            parsed_length, waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, incarnation)
+            parsed_length, waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, commit_number)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(input_pk, chain) DO UPDATE SET state = excluded.state,
             parser_version = excluded.parser_version, parsed_length = excluded.parsed_length,
             waiting = excluded.waiting, used = excluded.used, skipped = excluded.skipped,
             unreadable = excluded.unreadable, resumes = excluded.resumes,
-            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail, incarnation = excluded.incarnation, force_reparse = 0";
+            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail, commit_number = excluded.commit_number, force_reparse = 0";
     }
 }
 
@@ -74,7 +74,7 @@ pub(crate) const PLANNED_COLUMNS: &str = concat!(
     checkpoint_version!(),
     ",
     p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.resumes,
-    p.failure_kind, p.failure_detail, p.incarnation"
+    p.failure_kind, p.failure_detail, p.commit_number"
 );
 
 impl ParseStateRow {
@@ -99,7 +99,7 @@ impl ParseStateRow {
             resumes: read(row, first + 9, "resumes")?,
             failure_kind: read(row, first + 10, "failure_kind")?,
             failure_detail: read(row, first + 11, "failure_detail")?,
-            incarnation: read(row, first + 12, "incarnation")?,
+            commit_number: read(row, first + 12, "commit_number")?,
         }
         .state_with(|_, _| Ok(()))
     }
@@ -131,8 +131,9 @@ impl ParseStateRow {
             .parsed_length
             .checked_add(self.waiting)
             .ok_or_else(|| StoreError::stored(5, "a stored parse length overflows"))?;
-        Ok(match (self.state, self.failure_kind, self.failure_detail) {
-            (StateWord::Parsed, None, None) => ChainState::Parsed {
+        // The table holds a failure exactly for a failed chain.
+        Ok(match self.failure_kind.zip(self.failure_detail) {
+            None => ChainState::Parsed {
                 version: self.parser_version,
                 parsed_to: self.parsed_length,
                 seen_to,
@@ -142,19 +143,13 @@ impl ParseStateRow {
                     .transpose()?,
                 counts,
             },
-            (StateWord::Failed, Some(kind), Some(detail)) if !self.resumes => ChainState::Failed {
+            Some((kind, detail)) => ChainState::Failed {
                 version: self.parser_version,
                 parsed_to: self.parsed_length,
                 seen_to,
                 failure: ChainFailure { kind, detail },
                 counts,
             },
-            _ => {
-                return Err(StoreError::stored(
-                    2,
-                    "a parse state's failure columns disagree with its state",
-                ));
-            }
         })
     }
 
@@ -164,7 +159,7 @@ impl ParseStateRow {
         input_pk: i64,
         chain: i64,
         state: &ChainState,
-        incarnation: i64,
+        commit_number: i64,
     ) -> Result<Option<Self>> {
         let (word, version, parsed_to, seen_to, counts, resumes, failure) = match state {
             ChainState::Unparsed => return Ok(None),
@@ -206,7 +201,7 @@ impl ParseStateRow {
             input_pk,
             chain,
             state: word,
-            incarnation,
+            commit_number,
             parser_version: version.clone(),
             parsed_length: parsed_to,
             waiting,
@@ -249,9 +244,9 @@ pub(crate) fn write(
     chain: i64,
     state: &ChainState,
     latest_revision: Option<i64>,
-    incarnation: i64,
+    commit_number: i64,
 ) -> Result<()> {
-    match ParseStateRow::of(input_pk, chain, state, incarnation)? {
+    match ParseStateRow::of(input_pk, chain, state, commit_number)? {
         Some(row) => {
             conn.insert(&ParseStateRow::UPSERT, &row)?;
             conn.prepare_cached(

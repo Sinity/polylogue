@@ -1437,13 +1437,12 @@ fn appending_to_a_long_session_folds_only_about_what_was_appended() {
     write_plain_checkpoints(&index, |_| {});
     drop(index);
     w.restart();
-    let before = crate::writer::record();
+    let before = crate::summary::rows_summarized();
     let more = (20_000..20_010u32)
         .flat_map(|n| prose("s", n, 1_000 + i64::from(n) * 20, "one more question"))
         .collect();
     w.write("s", more);
-    let after = crate::writer::record();
-    let folded = after.fold_rows - before.fold_rows;
+    let folded = crate::summary::rows_summarized() - before;
     assert!(folded < 100, "{folded} rows folded for ten messages");
 }
 

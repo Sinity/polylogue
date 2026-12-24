@@ -590,8 +590,6 @@ impl<'c> CompositionWork<'_, 'c> {
             order: _,
             released_texts,
             released_groups,
-            withdrawn_members: _,
-            withdrawn_events: _,
             replaced: _,
             counter: _,
             // Composed with each chain (`rows::Pending::finish_chains`).

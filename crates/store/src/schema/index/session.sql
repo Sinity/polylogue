@@ -164,7 +164,7 @@ CREATE TABLE message_parse (
   chain             INTEGER NOT NULL,
   message_id        TEXT NOT NULL,
   session_id        TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   position          INTEGER NOT NULL,
   record_position   INTEGER NOT NULL,
@@ -305,7 +305,7 @@ CREATE TABLE block (
 CREATE UNIQUE INDEX block_message ON block(message_pk, position);
 CREATE INDEX block_text ON block(text_id, role) WHERE text_id IS NOT NULL;
 CREATE INDEX block_call ON block(session_pk, call_id) WHERE call_id IS NOT NULL;
-CREATE INDEX block_sparse_source_position ON block(message_pk, source_position)
+CREATE UNIQUE INDEX block_sparse_source_position ON block(message_pk, source_position)
   WHERE source_position IS NOT NULL AND source_position IS NOT CAST(position AS TEXT);
 
 -- One tool call paired with its result inside its session.
@@ -376,7 +376,7 @@ CREATE TABLE event_parse (
   session_id        TEXT,
   route             TEXT NOT NULL,
   position          INTEGER NOT NULL,
-  source_start      INTEGER,
+  source_start      INTEGER CHECK (source_start >= 0),
   source_length     INTEGER CHECK (source_length >= 0),
   after_message_id  TEXT,
   kind              TEXT NOT NULL,

@@ -139,7 +139,7 @@ pub(crate) fn recompose_inputs(tx: &Connection, counter: i64, input_pks: &[i64])
     for pk in input_pks {
         super::statements::Scope::Input(*pk).affect(tx, &changes, &mut touched)?;
     }
-    if crate::summary::unread_fill::composes(tx)? {
+    if !crate::summary::unread_fill::storing(tx)? {
         session_rows::compose(
             &session_rows::Context {
                 tx,

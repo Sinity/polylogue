@@ -103,13 +103,12 @@ pub(super) enum Reply {
 impl WriterSender {
     /// No parse can send another part before publication. A yielded
     /// parser resumes from the committed checkpoint.
-    pub fn parses_drained(&self, resumes: bool) {
+    pub fn parses_drained(&self) {
         if let Ok(wake) = self.index.wake.lock()
             && let Some(wake) = wake.as_ref()
         {
             // The writer also flushes on idle if a full queue deferred this hint.
-            wake.try_send(IndexWriterMessage::ParsesDrained { resumes })
-                .ok();
+            wake.try_send(IndexWriterMessage::ParsesDrained).ok();
         }
     }
 

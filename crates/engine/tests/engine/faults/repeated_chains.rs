@@ -190,8 +190,8 @@ const WRITE_COUNTER_VALUES: &[(&str, &str)] = &[
 /// session's transcript lines, whose rewrite counter moves each time its
 /// lines are rewritten and which readers compare only with its own earlier
 /// value (docs/transcripts.md); the lines themselves are compared. A copy is written after the newer chain's parse, where a
-/// parse of the older chain would have come before it. A parse incarnation
-/// fences late writers in one index. The checkpoint itself is compared.
+/// parse of the older chain would have come before it. The commit
+/// that wrote a parse state is counted in one index.
 const WRITE_ORDER: &[(&str, &str)] = &[
     ("block", "pk"),
     ("session", "pk"),
@@ -205,7 +205,7 @@ const WRITE_ORDER: &[(&str, &str)] = &[
     ("text", "id"),
     ("input_ref", "pk"),
     ("transcript_state", "state"),
-    ("parse_state", "incarnation"),
+    ("parse_state", "commit_number"),
 ];
 
 /// The natural key a column holding a local row key names.

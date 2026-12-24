@@ -1020,7 +1020,6 @@ pub(in crate::writer) fn withdraw_unrestated(
             |event| {
                 touch(&event.source, event.shown_as.as_deref(), touched);
                 touched.released_groups.insert(event.source.piece.group);
-                touched.withdrawn_events.insert(event.pk);
                 withdrawn.push(event.pk);
                 Ok(())
             },
@@ -1380,18 +1379,11 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
                 event.after = after;
             }
             event.data = Json::Null;
-            let coordinate = |value: Option<i64>| {
-                match value.map(u64::try_from).transpose() {
-                    Ok(position) => Ok(position),
-                    // Every i64 except a negative coordinate is a valid u64.
-                    Err(_) => Err(StoreError::stored(3, "negative event source coordinate")),
-                }
-            };
-            let start = coordinate(statement.start)?;
-            let end = match (start, coordinate(statement.length)?) {
-                (Some(start), Some(length)) => start.checked_add(length),
-                _ => None,
-            };
+            // Neither is negative (the table's rule).
+            let start = statement.start.map(i64::cast_unsigned);
+            let end = start
+                .zip(statement.length.map(i64::cast_unsigned))
+                .and_then(|(start, length)| start.checked_add(length));
             parses.push(EventParse {
                 pk,
                 input: statement.input,

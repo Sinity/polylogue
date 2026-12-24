@@ -267,14 +267,10 @@ impl CatchUp {
     /// another part. A yielded parser, however, needs the writer to
     /// publish its checkpoint before it can resume.
     fn finish_batch(&self) {
-        let mut resumes = false;
-        for work in self.inputs.values() {
-            match &work.lease {
-                Lease::Idle | Lease::Parsing => return,
-                Lease::Publishing(parsed) => resumes |= matches!(parsed.end, End::Yielded),
-            }
+        let publishing = |work: &InputWork| matches!(work.lease, Lease::Publishing(_));
+        if self.inputs.values().all(publishing) {
+            self.writer.parses_drained();
         }
-        self.writer.parses_drained(resumes);
     }
 
     /// Starts the walk once the index has taken in the commits through its

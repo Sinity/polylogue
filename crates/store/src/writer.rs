@@ -135,10 +135,7 @@ enum IndexWriterMessage {
     /// take it in between transactions, so close the current batch.
     Follow,
     /// The current parses finished or need a published checkpoint.
-    ParsesDrained {
-        #[expect(dead_code, reason = "the caller still states it")]
-        resumes: bool,
-    },
+    ParsesDrained,
     /// The copy of the index log into the index ended, with what it did,
     /// in this time ([`log_copy`]).
     LogCopied(log_copy::Copied, std::time::Duration),
@@ -1710,7 +1707,7 @@ impl IndexWriterThread {
                             group: &mut Vec<capture::ParsedGroup>,
                             rows: &mut usize,
                             bytes: &mut u64| match m {
-                ordered @ (IndexWriterMessage::ParsesDrained { .. }
+                ordered @ (IndexWriterMessage::ParsesDrained
                 | IndexWriterMessage::Flush { .. }
                 | IndexWriterMessage::Summarize(..)
                 | IndexWriterMessage::FinishSearch(..))
@@ -1771,7 +1768,7 @@ impl IndexWriterThread {
                     follow_now = true;
                     false
                 }
-                IndexWriterMessage::ParsesDrained { .. } => {
+                IndexWriterMessage::ParsesDrained => {
                     parses_ended = true;
                     false
                 }
@@ -2791,7 +2788,7 @@ impl IndexWriterThread {
                         ));
                     }
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
-                        report.incarnation = checkpoint.stamp(tx)?;
+                        report.stamp = checkpoint.stamp(tx)?;
                     }
                     answers.push(Ok(report));
                 }
@@ -2893,7 +2890,7 @@ impl IndexWriterThread {
         self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
         let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
-        let composes = crate::summary::unread_fill::composes(&tx)?;
+        let composes = !crate::summary::unread_fill::storing(&tx)?;
         let mut unit = rows::Pending {
             changes: crate::change_summary::ChangeSummary::of(&tx)?,
             names: parses::ChangedNames {
@@ -3001,7 +2998,9 @@ impl Settling {
 /// the chain is parsed now and whether its parse failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseCommitted {
-    incarnation: Option<(i64, bool)>,
+    /// The index commit that wrote the chain's state, and whether a reread
+    /// is asked for.
+    stamp: Option<(i64, bool)>,
     pub parsed_length: u64,
     pub state: ParsedState,
     /// The messages the batch's steps stated.
@@ -3019,7 +3018,7 @@ impl ParseCommitted {
     fn of(state: &polylogue_model::chain::ChainState, messages: u64) -> Self {
         use polylogue_model::chain::ChainState;
         Self {
-            incarnation: None,
+            stamp: None,
             parsed_length: state.parsed_to(),
             state: match state {
                 ChainState::Failed { .. } => ParsedState::Failed,
