@@ -262,6 +262,17 @@ impl BackgroundFailures {
     }
 }
 
+/// Whether a later pass has sessions to take that no commit will ask for:
+/// those whose changes are still settling. During a fill only until the first
+/// summaries are visible, since its end asks for the rest.
+fn waits_to_settle(conn: &Connection) -> Result<bool> {
+    if !crate::summary::any_waiting(conn)? {
+        return Ok(false);
+    }
+    let filling = crate::index::file::IndexStart::recorded(conn)?.is_some();
+    Ok(!filling || !conn.exists("SELECT EXISTS(SELECT 1 FROM summary_state)", [])?)
+}
+
 /// Has status name the failure of the latest pass until one succeeds. The
 /// sessions it left stay due for the next commit's pass or the next start.
 fn show(state: &mut follow::Worker, error: Option<&StoreError>) {
@@ -333,20 +344,11 @@ impl Worker {
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(every, large_requests)
             });
-            waiting_left = self.conn.as_ref().is_some_and(|conn| {
-                // During a fill retry the initial quiet interval only until
-                // the first summaries are visible. The fill wakes us at its end.
-                crate::summary::any_waiting(conn).unwrap_or(false)
-                    && !(crate::index::file::IndexStart::recorded(conn)
-                        .is_ok_and(|start| start.is_some())
-                        && conn
-                            .query_row("SELECT EXISTS(SELECT 1 FROM summary_state)", [], |row| {
-                                row.get::<_, bool>(0)
-                            })
-                            .unwrap_or(false))
-            });
+            let waits = self.conn.as_ref().map_or(Ok(false), waits_to_settle);
+            // Unknown is not none: nobody else may ask again.
+            waiting_left = *waits.as_ref().unwrap_or(&true);
             if !self.stopping.is_cancelled() {
-                show(&mut state, result.as_ref().err());
+                show(&mut state, result.as_ref().err().or(waits.as_ref().err()));
             }
             cache_warm = self.conn.is_some();
             for waiting in waiting {

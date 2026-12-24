@@ -1388,8 +1388,13 @@ impl IndexWriterThread {
     fn after_lost_unit(&mut self, step: &'static str, error: &StoreError, inputs: &[&str]) {
         let unit_rolled_back = crate::unit::take_rolled_back();
         if error.is_refusal() {
-            facts::unit_refused();
-            crate::log!(info, "writer: {step} refused: {error}");
+            if polylogue_model::HasCause::cause(error) == polylogue_model::Cause::Transient {
+                // Its input moved on since it was read, and is read again.
+                crate::log!(info, "writer: {step} is read again: {error}");
+            } else {
+                facts::unit_refused();
+                crate::log!(warning, "writer: {step} refused: {error}");
+            }
         }
         if self.index.is_autocommit()
             && let Some(batch) = self.batch.take()

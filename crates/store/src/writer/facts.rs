@@ -55,7 +55,8 @@ pub struct IndexLog {
     pub truncations_refused: u64,
     /// The largest log a committed batch left, in bytes.
     pub largest_log_bytes: u64,
-    /// Units of parsed rows the writer refused.
+    /// Units of rows the writer refused; not those read again because their
+    /// input had grown since it was read.
     #[serde(default)]
     pub units_refused: u64,
     /// Open batches a unit's failure rolled back; catch-up reads their
