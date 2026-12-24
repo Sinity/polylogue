@@ -1515,7 +1515,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .prepare(
                 "SELECT s.id, d.name, d.version FROM summary_state d
                  JOIN session s ON s.pk = d.session_pk
-                 WHERE d.name NOT IN ('lineage','session','repository','command_norm','cost')
+                 WHERE d.name NOT IN ('lineage','session','repository','triage','command_norm','cost')
                  ORDER BY s.id, d.name",
             )
             .unwrap()

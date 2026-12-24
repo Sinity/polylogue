@@ -2,7 +2,7 @@
 //! through its inbox) entered its addressee's conversation: an item the
 //! harness itself inserted into the addressee's own transcript after the
 //! hand-over that carries the delivery's message, recognised by the item's
-//! structure and by Polylogue's header ([`message_header`]) at the start of
+//! structure and by Polylogue's header ([`polylogue_model::delivery::message_header`]) at the start of
 //! the message. The item is the hook context the harness attached, the
 //! user turn or running-turn attachment Claude Code's inbox made of a
 //! message from another process, or the user message item Codex completed
@@ -12,28 +12,17 @@
 //! subagent's report, a later message or brief that quotes the reference, a
 //! record kept for the transcript only, or anything before the hand-over)
 //! is no such evidence.
-use polylogue_model::{SessionId, live::channel::Channel};
+use polylogue_model::{SessionId, delivery::message_header_parts, live::channel::Channel};
 use serde_json::Value;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
-/// The first line of a message Polylogue hands to a session: who sent it,
-/// its delivery, and the message annotation's family.
-pub(crate) fn message_header(author: &str, delivery: &str, family: &str) -> String {
-    format!("Message from {author} (delivery:{delivery}, {family}):")
-}
-
+/// The delivery named by the header a message opens with.
 fn header(text: &str) -> Option<&str> {
-    let line = text
-        .lines()
-        .next()?
-        .strip_prefix("Message from ")?
-        .strip_suffix("):")?;
-    let (_, rest) = line.split_once(" (delivery:")?;
-    let (id, _) = rest.split_once(", ")?;
-    Some(id)
+    let (_, delivery) = message_header_parts(text.lines().next()?)?;
+    Some(delivery)
 }
 
 /// The texts of a message's content: a string, or its text blocks.

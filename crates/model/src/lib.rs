@@ -74,9 +74,9 @@ pub use alternate::{
 };
 
 pub use batch::{
-    Alias, BackgroundUpdate, CountMismatch, DocumentRow, EventRow, ExtractedBlob, IdKind,
-    MessageAttributes, MessageRow, OrderKey, Output, RecordCounts, RecordOutcome, StoredField,
-    WireShape,
+    Alias, BackgroundUpdate, CountMismatch, DocumentRow, EventRow, ExtractedBlob, HeldFields,
+    IdKind, JsonType, MessageAttributes, MessageRow, OrderKey, Output, RecordCounts, RecordOutcome,
+    StoredField, UnexpectedField,
 };
 pub use block::{
     Attachment, AttachmentDirection, AttachmentFailure, Block, BlockKind, CallOutcome, ErrorReason,

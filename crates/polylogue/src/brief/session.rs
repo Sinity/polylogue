@@ -122,8 +122,9 @@ pub(super) fn takeover(
     let mut fit = Fitter::new(
         budget,
         format!(
-            "{}Polylogue takeover of session {id}{}\n",
+            "{}{}{}\n",
             first_line("takeover", delivery_id),
+            polylogue_model::delivery::takeover_title(session),
             delivered(delivery_id)
         ),
     );

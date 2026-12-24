@@ -113,7 +113,7 @@ pub(super) fn start_session(
             (Created::Stdio(created), session)
         }
     };
-    let first = format!("delivery:{}\n{}", new.request_id, new.text);
+    let first = polylogue_model::delivery::first_turn(new.request_id, &new.text);
     let role = role_of(&new.refs);
     let accepted = author(
         d,
@@ -237,7 +237,7 @@ pub(super) fn same_start_asked(
         .map(|session| session.origin().as_str().to_owned());
     let same_text = match role_name {
         Some(_) => record.text.ends_with(&format!("\n\n{text}")),
-        None => record.text == format!("delivery:{request_id}\n{text}"),
+        None => record.text == polylogue_model::delivery::first_turn(request_id, text),
     };
     record.cwd.as_deref() == Some(cwd.to_string_lossy().as_ref())
         && role_of(&record.refs).as_deref() == role_name

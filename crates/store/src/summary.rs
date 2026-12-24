@@ -32,6 +32,7 @@ pub(crate) mod session;
 pub(crate) mod span;
 mod title;
 mod tool_calls;
+pub(crate) mod triage;
 pub(crate) mod unread_fill;
 pub(crate) mod values;
 pub(crate) mod work;
@@ -123,6 +124,7 @@ const ALL: &[Summary] = &[
         kind: Kind::Ordered,
     },
     session::SUMMARY,
+    triage::SUMMARY,
 ];
 
 /// The stamp in `summary_state` that says whether the session summary
@@ -173,6 +175,7 @@ pub(crate) struct Output {
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
     pub work: Option<work::Found>,
+    pub triage: Option<triage::Facts>,
 }
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
@@ -1445,6 +1448,9 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     }
     if let Some(facts) = &output.session {
         session::apply(tx, pk, facts)?;
+    }
+    if let Some(facts) = &output.triage {
+        triage::apply(tx, pk, facts)?;
     }
     Ok(())
 }

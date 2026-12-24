@@ -7,9 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod export;
-pub use export::{
-    ExportCursor, ExportDelivery, ExportDeliveryError, ExportDeliverySource, ReadRange,
-};
+pub use export::{ExportCursor, ExportDelivery, ExportDeliveryError, ExportDeliverySource};
 
 /// Rows one parse step produced. Sessions and messages are upserts keyed by
 /// their IDs: a later step may send a longer version of the same message
@@ -388,51 +386,85 @@ impl RecordOutcome {
     }
 }
 
-/// Derived wire observations contain shape and declared discriminator sets,
-/// never scalar bodies from the input. The writer gives these their receipt time.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WireShape {
-    pub record_kind: String,
-    pub path: String,
-    pub types: BTreeMap<String, u64>,
-    pub expected: Vec<String>,
-    pub dynamic_map: bool,
-    pub known_kinds: Vec<String>,
-    pub unknown_kind_count: u64,
-    pub unused_count: u64,
-    pub table: Option<String>,
-    pub unknown_table_count: u64,
-}
-impl WireShape {
-    pub fn merge(&mut self, other: &Self) {
-        self.record_kind.clone_from(&other.record_kind);
-        self.path.clone_from(&other.path);
-        self.unknown_kind_count += other.unknown_kind_count;
-        self.unused_count += other.unused_count;
-        self.unknown_table_count += other.unknown_table_count;
-        if other.table.is_some() {
-            self.table.clone_from(&other.table);
-        }
-        for (kind, count) in &other.types {
-            *self.types.entry(kind.clone()).or_default() += count;
-        }
-        if self.expected.is_empty() {
-            self.expected.clone_from(&other.expected);
-        }
-        self.dynamic_map |= other.dynamic_map;
-        if self.known_kinds.is_empty() {
-            self.known_kinds.clone_from(&other.known_kinds);
-        }
+crate::stored_names! {
+    /// The type of a JSON value.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum JsonType {
+        Null => "null",
+        Boolean => "boolean",
+        Number => "number",
+        String => "string",
+        Array => "array",
+        Object => "object",
     }
 }
 
-/// Outcomes and derived wire observations of one parse step. Outcome counts
+/// The values of one type at one path of one kind of record that the
+/// parser's declaration does not expect or that nothing reads
+/// (docs/archive.md, format drift). It never holds what a value says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnexpectedField {
+    pub record_kind: String,
+    /// The table of a row dump the records are rows of.
+    pub table: Option<String>,
+    pub path: String,
+    pub json_type: JsonType,
+    pub count: u64,
+    /// How many of them are leaves nothing reads or keeps.
+    pub unused: u64,
+    /// How many of them name a kind the declaration does not list.
+    pub unknown_kinds: u64,
+    /// They are rows of a table no parser knows.
+    pub unknown_table: bool,
+    /// The types the declaration expects here; none where it says nothing.
+    pub expected: Vec<JsonType>,
+    /// Declared as a map whose member names are data.
+    pub dynamic_map: bool,
+    /// The kinds the declaration lists here.
+    pub known_kinds: Vec<String>,
+    /// Where the last record that held one ends in the input, when the
+    /// parser reads records one by one; otherwise the step's own end.
+    pub last_end: Option<u64>,
+}
+
+/// Which declared fields the records of one kind held.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldFields {
+    pub record_kind: String,
+    pub table: Option<String>,
+    /// The declaration as it stands in the parser: a JSON array of each
+    /// path with the types it expects, the record's own first.
+    pub declaration: String,
+    /// One bit for each path of the declaration, in its order from the lowest
+    /// bit of the first byte: whether any record held a value there.
+    pub held: Vec<u8>,
+}
+
+impl UnexpectedField {
+    fn name(&self) -> (&str, Option<&str>, &str, JsonType) {
+        (
+            &self.record_kind,
+            self.table.as_deref(),
+            &self.path,
+            self.json_type,
+        )
+    }
+}
+
+impl HeldFields {
+    fn name(&self) -> (&str, Option<&str>, &str) {
+        (&self.record_kind, self.table.as_deref(), &self.declaration)
+    }
+}
+
+/// Outcomes and fields of one parse step. Outcome counts
 /// sum to its records; the writer refuses a step whose counts do not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordCounts {
-    /// Derived observations travel with scratch steps through the writer boundary.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub wire_shapes: BTreeMap<String, WireShape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unexpected_fields: Vec<UnexpectedField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_fields: Vec<HeldFields>,
     pub records: u64,
     pub used: BTreeMap<String, u64>,
     /// Keyed by `record kind: reason`.
@@ -492,14 +524,41 @@ impl RecordCounts {
         }
     }
 
+    /// Leaves one entry for each field and each declaration, in the order of
+    /// their names. Where two entries say different things of what is
+    /// expected, the earlier one is kept.
+    pub fn combine_fields(&mut self) {
+        self.unexpected_fields
+            .sort_by(|a, b| a.name().cmp(&b.name()));
+        self.unexpected_fields.dedup_by(|later, kept| {
+            let same = later.name() == kept.name();
+            if same {
+                kept.count += later.count;
+                kept.unused += later.unused;
+                kept.unknown_kinds += later.unknown_kinds;
+                kept.unknown_table |= later.unknown_table;
+                kept.last_end = kept.last_end.max(later.last_end);
+            }
+            same
+        });
+        self.held_fields.sort_by(|a, b| a.name().cmp(&b.name()));
+        self.held_fields.dedup_by(|later, kept| {
+            let same = later.name() == kept.name();
+            if same {
+                for (kept, later) in kept.held.iter_mut().zip(&later.held) {
+                    *kept |= later;
+                }
+            }
+            same
+        });
+    }
+
     pub fn merge(&mut self, other: &RecordCounts) {
         self.records += other.records;
-        for (path, shape) in &other.wire_shapes {
-            self.wire_shapes
-                .entry(path.clone())
-                .or_default()
-                .merge(shape);
-        }
+        self.unexpected_fields
+            .extend(other.unexpected_fields.iter().cloned());
+        self.held_fields.extend(other.held_fields.iter().cloned());
+        self.combine_fields();
         let add = |into: &mut BTreeMap<String, u64>, from: &BTreeMap<String, u64>| {
             for (k, v) in from {
                 *into.entry(k.clone()).or_default() += v;

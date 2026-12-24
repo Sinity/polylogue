@@ -89,6 +89,16 @@ CREATE TABLE session_timing (
   last_stop_reason  TEXT
 ) STRICT;
 
+-- What one session's own rows say for `ends_open` and `triage_score`
+-- (summary/triage.rs).
+CREATE TABLE session_triage (
+  session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
+  unanswered_prompt INTEGER NOT NULL CHECK (unanswered_prompt IN (0, 1)),
+  unfinished_tool_call INTEGER NOT NULL CHECK (unfinished_tool_call IN (0, 1)),
+  unrecovered_failures INTEGER NOT NULL,
+  failure_streak    INTEGER NOT NULL
+) STRICT;
+
 -- The moments one session was active: its clustered intervals, sorted and
 -- disjoint, so a selection's time unions them across sessions.
 CREATE TABLE session_active (

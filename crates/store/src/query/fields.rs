@@ -614,6 +614,10 @@ fn sessions_output_tokens(a: &Aliases) -> String {
     own_sum(&a.s, "output_tokens")
 }
 
+fn sessions_reasoning_tokens(a: &Aliases) -> String {
+    own_sum(&a.s, "reasoning_tokens")
+}
+
 fn sessions_cache_read_tokens(a: &Aliases) -> String {
     own_sum(&a.s, "cache_read_tokens")
 }
@@ -626,8 +630,16 @@ fn sessions_cost(a: &Aliases) -> String {
     crate::measure::cost_of(&format!("{}.pk", a.s))
 }
 
+fn sessions_unpriced_responses(a: &Aliases) -> String {
+    crate::measure::unpriced_in(&format!("{}.pk", a.s))
+}
+
 fn sessions_tree_cost(a: &Aliases) -> String {
     crate::measure::cost_of(&spawn_tree(&a.s))
+}
+
+fn sessions_tree_unpriced_responses(a: &Aliases) -> String {
+    crate::measure::unpriced_in(&spawn_tree(&a.s))
 }
 
 fn sessions_live(a: &Aliases, now: i64) -> String {

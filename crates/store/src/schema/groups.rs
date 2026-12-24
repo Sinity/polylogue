@@ -58,7 +58,7 @@ pub const GROUPS: &[Group] = &[
         sql: concat!(
             include_str!("index/parse.sql"),
             "\n",
-            include_str!("index/field_shape.sql"),
+            include_str!("index/unexpected_field.sql"),
             "\n",
             include_str!("index/session.sql"),
             "\n",
