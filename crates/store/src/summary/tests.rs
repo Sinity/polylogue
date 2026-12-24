@@ -649,6 +649,28 @@ fn summary_discovery_steps_independent_of_session_count() {
     assert!(large <= small + 100, "{small} steps became {large}");
 }
 
+/// Before each pass over a session its size is estimated against an
+/// allowance. A live session holds hundreds of thousands of events.
+#[test]
+fn a_session_with_more_events_than_the_allowance_is_estimated_without_their_rows() {
+    let index = rusqlite::Connection::open_in_memory().unwrap();
+    crate::schema::create_index(&index).unwrap();
+    crate::sql_functions::register(&index).unwrap();
+    index
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO session(id, origin, native_id, kind, commit_number)
+             VALUES ('test:s', 'test', 's', 'main', 1);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+             INSERT INTO event(id, session_pk, position, kind, session_order, statement_pk)
+             SELECT 'e' || i, 1, i, 'queue', CAST(i AS BLOB), i FROM n;
+             DROP TABLE event_parse;",
+        )
+        .unwrap();
+    assert_eq!(super::owners::estimate_kib(&index, 1, 199).unwrap(), 200);
+    assert!(super::owners::estimate_kib(&index, 1, 200).is_err());
+}
+
 /// Writes sessions `from..to` from one input of their own, each a prompt and
 /// 20 shell calls, so shell calls are most of the archive's calls, as in a
 /// real one.
