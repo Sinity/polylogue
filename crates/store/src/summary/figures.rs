@@ -387,3 +387,6 @@ pub(crate) fn assert_stored(index: &std::path::Path) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
