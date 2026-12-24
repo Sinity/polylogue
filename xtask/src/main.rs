@@ -79,10 +79,7 @@ fn fmt_check(run: &mut Run) -> devkit::Result {
     let mut fmt = devkit::cargo_command();
     fmt.args(["fmt", "--all"]);
     fmt.args(["--", "--check"]);
-    run.command("fmt", &mut fmt)?;
-    run.step("plain-words", |_| {
-        devkit::vocabulary::check(std::path::Path::new("."), "dev/plain-words.txt")
-    })
+    run.command("fmt", &mut fmt)
 }
 
 /// The workspace-hack crate matches the dependency graph

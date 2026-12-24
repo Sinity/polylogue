@@ -50,10 +50,7 @@ fn parse_line(argv: &[&str], id: &str) -> (&'static Command, RunnableRequest) {
         let (command, parsed) = crate::cli::parse(argv).unwrap();
         (command, parsed.request)
     } else {
-        (
-            command("rows").unwrap(),
-            crate::cli::run_line::request(&parsed).unwrap(),
-        )
+        (command("rows").unwrap(), parsed.sent().unwrap())
     };
     request.request_id = id.into();
     (row, request)

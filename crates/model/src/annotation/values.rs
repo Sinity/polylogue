@@ -558,6 +558,25 @@ pub struct ShapeError {
     pub message: String,
 }
 
+/// The value of an annotation whose kind the reader already chose.
+macro_rules! value_of {
+    ($($variant:ident),*) => {$(
+        impl TryFrom<Value> for Box<$variant> {
+            type Error = ShapeError;
+            fn try_from(value: Value) -> Result<Self, ShapeError> {
+                match value {
+                    Value::$variant(value) => Ok(value),
+                    _ => Err(ShapeError {
+                        kind: stringify!($variant).into(),
+                        message: "the annotation holds another kind of value".into(),
+                    }),
+                }
+            }
+        }
+    )*};
+}
+value_of!(Rubric, RubricRun, RubricValue, SavedQuery, Setting);
+
 impl Comparison {
     pub fn validate_items<'a>(
         &self,

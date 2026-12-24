@@ -7,11 +7,11 @@
 //! walk stands is kept in memory only: a daemon start walks again, reading
 //! which texts already have vectors and sending nothing for them.
 
-use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
 use crate::embeddings::fill::{Chunks, Found, PAGE_MESSAGES, Pending, Sender, Sent, pending};
 use crate::embeddings::{EmbedError, Provider};
 use crate::protocol::status::EmbeddingFill;
+use polylogue_store::completion::{CommitWait, Woken};
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::vectors::{ProseCursor, ProseText, Vectors};
 use std::time::{Duration, Instant};
@@ -395,19 +395,13 @@ impl Stage {
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
     // New text arrives with content commits; a setting is an authored one.
-    let rest = IdleWait::new(
-        daemon,
-        polylogue_store::completion::CommittedParts {
-            query_records: false,
-            ..polylogue_store::completion::CommittedParts::EVERY
-        },
-    );
+    let rest = CommitWait::new(daemon.writer().content_and_authored_commits(), stop);
     // Waits for a stop (true), a setting, new content when `content`, or
     // `longest`.
     let rest_for = |longest: Duration, content: bool| -> bool {
         let until = Instant::now() + longest;
         loop {
-            match rest.wait(until.saturating_duration_since(Instant::now())) {
+            match rest.wait(Some(until)) {
                 Woken::Stopped => return true,
                 Woken::TimedOut => return false,
                 Woken::Committed(parts) if parts.authored || (content && parts.content) => {

@@ -34,7 +34,7 @@ impl Verb for Resume {
                 call.invocation,
                 &continuation(&step, harness, &session, call),
             )?
-            .map(|continued| StepAnswer::Acted(vec![ActReply::Continued(Box::new(continued))]))
+            .map(|continued| StepAnswer::Acted(vec![ActReply::Session(Box::new(continued))]))
             .into()),
         }
     }

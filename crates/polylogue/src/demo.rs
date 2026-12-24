@@ -2,7 +2,7 @@
 
 mod files;
 
-use crate::commands::{self, Command};
+use crate::commands::{self, LocalCall};
 use crate::daemon::service;
 use command_surface::RunnableRequest;
 use polylogue_engine::Config;
@@ -37,33 +37,26 @@ struct Tour {
 }
 
 pub fn tour(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
     arguments: crate::cli::local::arguments::Tour,
-    startup: &crate::config::Startup,
-    json: bool,
-) -> ExitCode {
-    match run(Path::new(&arguments.directory), startup) {
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    let json = call.parsed.json;
+    match run(Path::new(&arguments.directory), &startup) {
         Ok(tour) => {
             if json {
-                println!(
-                    "{}",
-                    polylogue_render::terminal::json(
-                        &serde_json::to_value(&tour).expect("serialize tour"),
-                        true,
-                    )
-                );
+                println!("{}", polylogue_render::terminal::json(&tour, true));
             } else {
                 print!("{}", polylogue_render::terminal::escape(&tour.transcript));
             }
-            ExitCode::SUCCESS
+            Ok(ExitCode::SUCCESS)
         }
-        Err(error) => crate::cli::fail(
+        Err(error) => Err(crate::cli::fail(
             startup.client.output,
             json,
             polylogue_model::Code::Demo,
             &error,
-        ),
+        )),
     }
 }
 

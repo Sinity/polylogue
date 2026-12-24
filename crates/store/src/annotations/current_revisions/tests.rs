@@ -98,21 +98,8 @@ impl World {
         let reads = ReadPool::open(&self.archive.archive).unwrap();
         let reader = reads.reader().unwrap();
         reader
-            .annotation_family_state(&RevisionReference {
-                root: root.into(),
-                revision: None,
-            })
+            .annotation_family_heads(root)
             .unwrap()
-            .map(|state| {
-                state
-                    .heads
-                    .into_iter()
-                    .map(|head| match head {
-                        Reference::Annotation(revision) => revision.revision.unwrap(),
-                        other => panic!("{other}"),
-                    })
-                    .collect()
-            })
             .unwrap_or_default()
     }
     fn archive_db(&self) -> Connection {
