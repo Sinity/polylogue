@@ -124,7 +124,7 @@ polylogue 'orders | join (result:order-clusters) on id = id | group by match.clu
 - **A table** goes through `save NAME --table -`: JSON lines from standard input, one object per row. A column holds one type; the line that breaks this is named and nothing is kept.
 - **`target`** in every line names the session, message, document, block or tool call the line is about. The table is then also a set of those rows: `in:result:order-clusters` selects them, and `id` is added for joining when the lines have none.
 - **`--program`** names the program by its file name and the BLAKE3 hash of its content. The command line computes the hash; over MCP give `NAME@HASH`. The file itself is not stored.
-- **`--input`** are the results, queries or query runs it read.
+- **`--input`** are the results, queries or query runs it read. A result given by name is kept by its ID, since the name goes to the next result kept under it.
 
 `polylogue 'results where program:cluster.py' --fields id,program_hash,inputs,read_position` traces a table to the program, its input and the position of the archive it was kept at. The same fields of the input give the position its rows were read at. Whether the program gives the same table again is not known to Polylogue.
 
