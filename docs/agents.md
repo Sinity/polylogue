@@ -66,7 +66,11 @@ client keeps its original instructions until it reconnects.
 A terminal session never relaunches. If no executable is available, the
 server forwards the refusal. If the new process cannot read the handoff,
 it exits with a diagnostic. If the daemon refuses the replacement too,
-the server reports the installed build mismatch and stops retrying.
+the server reports the installed build mismatch and stops retrying until
+another program is installed; then it relaunches again, so one session
+lasts through any number of activations. With `POLYLOGUE_MCP_COMMAND` that
+means another launcher file: one that stays the same is followed only the
+first time.
 
 ### Three tools, nested by access
 
