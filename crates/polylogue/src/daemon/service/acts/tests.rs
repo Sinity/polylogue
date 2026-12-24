@@ -1303,6 +1303,47 @@ fn a_request_id_used_for_a_changed_act_is_a_conflict() {
     }
 }
 
+/// Mail to a session is not a mark on it: reading the session, or one of its
+/// messages, opens with the notes about it and without the letters.
+#[test]
+fn a_reading_opens_without_the_mail_sent_to_its_session() {
+    let d = test_daemon::start_with_clock("mail", at("2026-03-01T10:05:00Z"));
+    let call = |id: &str, target: &str, step: Value| {
+        serde_json::to_value(
+            crate::test_daemon::Call::new("rows", json!({"references": [target], "steps": [step]}))
+                .id(id)
+                .authorship(invocation(&d).authorship)
+                .wake(polylogue_reading::operation::Wake::Operator)
+                .answer(&d.daemon),
+        )
+        .unwrap()
+    };
+    let session = "session:claude-code:s1";
+    call(
+        "letter",
+        session,
+        json!({"verb": "send", "text": "the ferry timetable"}),
+    );
+    call(
+        "mark",
+        session,
+        json!({"verb": "note", "text": "keep the harbour plan"}),
+    );
+    let sent = call(
+        "listed",
+        "annotation:letter-0-0-message",
+        json!({"verb": "read"}),
+    );
+    for target in [session, "message:claude-code:u1"] {
+        let read = call("read", target, json!({"verb": "read"})).to_string();
+        assert!(read.contains("keep the harbour plan"), "{target}: {read}");
+        assert!(
+            !read.contains("the ferry timetable"),
+            "{target}: {read}\n{sent}"
+        );
+    }
+}
+
 /// The sender is never its own recipient.
 #[test]
 fn a_session_never_sends_to_itself() {

@@ -1044,6 +1044,8 @@ macro_rules! polylogue_field_declarations {
             MessagesOutput = sp(Messages, "output", "words in tool output") => Rule::NONE.custom(custom::output),
             MessagesThinking = sp(Messages, "thinking", "words in thinking")
                 => Rule::NONE.custom(custom::thinking),
+            BlocksId = f(Blocks, "id", Special, "the block as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('block',{m}.id,{b}.position)").custom(custom::block_id),
             BlocksMessage = f(
                     Blocks,
                     "message",
@@ -1076,6 +1078,8 @@ macro_rules! polylogue_field_declarations {
                     "before the instant or through the logical day",
                 )
                 => Rule::NONE.custom(custom::until),
+            ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsMessage = f(
                     ToolCalls,
                     "message",
