@@ -1509,7 +1509,7 @@ impl WriterSender {
         chain: i64,
         length: u64,
         parse: Replacement,
-    ) -> crate::Result<u64> {
+    ) -> crate::Result<()> {
         let (reply, wait) = sync_channel(1);
         self.send_chain(input, chain, length, parse, reply)?;
         wait.recv()

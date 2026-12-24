@@ -2114,7 +2114,8 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         assert_eq!(count(&pinned), old_rows);
         let before = counted::WHOLE_SESSIONS.get();
         if reject_commit {
-            fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+            // The gate's own batch commits first.
+            fault::arm("write.batch_commit", "", Action::Fail, 1, 1);
         }
         if reject_first {
             fault::arm("reparse.commit", "first", Action::Fail, 0, 1);

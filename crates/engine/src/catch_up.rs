@@ -581,7 +581,6 @@ impl CatchUp {
     }
 
     fn ended(&mut self, input: &str, done: Parsed, stopping: bool, report: &mut Report) {
-        report.messages_written += done.messages;
         let failing = (
             input.to_owned(),
             done.chain.chain,
