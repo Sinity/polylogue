@@ -265,7 +265,7 @@ The overall estimate takes the longest of the overlapping stages, soonest agains
 
 `--line` cannot be combined with `--vectors` or `--verify`. `--manifest` and `--index` require `--verify` and exclude each other. MCP and HTTP accept ordinary status and explicit vector counts, but refuse verification before reading stored bytes or creating a manifest.
 
-**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words (with `(+N more)` after the first of several problems), the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). It is the reply's `headline.line`, which every surface's status reply carries. A window not measured is left out of the line; `--json` carries it with its reason.
+**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words (with `(+N more)` after the first of several problems), the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). It is the reply's `headline.line`, which every surface's status reply carries. A reading an hour old or older says its age (`codex 7d 100% (2d 15h ago)`), because the use may have changed since. A window not measured is left out of the line; `--json` carries it with its reason.
 
 **`--wait D`** returns once the reply's `missing` list is empty or the time passes; `--after-changes N` first waits for N committed changes.
 
