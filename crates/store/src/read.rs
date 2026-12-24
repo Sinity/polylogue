@@ -311,21 +311,6 @@ row! {
     }
 }
 
-row! {
-    /// An input's latest revision, and whether its bytes came in through an
-    /// import.
-    struct LatestRevisionOf {
-        length: u64,
-        produced: String,
-        chain: i64,
-        number: i64,
-    }
-    statements {
-        const OF_INPUT = "SELECT length, kind AS produced, chain, number FROM inputs.revision
-            WHERE input = ?1 ORDER BY number DESC LIMIT 1";
-    }
-}
-
 /// Read-only connections to one archive, reused across requests.
 /// `max_readers` connections serve every read; one more is kept for the
 /// [`ConnectionClass::Interactive`] checkouts, so status, completion and brief answers
@@ -471,45 +456,11 @@ pub struct KnownInput {
     pub committed_at: u64,
 }
 
-/// The archive's latest revision of an input, without its index state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchivedChain {
-    /// The observed head, including appends and returns to a prior chain.
-    pub revision: i64,
-    pub chain: i64,
-    pub imported: bool,
-    pub stored: u64,
-}
-
-impl ArchivedChain {
-    pub(crate) fn latest(conn: &Connection, id: &str) -> Result<Option<Self>> {
-        let Some(LatestRevisionOf {
-            length,
-            produced,
-            chain,
-            number,
-        }) = conn.maybe(&LatestRevisionOf::OF_INPUT, [id])?
-        else {
-            return Ok(None);
-        };
-        let imported = crate::input_rows::RevisionKind::from_name(&produced)
-            .ok_or_else(|| StoreError::stored(1, format!("unknown revision source: {produced}")))?
-            == crate::input_rows::RevisionKind::Imported;
-        Ok(Some(ArchivedChain {
-            revision: number,
-            chain,
-            imported,
-            stored: length,
-        }))
-    }
-}
-
-/// An input's latest chain: how much of it is stored, whether its bytes
-/// came in through `polylogue import`, and its state in the index.
+/// An input's latest chain: how much of it is stored and its state in the
+/// index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LatestChain {
     pub chain: i64,
-    pub imported: bool,
     pub stored: u64,
     pub state: polylogue_model::chain::ChainState,
 }
@@ -2079,7 +2030,7 @@ impl Reader<'_> {
         let Some(chain) = chain else {
             return Ok(self
                 .latest_stored_chain(input)?
-                .map(|latest| (latest.chain, latest.stored)));
+                .map(|latest| (latest.chain, latest.length)));
         };
         let length = crate::source::chain_length(self.conn()?, input, chain)?;
         Ok(length.map(|length| (chain, length)))
@@ -2225,25 +2176,18 @@ impl Reader<'_> {
     }
 
     /// The latest committed chain, for callers comparing source bytes.
-    pub fn latest_stored_chain(&self, id: &str) -> Result<Option<ArchivedChain>> {
-        ArchivedChain::latest(self.conn()?, id)
+    pub fn latest_stored_chain(&self, id: &str) -> Result<Option<RevisionPoint>> {
+        RevisionPoint::latest(self.conn()?, id)
     }
 
     /// The input's latest chain and its state in this index.
     pub fn latest_chain(&self, id: &str) -> Result<Option<LatestChain>> {
-        let Some(ArchivedChain {
-            chain,
-            imported,
-            stored,
-            ..
-        }) = self.latest_stored_chain(id)?
-        else {
+        let Some(RevisionPoint { chain, length, .. }) = self.latest_stored_chain(id)? else {
             return Ok(None);
         };
         Ok(Some(LatestChain {
             chain,
-            imported,
-            stored,
+            stored: length,
             state: self.chain_state(id, chain)?,
         }))
     }
@@ -2292,7 +2236,6 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<MessageStart>();
     check.row::<MessageRow>();
     check.row::<NamedCount>();
-    check.row::<LatestRevisionOf>();
     parents::declared_rows(check);
     trace::declared_rows(check);
     revisions::declared_rows(check);

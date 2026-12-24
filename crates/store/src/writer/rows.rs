@@ -43,7 +43,7 @@ pub(crate) struct AppendWrite<'a> {
 /// follows what is already applied, so the check stops at the first one.
 pub(crate) fn preflight<'p>(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     chain: i64,
     mode: AppendMode,
     parts: impl IntoIterator<Item = &'p PreparedPart>,
@@ -71,7 +71,7 @@ fn longer_reading() -> StoreError {
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     p: &PreparedPart,
     w: AppendWrite<'_>,
     touched: &mut ChangedNames,
@@ -334,7 +334,7 @@ pub(crate) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &PreparedPart) -> Result<()> {
+fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()

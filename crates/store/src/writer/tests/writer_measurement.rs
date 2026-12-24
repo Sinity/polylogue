@@ -146,12 +146,21 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         let mut bytes = part.clone();
         bytes.parse.clear();
         let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
-        originals.push(crate::staging::PreparedBatch::new(bytes, vec![file]));
+        originals.push(crate::fixture::changes::PreparedBatch::new(
+            bytes,
+            vec![file],
+        ));
         part.change = Change::Reparse { chain: 1 };
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.archive().commit_group(originals).unwrap().outcome {
+    for stored in w
+        .writer
+        .archive()
+        .commit_batches(originals)
+        .unwrap()
+        .outcome
+    {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());

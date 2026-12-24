@@ -69,8 +69,8 @@ CREATE TABLE revision (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX revision_commit_number ON revision(commit_number);
 
--- One chain, with the earlier chain of the same input its bytes agree with
--- for longest and through which byte, fixed when the chain was stored.
+-- One chain. Earlier versions recorded the earlier chain its bytes agree with
+-- for longest and through which byte; nothing writes or reads those columns.
 CREATE TABLE chain (
   input             TEXT NOT NULL,
   number            INTEGER NOT NULL,        -- the revision number that started it

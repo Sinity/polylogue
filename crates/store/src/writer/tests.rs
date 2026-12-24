@@ -1,7 +1,8 @@
 use super::*;
 use crate::ReadPool;
+use crate::fixture::changes::PreparedBatch;
 use crate::fixture::writer::{WriterArchive as TestArchive, batch, counts, row, sid, text_message};
-use crate::staging::{PreparedBatch, StoredInput};
+use crate::staging::StoredInput;
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
@@ -49,7 +50,7 @@ mod written_text;
 
 /// Wait for commit without forcing the outer transaction to commit.
 fn commit_unit(writer: &Writer, batch: Batch) -> Result<()> {
-    let item = crate::staging::PreparedBatch::new(batch, Vec::new());
+    let item = crate::fixture::changes::PreparedBatch::new(batch, Vec::new());
     let answers = writer
         .enqueue_group(vec![item], Waits::Nobody)?
         .recv()
@@ -85,7 +86,7 @@ fn test_archive() -> TestArchive {
 fn retained_bytes(w: &TestArchive, input: &str) -> Vec<u8> {
     let (head, chain) = w.archive.open_latest_chain(input).unwrap().unwrap();
     chain
-        .read_range(&w.archive.blobs().unwrap(), 0, head.stored)
+        .read_range(&w.archive.blobs().unwrap(), 0, head.length)
         .unwrap()
 }
 
@@ -660,7 +661,7 @@ fn acknowledged_ranges_survive_reopen_and_reparse_without_another_revision() {
         ]
     );
     let before = w.head("input-s").unwrap();
-    assert_eq!((before.revision, before.stored), (2, 8));
+    assert_eq!((before.number, before.length), (2, 8));
     w.reparse_session(
         "input-s",
         Session::new(sid("s"), SessionKind::Main),
@@ -675,7 +676,7 @@ fn acknowledged_ranges_survive_reopen_and_reparse_without_another_revision() {
     assert_eq!(texts(&w, "s"), ["revised"]);
     let after = w.head("input-s").unwrap();
     assert_eq!(
-        (after.revision, after.chain, after.stored),
+        (after.number, after.chain, after.length),
         (2, before.chain, 8)
     );
     assert_eq!(retained_bytes(&w, "input-s"), b"abc\ndef\n");
@@ -703,7 +704,7 @@ fn reparse_and_append_follow_a_rewrite_admitted_without_a_parse() {
     );
     w.write("s", prose("s", 2, 2000, "appended"));
     let head = w.head("input-s").unwrap();
-    assert_eq!((head.chain, head.stored), (rewritten.chain, 8));
+    assert_eq!((head.chain, head.length), (rewritten.chain, 8));
     assert_eq!(retained_bytes(&w, "input-s"), b"other\nr\n");
     assert_eq!(texts(&w, "s"), ["revised", "appended"]);
 }

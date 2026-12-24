@@ -292,7 +292,7 @@ pub(super) fn touch_copy(
 pub(crate) fn write(
     tx: &Connection,
     chain: &Chain<'_>,
-    batch: &Batch,
+    batch: &ParsedChain,
     step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {

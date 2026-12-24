@@ -399,7 +399,7 @@ fn a_search_rule_change_allows_replacing_calls_before_text_refill() {
     let mut parse = Replacement::new().unwrap();
     parse.push(read.parse.remove(0)).unwrap();
     w.writer
-        .replace_chain(read.input, head.chain, head.stored, parse)
+        .replace_chain(read.input, head.chain, head.length, parse)
         .unwrap();
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let count: i64 = conn

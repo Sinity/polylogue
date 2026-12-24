@@ -6,7 +6,7 @@ mod source;
 
 use crate::CaptureTimes;
 use polylogue_store::blobs::{Blobs, ChainExtent, StoredChain};
-use polylogue_store::{FileFacts, StoreError, source_read::FileSnapshot};
+use polylogue_store::{FileFacts, StoreError};
 pub(crate) use source::Source;
 use std::fs::File;
 use std::io::{self, Read};
@@ -278,34 +278,6 @@ impl ImportedBlobReader {
         }
         self.start = upto;
     }
-}
-
-/// The identity and times of an opened provider file, recorded with the
-/// capture read that read it.
-pub(crate) fn file_snapshot(
-    metadata: &std::fs::Metadata,
-) -> std::io::Result<polylogue_store::source_read::FileSnapshot> {
-    use polylogue_store::source_read::{FileSnapshot, FileTime};
-    use std::os::unix::fs::MetadataExt;
-    let time = |seconds, nanos: i64| -> std::io::Result<FileTime> {
-        let nanos = u32::try_from(nanos)
-            .ok()
-            .filter(|nanos| *nanos < 1_000_000_000)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "provider file has invalid timestamp nanoseconds",
-                )
-            })?;
-        Ok(FileTime { seconds, nanos })
-    };
-    Ok(FileSnapshot {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        size: metadata.size(),
-        modified: time(metadata.mtime(), metadata.mtime_nsec())?,
-        changed: time(metadata.ctime(), metadata.ctime_nsec())?,
-    })
 }
 
 #[cfg(test)]

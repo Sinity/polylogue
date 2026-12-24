@@ -81,9 +81,6 @@ impl export::ItemSink for ItemWriter<'_> {
     }
 }
 
-/// The scratch store behind an export's cross-item state. A failure here is
-/// the import's own I/O, kept apart so it stops the export instead of being
-/// mistaken for one unreadable item.
 /// The parser's view of the export's scratch items. Its trait carries
 /// errors as text, so the first failed read is kept typed beside it: a
 /// failed read of the scratch file is never the export's content.

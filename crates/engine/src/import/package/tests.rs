@@ -949,23 +949,23 @@ fn a_zip_export_is_readable_member_by_member_with_bounded_scratch() {
         wait_for_conversation(&home);
         let attachments =
             home.count("SELECT count(*) AS n FROM inputs.input WHERE origin = 'export-file'");
+        let scratch = polylogue_store::staging::held_bytes();
         drop(resume);
         let report = importing.join().unwrap().unwrap();
         assert!(
             attachments > 0 && (attachments as u64) < ATTACHMENTS,
             "{attachments} attachments stored while the archive was being read"
         );
+        let whole = ATTACHMENTS * ATTACHMENT_SIZE as u64;
+        assert!(
+            scratch < whole / 2,
+            "scratch held {scratch} of {whole} bytes at once"
+        );
         report
     });
     fault::clear();
     assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
     assert_eq!(report.imported.len() as u64, ATTACHMENTS + 1);
-    let whole = ATTACHMENTS * ATTACHMENT_SIZE as u64;
-    assert!(
-        report.scratch_peak < whole / 2,
-        "scratch held {} of {whole} bytes at once",
-        report.scratch_peak
-    );
 }
 
 /// A request holds neither the scheduler nor the serving writer while it

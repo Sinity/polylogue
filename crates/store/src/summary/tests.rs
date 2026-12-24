@@ -866,10 +866,7 @@ fn user_write_served_between_derive_commits() {
     .unwrap()
     .query_object()
     .unwrap();
-    let pause = sender.pause_user_dispatch_for_test(
-        &object.id.to_string(),
-        crate::writer::DispatchStage::BeforeParentCheck,
-    );
+    let pause = crate::fault::pause("write.user_queued", object.id.to_string());
     std::thread::scope(|scope| {
         let deriving = scope.spawn(|| sender.summarize().unwrap());
         // The user write is queued once the derive has committed its first

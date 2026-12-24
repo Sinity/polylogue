@@ -1891,7 +1891,7 @@ fn a_queued_message_waits_for_the_previous_runs_end_then_resumes() {
 /// Holds the summaries, so nothing fills the live facts again, and
 /// recomputes the live tables as `dev recompute live` does; the summaries
 /// run again once the returned pause is released.
-fn recompute_live(d: &test_daemon::TestDaemon) -> polylogue_store::writer::DispatchPause {
+fn recompute_live(d: &test_daemon::TestDaemon) -> polylogue_store::fault::Pause {
     let pause = d.daemon.writer().pause_summary_for_test();
     let writer = d.daemon.writer();
     writer
@@ -2002,10 +2002,7 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
         .id(id)
         .by_operator();
         let stop = send.caller.stop.clone();
-        let pause = d.daemon.writer().pause_user_dispatch_for_test(
-            &format!("{id}-1"),
-            polylogue_store::writer::DispatchStage::Owned,
-        );
+        let pause = polylogue_store::fault::pause("write.user_owned", format!("{id}-1"));
         std::thread::scope(|scope| {
             let send = send.clone();
             let daemon = &d.daemon;

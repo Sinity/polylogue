@@ -24,7 +24,7 @@ use polylogue_store::read::PendingChain;
 use polylogue_store::staging::PreparedBytes;
 use polylogue_store::timing::{TimedStage, add, time};
 use polylogue_store::writer::{ParseCheckpoint, Replacement, Waits, WriterSender};
-use polylogue_store::{Batch, Change, InFlight, InputKey, ParsePart};
+use polylogue_store::{InFlight, InputKey, ParsePart};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -519,19 +519,12 @@ impl Rows {
         } else {
             Waits::Reader
         };
-        let batch = Batch {
-            input: chain.input.clone(),
-            change: Change::Reparse { chain: chain.chain },
-            observation: None,
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
-            length: chain.stored,
-            parse: self.parts,
-            capture_read: None,
+        let parsed = polylogue_store::Parsed {
+            parts: self.parts,
+            checkpoint: chain.checkpoint().clone(),
             release,
         };
-        writer.enqueue_parse(batch, self.files, waits, chain.checkpoint().clone())
+        writer.enqueue_parse(parsed, self.files, waits)
     }
 
     fn prepare_attachments(
