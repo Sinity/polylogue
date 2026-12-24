@@ -103,7 +103,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
             && status["store"]["summaries_pending"] == 0
             && status["store"]["search_pending"] == 0
             && status["files"]["counts"].is_array()
-            && status["files"]["from_previous_run"].is_null()
+            && status["files"]["counting"].is_null()
     });
     assert_eq!(
         filling["store"]["index_start"],

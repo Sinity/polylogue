@@ -6,7 +6,6 @@
 use super::*;
 use crate::test_answers;
 use crate::test_daemon::{Call, TestDaemon};
-use polylogue_model::chain::ChainStatusName;
 use polylogue_store::fault::{self, Action};
 use serde_json::json;
 use std::path::Path;
@@ -44,13 +43,11 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let d = test_daemon::start_over_morrow(&bytes_only_and_empty);
     let reader = d.daemon.reads.reader().unwrap();
     let counts = reader
-        .chain_counts(&polylogue_engine::parser_contracts())
+        .file_counts(&polylogue_engine::parser_contracts())
         .unwrap();
     assert_eq!(
-        counts
-            .chains
-            .get(&("tool-context".to_owned(), ChainStatusName::NoParser)),
-        Some(&1),
+        counts.total(polylogue_store::read::FileState::Side),
+        1,
         "{counts:?}"
     );
     let empty = reader

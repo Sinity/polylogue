@@ -123,7 +123,7 @@ fn root_and_depth_queries_use_current_explicit_lineage_before_and_after_derivati
         reader.query_count(&program).unwrap().map(|counts| counts.0),
         Some(4)
     );
-    assert_eq!(reader.status(&[]).unwrap().sessions, 4);
+    assert_eq!(reader.status().unwrap().sessions, 4);
 }
 
 /// From a subagent, one query lists its parent and its siblings: never the

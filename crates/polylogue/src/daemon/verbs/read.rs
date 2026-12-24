@@ -402,10 +402,7 @@ pub(crate) fn stream(
     let missing = call.daemon.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    if footer.counts.is_empty()
-        && footer.coverage.is_empty()
-        && !polylogue_model::missing::degrades(&missing)
-    {
+    if footer.counts.is_empty() && footer.coverage.is_empty() && missing.is_empty() {
         Ok(Answer::empty(footer))
     } else {
         Ok(crate::protocol::read(footer, &missing))

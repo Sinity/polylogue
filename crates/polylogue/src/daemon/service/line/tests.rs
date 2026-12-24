@@ -1164,10 +1164,10 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
         .reads
         .reader()
         .unwrap()
-        .missing(&polylogue_engine::parser_contracts())
+        .missing(&polylogue_engine::parser_contracts(), None)
         .unwrap();
     assert!(
-        polylogue_model::missing::degrades(&missing),
+        !missing.is_empty(),
         "a stored file not read yet degrades reads"
     );
     let finite = line(

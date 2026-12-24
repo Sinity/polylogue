@@ -111,9 +111,9 @@ pub use context::{
 #[cfg(any(test, feature = "fixture"))]
 pub use fixture::changes::{Batch, Change};
 pub use read::{
-    CaptureFault, CaptureFaultCategory, CapturedSession, ChainCounts, ConnectionClass,
-    ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
-    Reader, SqlValue, Status, scope::ReadScopeToken,
+    CaptureFault, CaptureFaultCategory, CapturedSession, ConnectionClass, ImportedInput,
+    KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool, Reader,
+    SqlValue, Status, scope::ReadScopeToken,
 };
 pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{

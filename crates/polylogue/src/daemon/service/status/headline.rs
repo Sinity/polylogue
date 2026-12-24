@@ -131,7 +131,7 @@ fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
     if let Some(first) = problems.first() {
         return (HeadlineState::Problem, first.clone());
     }
-    let gaps: Vec<&Missing> = status.missing.iter().filter(|m| !m.is_note()).collect();
+    let gaps: Vec<&Missing> = status.missing.iter().collect();
     if !gaps.is_empty() {
         let mut words = working_words(status, &gaps);
         // Status's own estimate, the longest kind since they run at
@@ -232,10 +232,7 @@ fn rebuilding_words(status: &Answer) -> Option<String> {
         kinds
             .iter()
             .find(|kind| kind.kind == WorkKind::Parsing && kind.pending > 0 && !kind.at_least),
-        status
-            .files
-            .as_ref()
-            .filter(|files| !files.from_previous_run),
+        status.files.as_ref().filter(|files| !files.counting),
     ) {
         (Some(parsing), _) => {
             let total = store.messages + parsing.pending;

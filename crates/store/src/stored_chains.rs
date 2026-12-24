@@ -5,8 +5,9 @@
 //! (`schema/index/capture_facts.sql`), in the transaction that changed them.
 
 use crate::Result;
+use crate::helpers::ConnExt as _;
 use crate::read::{FileCount, FileCounts, FileState, ParserContract};
-use crate::row::{Rows as _, row};
+use crate::row::{Rows as _, Statement, row};
 use polylogue_model::chain::{ChainFacts, ChainState, ChainStatusName, status};
 use polylogue_model::{ChainFailure, ChainFailureKind};
 use rusqlite::Connection;
@@ -183,23 +184,73 @@ pub(crate) fn take_in(tx: &Connection, after: i64, through: i64) -> Result<()> {
     Ok(())
 }
 
-/// Every stored file's state by origin, judged against `contracts`, from the
-/// totals of `conn`'s snapshot.
+/// How many archive commits a count reads itself when the index has not
+/// taken them in yet; with more waiting it says it is still counting.
+const UNFOLLOWED_COMMITS: u64 = 1_000;
+
+/// The commits whose chains a count over `conn` adds to the totals: those
+/// after the index's position. `None` while the totals leave more out than
+/// that: the index is taking in the archive's commits from the newest, or
+/// refilling the group these tables belong to.
+fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    let refilling = conn.scalar::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM main.meta, json_each(main.meta.value) queued
+             WHERE main.meta.key = ?1 AND queued.value = 'capture_facts')",
+        [crate::schema::groups::RECOMPUTE_QUEUE],
+    )?;
+    if refilling || crate::writer::taking_in(conn)?.is_some() {
+        return Ok(None);
+    }
+    let after = crate::index::file::index_position(conn)?.inputs;
+    let last = conn.scalar::<u64>(
+        "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key = 'capture_commit'), 0)",
+        [],
+    )?;
+    Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
+}
+
+/// Every stored file's state by origin, judged against `contracts`, in
+/// `conn`'s snapshot: the totals, with the chains of the last commits the
+/// index has not taken in yet in place of what the totals hold of them.
 pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Result<FileCounts> {
     let mut counts = BTreeMap::<(String, FileState), (u64, u64)>::new();
-    for total in conn.all(&ChainTotal::ALL, [])? {
-        let contract = contracts
-            .iter()
-            .find(|contract| contract.origin() == total.format);
-        let state = total.state(contract)?;
-        let bytes = total.bytes(state);
-        let sum = counts.entry((total.format, state)).or_default();
-        sum.0 += total.chains;
-        sum.1 += bytes;
+    let mut count = |totals: Vec<ChainTotal>, add: fn(u64, u64) -> u64| -> Result<()> {
+        for total in totals {
+            let contract = contracts
+                .iter()
+                .find(|contract| contract.origin() == total.format);
+            let state = total.state(contract)?;
+            let bytes = total.bytes(state);
+            let sum = counts.entry((total.format, state)).or_default();
+            *sum = (add(sum.0, total.chains), add(sum.1, bytes));
+        }
+        Ok(())
+    };
+    count(conn.all(&ChainTotal::ALL, [])?, u64::saturating_add)?;
+    let unfollowed = unfollowed(conn)?;
+    if let Some((after, through)) = unfollowed
+        && after < through
+    {
+        let as_totals = |chains: &str| {
+            Statement::<ChainTotal>::built(format!(
+                "SELECT format, reads, refused, finished, parsed, parser_version, failure,
+                    seen_to < stored AS grew, parsed_to < seen_to AS waits, 1 AS chains, stored,
+                    stored - parsed_to AS unread FROM ({chains})"
+            ))
+        };
+        let now = chains_of_commits();
+        let before = format!(
+            "SELECT c.* FROM ({now}) t CROSS JOIN main.stored_chain c
+             ON c.input = t.input AND c.chain = t.chain"
+        );
+        let range = [after as i64, through as i64];
+        count(conn.all(&as_totals(&now), range)?, u64::saturating_add)?;
+        count(conn.all(&as_totals(&before), range)?, u64::saturating_sub)?;
     }
     Ok(FileCounts {
         counts: counts
             .into_iter()
+            .filter(|(_, (count, _))| *count > 0)
             .map(|((origin, state), (count, bytes))| FileCount {
                 origin,
                 state,
@@ -207,7 +258,7 @@ pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Re
                 bytes,
             })
             .collect(),
-        from_previous_run: false,
+        counting: unfollowed.is_none(),
     })
 }
 

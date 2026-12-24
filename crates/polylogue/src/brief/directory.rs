@@ -479,8 +479,7 @@ pub(super) fn session_start<'a>(
     let gap = brief.coverage.and_then(|coverage| {
         coverage
             .missing
-            .iter()
-            .find(|item| !item.is_note())
+            .first()
             .map(polylogue_model::missing::Missing::sentence)
     });
     header.push_str(&match (brief.coverage, gap) {

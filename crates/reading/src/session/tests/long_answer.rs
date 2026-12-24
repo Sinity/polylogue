@@ -17,7 +17,7 @@ impl ReadServices for Services {
         &self.requests
     }
     fn missing(&self, reader: &Reader<'_>) -> polylogue_store::Result<Vec<Missing>> {
-        reader.missing(&[])
+        reader.missing(&[], None)
     }
     fn compiled<T>(
         &self,

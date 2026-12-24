@@ -23,7 +23,7 @@ pub(crate) fn query_outcome(
         measure_notes,
         ..
     } = answer;
-    let (gaps, missing_notes) = polylogue_model::missing::sentences(missing);
+    let gaps = polylogue_model::missing::sentences(missing);
     let (empty, incomplete) = (value.is_empty(), value.is_incomplete());
     // As under the rows: first what is missing from them, then what explains them.
     let mut notes = match &value {
@@ -43,7 +43,6 @@ pub(crate) fn query_outcome(
     }
     let degraded = !gaps.is_empty();
     notes.extend(gaps);
-    notes.extend(missing_notes);
     if degraded || incomplete {
         return Answer::degraded(value, notes);
     }
@@ -386,7 +385,7 @@ pub(crate) fn context(
     }
     // A brief made before the archive caught up is degraded, as a listing
     // or a read over the same snapshot is.
-    let (gaps, notes) = coverage
+    let gaps = coverage
         .as_ref()
         .map(|coverage| polylogue_model::missing::sentences(&coverage.missing))
         .unwrap_or_default();
@@ -396,13 +395,11 @@ pub(crate) fn context(
         prepared,
         coverage,
     };
-    let mut answer = if gaps.is_empty() {
+    if gaps.is_empty() {
         Answer::ok(reply)
     } else {
         Answer::degraded(reply, gaps)
-    };
-    answer.envelope.notes.extend(notes);
-    answer
+    }
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

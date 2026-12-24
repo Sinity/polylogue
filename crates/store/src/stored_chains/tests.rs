@@ -350,7 +350,7 @@ fn counted(index: &Connection, contracts: &[ParserContract]) -> Counted {
 fn files_are_counted_alike_in_whatever_order_commits_and_parses_come() {
     let cases = cases();
     let contracts = contracts(&cases);
-    let (_archive, index, last) = archive_of(&cases);
+    let (archive, index, last) = archive_of(&cases);
     let last = i64::try_from(last).unwrap();
     let mut expected: Counted = cases
         .iter()
@@ -399,6 +399,29 @@ fn files_are_counted_alike_in_whatever_order_commits_and_parses_come() {
             );
         }
     }
+
+    // A count reads the last commits itself when the index has not taken
+    // them in, and says so when more are left out than it reads.
+    Connection::open(archive.archive.paths().inputs_db())
+        .unwrap()
+        .execute(
+            "INSERT INTO meta(key, value) VALUES ('capture_commit', ?1)
+             ON CONFLICT DO UPDATE SET value = excluded.value",
+            [last.to_string()],
+        )
+        .unwrap();
+    for taken in 0..=last {
+        index.execute_batch("DELETE FROM stored_chain;").unwrap();
+        take_in(&index, 0, taken).unwrap();
+        crate::meta_set(&index, crate::index::file::INPUTS_COMMIT, taken.to_string()).unwrap();
+        assert_eq!(counted(&index, &contracts), expected, "taken in to {taken}");
+    }
+    assert!(!file_counts(&index, &contracts).unwrap().counting);
+    crate::meta_set(&index, "inputs_taking_in", format!("{last} 3")).unwrap();
+    assert!(file_counts(&index, &contracts).unwrap().counting);
+    index
+        .execute("DELETE FROM meta WHERE key = 'inputs_taking_in'", [])
+        .unwrap();
 
     // A reread asked for shows at once; a parse taken back is no parse.
     index

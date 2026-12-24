@@ -40,7 +40,7 @@ fn search_publication_separates_pinned_and_fresh_counts_before_settlement() {
             pinned.read_position().unwrap().index,
             after.read_position().unwrap().index,
         );
-        assert_eq!(after.status(&[]).unwrap().search_pending, 1);
+        assert_eq!(after.status().unwrap().search_pending, 1);
         assert_ne!(after.search_position().unwrap(), before_search);
         assert_eq!(pinned.search_position().unwrap(), before_search);
         assert_eq!(after.counted_query(non_search.program()).unwrap(), Some(2));
@@ -80,7 +80,7 @@ fn removing_postings_cannot_cross_a_read_opening_between_files() {
         let reading = scope.spawn(|| {
             let reader = pool.reader().unwrap();
             let result = run(&reader, ask(text)).unwrap();
-            (result, reader.status(&[]).unwrap().search_pending)
+            (result, reader.status().unwrap().search_pending)
         });
         let release = fault::ReleaseOnDrop;
         fault::wait_held();
@@ -161,7 +161,7 @@ fn search_continuation_through_the_socket_keeps_the_first_pages_exactness() {
         .reads
         .reader()
         .unwrap()
-        .status(&[])
+        .status()
         .unwrap()
         .search_pending
         == 0

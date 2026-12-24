@@ -233,7 +233,7 @@ pub(crate) fn candidates(
 ) -> Result<usize, Failure> {
     let (cwd, caller, context) = scope(step, call)?;
     let reader = call.reader()?;
-    if polylogue_model::missing::degrades(&call.daemon.missing(&reader)?) {
+    if !call.daemon.missing(&reader)?.is_empty() {
         return Err(Failure::not_yet_available(
             "the picker needs a complete population",
         ));

@@ -317,15 +317,12 @@ impl Daemon {
         })
     }
 
-    /// What this reader's snapshot is missing. The status worker counts
-    /// the stored files so an interactive read returns its rows without
-    /// waiting for an archive-wide count; until it has, the counts stored
-    /// before the restart stand in.
+    /// What this reader's snapshot is missing.
     pub(crate) fn missing(
         &self,
         reader: &polylogue_store::Reader<'_>,
     ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
-        let missing = reader.missing_during_catch_up(&polylogue_engine::parser_contracts())?;
+        let missing = reader.missing(&polylogue_engine::parser_contracts(), None)?;
         self.reply_missing(reader, missing)
     }
 
@@ -336,8 +333,7 @@ impl Daemon {
         reader: &polylogue_store::Reader<'_>,
         session: &polylogue_model::SessionId,
     ) -> polylogue_store::Result<Vec<polylogue_model::missing::Missing>> {
-        let missing = reader
-            .missing_during_catch_up_leaving_out(&polylogue_engine::parser_contracts(), session)?;
+        let missing = reader.missing(&polylogue_engine::parser_contracts(), Some(session))?;
         self.reply_missing(reader, missing)
     }
 

@@ -189,13 +189,3 @@ fn answer_reports_pending_search_text_and_unread_files_with_counts_and_origins()
     );
     assert_eq!(same_notes, notes);
 }
-
-/// docs/interfaces.md, Exit codes: a failed or refused parse stands until
-/// its bytes or its parser change, so it is never missing work; a reply
-/// over a count from before the restart is complete with a note.
-#[test]
-fn a_count_from_the_previous_run_leaves_a_query_ok_or_empty() {
-    let missing = vec![Missing::new(MissingKind::CountFromPreviousRun)];
-    test_answers::ok(query_outcome(query(1, &[], &[]), &missing));
-    test_answers::empty(query_outcome(query(0, &[], &[]), &missing));
-}

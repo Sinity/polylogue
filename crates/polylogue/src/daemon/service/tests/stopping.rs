@@ -407,7 +407,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
         tree.snapshot.read_position.index_instance,
         position.index_instance
     );
-    assert!(polylogue_model::missing::degrades(&tree.snapshot.missing));
+    assert!(!tree.snapshot.missing.is_empty());
     assert!(tree.document.items.iter().any(|item| matches!(
         &item.kind, ItemKind::Card { card } if matches!(
             card.as_ref(),
@@ -465,10 +465,7 @@ fn a_new_archive_shows_files_newest_first_whatever_tool_wrote_them() {
                     serde_json::from_value(brief["coverage"].clone()).unwrap();
                 assert_eq!(coverage.position.index_instance, position.index_instance);
                 assert!(coverage.position.index >= position.index);
-                assert!(
-                    polylogue_model::missing::degrades(&coverage.missing),
-                    "{brief}"
-                );
+                assert!(!coverage.missing.is_empty(), "{brief}");
                 assert!(
                     brief["prepared"]["text"]
                         .as_str()
@@ -826,13 +823,7 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
             "{session}"
         );
     }
-    assert_eq!(
-        reader
-            .status(&polylogue_engine::parser_contracts())
-            .unwrap()
-            .search_pending,
-        0
-    );
+    assert_eq!(reader.status().unwrap().search_pending, 0);
     drop(reader);
     let hits = call("rows", json!({"selection": "sessions where walrus"}));
     let rows = hits.value().unwrap()["reply"]["rows"].as_array().unwrap();
