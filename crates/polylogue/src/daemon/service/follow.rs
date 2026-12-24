@@ -193,7 +193,7 @@ fn select(
     crate::daemon::query::history::RecordedQuery::from_binding(
         call.daemon,
         &ask,
-        prepared.query_object()?,
+        prepared.query_objects()?,
         binding,
         reader.read_position()?,
     )

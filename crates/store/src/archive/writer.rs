@@ -180,13 +180,13 @@ enum UserMsg {
         Option<polylogue_model::authored::LineStep>,
         SyncSender<WriteOutcome>,
     ),
-    QueryObject(
-        Box<polylogue_model::query_objects::QueryObject>,
+    QueryObjects(
+        Vec<polylogue_model::query_objects::QueryObject>,
         Option<Arc<ParentLifetime>>,
         SyncSender<Result<()>>,
     ),
     QueryRun(
-        Option<Box<polylogue_model::query_objects::QueryObject>>,
+        Vec<polylogue_model::query_objects::QueryObject>,
         Box<polylogue_model::query_objects::QueryRun>,
         Option<Arc<ParentLifetime>>,
         SyncSender<Result<()>>,
@@ -198,10 +198,7 @@ enum UserMsg {
     History(Box<query_objects::History>, SyncSender<Result<()>>),
     /// A saved query's objects, sent by the authored writer before it
     /// commits the request that names them.
-    PreparedObjects(
-        Box<query_objects::PreparedObjects>,
-        SyncSender<Result<Vec<polylogue_model::query_objects::QueryObject>>>,
-    ),
+    PreparedObjects(Box<query_objects::PreparedObjects>, SyncSender<Result<()>>),
 }
 
 /// Messages waiting in either queue before their senders block.
@@ -348,8 +345,6 @@ impl ArchiveWriter {
         let segments = crate::bytes::SegmentHome::start(&capture, paths)?;
         let (authored, authored_number) = open(ArchiveSchema::Authored)?;
         let (queries, queries_number) = open(ArchiveSchema::Queries)?;
-        // Result bindings name saved rows (`query_objects::validate_result_bindings`).
-        crate::source::attach(&queries, paths, &[ArchiveSchema::Authored])?;
         let position = Position {
             inputs,
             authored: authored_number,
@@ -810,10 +805,7 @@ impl ArchiveSender {
     }
 
     /// Has the query writer commit a saved query's objects, and waits.
-    fn write_prepared_objects(
-        &self,
-        prepared: query_objects::PreparedObjects,
-    ) -> Result<Vec<polylogue_model::query_objects::QueryObject>> {
+    fn write_prepared_objects(&self, prepared: query_objects::PreparedObjects) -> Result<()> {
         let (reply, wait) = sync_channel(1);
         self.0
             .query_queue
@@ -1113,20 +1105,21 @@ impl WriterThread {
                             ));
                     }
                 }
-                UserMsg::QueryObject(object, parent, reply) => {
+                UserMsg::QueryObjects(objects, parent, reply) => {
+                    let id = objects.last().map(|object| object.id.to_string());
                     let result = self
-                        .check_user_parent(&object.id.to_string(), parent.as_deref())
-                        .and_then(|()| self.write_query_object(&object));
+                        .check_user_parent(id.as_deref().unwrap_or(""), parent.as_deref())
+                        .and_then(|()| self.write_query_objects(&objects));
                     // Object writes are final even when the requester stopped waiting.
                     reply.send(result).ok();
                 }
-                UserMsg::QueryRun(object, run, parent, reply) => {
+                UserMsg::QueryRun(objects, run, parent, reply) => {
                     if let Err(error) = self.check_user_parent(run.id.as_str(), parent.as_deref()) {
                         // Parent cancellation can also close the reply channel.
                         reply.send(Err(error)).ok();
                         continue;
                     }
-                    let result = self.write_query_run(object.as_deref(), &run, None);
+                    let result = self.write_query_run(&objects, &run, None);
                     if let Err(error) = &result {
                         self.failed(format_args!("query run {}", run.id), error);
                     }
@@ -1146,7 +1139,7 @@ impl WriterThread {
                         .check_user_parent(history.run.id.as_str(), None)
                         .and_then(|()| {
                             self.write_query_run(
-                                history.object.as_ref(),
+                                &history.objects,
                                 &history.run,
                                 Some(&history.outcome),
                             )
@@ -1375,15 +1368,16 @@ impl WriterThread {
         } else if matches!(request.write, UserWrite::ResolveLine { .. }) {
             lines::begin(&tx, &request.id)?;
         }
-        let batch = query_objects::PreparedObjects::validate(&source, &selected, pending)?;
         source.rollback()?;
-        if let Some(batch) = batch {
+        let objects = pending.into_objects();
+        if !objects.is_empty() {
             crate::fault::check("write.before_definitions", &request.id)?;
-            let selected_statements =
-                ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(batch)?;
-            for selected in selected_statements {
-                crate::query_objects::validate_result_bindings(&tx, &selected)?;
-            }
+            ArchiveSender(Arc::clone(&self.shared)).write_prepared_objects(
+                query_objects::PreparedObjects {
+                    selected: selected.clone(),
+                    objects,
+                },
+            )?;
         }
         let position = self.commit_selected(
             tx,

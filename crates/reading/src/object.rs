@@ -96,7 +96,7 @@ fn execute<T>(
     crate::execution::record(
         &writer,
         operation.invocation().parent_lifetime(),
-        None,
+        vec![],
         begin,
         hash,
         || services.requests().now(),
@@ -166,7 +166,7 @@ fn execute<T>(
                         }
                     } else {
                         if let Some(query_id) = record.run.query_id
-                            && reader.query_object(&query_id.to_string())?.is_some()
+                            && question_is_readable(reader, query_id)?
                         {
                             let query = Reference::Query {
                                 key: query_id.to_string(),
@@ -297,4 +297,17 @@ pub(super) fn stream(
             Ok((footer, next))
         },
     )
+}
+
+/// Whether the question of a run can be asked again. The run is shown either
+/// way.
+fn question_is_readable(
+    reader: &Reader<'_>,
+    id: query_language::identity::QueryId,
+) -> Result<bool, Error> {
+    match reader.query_object(&id.to_string()) {
+        Ok(found) => Ok(found.is_some()),
+        Err(polylogue_store::StoreError::ReferenceUnavailable { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }

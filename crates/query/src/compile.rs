@@ -33,7 +33,7 @@ pub struct Options {
 }
 
 /// One saved-query annotation and its saved executable body.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone)]
 pub struct SavedQuery {
     pub text: String,
     /// The annotation revision supplying this name.
@@ -48,33 +48,17 @@ pub struct SavedQuery {
     pub body: SavedQueryBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
+#[derive(Debug, Clone)]
 pub enum SavedQueryBody {
     Available {
         syntax: String,
-        #[serde(
-            skip_serializing_if = "Option::is_none",
-            serialize_with = "serialize_saved_object"
-        )]
-        object: Option<std::sync::Arc<crate::plan::CheckedQuery>>,
-        /// The tree `syntax` prints, read once with the definition; `None`
-        /// when only the text is known.
-        #[serde(skip)]
-        parsed: Option<std::sync::Arc<query_language::ast::Query>>,
+        /// `syntax` as it was first read. Every use of the definition, under
+        /// its name or its identity, shares it.
+        parsed: std::sync::Arc<std::sync::OnceLock<Query>>,
     },
     Unavailable {
         reason: String,
     },
-}
-fn serialize_saved_object<S: serde::Serializer>(
-    object: &Option<std::sync::Arc<crate::plan::CheckedQuery>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    object
-        .as_ref()
-        .map(|checked| checked.object())
-        .serialize(serializer)
 }
 impl SavedQuery {
     pub fn executable_text(&self) -> Result<&str, QueryError> {
@@ -84,6 +68,22 @@ impl SavedQuery {
                 reason: reason.clone(),
             }),
         }
+    }
+
+    /// The tree of [`Self::executable_text`], its parameters unbound.
+    pub(crate) fn tree(
+        &self,
+        catalog: &query_language::catalog::Catalog,
+    ) -> Result<Query, QueryError> {
+        let text = self.executable_text()?;
+        let SavedQueryBody::Available { parsed, .. } = &self.body else {
+            return crate::parse::with_catalog(text, catalog);
+        };
+        if let Some(tree) = parsed.get() {
+            return Ok(tree.clone());
+        }
+        let tree = crate::parse::with_catalog(text, catalog)?;
+        Ok(parsed.get_or_init(|| tree).clone())
     }
 }
 
@@ -237,7 +237,7 @@ pub struct Bindings {
 }
 impl Bindings {
     /// Add an accepted query object under a saved annotation's name.
-    /// Executable text comes from its saved AST, never current dependency names.
+    /// Executable text comes from the stored query, never current dependency names.
     #[cfg(any(test, feature = "fixture"))]
     pub fn add_saved(
         &mut self,
@@ -246,14 +246,10 @@ impl Bindings {
         revision: &str,
         root: &str,
     ) -> Result<(), QueryError> {
-        let checked = crate::plan::CheckedQuery::check(plan.query_object()?)?;
-        let saved = checked.saved_queries()?;
-        let mut definition = saved[&plan.query_id().to_string()][0].clone();
+        self.add_stored(&plan.query_objects()?)?;
+        let mut definition = self.saved[&plan.query_id().to_string()][0].clone();
         definition.revision = revision.into();
         definition.root = root.into();
-        for (id, nodes) in saved {
-            self.saved.entry(id).or_insert(nodes);
-        }
         self.saved.entry(name.into()).or_default().push(definition);
         Ok(())
     }

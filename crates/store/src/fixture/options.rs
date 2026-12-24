@@ -45,9 +45,8 @@ pub fn saved_bindings(
                 denominator: None,
                 conflicts: vec![],
                 body: polylogue_query::SavedQueryBody::Available {
-                    object: None,
                     syntax: (*text).into(),
-                    parsed: None,
+                    parsed: Default::default(),
                 },
             }],
         );

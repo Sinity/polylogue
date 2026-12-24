@@ -364,7 +364,7 @@ pub(in crate::daemon) fn accept_selection(
             Ok::<_, Failure>(history::RecordedQuery::from_binding(
                 daemon,
                 ask,
-                prepared.query_object()?,
+                prepared.query_objects()?,
                 binding.clone(),
                 reader.read_position()?,
             ))

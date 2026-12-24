@@ -1,7 +1,7 @@
-//! Saved execution inputs reuse the saved query object and Store lowering.
+//! What a run keeps of the execution it began: a prepared program's inputs.
 use super::*;
 use polylogue_model::query_objects::{
-    ExecutionBinding, ExecutionPresentation, FrozenDefinition, QueryExecutionOptions, RerunBinding,
+    ExecutionBinding, ExecutionPresentation, QueryExecutionOptions, RerunBinding,
 };
 
 impl PreparedSelection<'_> {
@@ -51,30 +51,6 @@ pub fn bind_execution(
     presentation: ExecutionPresentation,
     accepted_request: Option<Value>,
 ) -> Result<ExecutionBinding, StoreError> {
-    let object = plan.query_object()?;
-    let definitions = plan
-        .definitions()
-        .iter()
-        .map(|definition| {
-            let saved = object
-                .definitions
-                .iter()
-                .find(|saved| saved.query_id == definition.query_id)
-                .ok_or_else(|| {
-                    StoreError::selection(
-                        polylogue_model::Code::Internal,
-                        "bound definition has no saved body",
-                    )
-                })?;
-            Ok(FrozenDefinition {
-                name: definition.name.clone(),
-                root: definition.root.clone(),
-                revision: definition.revision.clone(),
-                query_id: definition.query_id,
-                ast: saved.query.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, StoreError>>()?;
     let mut versions = context.versions.clone();
     if let Some(identity) = &query_options.ranking_identity {
         versions.insert(
@@ -82,20 +58,8 @@ pub fn bind_execution(
             blake3::hash(identity.as_bytes()).to_hex().to_string(),
         );
     }
-    let mut source_outputs = object.source_outputs.clone();
-    for output in object
-        .definitions
-        .iter()
-        .flat_map(|definition| &definition.source_outputs)
-    {
-        if !source_outputs.contains(output) {
-            source_outputs.push(output.clone());
-        }
-    }
     let replay = RerunBinding {
-        bound_ast: object.query,
-        source_outputs,
-        definitions,
+        definitions: plan.definitions().to_vec(),
         context: CursorContext {
             query: context.query,
             clock: context.clock.wire(),
@@ -106,7 +70,6 @@ pub fn bind_execution(
         },
         access_fingerprint: None,
         original_text: plan.text().to_owned(),
-        asked: plan.bindings().asked.clone(),
     };
     Ok(ExecutionBinding {
         replay,
