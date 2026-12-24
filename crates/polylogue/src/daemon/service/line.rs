@@ -459,6 +459,7 @@ fn named(text: &str) -> Option<Reference> {
                     | Reference::File { .. }
                     | Reference::Page(_)
                     | Reference::Role(_)
+                    | Reference::Study(_)
                     | Reference::Alternate { .. }
                     | Reference::ToolCall(..)
                     | Reference::Attachment { .. }
@@ -1503,11 +1504,10 @@ fn rows_page<'daemon>(
                     _ => None,
                 };
                 let count = answer.value.count();
-                let exact = answer.value.count_exact().unwrap_or_else(|| {
-                    count.is_some()
-                        && current
-                        && answer.outcome != crate::daemon::query::Outcome::Incomplete
-                });
+                let exact = answer
+                    .value
+                    .count_exact()
+                    .unwrap_or_else(|| count.is_some() && current && !answer.value.is_incomplete());
                 answer.value.set_count_exact(count.map(|_| exact));
                 Ok(polylogue_reading::execution::InvocationResult {
                     value: (

@@ -1,5 +1,5 @@
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use std::io::Read;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ fn stale_head_cannot_extend_a_restored_chain_at_the_same_length() {
     let first = store(&w, bytes(&w.archive, 0, b"abc").expect_missing())
         .unwrap()
         .stored;
-    assert_eq!((first.revision, first.chain), (Some(1), 1));
+    assert_eq!((first.revision, first.chain), (1, 1));
     let saved = |body: &[u8], revision, chain| {
         let mut rewrite = bytes(&w.archive, 0, body);
         rewrite.batch_mut().change = Change::Rewritten;
@@ -29,14 +29,14 @@ fn stale_head_cannot_extend_a_restored_chain_at_the_same_length() {
             .stored
     };
     let second = saved(b"xyz", 1, 1);
-    assert_eq!((second.revision, second.chain), (Some(2), 2));
+    assert_eq!((second.revision, second.chain), (2, 2));
     let restored = saved(b"abc", 2, 2);
-    assert_eq!((restored.revision, restored.chain), (Some(3), 1));
+    assert_eq!((restored.revision, restored.chain), (3, 1));
 
     let stale_first = bytes(&w.archive, 0, b"new").expect_missing();
     let stale_append = bytes(&w.archive, 3, b"suffix").with_expected_head(1, 1, 3);
     let mut stale_continuation = bytes(&w.archive, 3, b"tail").with_expected_head(1, 1, 3);
-    stale_continuation.batch_mut().continues = true;
+    stale_continuation.batch_mut().change = Change::Continued;
     stale_continuation.batch_mut().observation = None;
     for stale in [stale_first, stale_append, stale_continuation] {
         assert!(matches!(
@@ -47,13 +47,12 @@ fn stale_head_cannot_extend_a_restored_chain_at_the_same_length() {
     assert_eq!(stored_bytes(&w), b"abc");
     let fresh = bytes(&w.archive, 3, b"def").with_expected_head(3, 1, 3);
     let appended = store(&w, fresh).unwrap().stored;
-    assert_eq!((appended.revision, appended.chain), (Some(4), 1));
+    assert_eq!((appended.revision, appended.chain), (4, 1));
     assert_eq!(stored_bytes(&w), b"abcdef");
 }
 
 #[test]
 fn repeated_chunks_keep_order_and_empty_documents_have_a_frame() {
-    use crate::source_read::{RawRange, ReadRoute, SourceRead, SourceSelector};
     let mut document = vec![b'x'; (2 << 20) + 17];
     document[1 << 20] = b'y';
     for data in [Vec::new(), document] {
@@ -61,26 +60,8 @@ fn repeated_chunks_keep_order_and_empty_documents_have_a_frame() {
         let mut request = batch("input", Route::Live, 0, vec![], &[]);
         request.parse.clear();
         request.length = data.len() as u64;
-        request.capture_read = Some(SourceRead {
-            version: SourceRead::VERSION,
-            route: ReadRoute::NativeCapture,
-            source: SourceSelector {
-                origin: "claude-code".into(),
-                machine: "m".into(),
-                path_bytes: b"/p/input".to_vec(),
-            },
-            range: RawRange {
-                start: 0,
-                end: request.length,
-            },
-            hash: polylogue_model::BlobHash::of(&data),
-            observed_at: polylogue_model::Timestamp::from_unix_ms(1).unwrap(),
-            file_state: None,
-            raw_total: None,
-            chunks: Vec::new(),
-        });
         let body = w.archive.prepare_chunked(data.as_slice()).unwrap();
-        let stored = store(&w, body.place(request).expect_missing())
+        let stored = store(&w, PreparedBatch::of(request, body).expect_missing())
             .unwrap()
             .stored;
         assert_eq!(stored_bytes(&w), data);
@@ -112,19 +93,21 @@ fn extent_writer_refuses_stale_append_without_replacing_prefix() {
     let w = test_archive();
     store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
     store(&w, bytes(&w.archive, 3, b"def")).unwrap();
-    // An identical committed retry and a genuine continuation remain valid.
-    store(&w, bytes(&w.archive, 3, b"def")).unwrap();
+    // A step read before the last one was stored is planned again, even with
+    // the same bytes; a genuine continuation remains valid.
+    assert!(matches!(
+        store(&w, bytes(&w.archive, 3, b"def")),
+        Err(StoreError::SourceChanged(_))
+    ));
     let mut continuation = bytes(&w.archive, 6, b"ghi");
-    continuation.batch_mut().continues = true;
+    continuation.batch_mut().change = Change::Continued;
     store(&w, continuation).unwrap();
     let mut stale = bytes(&w.archive, 0, b"abcdefghijkl");
     stale.batch_mut().change = Change::Appended { from: 0 };
-    match store(&w, stale) {
-        Err(StoreError::Invalid(reason)) => {
-            assert_eq!(reason, "an append must start at the stored length");
-        }
-        other => panic!("expected the stale-append refusal, got {other:?}"),
-    }
+    assert!(matches!(
+        store(&w, stale),
+        Err(StoreError::SourceChanged(_))
+    ));
     assert_eq!(stored_bytes(&w), b"abcdefghi");
 }
 
@@ -143,12 +126,12 @@ fn a_continued_read_keeps_the_earlier_cut() {
     assert_eq!(counts.bytes.values().sum::<u64>(), 3);
     drop(reader);
     let mut continuation = bytes(&w.archive, 3, b"def");
-    continuation.batch_mut().continues = true;
+    continuation.batch_mut().change = Change::Continued;
     continuation.batch_mut().observation = None;
     let continued = store(&w, continuation.with_expected_head(1, 1, 3))
         .unwrap()
         .stored;
-    assert_eq!(first.revision, Some(1));
+    assert_eq!(first.revision, 1);
     assert_eq!(first.revision, continued.revision);
     assert_eq!(first.chain, continued.chain);
     assert_eq!(stored_bytes(&w), b"abcdef");
@@ -194,54 +177,6 @@ fn stored_bytes(w: &TestArchive) -> Vec<u8> {
     actual
 }
 
-fn assert_refused(result: Result<Committed>, expected: &str) {
-    match result {
-        Err(StoreError::Invalid(reason)) => assert_eq!(reason, expected),
-        other => panic!("expected the refusal {expected:?}, got {other:?}"),
-    }
-}
-
-/// A step with no bytes of its own at `length`.
-fn without_bytes(from: u64, length: u64) -> PreparedBatch {
-    let mut batch = batch("input", Route::Live, from, vec![], &[]);
-    batch.parse.clear();
-    batch.length = length;
-    PreparedBatch::new(batch, Vec::new())
-}
-
-#[test]
-fn a_step_shorter_than_its_stored_chain_is_refused() {
-    let w = test_archive();
-    store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
-    store(&w, bytes(&w.archive, 3, b"def")).unwrap();
-    let mut continuing = without_bytes(6, 4);
-    continuing.batch_mut().continues = true;
-    assert_refused(
-        store(&w, continuing),
-        "a step cannot make its revision chain shorter",
-    );
-    assert_refused(
-        store(&w, without_bytes(6, 4)),
-        "a step cannot make its revision chain shorter",
-    );
-    assert_eq!(stored_bytes(&w), b"abcdef");
-}
-
-#[test]
-fn a_step_cannot_place_bytes_over_a_stored_extent() {
-    let w = test_archive();
-    store(&w, bytes(&w.archive, 0, b"abc")).unwrap();
-    store(&w, bytes(&w.archive, 3, b"def")).unwrap();
-    store(&w, bytes(&w.archive, 6, b"ghi")).unwrap();
-    // Unchanged bytes are named in `blobs`; new bytes at a stored place
-    // would replace the extent that is there.
-    let mut over = bytes(&w.archive, 3, b"xyzw");
-    over.batch_mut().change = Change::Unchanged;
-    over.batch_mut().length = 3;
-    assert_refused(store(&w, over), "an unchanged step adds no bytes");
-    assert_eq!(stored_bytes(&w), b"abcdefghi");
-}
-
 /// A step that does not start at the committed parse's position is a
 /// stale step from its sender, not a fault of the bytes: the writer keeps
 /// the stored bytes and refuses the rows with the refusal's own cause, so
@@ -282,7 +217,7 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     let (latest, comparing) = w.archive.open_latest_chain("input").unwrap().unwrap();
     let parsing = w
         .archive
-        .open_chain("input", latest.chain, latest.stored)
+        .open_chain("input", latest.chain, latest.length)
         .unwrap();
     let db = Connection::open(w.archive.paths.inputs_db()).unwrap();
     // Simulate a replaced mapping. Neither open read may splice in the

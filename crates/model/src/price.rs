@@ -67,6 +67,13 @@ struct Multiplier {
     millionths: i128,
 }
 
+/// Each cost field and the field that counts the responses it leaves out:
+/// above zero, the cost is a lower bound.
+pub const UNPRICED_BESIDE: [(&str, &str); 2] = [
+    ("cost", "unpriced_responses"),
+    ("tree_cost", "tree_unpriced_responses"),
+];
+
 const ONE: Multiplier = Multiplier {
     millionths: 1_000_000,
 };
@@ -400,6 +407,26 @@ impl Catalog {
         at: Option<i64>,
         usage: &Usage,
     ) -> Result<i64, Unpriced> {
+        // With `input` reported, an unknown total is one too large to count.
+        let prompt = usage
+            .input
+            .and_then(|_| usage.total_input())
+            .unwrap_or_default();
+        self.price_tokens(model, at, usage, prompt)
+            .and_then(|pico| nano_usd(pico).ok_or(Unpriced::Unmeasured))
+    }
+
+    /// The cost in pico-USD of `usage`, one response or the sums of several
+    /// that one row prices alike: the same model, UTC day, tier and speed,
+    /// and prompts in one of the [`PROMPT_BANDS`]. `prompt` is the size of
+    /// one of those prompts and decides whether the long-context rates apply.
+    pub fn price_tokens(
+        &self,
+        model: Option<&str>,
+        at: Option<i64>,
+        usage: &Usage,
+        prompt: u64,
+    ) -> Result<i128, Unpriced> {
         let model = model.ok_or(Unpriced::NoModel)?;
         let price = self
             .rows(model)
@@ -417,8 +444,8 @@ impl Catalog {
         // the response's size is unknown.
         let (input, output) = usage.input.zip(usage.output).ok_or(Unpriced::Unmeasured)?;
         // With `input` reported, an unknown total is one too large to count.
-        let total_input = usage.total_input().ok_or(Unpriced::Unmeasured)?;
-        let long = price.long.as_ref().filter(|l| total_input > l.above);
+        usage.total_input().ok_or(Unpriced::Unmeasured)?;
+        let long = price.long.as_ref().filter(|l| prompt > l.above);
         let (in_rate, cached_rate, write_rate, write_long_rate, out_rate) = match long {
             Some(l) => (
                 l.input,
@@ -466,16 +493,40 @@ impl Catalog {
                 (Some(_), None) => return Err(Unpriced::NoRate { tokens: kind }),
             }
         }
-        // Pico-USD times two millionth multipliers, rounded once to nano-USD.
-        let nusd = pico
-            .checked_mul(tier.millionths)
+        // Pico-USD times two millionth multipliers.
+        pico.checked_mul(tier.millionths)
             .and_then(|scaled| scaled.checked_mul(speed.millionths))
-            .and_then(|scaled| {
-                crate::money::rounded_quotient(scaled, 1_000 * 1_000_000 * 1_000_000)
-            })
-            .and_then(|nusd| i64::try_from(nusd).ok());
-        nusd.ok_or(Unpriced::Unmeasured)
+            .and_then(|scaled| crate::money::rounded_quotient(scaled, 1_000_000 * 1_000_000))
+            .ok_or(Unpriced::Unmeasured)
     }
+
+    /// Whether every prompt size at which one of this catalog's prices
+    /// changes separates two of the [`PROMPT_BANDS`]. An override can state
+    /// another size; token sums by band cannot be priced under it.
+    pub fn fits_prompt_bands(&self) -> bool {
+        self.models
+            .values()
+            .flat_map(|rows| &rows.0)
+            .filter_map(|row| row.long.as_ref())
+            .all(|long| PROMPT_BANDS.contains(&long.above))
+    }
+}
+
+/// The prompt sizes above which a built-in price changes. Token sums are
+/// kept apart by them, so that one rate applies to a whole sum.
+pub const PROMPT_BANDS: [u64; 3] = [100_000, 200_000, 272_000];
+
+/// The largest of the [`PROMPT_BANDS`] that `prompt` is above, or 0.
+pub fn prompt_band(prompt: u64) -> u64 {
+    PROMPT_BANDS
+        .into_iter()
+        .rfind(|&band| prompt > band)
+        .unwrap_or(0)
+}
+
+/// Pico-USD as nano-USD, rounded; `None` when it is too large to hold.
+pub fn nano_usd(pico: i128) -> Option<i64> {
+    crate::money::rounded_quotient(pico, 1_000).and_then(|nusd| i64::try_from(nusd).ok())
 }
 
 /// A kind of token the catalog prices apart from plain input and output.

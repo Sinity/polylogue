@@ -1,6 +1,6 @@
 //! What one parse step writes in `index.db`: its rows into its chain's
 //! reading ([`super::parses`]), the parse position they cover and the
-//! step's counts and field shapes, all in the transaction that commits them.
+//! step's counts and unexpected fields, all in the transaction that commits them.
 //! The session rows of what the transaction's parses state are computed
 //! when it ends ([`Pending::finish`]).
 
@@ -24,7 +24,7 @@ pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
-    pub source_commit: &'a crate::wire_shapes::ParseCommit,
+    pub source_commit: &'a crate::source::ParseCommit,
     /// inputs.db, on a connection outside the index transaction: inside
     /// the writer's open batch nothing reads the attached archive files,
     /// whose state the transaction would then keep for its whole length.
@@ -43,7 +43,7 @@ pub(crate) struct AppendWrite<'a> {
 /// follows what is already applied, so the check stops at the first one.
 pub(crate) fn preflight<'p>(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     chain: i64,
     mode: AppendMode,
     parts: impl IntoIterator<Item = &'p PreparedPart>,
@@ -71,17 +71,16 @@ fn longer_reading() -> StoreError {
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     p: &PreparedPart,
     w: AppendWrite<'_>,
     touched: &mut ChangedNames,
 ) -> Result<ChainState> {
     let chain = w.chain;
     validate_range(b, p)?;
-    let Some(accepted) = crate::wire_shapes::check_part(tx, &b.input.id, chain, b.length, p)?
-    else {
+    if !crate::export_cursor::accept(tx, &b.input.id, chain, b.length, p)? {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    };
+    }
     let known: Option<(i64, bool, bool)> = tx
         .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
@@ -156,23 +155,8 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    crate::wire_shapes::apply_accepted(
-        tx,
-        crate::wire_shapes::Source {
-            input_pk,
-            input: &b.input.id,
-            format: &b.input.format,
-            chain,
-            length: b.length,
-            commit_sequence: source_commit.sequence,
-            commit_id: source_commit.id.as_deref(),
-            observation: source_commit.observation.as_deref(),
-            observed_at_ms: source_commit.observed_at_ms,
-        },
-        p,
-        accepted,
-        first_replacement,
-    )?;
+    crate::export_cursor::write(tx, input_pk, chain, b.length, p)?;
+    crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     // A replacement can change names without moving the parser cursor.
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision, touched.counter)?;
@@ -295,6 +279,7 @@ impl Pending {
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;
         }
+        crate::places::compose(tx, &std::mem::take(&mut touched.directories))?;
         super::session_rows::fold_order(tx, touched)?;
         super::session_rows::validate_sparse(tx, touched)?;
         crate::meta_set(tx, "parsing_position", touched.counter)
@@ -350,7 +335,7 @@ pub(crate) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &PreparedPart) -> Result<()> {
+fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()

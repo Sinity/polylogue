@@ -1,5 +1,5 @@
 use crate::fixture::writer::*;
-use polylogue_model::{Json, RepoLookup, Session, SessionKind};
+use polylogue_model::{Json, Session, SessionKind};
 use serde_json::json;
 
 fn one(w: &WriterArchive, sql: &str) -> Json {
@@ -386,52 +386,6 @@ fn changing_the_counts_rule_republishes_total_and_per_tool_errors() {
     assert_eq!(one(&w, query), expected);
 }
 
-#[test]
-fn a_session_takes_its_repository_from_the_nearest_lookup() {
-    let mut w = WriterArchive::new();
-    let mut s = Session::new(sid("a"), SessionKind::Main);
-    s.offer_cwd("/r/project/x/sub");
-    w.repo_lookups.push(RepoLookup {
-        path: "/r/project/x".into(),
-        remote: Some("https://example.com/x".into()),
-        root_commits: vec!["abc".into()],
-    });
-    w.write_session(s.clone(), prose("a", 1, 1_000, "hi"));
-    assert_eq!(
-        one(&w, "SELECT repo, repo_root FROM session"),
-        json!({"repo": "https://example.com/x", "repo_root": "abc"})
-    );
-    // The lookup changes: the session is attributed again.
-    w.repo_lookups.push(RepoLookup {
-        path: "/r/project/x".into(),
-        remote: Some("https://example.com/y".into()),
-        root_commits: vec!["abc".into()],
-    });
-    w.write_session(s, vec![]);
-    assert_eq!(
-        one(&w, "SELECT repo FROM session"),
-        json!({"repo": "https://example.com/y"})
-    );
-}
-
-#[test]
-fn a_repository_the_records_name_wins_over_the_lookup() {
-    let mut w = WriterArchive::new();
-    let mut s = Session::new(sid("a"), SessionKind::Main);
-    s.offer_cwd("/r/project/x");
-    s.repo = Some("git@own:repo".into());
-    w.repo_lookups.push(RepoLookup {
-        path: "/r/project/x".into(),
-        remote: Some("https://example.com/x".into()),
-        root_commits: vec!["abc".into()],
-    });
-    w.write_session(s, prose("a", 1, 1_000, "hi"));
-    assert_eq!(
-        one(&w, "SELECT repo, repo_root FROM session"),
-        json!({"repo": "git@own:repo", "repo_root": "abc"})
-    );
-}
-
 /// Two inputs about one session, written in the given order.
 fn two_inputs(early_first: bool) -> Json {
     let mut w = WriterArchive::new();
@@ -440,14 +394,12 @@ fn two_inputs(early_first: bool) -> Json {
     early.offer_title("early", polylogue_model::TitleSource::Generated);
     early.git_branch = Some("main".into());
     early.tool_version = Some("1.0".into());
-    early.repo = Some("https://example.test/early.git".into());
     early.mode = Some("interactive".into());
     let mut late = Session::new(sid("s"), SessionKind::Main);
     late.offer_cwd("/b");
     late.offer_cwd("/a");
     late.offer_title("late", polylogue_model::TitleSource::Generated);
     late.git_branch = Some("dev".into());
-    late.repo = Some("https://example.test/late.git".into());
     late.mode = Some("bg".into());
     let writes = [
         ("in-early", early, prose("s", 1, 1_000, "first")),
@@ -460,7 +412,7 @@ fn two_inputs(early_first: bool) -> Json {
     }
     one(
         &w,
-        "SELECT kind, title, title_source, cwd_json, cwd, branch, harness_version, record_repo, mode FROM session",
+        "SELECT kind, title, title_source, cwd_json, cwd, branch, harness_version, mode FROM session",
     )
 }
 
@@ -471,7 +423,7 @@ fn session_facts_do_not_depend_on_arrival_order() {
     // directories by first use.
     let expected = json!({
         "kind": "subagent", "title": "late", "title_source": "generated",
-        "cwd_json": "[\"/a\",\"/b\"]", "cwd": "/b", "branch": "dev", "harness_version": "1.0", "record_repo": "https://example.test/late.git", "mode": "bg"
+        "cwd_json": "[\"/a\",\"/b\"]", "cwd": "/b", "branch": "dev", "harness_version": "1.0", "mode": "bg"
     });
     assert_eq!(two_inputs(true), expected);
     assert_eq!(two_inputs(false), expected);
@@ -485,7 +437,6 @@ fn session_read_preserves_every_recorded_fact() {
     session.offer_cwd("/first");
     session.offer_cwd("/second");
     session.git_branch = Some("topic".into());
-    session.repo = Some("https://example.test/source.git".into());
     session.tool_version = Some("1.2.3".into());
     session.started = polylogue_model::Timestamp::from_unix_ms(1234);
     session.mode = Some("bg".into());
@@ -866,10 +817,7 @@ fn user_write_served_between_derive_commits() {
     .unwrap()
     .query_object()
     .unwrap();
-    let pause = sender.pause_user_dispatch_for_test(
-        &object.id.to_string(),
-        crate::writer::DispatchStage::BeforeParentCheck,
-    );
+    let pause = crate::fault::pause("write.user_queued", object.id.to_string());
     std::thread::scope(|scope| {
         let deriving = scope.spawn(|| sender.summarize().unwrap());
         // The user write is queued once the derive has committed its first
@@ -892,7 +840,7 @@ fn user_write_served_between_derive_commits() {
 }
 
 #[test]
-fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
+fn a_lookup_answers_for_the_sessions_under_it_and_changes_none_of_their_rows() {
     let mut w = WriterArchive::new();
     for (name, cwd) in [
         ("a", "/r/project/x/sub"),
@@ -904,8 +852,12 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
         s.offer_cwd(cwd);
         w.write_session(s, prose(name, 1, 1_000, "hi"));
     }
-    let state =
-        |w: &WriterArchive| w.rows("SELECT id, repo, commit_number FROM session ORDER BY id");
+    let state = |w: &WriterArchive| {
+        w.rows(&format!(
+            "SELECT id, {} AS repo, commit_number, summary_commit_number FROM session s ORDER BY id",
+            crate::places::attribution::session("s", "repo")
+        ))
+    };
     let before = state(&w);
     // A lookup collector's record, written on an input of its own.
     let mut lookup = crate::fixture::writer::step(
@@ -913,11 +865,11 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
         "repo-lookup",
         "repo-lookup:/r/project/x",
         polylogue_model::Output {
-            repo_lookups: vec![RepoLookup {
-                path: "/r/project/x".into(),
-                remote: Some("https://example.com/x".into()),
-                root_commits: vec!["abc".into()],
-            }],
+            directories: vec![crate::fixture::writer::checkout(
+                "/r/project/x",
+                Some("https://example.com/x"),
+                &["abc"],
+            )],
             ..polylogue_model::Output::default()
         },
         0,
@@ -935,13 +887,15 @@ fn a_changed_lookup_derives_only_the_repository_of_sessions_under_it() {
     lookup.observation = None;
     w.writer.send(lookup).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    // Two sessions lie under the lookup; each runs the repository alone.
+    // Two sessions lie under the lookup.
     w.writer.summarize().unwrap();
     let after = state(&w);
-    let repo = "https://example.com/x";
+    let repo = "example.com/x";
     for (before, after) in before.iter().zip(&after) {
         let under = ["claude-code:a", "claude-code:b"].contains(&after["id"].as_str().unwrap());
-        assert_eq!(after["commit_number"], before["commit_number"], "{after}");
+        for column in ["commit_number", "summary_commit_number"] {
+            assert_eq!(after[column], before[column], "{after}");
+        }
         assert_eq!(
             after["repo"],
             if under { json!(repo) } else { Json::Null },
@@ -1558,7 +1512,7 @@ fn a_moved_ordered_rule_marks_each_behind_session_once_and_skips_a_current_one()
             .prepare(
                 "SELECT s.id, d.name, d.version FROM summary_state d
                  JOIN session s ON s.pk = d.session_pk
-                 WHERE d.name NOT IN ('lineage','session','repository','command_norm','cost')
+                 WHERE d.name NOT IN ('lineage','session','repository','triage','tokens','command_norm','cost')
                  ORDER BY s.id, d.name",
             )
             .unwrap()

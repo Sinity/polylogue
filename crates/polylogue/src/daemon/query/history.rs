@@ -56,20 +56,16 @@ impl<'a> RecordedQuery<'a> {
             ask.why,
             ask.ranking_identity.clone(),
         )?;
-        let accepted = ask
-            .context
-            .invocation()
-            .accepted_request()
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(Failure::internal)?;
         let binding = polylogue_store::selection::bind_execution(
             plan,
             program,
             context,
             query_options,
             ExecutionPresentation::Query,
-            accepted,
+            ask.context
+                .invocation()
+                .accepted_value()
+                .map_err(Failure::internal)?,
         )?;
         Ok(Self::from_binding(
             call.daemon,
@@ -87,17 +83,14 @@ impl<'a> RecordedQuery<'a> {
         binding: ExecutionBinding,
         read_position: ReadPosition,
     ) -> Self {
-        let run = QueryRun {
-            id: polylogue_reading::operation::new_run_id(),
-            query_id: Some(object.id),
-            at: ask.context.invocation().at,
+        let run = ask.context.invocation().begin_run(
+            polylogue_reading::operation::new_run_id(),
+            Some(object.id),
             read_position,
-            machine: ask.context.invocation().machine.clone(),
-            authorship: ask.context.invocation().authorship.clone(),
-            binding: RunBinding::Original {
+            RunBinding::Original {
                 execution: Box::new(binding),
             },
-        };
+        );
         Self {
             daemon,
             context: ask.context.clone(),

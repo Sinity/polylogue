@@ -27,6 +27,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 | `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
 | `page:<name>`, `page:<root>[@<rev>]` | a page by name (resolved to its root), by root, or one revision of its page record ([pages.md](pages.md#the-model)). A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
+| `study:<name>`, `study:<root>[@<rev>]` | a study by name, by root, or one revision of its question ([studies.md](studies.md)) |
 | `@<alias>` | the session a member alias resolves to when the line runs ([pages.md](pages.md#members)); `@` and a name starting with a letter, `all` excepted |
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
 | `file:<path>@<commit>` | a file at a commit, read through git |
@@ -41,8 +42,8 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 The shared `references::local` codec reads and writes these stored forms.
 Polylogue declares each kind's form and checks its domain, including typed
 provider IDs and run IDs, which kinds can hold a span, and which revisions
-and parts can be read. The shared global catalog retains its own web-route
-and locator normalization. In particular, a Polylogue `url:` retains the
+and parts can be read. The shared global catalog retains its own
+locator normalization. In particular, a Polylogue `url:` retains the
 supplied link verbatim, and the tail of a Git `file:` reference keeps the
 commit and any line suffix spelling.
 
@@ -62,7 +63,7 @@ reference   = kind ":" body
 session id  = origin ":" native            ; origin has no ':', so both split at the first ':'
 message:    = msg-id [ ".." msg-id ]       ; msg-id escapes a '.' followed by '.' or ending the ID
 tool:       = session-id{#} "#" call-id    ; call-id as written
-annotation: = root{@#} [ "@" rev{#} ]      ; also page:, role:
+annotation: = root{@#} [ "@" rev{#} ]      ; also page:, study:, role:
 alternate:  = root{@#} [ "@" rev{#} ] [ "#" n ]
 query:      = key{(} [ "(" name{=,} "=" value{,} *( "," name{=,} "=" value{,} ) ")" ]
 result:     = id{#} [ "#" n ]
@@ -90,7 +91,7 @@ Query and read preparation match provider conversation URLs through the shared `
 |---|---|
 | `latest` | the most recently active main session that meets the line's other session conditions, never the caller |
 | `self` | the calling session |
-| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and the repository names recorded there; also as a value, `repo:here` and `cwd:here` |
+| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and every session that recorded a directory of a repository recorded there or worked in one; also as a value, `repo:here`, `project:here` and `cwd:here` |
 
 `latest` and `self` resolve when the line runs, so a saved query using them follows new sessions. A caller with no session of its own (a person's shell) has no `self`, and a line using it is refused `not_found` with that reason.
 

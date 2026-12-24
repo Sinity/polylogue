@@ -12,13 +12,14 @@ use rusqlite::Connection;
 /// nano-USD, priced under the reading's catalog (`{cost}`, [`crate::cost`]);
 /// an unknown value is NULL, never 0. `{title}` stands for the
 /// session's displayed title ([`crate::session_sql::display_title`]),
+/// `{repo}` for the repository it mostly worked in,
 /// `{conflict}` whether annotation `a` is in conflict
 /// ([`crate::annotations::sql::in_conflict`], the rule queries use).
 pub const VIEWS: &[(&str, &str)] = &[
     (
         "v1_sessions",
         "SELECT s.id, s.origin, s.kind, {title} AS title, \
-         s.cwd, s.repo, s.branch, s.harness, s.started_at, s.last_active_at \
+         s.cwd, {repo} AS repo, s.branch, s.harness, s.started_at, s.last_active_at \
          FROM main.session s WHERE s.has_transcript = 1",
     ),
     (
@@ -66,6 +67,7 @@ pub fn create(conn: &Connection) -> rusqlite::Result<()> {
 pub(crate) fn filled(query: &str) -> String {
     query
         .replace("{title}", &crate::session_sql::display_title("s"))
+        .replace("{repo}", &crate::places::attribution::session("s", "repo"))
         .replace("{conflict}", &crate::annotations::sql::in_conflict("a"))
         .replace("{cost}", crate::cost::COST)
 }

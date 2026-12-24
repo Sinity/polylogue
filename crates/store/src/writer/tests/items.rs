@@ -81,6 +81,37 @@ fn message(id: &str, role: Role, text: &str) -> Message {
 }
 
 #[test]
+fn an_unrecorded_eviction_and_an_empty_one_stay_apart_when_stored() {
+    for evicted in [None, Some(Vec::new())] {
+        let w = test_archive();
+        let mut input = batch("boundary", Route::Live, 0, vec![], &["s"]);
+        input.parse[0].output.push_event(Event {
+            range: Some((0, 1)),
+            ..Event::new(
+                Some(sid("s")),
+                "compaction",
+                None,
+                serde_json::to_value(polylogue_model::CompactionBoundary {
+                    evicted: evicted.clone(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+        });
+        w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let boundaries: Vec<_> = stored(&w, "s")
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.compaction)
+            .collect();
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].evicted, evicted);
+        assert_matches_rows(&w, "s");
+    }
+}
+
+#[test]
 fn identical_lower_priority_messages_leave_items_unchanged() {
     let w = test_archive();
     let messages: Vec<_> = (0..256)

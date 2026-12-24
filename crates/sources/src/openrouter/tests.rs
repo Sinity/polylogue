@@ -209,19 +209,14 @@ fn content_parts_become_the_message_text() {
 }
 
 /// `messages` is an object keyed by message ID, and its declaration says so,
-/// so the wire-shape report shows no type change for it.
+/// so it is no unexpected type.
 #[test]
 fn the_message_map_is_declared_as_the_object_it_is() {
     let step = parse(&room(json!({
         "m1": {"id": "m1", "type": "user", "content": "hi", "createdAt": "2025-08-04T20:00:00.000Z"}
     })));
-    let shape =
-        &step.counts.wire_shapes[&serde_json::to_string(&("document", "/messages")).unwrap()];
-    assert!(shape.types.contains_key("object"), "{shape:?}");
-    assert!(
-        shape.expected.iter().any(|kind| kind == "object"),
-        "{shape:?}"
-    );
+    let messages = |field: &polylogue_model::UnexpectedField| field.path == "/messages";
+    assert!(!step.counts.unexpected_fields.iter().any(messages));
 }
 
 /// A newer room export lists each message's parts as items held in the

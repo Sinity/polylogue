@@ -39,6 +39,14 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{r}.id").custom(custom::request),
             AnnotationsLinksTo = f(Annotations,"links_to",Special,"").reference_argument()
                 => Rule::NONE.custom(custom::links_to),
+            AnnotationsScope = sp(Annotations,"scope","what it belongs to: study:NAME, repo:NAME, cwd:PATH or page:NAME").reference_argument()
+                => Rule::NONE.custom(custom::scope).sql("(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM authored.annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'scope' ORDER BY nt.ref))"),
+            AnnotationsRestsOn = sp(Annotations,"rests_on","what was built on a reference: derived from it, citing it or naming it as evidence, directly or through other records").reference_argument()
+                => Rule::NONE.custom(custom::rests_on),
+            AnnotationsBasisOf = sp(Annotations,"basis_of","what a record rests on, directly or through other records").reference_argument()
+                => Rule::NONE.custom(custom::basis_of),
+            AnnotationsStanding = v(Annotations,"standing",&STANDINGS,"stands; undermined: it rests on a record that was withdrawn, rejected or challenged; challenged, rejected, withdrawn or replaced itself")
+                => Rule::NONE.sql_fn(|a| annotation_sql::standing(&a.row)),
             AnnotationsAnswered = f(Annotations,"answered",Bool,"")
                 => Rule::NONE.sql_fn(|a| session_sql::answered(&a.row)),
             AnnotationsOpen = f(Annotations,"open",Bool,"")
@@ -500,7 +508,15 @@ macro_rules! polylogue_field_declarations {
             SessionsTitle = f(Sessions, "title", Substring, "the displayed title")
                 => Rule::NONE.sql_fn(sessions_title),
             SessionsRepo = sp(Sessions, "repo", "the repository: name, owner/name or URL")
-                => Rule::NONE.custom(custom::repo).sql("{s}.repo"),
+                => Rule::NONE.custom(custom::repo).sql_fn(|a| places::session(&a.s, "repo")),
+            SessionsRepoBasis = v(
+                    Sessions,
+                    "repo_basis",
+                    &["record", "nearest", "unknown"],
+                    "how the shown repository is known: a record of that time, or the nearest one",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.sql_fn(|a| places::session_basis(&a.s)),
             SessionsBranch = f(Sessions, "branch", Match, "the git branch, as recorded")
                 => Rule::NONE.sql("{s}.branch"),
             SessionsCommit = sp(
@@ -647,13 +663,6 @@ macro_rules! polylogue_field_declarations {
                     "other working, waiting or idle sessions in the same repository, or the same working directory without one",
                 )
                 => Rule::NONE.sql_clock(sessions_peers),
-            SessionsRepoRoot = f(
-                    Sessions,
-                    "repo_root",
-                    Prefix,
-                    "the repository's identity: its root commit hash, when found",
-                )
-                => Rule::NONE.sql("{s}.repo_root"),
             SessionsHarness = f(
                     Sessions,
                     "harness",
@@ -665,8 +674,18 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::model).sql(
                         "(SELECT x.model FROM message x WHERE x.session_pk = {s}.pk AND x.model IS NOT NULL GROUP BY x.model ORDER BY count(*) DESC LIMIT 1)",
                     ),
-            SessionsProject = sp(Sessions, "project", "the name in a project:NAME session tag")
-                => Rule::NONE.custom(custom::project),
+            SessionsProject = sp(
+                    Sessions,
+                    "project",
+                    "a project it worked in: a repository or directory name, or a path",
+                )
+                => Rule::NONE.custom(custom::project).sql_fn(|a| places::session(&a.s, "project")),
+            SessionsStartedIn = sp(
+                    Sessions,
+                    "started_in",
+                    "the project its tree's root session started in",
+                )
+                => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             SessionsTag = sp(
                     Sessions,
                     "tag",
@@ -780,9 +799,16 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "output_tokens",
                     Number,
-                    "summed over own model responses; unknown when none reports it",
+                    "without reasoning_tokens; summed over own model responses; unknown when none reports it",
                 )
                 => Rule::NONE.sql_fn(sessions_output_tokens),
+            SessionsReasoningTokens = f(
+                    Sessions,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens, summed over own model responses; unknown when none reports it",
+                )
+                => Rule::NONE.sql_fn(sessions_reasoning_tokens),
             SessionsCacheReadTokens = f(
                     Sessions,
                     "cache_read_tokens",
@@ -801,9 +827,16 @@ macro_rules! polylogue_field_declarations {
                     Sessions,
                     "cost",
                     Money,
-                    "own cost; unknown when nothing is priced",
+                    "own cost; a lower bound when unpriced_responses is above 0; unknown when nothing is priced",
                 )
                 => Rule::NONE.sql_fn(sessions_cost),
+            SessionsUnpricedResponses = f(
+                    Sessions,
+                    "unpriced_responses",
+                    Number,
+                    "own responses without a price",
+                )
+                => Rule::NONE.sql_fn(sessions_unpriced_responses),
             SessionsTreeCost = f(
                     Sessions,
                     "tree_cost",
@@ -811,6 +844,13 @@ macro_rules! polylogue_field_declarations {
                     "own cost plus every session below in the subagent tree",
                 )
                 => Rule::NONE.sql_fn(sessions_tree_cost),
+            SessionsTreeUnpricedResponses = f(
+                    Sessions,
+                    "tree_unpriced_responses",
+                    Number,
+                    "responses without a price in the session and every session below in the subagent tree",
+                )
+                => Rule::NONE.sql_fn(sessions_tree_unpriced_responses),
             SessionsWallSpan = f(
                     Sessions,
                     "wall_span",
@@ -914,6 +954,26 @@ macro_rules! polylogue_field_declarations {
                 )
                 => Rule::NONE.sql("{m}.prompt_kind"),
             MessagesModel = f(Messages, "model", Match, "the model that wrote it") => Rule::NONE.sql("{m}.model"),
+            MessagesWorkedIn = sp(
+                    Messages,
+                    "worked_in",
+                    "for model responses: the project worked on; several share one response",
+                )
+                => Rule::NONE.custom(custom::worked_in).sql_fn(|a| places::response(&a.m, &a.s)),
+            MessagesWorkBasis = v(
+                    Messages,
+                    "work_basis",
+                    &["stated", "command", "same_turn", "carried", "start", "unknown"],
+                    "how worked_in is known: its own calls, paths in its commands, the turn's, an earlier turn's, or the starting directory",
+                )
+                .stored_unknown("unknown")
+                => Rule::NONE.sql_fn(|a| places::response_basis(&a.m, &a.s)),
+            MessagesStartedIn = sp(
+                    Messages,
+                    "started_in",
+                    "the project its session's tree started in",
+                )
+                => Rule::NONE.custom(custom::started_in).sql_fn(|a| places::started_in(&a.s)),
             MessagesAt = f(Messages, "at", Time, "provider time") => Rule::NONE.sql("{m}.at"),
             MessagesFirstSeen = f(
                     Messages,
@@ -946,7 +1006,15 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::has),
             MessagesWords = f(Messages, "words", Number, "words in its text") => Rule::NONE.sql("{m}.words"),
             MessagesInputTokens = f(Messages, "input_tokens", Number, "") => Rule::NONE.sql("{m}.input_tokens"),
-            MessagesOutputTokens = f(Messages, "output_tokens", Number, "") => Rule::NONE.sql("{m}.output_tokens"),
+            MessagesOutputTokens = f(Messages, "output_tokens", Number, "without reasoning_tokens")
+                => Rule::NONE.sql("{m}.output_tokens"),
+            MessagesReasoningTokens = f(
+                    Messages,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql("{m}.reasoning_tokens"),
             MessagesCacheReadTokens = f(Messages, "cache_read_tokens", Number, "")
                 => Rule::NONE.sql("{m}.cache_read_tokens"),
             MessagesCacheWriteTokens = f(Messages, "cache_write_tokens", Number, "")
@@ -976,6 +1044,8 @@ macro_rules! polylogue_field_declarations {
             MessagesOutput = sp(Messages, "output", "words in tool output") => Rule::NONE.custom(custom::output),
             MessagesThinking = sp(Messages, "thinking", "words in thinking")
                 => Rule::NONE.custom(custom::thinking),
+            BlocksId = f(Blocks, "id", Special, "the block as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('block',{m}.id,{b}.position)").custom(custom::block_id),
             BlocksMessage = f(
                     Blocks,
                     "message",
@@ -1008,6 +1078,8 @@ macro_rules! polylogue_field_declarations {
                     "before the instant or through the logical day",
                 )
                 => Rule::NONE.custom(custom::until),
+            ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsMessage = f(
                     ToolCalls,
                     "message",
@@ -1048,6 +1120,18 @@ macro_rules! polylogue_field_declarations {
                     "a file path in the arguments (substring)",
                 )
                 => Rule::NONE.custom(custom::tool_call_text).sql("{t}.path"),
+            ToolCallsRepo = sp(
+                    ToolCalls,
+                    "repo",
+                    "a repository the call names, else its response's: name, owner/name or URL",
+                )
+                => Rule::NONE.custom(custom::repo).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "repo")),
+            ToolCallsProject = sp(
+                    ToolCalls,
+                    "project",
+                    "a project the call names, else its response's",
+                )
+                => Rule::NONE.custom(custom::project).sql_fn(|a| places::call(&a.t, &a.m, &a.s, "project")),
             ToolCallsOutcome = v(
                     ToolCalls,
                     "outcome",
@@ -1190,9 +1274,9 @@ macro_rules! polylogue_field_declarations {
             SessionLinksCopiesPrefix = f(SessionLinks, "copies_prefix", Bool, "the child holds a copy of the parent's prefix")
                 => Rule::NONE.sql("{r}.copies_prefix"),
             SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
-                => Rule::NONE.custom(custom::link_parent).sql("{r}.parent_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.parent_id"),
             SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)
-                => Rule::NONE.custom(custom::link_child).sql("{r}.child_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.child_id"),
             SessionLinksPending = f(SessionLinks, "pending", Bool, "the parent is not in the archive")
                 => Rule::NONE.sql("(NOT EXISTS (SELECT 1 FROM session lp WHERE lp.id = {r}.parent_id))"),
             SessionLinksEvidence = f(
@@ -1311,7 +1395,7 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::until),
             DeliveriesId = f(Deliveries, "id", Prefix, "").reference(Deliveries) => Rule::NONE.sql("{r}.id"),
             DeliveriesRecipient = sp(Deliveries, "recipient", "the receiving session").reference(Sessions)
-                => Rule::NONE.custom(custom::recipient).sql("{r}.recipient_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.recipient_id"),
             DeliveriesEvent = v(
                     Deliveries,
                     "event",
@@ -1357,7 +1441,7 @@ macro_rules! polylogue_field_declarations {
                     "session",
                     "the session the interval belongs to",
                 )
-                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+                => Rule::NONE.custom(custom::session_id).sql("{s}.id"),
             LiveIntervalsAspect = v(
                     LiveIntervals,
                     "aspect",
@@ -1395,7 +1479,7 @@ macro_rules! polylogue_field_declarations {
                     "session",
                     "the session whose process tree it is in",
                 )
-                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+                => Rule::NONE.custom(custom::session_id).sql("{s}.id"),
             ProcessesBootId = f(Processes, "boot_id", Match, "the boot it ran in")
                 => Rule::NONE.sql("{r}.boot_id"),
             ProcessesPid = f(Processes, "pid", Number, "") => Rule::NONE.sql("{r}.pid"),
@@ -1547,7 +1631,15 @@ macro_rules! polylogue_field_declarations {
             TurnsErrors = f(Turns, "errors", Number, "tool calls with outcome error")
                 => Rule::NONE.sql("{r}.errors"),
             TurnsInputTokens = f(Turns, "input_tokens", Number, "") => Rule::NONE.sql("{r}.input_tokens"),
-            TurnsOutputTokens = f(Turns, "output_tokens", Number, "") => Rule::NONE.sql("{r}.output_tokens"),
+            TurnsOutputTokens = f(Turns, "output_tokens", Number, "without reasoning_tokens")
+                => Rule::NONE.sql("{r}.output_tokens"),
+            TurnsReasoningTokens = f(
+                    Turns,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql("{r}.reasoning_tokens"),
             TurnsCost = f(Turns, "cost", Money, "") => Rule::NONE.sql("{r}.cost_nusd"),
             TurnsCostComplete = f(Turns, "cost_complete", Bool, "Every own model response in the turn has a known cost")
                 => Rule::NONE.sql("{r}.cost_complete"),
@@ -1567,6 +1659,107 @@ macro_rules! polylogue_field_declarations {
                     "a current correction note targets the turn's answer",
                 )
                 => Rule::NONE.sql_fn(turns_corrected),
+            OrdersId = f(
+                    Orders,
+                    "id",
+                    Prefix,
+                    "the instruction's message ID",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{r}.id"),
+            OrdersFrom = f(
+                    Orders,
+                    "from",
+                    Prefix,
+                    "the session whose agent started this one",
+                )
+                .reference(Sessions)
+                => Rule::NONE.sql_fn(orders::from_session),
+            OrdersStart = f(
+                    Orders,
+                    "start",
+                    Time,
+                    "when the instruction was given",
+                )
+                => Rule::NONE.sql("{r}.at"),
+            OrdersEnd = f(
+                    Orders,
+                    "end",
+                    Time,
+                    "the latest time of any message before the next instruction",
+                )
+                => Rule::NONE.sql_fn(orders::end),
+            OrdersModel = f(
+                    Orders,
+                    "model",
+                    Match,
+                    "the model of the order's latest response",
+                )
+                => Rule::NONE.sql_fn(orders::model),
+            OrdersAnswer = f(
+                    Orders,
+                    "answer",
+                    Prefix,
+                    "the order's latest response with text",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql_fn(orders::answer),
+            OrdersToolCalls = f(
+                    Orders,
+                    "tool_calls",
+                    Number,
+                    "",
+                )
+                => Rule::NONE.sql_fn(orders::tool_calls),
+            OrdersErrors = f(
+                    Orders,
+                    "errors",
+                    Number,
+                    "tool calls with outcome error",
+                )
+                => Rule::NONE.sql_fn(orders::errors),
+            OrdersInputTokens = f(
+                    Orders,
+                    "input_tokens",
+                    Number,
+                    "",
+                )
+                => Rule::NONE.sql_fn(orders::input_tokens),
+            OrdersOutputTokens = f(
+                    Orders,
+                    "output_tokens",
+                    Number,
+                    "without reasoning_tokens",
+                )
+                => Rule::NONE.sql_fn(orders::output_tokens),
+            OrdersReasoningTokens = f(
+                    Orders,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql_fn(orders::reasoning_tokens),
+            OrdersCost = f(
+                    Orders,
+                    "cost",
+                    Money,
+                    "the session's cost from this instruction to the next; its orders add up to it",
+                )
+                => Rule::NONE.sql_fn(orders::cost),
+            OrdersCostComplete = f(
+                    Orders,
+                    "cost_complete",
+                    Bool,
+                    "Every own model response in the order has a known cost",
+                )
+                => Rule::NONE.sql_fn(orders::cost_complete),
+            OrdersUnpricedResponses = f(
+                    Orders,
+                    "unpriced_responses",
+                    Number,
+                    "Own responses in the order without a price",
+                )
+                => Rule::NONE.sql_fn(orders::unpriced_responses),
         }
     };
 }

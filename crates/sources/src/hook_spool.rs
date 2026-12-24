@@ -30,7 +30,7 @@
 use polylogue_model::JsonExt;
 /// Shared kind-name normalization, also used by Codex's rollout reader.
 /// Keep the published part name so unchanged Codex readings stay current.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("hook-spool", 3);
 /// Hook-file framing and envelope interpretation, used only by the spool reader.
 pub const ENVELOPE_PART: crate::origin::ParserPart =
     crate::origin::ParserPart::new("hook-envelope", 1);
@@ -41,7 +41,7 @@ use crate::fields::{Fields, Rule};
 use crate::lines::{NoState, Record};
 use crate::parse::{Output, Parse, Parser};
 use crate::{RecordOutcome, Records};
-use polylogue_model::{Event, Json};
+use polylogue_model::{DirectoryStatement, DirectoryWas, Event, Json, RepositoryIdentity};
 use std::path::Path;
 
 pub const ORIGIN: &str = "hook-spool";
@@ -153,10 +153,7 @@ static FIELDS: Fields = Fields::new(
             "terminal_identity",
             Rule::Kept("stated terminal adapter identity"),
         ),
-        (
-            "repository",
-            Rule::Kept("repository named by the Git configuration"),
-        ),
+        ("repository", Rule::Read(T::String)),
         ("boot_id", Rule::Kept("the source boot identity")),
         (
             "unstated",
@@ -235,6 +232,55 @@ impl HookSpool {
     }
 }
 
+/// What a line's Git identity says of directories: the one the hook ran in
+/// is in a checkout of the repository, and the one above a common `.git`
+/// directory is its main checkout.
+fn state_directories(value: &Json, at: Option<polylogue_model::Timestamp>, out: &mut Output) {
+    let (Some(identity), Some(cwd)) = (
+        value.get("git_identity"),
+        value.pointer("/payload/cwd").and_then(Json::as_str),
+    ) else {
+        return;
+    };
+    let repository = RepositoryIdentity {
+        remote: value.text("repository").map(str::to_owned),
+        root_commits: identity
+            .array("root_commits")
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .map(str::to_owned)
+            .collect(),
+    };
+    let main = identity
+        .text("common_dir")
+        .and_then(|common| common.strip_suffix("/.git"))
+        .filter(|main| !main.is_empty());
+    if let Some(main) = main {
+        out.directories.push(DirectoryStatement {
+            path: main.to_owned(),
+            at,
+            until: None,
+            was: DirectoryWas::Checkout {
+                repository: repository.clone(),
+                main: None,
+            },
+        });
+    }
+    // Below the main checkout its own statement answers.
+    if main.is_none_or(|main| !Path::new(cwd).starts_with(main)) {
+        out.directories.push(DirectoryStatement {
+            path: cwd.to_owned(),
+            at,
+            until: None,
+            was: DirectoryWas::Inside {
+                repository,
+                main: main.map(str::to_owned),
+            },
+        });
+    }
+}
+
 impl Parser for HookSpool {
     type ParserState = NoState;
 
@@ -293,6 +339,7 @@ impl Parser for HookSpool {
             return RecordOutcome::unreadable("unusable provider or session ID");
         };
         let at = self.time(value);
+        state_directories(value, at.map(|at| at.timestamp()), out);
         let mut data = match value.get("payload") {
             Some(Json::Object(map)) => Json::Object(map.clone()),
             Some(Json::Null) | None => Json::Object(Default::default()),

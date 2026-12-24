@@ -1,36 +1,29 @@
 //! Fixture reads of the original observation at a source location.
 use super::Reader;
 use crate::Result;
-use crate::input_rows::{ObservationEffect, ObservationRow};
-use crate::source_read::SourceSelector;
 use rusqlite::{OptionalExtension, params};
 
-type SeenColumns = (String, Option<i64>, Option<i64>, Option<i64>);
-
 impl Reader<'_> {
-    /// Last recorded observation for a fixture's exact source and origin.
+    /// The last observation of an origin's file at this exact path: its
+    /// input, its ID and the machine's name then.
     #[cfg(any(test, feature = "fixture"))]
     pub fn last_source_observation(
         &self,
-        selector: SourceSelector,
-    ) -> Result<Option<(String, ObservationRow)>> {
-        let conn = self.conn()?;
-        let found: Option<(String, ObservationRow, SeenColumns)> = conn.query_row(
-            "SELECT o.input,o.id,o.machine,o.host,o.path_bytes,o.kind,o.revision,o.chain,o.length,o.file_device,o.file_inode,o.file_length,o.file_mtime_ns,o.file_ctime_ns,o.polylogue_version,o.seen_at,o.details_json FROM inputs.observation o JOIN inputs.input i ON i.id=o.input WHERE i.origin=?1 AND o.machine=?2 AND o.path_bytes=?3 ORDER BY o.id DESC LIMIT 1",
-            params![selector.origin,selector.machine,selector.path_bytes],
-            |row| Ok((row.get(0)?,ObservationRow {
-                id:row.get(1)?,machine:row.get(2)?,host:row.get(3)?,path_bytes:row.get(4)?,seen:ObservationEffect::Deleted,device:row.get(9)?,inode:row.get(10)?,size:row.get(11)?,mtime_ns:row.get(12)?,ctime_ns:row.get(13)?,polylogue_version:row.get(14)?,seen_at:row.get(15)?,details_json:row.get(16)?,container:None,
-            },(row.get(5)?,row.get(6)?,row.get(7)?,row.get(8)?))),
-        ).optional()?;
-
-        found
-            .map(
-                |(input, mut observation, (class, revision, chain, length))| {
-                    observation.seen =
-                        ObservationEffect::from_columns(&class, revision, chain, length)?;
-                    Ok((input, observation))
-                },
+        origin: &str,
+        machine: &str,
+        path: &std::path::Path,
+    ) -> Result<Option<(String, String, Option<String>)>> {
+        let found = self
+            .conn()?
+            .query_row(
+                "SELECT o.input, o.id, o.host FROM inputs.observation o
+                 JOIN inputs.input i ON i.id = o.input
+                 WHERE i.origin = ?1 AND o.machine = ?2 AND o.path_bytes = ?3
+                 ORDER BY o.id DESC LIMIT 1",
+                params![origin, machine, path.as_os_str().as_encoded_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .transpose()
+            .optional()?;
+        Ok(found)
     }
 }

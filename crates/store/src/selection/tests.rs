@@ -97,7 +97,7 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
     let mut refs = vec![];
     let mut after = None;
     reader
-        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, |row| {
             refs.push(row.target.unwrap().to_string());
             after = Some(row.position);
             Ok(ControlFlow::Break(()))
@@ -110,7 +110,6 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
             after
                 .as_ref()
                 .map_or(crate::read::VisitFrom::First, crate::read::VisitFrom::After),
-            None,
             |row| {
                 refs.push(row.target.unwrap().to_string());
                 Ok(ControlFlow::Continue(()))
@@ -129,7 +128,7 @@ pub(super) fn all_rows(
 ) -> Vec<SelectionRow> {
     let mut rows = Vec::new();
     reader
-        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })
@@ -287,7 +286,6 @@ fn selected_reference_survives_and_membership_keeps_offset() {
             .selection_contains(
                 &prepared,
                 &Reference::Message(MessageId::parse("test:two:m").unwrap()),
-                None,
             )
             .unwrap()
     );
@@ -296,7 +294,6 @@ fn selected_reference_survives_and_membership_keeps_offset() {
             .selection_contains(
                 &prepared,
                 &Reference::Message(MessageId::parse("test:three:m").unwrap()),
-                None,
             )
             .unwrap()
     );
@@ -476,7 +473,7 @@ fn model_authored_user_task_does_not_answer_a_turn() {
         let mut rows = vec![];
         let selection = reader.prepare_query_selection("turns", &options).unwrap();
         reader
-            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::First, |row| {
                 rows.push(row.values);
                 Ok(ControlFlow::Continue(()))
             })
@@ -1387,55 +1384,6 @@ fn session_response_fields_reach_event_only_sessions_by_exact_reference() {
     assert!(grouped[1].value.is_null());
     assert!(grouped[2].value.is_null());
     assert_eq!(grouped[3].value, true);
-}
-
-#[test]
-fn unlimited_session_response_fields_share_the_message_scan() {
-    use crate::fixture::writer::{message, sid};
-    use crate::read::limit::ReadLimit;
-    use std::time::Instant;
-
-    let mut f = WriterArchive::new();
-    f.write(
-        "long",
-        (1..=4096)
-            .map(|n| {
-                let mut m = message(&format!("m{n}"), "long", Role::Assistant, n, vec![]);
-                m.model = Some("claude-3-haiku-20240307".into());
-                m.usage.input = Some(3);
-                m.usage.output = Some(5);
-                m
-            })
-            .collect(),
-    );
-    let pool = f.reads().unwrap();
-    let clock = options().clock;
-    let id = sid("long");
-    let limit = ReadLimit::without_deadline(Default::default());
-    limit.scope(|| {
-        let reader = pool.reader().unwrap();
-        let measured = |grouped: bool| {
-            let start = limit.sqlite_steps();
-            let began = Instant::now();
-            let values = if grouped {
-                reader.session_fields(&id, SESSION_RESPONSE_FIELDS, &clock).unwrap()
-            } else {
-                SESSION_RESPONSE_FIELDS.iter().flat_map(|name| {
-                    reader.session_fields(&id, &[*name], &clock).unwrap()
-                }).collect()
-            };
-            (values, limit.sqlite_steps() - start, began.elapsed())
-        };
-        // Warm both statement sets before comparing the same pinned rows.
-        measured(false);
-        measured(true);
-        let (listing, separate, before) = measured(false);
-        let (header, together, after) = measured(true);
-        assert_eq!(header, listing);
-        assert_eq!(header.len(), 4);
-        eprintln!("4096 responses: separate {separate} steps in {before:?}, together {together} steps in {after:?}");
-        assert!(together * 3 < separate * 2, "{together} vs {separate} steps");
-    });
 }
 
 #[test]

@@ -26,22 +26,21 @@ impl Program {
         self.statements.members(self.counts_near)
     }
 
-    /// Resolve semantic ranking once, with the same notes for listings and parses.
+    /// Resolve semantic ranking once, with the same notes for listings and
+    /// parses. A `similar:` query without a provider is refused.
     pub fn ranking(
         &mut self,
         reader: &Reader<'_>,
         near: Option<&crate::selection::NearFn<'_>>,
-    ) -> Result<Option<std::sync::Arc<crate::vectors::Similarity>>, StoreError> {
+    ) -> Result<(), StoreError> {
         let Some(request) = &self.near else {
-            return Ok(None);
+            return Ok(());
         };
-        let result = match near {
-            Some(near) => near(&request.text),
-            None => Err(polylogue_model::Reason::EmbeddingsOff {}.into()),
-        };
+        let near = near.ok_or(polylogue_model::Reason::EmbeddingsOff {})?;
+        let result = near(&request.text);
         reader.check()?;
-        match result {
-            Ok(similarity) => Ok(Some(similarity)),
+        self.similarity = Some(match result {
+            Ok(similarity) => similarity,
             Err(crate::StoreError::Refused(
                 reason @ (polylogue_model::Reason::EmbeddingsOff {}
                 | polylogue_model::Reason::EmbeddingStore { .. }
@@ -62,32 +61,29 @@ impl Program {
                     "rows are ordered by time and unranked"
                 };
                 self.incomplete.push(format!("{reason}; {order}"));
-                Ok(Some(std::sync::Arc::new(
-                    crate::vectors::Similarity::unknown(),
-                )))
+                std::sync::Arc::new(crate::vectors::Similarity::unknown())
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        });
+        Ok(())
     }
 }
 
 impl Reader<'_> {
-    /// Ranking and calendar inputs are injected; this never chooses a provider.
+    /// Runs `run` under the program's clock and its resolved ranking.
     pub fn with_query_context<T, E>(
         &self,
         program: &Program,
-        near: Option<&crate::selection::NearFn<'_>>,
         run: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<StoreError>,
     {
         self.with_clock(&program.clock, || {
-            if let Some(request) = &program.near {
-                let near = near.ok_or_else(|| {
+            if program.near.is_some() {
+                let similarity = program.similarity.clone().ok_or_else(|| {
                     E::from(StoreError::from(polylogue_model::Reason::EmbeddingsOff {}))
                 })?;
-                let similarity = near(&request.text).map_err(E::from)?;
                 crate::read::limit::ReadLimit::set_stage("similarity");
                 let params = crate::selection::values(&program.params);
                 // A selection larger than its best texts are likely to
@@ -118,7 +114,7 @@ impl Reader<'_> {
                     self.rank_selection(&similarity, &program.statements.members(true), &params)
                         .map_err(E::from)?;
                 }
-                self.with_similarity(similarity, run)
+                self.with_similarity(Some(similarity), run)
             } else {
                 run()
             }
@@ -129,7 +125,6 @@ impl Reader<'_> {
     pub fn visit_query_values<E>(
         &self,
         program: &Program,
-        near: Option<&crate::selection::NearFn<'_>>,
         mut visit: impl FnMut(Value) -> Result<std::ops::ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
@@ -137,7 +132,7 @@ impl Reader<'_> {
     {
         self.validate_selection(program).map_err(E::from)?;
         let scope = self.scope_token();
-        self.with_query_context(program, near, || {
+        self.with_query_context(program, || {
             self.visit_page(program, None, None, false, -1, |mut row| {
                 scope.check()?;
                 present(program, &mut row)?;
@@ -164,32 +159,9 @@ impl Reader<'_> {
         after: Option<&[Value]>,
         served: Option<u64>,
     ) -> Result<QueryPage, StoreError> {
-        self.validate_selection(program)?;
-        if program.page_size == 0 {
-            return Err(StoreError::selection(
-                polylogue_model::Code::BadRequest,
-                "page size must be positive",
-            ));
-        }
-        self.with_clock(&program.clock, || {
-            crate::read::limit::ReadLimit::set_stage("page");
-            let mut rows = Vec::new();
-            self.visit_page(
-                program,
-                after,
-                served,
-                false,
-                i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
-                |row| {
-                    rows.push(row);
-                    Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
-                },
-            )?;
-            let more = rows.len() as u64 > program.page_size;
-            rows.truncate(usize::try_from(program.page_size).unwrap_or(usize::MAX));
-            Ok(QueryPage { rows, more })
-        })
+        self.page_beside(program, after, served, false)
     }
+
     /// The page that ends just before the row whose order values are
     /// `before`: the rows a listing showed ahead of that row, in the
     /// listing's order. `more` says rows remain before the page.
@@ -197,6 +169,19 @@ impl Reader<'_> {
         &self,
         program: &Program,
         before: &[Value],
+    ) -> Result<QueryPage, StoreError> {
+        let mut page = self.page_beside(program, Some(before), None, true)?;
+        // Read nearest first; a page lists its rows in the listing's order.
+        page.rows.reverse();
+        Ok(page)
+    }
+
+    fn page_beside(
+        &self,
+        program: &Program,
+        at: Option<&[Value]>,
+        served: Option<u64>,
+        reverse: bool,
     ) -> Result<QueryPage, StoreError> {
         self.validate_selection(program)?;
         if program.page_size == 0 {
@@ -210,9 +195,9 @@ impl Reader<'_> {
             let mut rows = Vec::new();
             self.visit_page(
                 program,
-                Some(before),
-                None,
-                true,
+                at,
+                served,
+                reverse,
                 i64::try_from(program.page_size.saturating_add(1)).unwrap_or(i64::MAX),
                 |row| {
                     rows.push(row);
@@ -221,8 +206,6 @@ impl Reader<'_> {
             )?;
             let more = rows.len() as u64 > program.page_size;
             rows.truncate(usize::try_from(program.page_size).unwrap_or(usize::MAX));
-            // Read nearest first; a page lists its rows in the listing's order.
-            rows.reverse();
             Ok(QueryPage { rows, more })
         })
     }
@@ -449,6 +432,19 @@ impl Reader<'_> {
         let counted = self.with_clock(&program.clock, || {
             self.query_counts(&sql, &values(&program.params))
         })?;
+        self.keep_count(key, counted)?;
+        Ok(counted)
+    }
+
+    /// Keeps the count of a query whose first page held every row, as
+    /// [`Self::query_count`] would have found it, for
+    /// [`Self::counted_query`]. The program ranks nothing by similarity.
+    pub fn page_counted(&self, program: &Program, count: u64) -> Result<(), StoreError> {
+        let (key, _) = self.count_key(program)?;
+        self.keep_count(key, (count, 0))
+    }
+
+    fn keep_count(&self, key: blake3::Hash, counted: (u64, u64)) -> Result<(), StoreError> {
         let mut cache = self
             .count_cache()
             .lock()
@@ -459,7 +455,7 @@ impl Reader<'_> {
             }
             cache.entries.push_back((key, counted));
         }
-        Ok(counted)
+        Ok(())
     }
 
     /// Visit the rows of one page in order: at most `limit` rows (all for
@@ -1096,6 +1092,14 @@ impl Program {
         self.shape == super::Shape::Rows
             && (!self.snippet_terms.is_empty() || !self.attach.is_empty())
     }
+
+    /// Whether the query's rows have a snippet beside their columns.
+    pub fn gives_snippets(&self) -> bool {
+        use polylogue_query::ast::Unit;
+        self.shape == super::Shape::Rows
+            && !self.snippet_terms.is_empty()
+            && matches!(self.unit, Unit::Sessions | Unit::Messages)
+    }
 }
 
 /// Attach the evidence of this page while its raw hit and parent keys exist.
@@ -1115,35 +1119,39 @@ pub fn enrich(
 /// Native evidence by page index, independent of projected column names.
 pub type PageHits = std::collections::BTreeMap<usize, polylogue_model::Reference>;
 
-/// One snippet per row when the query has positive text terms, ranked or
-/// not (an `OR` of words selects without ranking).
+/// Each row's snippet, ranked or not (an `OR` of words selects without
+/// ranking): from text holding the terms of every side the query combines,
+/// else from the first side with a text of the row. A row with no such text
+/// has a null snippet.
 pub fn snippets(
     reader: &Reader<'_>,
     program: &Program,
     rows: &mut [Value],
 ) -> Result<PageHits, StoreError> {
     let mut hits = PageHits::new();
-    let queries = [SnippetIndex::Prose, SnippetIndex::Output]
-        .into_iter()
-        .filter(|&index| {
-            program
-                .snippet_terms
-                .iter()
-                .any(|terms| terms.fts(index).is_some())
+    if !program.gives_snippets() {
+        return Ok(hits);
+    }
+    for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+        // A column the query names `snippet` keeps its value.
+        row.entry("snippet").or_insert(Value::Null);
+    }
+    let scope: fn(i64) -> HitScope = match program.unit {
+        polylogue_query::ast::Unit::Sessions => HitScope::Session,
+        _ => HitScope::Message,
+    };
+    let sides = &program.snippet_terms;
+    let alone = if sides.len() > 1 { sides.len() } else { 0 };
+    let queries = std::iter::once(sides.as_slice())
+        .chain(sides.chunks(1).take(alone))
+        .flat_map(|terms| {
+            [SnippetIndex::Prose, SnippetIndex::Output].map(|index| SnippetQuery { index, terms })
         })
-        .map(|index| SnippetQuery {
-            index,
-            terms: &program.snippet_terms,
-        })
+        .filter(|query| query.fts().is_some())
         .collect::<Vec<_>>();
     if queries.is_empty() {
         return Ok(hits);
     }
-    let scope: fn(i64) -> HitScope = match program.unit {
-        polylogue_query::ast::Unit::Sessions => HitScope::Session,
-        polylogue_query::ast::Unit::Messages => HitScope::Message,
-        _ => return Ok(hits),
-    };
     let reuse = program.statements.search.as_ref().is_some_and(|search| {
         queries[0].index == search.index
             && queries[0].fts().as_deref() == Some(search.expression.as_str())

@@ -37,11 +37,13 @@ fn plan_for(
     let path = home.dir.path().join(file);
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
-    let captured =
-        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured = engine
+        .archive
+        .prepare_bytes(&mut fs::File::open(&path).unwrap())
+        .unwrap();
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let due = engine
-        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
     let chain = engine
@@ -460,26 +462,23 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
         );
+        assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
-            0
-        );
-        assert_eq!(
-            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count(
+                "SELECT count(*) AS n FROM export_cursor WHERE refused = 1
+                   AND has_header = 1 AND last ->> '$.source.kind' = 'container_header'"
+            ),
             1
         );
-        let wire = engine
-            .reads
-            .reader()
-            .unwrap()
-            .wire_shapes(polylogue_store::wire_shapes::Scope::current(None))
-            .unwrap();
-        assert_eq!(wire.coverage.len(), 1);
+        let reader = engine.reads.reader().unwrap();
+        let report = reader.unexpected_fields(None).unwrap();
+        drop(reader);
+        assert_eq!(report.coverage.len(), 1);
         // The refusal is the chain's parse state (docs/archive.md), which
         // coverage names over the source's unreadable record.
         assert_eq!(
-            wire.coverage[0].status(),
-            polylogue_store::wire_shapes::ParseStatus::Refused
+            report.coverage[0].status(),
+            polylogue_store::unexpected_fields::ParseStatus::Refused
         );
         fs::remove_file(&path).unwrap();
         let (progress, stored) = {
@@ -529,12 +528,12 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
             1
         );
+        assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
         assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
-            0
-        );
-        assert_eq!(
-            home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
+            home.count(
+                "SELECT count(*) AS n FROM export_cursor WHERE refused = 1
+                   AND has_header = 1 AND last ->> '$.source.kind' = 'container_header'"
+            ),
             1
         );
     }

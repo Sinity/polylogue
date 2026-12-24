@@ -1588,16 +1588,39 @@ pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
     conversation_query_session(&plain_host_url(url.trim())?)
 }
 
-/// Bind a URL atom in a query. Its escaped native ID is literal. A direct
-/// pasted address also has to pass the plain-host check.
+/// Bind a URL atom in a query: a declared host, or it with `www.`, then the
+/// conversation path with an optional declared prefix and an optional closing
+/// `/`. The segment that holds the ID is the provider's ID as it is spelled,
+/// percent escapes included. A direct pasted address also has to pass the
+/// plain-host check.
 pub fn conversation_query_session(url: &str) -> Option<polylogue_model::SessionId> {
-    let parsed = conversation_catalog().read_url(url).ok()?;
-    let references::Target::Object(object) = parsed.target() else {
-        return None;
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    let path = url.path().strip_prefix('/')?;
+    let segments: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
+    let (origin, web) = ORIGINS.iter().find_map(|origin| {
+        let web = origin.web.as_ref()?;
+        web.hosts.contains(&host).then_some((origin, web))
+    })?;
+    let id = match segments[..] {
+        [path, id] if path == web.path => id,
+        [prefix, account, path, id] if path == web.path && !account.is_empty() => {
+            let declared = web
+                .prefixes
+                .iter()
+                .find(|declared| declared.path == prefix)?;
+            if declared.numeric && !account.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            id
+        }
+        _ => return None,
     };
-    (object.product() == references::Product::Polylogue && object.kind() == "session")
-        .then(|| polylogue_model::SessionId::parse(object.id()).ok())
-        .flatten()
+    if id.is_empty() {
+        return None;
+    }
+    polylogue_model::SessionId::parse(&format!("{}:{id}", origin.name)).ok()
 }
 
 /// The provider page that shows a session's conversation, for an origin
@@ -1635,63 +1658,6 @@ fn plain_host_url(url: &str) -> Option<String> {
         "{scheme}://{}{tail}",
         authority.to_ascii_lowercase()
     ))
-}
-
-/// Conversation URL declarations interpreted by this origin registry.
-/// Captured path segments are provider IDs, keeping their original spelling.
-fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
-    use references::{Catalog, Kind, Product, ProductCatalog, UrlPattern};
-    use std::sync::{Arc, LazyLock};
-    static CATALOG: LazyLock<Arc<Catalog>> = LazyLock::new(|| {
-        let mut patterns = Vec::new();
-        for origin in ORIGINS {
-            let Some(web) = &origin.web else { continue };
-            // Each path, and whether its account segment is digits only.
-            let mut paths = vec![(format!("/{}/{{id}}", web.path), false)];
-            paths.extend(web.prefixes.iter().map(|prefix| {
-                (
-                    format!("/{}/{{account}}/{}/{{id}}", prefix.path, web.path),
-                    prefix.numeric,
-                )
-            }));
-            for host in web.hosts {
-                for host in [host.to_string(), format!("www.{host}")] {
-                    for (path, numeric) in &paths {
-                        for path in [path.to_string(), format!("{path}/")] {
-                            patterns.push(
-                                UrlPattern::new(
-                                    &host,
-                                    &path,
-                                    &[],
-                                    &format!("session:{}:{{id}}", origin.name),
-                                )
-                                .and_then(|pattern| pattern.with_literal_capture("id"))
-                                .and_then(|pattern| {
-                                    if *numeric {
-                                        pattern.with_numeric_capture("account")
-                                    } else {
-                                        Ok(pattern)
-                                    }
-                                })
-                                .expect("origin conversation URL declarations are valid"),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        Arc::new(
-            Catalog::new(
-                Product::Polylogue,
-                vec![
-                    ProductCatalog::new(Product::Polylogue, vec![Kind::new("session")])
-                        .with_patterns(patterns),
-                ],
-            )
-            .expect("conversation catalog declares valid product kinds"),
-        )
-    });
-    Arc::clone(&CATALOG)
 }
 
 #[cfg(test)]

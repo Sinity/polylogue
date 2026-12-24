@@ -141,7 +141,7 @@ fn replace(w: &TestArchive, mut read: Batch) {
         parse.push(step).unwrap();
     }
     w.writer
-        .replace_chain(read.input, head.chain, head.stored, parse)
+        .replace_chain(read.input, head.chain, head.length, parse)
         .unwrap();
     flushed(w);
 }

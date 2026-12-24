@@ -53,11 +53,11 @@ fn run_q(w: &WriterArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
 fn run(r: &Reader<'_>, a: QueryRequest<'_>) -> Result<Value, Failure> {
     super::run(r, a).map(|answer| {
         let mut value = serde_json::to_value(&answer.value).unwrap();
-        value["outcome"] = json!(match answer.outcome {
-            Outcome::Rows => "rows",
-            Outcome::Empty => "empty",
-            Outcome::Incomplete => "incomplete",
-            Outcome::Measure => "measure",
+        value["outcome"] = json!(match &answer.value {
+            value if value.is_incomplete() => "incomplete",
+            value if value.is_empty() => "empty",
+            crate::protocol::query::Answer::Rows(_) => "rows",
+            _ => "measure",
         });
         value
     })
@@ -735,8 +735,9 @@ fn a_limited_answer_on_one_page_counts_its_own_rows() {
     for (query, count) in [
         ("messages | limit 3", Some(3)),
         ("messages | limit 9", Some(4)),
-        // Without a limit the count is the count statement's to give.
-        ("messages", None),
+        // So does a listing whose first page holds every row.
+        ("messages", Some(4)),
+        ("messages where zzunwrittenword", Some(0)),
     ] {
         let answer = super::prepare(&reader, ask(query))
             .unwrap()
@@ -760,6 +761,16 @@ fn optional_count_timeout_preserves_a_completed_query_answer() {
             Some(1_000),
         )],
     );
+    fixture.write_session(
+        session("claude-code:other"),
+        vec![msg(
+            "claude-code:other",
+            "claude-code:other-m",
+            Role::User,
+            "another prompt",
+            Some(2_000),
+        )],
+    );
     let pool = fixture.reads().unwrap();
     let limit = ReadLimit::new(std::time::Duration::from_secs(1), Cancellation::default());
     let response = crate::daemon::handler::within_limit(
@@ -770,7 +781,10 @@ fn optional_count_timeout_preserves_a_completed_query_answer() {
         &|| Some("sessions".into()),
         || {
             let reader = pool.reader().unwrap();
-            let mut prepared = super::prepare(&reader, ask("sessions")).unwrap();
+            // One row of two, so only the count statement knows the count.
+            let mut first = ask("sessions");
+            first.page_size = Some(1);
+            let mut prepared = super::prepare(&reader, first).unwrap();
             let program = prepared.count_program.as_mut().unwrap();
             match &mut program.statements {
             rows if rows.hydration.is_some() => rows.count = Some("WITH RECURSIVE slow(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM slow WHERE n<1000000000) SELECT count(*), 0 FROM slow".into()),

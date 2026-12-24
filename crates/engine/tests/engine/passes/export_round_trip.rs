@@ -215,7 +215,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
     records.sort_by(|a, b| (a.commit(), a.reference()).cmp(&(b.commit(), b.reference())));
     let manifest = Manifest::from_snapshot(
         ReadSnapshot {
-            selection: polylogue_model::bundle::SelectionProof::Query {
+            selection: polylogue_model::bundle::BundleSelection::Query {
                 query: polylogue_model::BlobHash([0; 32]),
             },
             execution: None,
@@ -458,8 +458,8 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
 
     // Importing it again changes nothing.
     let again = e2.import(std::slice::from_ref(&file)).unwrap();
-    assert_eq!(again.user_state.applied, 0, "{again:?}");
-    assert_eq!(again.user_state.present, report.user_state.applied);
+    assert_eq!(again.work.authored.applied, 0, "{again:?}");
+    assert_eq!(again.work.authored.present, report.work.authored.applied);
     assert_eq!(stored_authored(&fresh), source_authored);
     assert_eq!(user_state(&fresh), source_state);
 }

@@ -613,14 +613,17 @@ fn fused_search_counts_and_pages_the_same_population() {
         .unwrap();
     let reader = pool.reader().unwrap();
     let vectors = Arc::new(reader.vectors().unwrap().load(key).unwrap());
-    let similarity = || Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap());
-    let near = |_: &str| Ok(similarity());
+    let ranked = |query: &str, options: &_| {
+        let mut program = crate::query::compile(query, options).unwrap();
+        program.similarity = Some(Arc::new(vectors.similarity(&[1.0, 0.0]).unwrap()));
+        program
+    };
     let mut options = options_for_search();
     options.page_size = Some(1);
     let query = "messages where needle similar:report";
-    let program = crate::query::compile(query, &options).unwrap();
+    let program = ranked(query, &options);
     reader
-        .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+        .with_query_context(&program, || -> Result<_, StoreError> {
             let rows = pages(&reader, &program);
             assert_eq!(ids(&rows), ["test:vector", "test:strong", "test:middle"]);
             let before: Vec<_> = program
@@ -644,13 +647,12 @@ fn fused_search_counts_and_pages_the_same_population() {
             Ok(())
         })
         .unwrap();
-    let limited = crate::query::compile(
+    let limited = ranked(
         &format!("{query} | first 2 | where id:test:middle"),
         &options,
-    )
-    .unwrap();
+    );
     reader
-        .with_query_context(&limited, Some(&near), || -> Result<_, StoreError> {
+        .with_query_context(&limited, || -> Result<_, StoreError> {
             assert!(pages(&reader, &limited).is_empty());
             assert!(reader.query_keys(&limited)?.is_empty());
             assert_eq!(reader.query_count(&limited)?, Some((0, 0)));
@@ -671,9 +673,9 @@ fn fused_search_counts_and_pages_the_same_population() {
             0,
         ),
     ] {
-        let program = crate::query::compile(query, &options).unwrap();
+        let program = ranked(query, &options);
         reader
-            .with_query_context(&program, Some(&near), || -> Result<_, StoreError> {
+            .with_query_context(&program, || -> Result<_, StoreError> {
                 let rows = pages(&reader, &program);
                 let messages: Vec<_> = rows.iter().map(|row| &row["message"]).collect();
                 assert_eq!(messages, expected, "{query}");
@@ -1301,7 +1303,7 @@ fn project_search_with_a_time_bound_skips_older_messages() {
     for older in [512, 4096] {
         let mut fixture = WriterArchive::new();
         let mut session = session_of("test:project", SessionKind::Main);
-        session.repo = Some("/work/project".into());
+        session.offer_cwd("/checkouts/project");
         let messages = (0..older)
             .map(|n| {
                 said(
@@ -1367,19 +1369,27 @@ fn project_search_with_a_time_bound_skips_older_messages() {
 #[test]
 fn output_terms_select_the_same_rows_however_the_conjunction_is_written() {
     let mut fixture = WriterArchive::new();
-    for (session, repo, outputs) in [
+    for (session, cwd, outputs) in [
         // Both words in one output.
-        ("test:together", "/work/project", &["left beside right"][..]),
+        (
+            "test:together",
+            "/checkouts/project",
+            &["left beside right"][..],
+        ),
         // One word in each of two outputs.
         (
             "test:apart",
-            "/work/project",
+            "/checkouts/project",
             &["left alone", "right alone"][..],
         ),
-        ("test:elsewhere", "/work/other", &["left beside right"][..]),
+        (
+            "test:elsewhere",
+            "/checkouts/other",
+            &["left beside right"][..],
+        ),
     ] {
         let mut row = session_of(session, SessionKind::Main);
-        row.repo = Some(repo.into());
+        row.offer_cwd(cwd);
         let messages = outputs
             .iter()
             .enumerate()
@@ -1468,7 +1478,7 @@ fn a_mid_sized_scope_costs_the_same_however_many_hits_lie_outside_it() {
     for outside in [3000, 12_000] {
         let mut fixture = WriterArchive::new();
         let mut session = session_of("test:project", SessionKind::Main);
-        session.repo = Some("/work/project".into());
+        session.offer_cwd("/checkouts/project");
         let messages = (0..300)
             .map(|n| {
                 said(

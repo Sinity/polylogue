@@ -43,8 +43,8 @@ pub(crate) enum StatementKind {
     /// That one session begins with a copy of another's messages; the item
     /// is the child.
     CopiedPrefix,
-    /// Which repository a directory is; the item is the directory.
-    RepositoryLookup,
+    /// What a directory was at a time; the item is the directory.
+    Directory,
     /// Part of another statement, read where that statement is read.
     PartOf,
     /// Stated by a chain and read as stated: nothing shown is composed
@@ -169,8 +169,8 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "repository",
-        StatementKind::RepositoryLookup,
+        "directory_statement",
+        StatementKind::Directory,
         &[],
         Some("t.path"),
         true,
@@ -201,26 +201,42 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "field_shape_parse",
-        // The wire shapes a chain's records had, kept by parser version.
+        "export_cursor",
+        // The last delivery of the chain's export.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
     ),
     statements(
-        "field_shape_occurrence",
-        // One parsed part's wire shapes.
+        "unexpected_field",
+        // What the chain's records held that their parser does not declare.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
+    ),
+    statements(
+        "held_field",
+        // Which declared fields the chain's records held.
+        ReadAsStated,
+        &[],
+        None,
+        true,
     ),
     projection("session_link"),
     projection("document"),
     statements(
         "parse_state",
         // How far the chain is parsed.
+        Computed,
+        &[],
+        None,
+        false,
+    ),
+    statements(
+        "parser_checkpoint",
+        // What the chain's parser carries there.
         Computed,
         &[],
         None,
@@ -746,11 +762,9 @@ impl Scope {
                         }
                     }
                 }
-                StatementKind::RepositoryLookup => {
+                StatementKind::Directory => {
                     for (path, _) in items()? {
-                        if let Some(path) = text(path) {
-                            crate::repo_lookup::mark_sessions_under(tx, &path)?;
-                        }
+                        touched.directories.extend(text(path));
                     }
                 }
                 PartOf | ReadAsStated | Computed => {}
@@ -829,6 +843,7 @@ mod tests {
             "occurrences withdrawn by their copy declaration",
         ),
         ("document_block", "a shown document's blocks"),
+        ("session_tokens", "`input` counts input tokens"),
         (
             "side_file",
             "a file beside an origin's sessions, by the input observed at its path",

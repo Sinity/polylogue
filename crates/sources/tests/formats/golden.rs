@@ -312,7 +312,7 @@ fn every_declaration_checks_its_parse_version() {
                     + step.output.events.len()
                     + step.output.links.len()
                     + step.output.copies.len()
-                    + step.output.repo_lookups.len();
+                    + step.output.directories.len();
                 serde_json::to_value(step).unwrap()
             };
             let output = serde_json::to_vec(&sorted(output)).unwrap();

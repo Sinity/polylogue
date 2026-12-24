@@ -21,13 +21,15 @@ use crate::run::Phases;
 use crate::{Config, EngineError, LoopMsg, Report, compressed, read, repo_lookup, watch};
 use polylogue_model::Failure;
 use polylogue_sources::{ORIGINS, OriginSpec};
+use polylogue_store::read::RevisionPoint;
+use polylogue_store::staging::{Op, Store};
 use polylogue_store::{
-    Archive, Batch, Change, FileFacts, InFlight, KnownInput, Observation, ReadPool, WriterSender,
-    activity,
+    Archive, FileFacts, KnownInput, Observation, ReadPool, WriterSender, activity,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// Every source is walked again at this interval, in case the watcher
@@ -201,6 +203,16 @@ enum Captured {
     },
 }
 
+/// A look at a location that brought no bytes, handed to the archive.
+struct Sighting {
+    path: PathBuf,
+    input: String,
+    /// The location's facts before the look, and those it took.
+    before: Option<FileFacts>,
+    facts: Option<FileFacts>,
+    answer: Receiver<polylogue_store::archive::writer::StoredGroup>,
+}
+
 pub(crate) struct Capture {
     pub(crate) config: Config,
     pub(crate) archive: Archive,
@@ -237,6 +249,8 @@ pub(crate) struct Capture {
         crossbeam_channel::Sender<Captured>,
         crossbeam_channel::Receiver<Captured>,
     ),
+    /// Looks that brought no bytes and wait for the archive's answer.
+    sightings: Vec<Sighting>,
     /// The files and steps that fail, by path or by name.
     pub(crate) retries: Retries<About>,
     /// Referenced local files read again by later scans.
@@ -244,11 +258,15 @@ pub(crate) struct Capture {
     pub(crate) databases: BTreeMap<PathBuf, &'static OriginSpec>,
     pub(crate) captures: Databases,
     pub(crate) capture_checked: Option<Instant>,
-    collectors: crate::collectors::Collectors,
+    /// The collectors and the repository lookups.
+    pub(crate) background: crate::collectors::Background,
     pub(crate) collected_at: Option<Instant>,
-    pub(crate) lookups: repo_lookup::Background,
-    pub(crate) lookups_at: Option<Instant>,
+    /// What the last lookups read of each repository.
+    repositories: Arc<std::sync::Mutex<repo_lookup::Cache>>,
 }
+
+/// The step that writes them ([`repo_lookup`]).
+pub(crate) const REPOSITORY_LOOKUPS: &str = "repository lookups";
 
 impl Capture {
     pub(crate) fn new(
@@ -279,25 +297,28 @@ impl Capture {
             unreadable: BTreeSet::new(),
             dispatched: 0,
             captured: crossbeam_channel::unbounded(),
+            sightings: Vec::new(),
             retries: Retries::default(),
             references: Default::default(),
             databases: BTreeMap::new(),
             captures: Databases::default(),
             capture_checked: None,
-            collectors: Default::default(),
+            background: Default::default(),
             collected_at: None,
-            lookups: Default::default(),
-            lookups_at: None,
+            repositories: Default::default(),
         }
     }
 
     /// Refresh generation-bound reads and coverage. Database comparisons
     /// and in-flight captures belong to the archive across an index switch.
     pub(crate) fn serve(&mut self, writer: WriterSender, reads: Arc<ReadPool>) {
+        if let Some(watcher) = &self.watcher {
+            watcher.growth.serve(Arc::clone(&reads));
+        }
         self.writer = writer;
         self.reads = reads;
-        self.lookups.forget();
-        self.lookups_at = None;
+        // Lookups still running keep the results they began with.
+        self.repositories = Default::default();
         self.walk_wanted = true;
     }
 
@@ -392,6 +413,7 @@ impl Capture {
             && self.walked.is_none()
             && self.waiting.by_key.is_empty()
             && self.in_flight.is_empty()
+            && self.sightings.is_empty()
             && !self.captures.pending()
             && !self.watcher.as_ref().is_some_and(watch::Roots::has_changes)
     }
@@ -456,7 +478,15 @@ impl Capture {
     /// Takes the captures that ended and starts nothing: capture is held
     /// while a new index is selected, so the archive stands still for it.
     pub(crate) fn take_results(&mut self, report: &mut Report) {
-        report.errors.extend(self.references.take_given_up());
+        self.take_sightings(report);
+        for (step, failures) in self.background.ended() {
+            if failures.is_empty() {
+                self.works(&step);
+            }
+            for failure in failures {
+                self.failed(&step, failure, report);
+            }
+        }
         while let Ok(captured) = self.captured.1.try_recv() {
             match captured {
                 Captured::File(file) => self.stored_file(*file, report),
@@ -571,46 +601,25 @@ impl Capture {
             let Some(collector) = crate::collectors::of(origin.name) else {
                 continue;
             };
-            let _doing: activity::ActivityGuard =
-                activity::doing_on("running a collector", origin.name);
             let spool = self.config.root(origin.root).join(
                 origin
                     .spool_dir()
                     .expect("an origin with a collector has a spool"),
             );
-            let state = self.config.state_dir();
             let paths = crate::collectors::CollectorPaths {
-                home: &self.config.roots.home,
-                state: &state,
-                spool: &spool,
+                home: self.config.roots.home.clone(),
+                state: self.config.state_dir(),
+                spool,
             };
             let archive = self.collector_archive();
-            let step = format!("{} collector", origin.name);
-            let errors = self.collectors.run(origin.name, collector, &paths, archive);
-            if errors.is_empty() {
-                self.works(&step);
-            }
-            for error in errors {
-                self.failed(&step, error, report);
-            }
+            self.start(
+                &format!("{} collector", origin.name),
+                move |stop| collector.run(origin.name, &paths, &archive, stop),
+                report,
+            );
         }
-        match self.refresh_lookups() {
-            Ok(()) => self.works("repository lookups"),
-            Err(error) => self.failed("repository lookups", error, report),
-        }
-    }
-
-    /// Starts writing the repository lookups for the working directories
-    /// the index holds, at most once a minute, on their own thread
-    /// ([`repo_lookup::Background`]); a later look collects what it writes.
-    fn refresh_lookups(&mut self) -> Result<(), Failure> {
-        if self
-            .lookups_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
-            || self.lookups.running()
-        {
-            return Ok(());
-        }
+        let reads = Arc::clone(&self.reads);
+        let cache = Arc::clone(&self.repositories);
         let dir = self
             .config
             .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
@@ -618,18 +627,32 @@ impl Capture {
             polylogue_model::Timestamp::from_unix_ms(self.config.clock.now().as_millisecond())
                 .map(|t| t.to_string())
                 .unwrap_or_default();
-        let started = self
-            .lookups
-            .start(Arc::clone(&self.reads), dir.clone(), read_at);
-        if !matches!(started, Ok(false)) {
-            self.lookups_at = Some(Instant::now());
+        self.start(
+            REPOSITORY_LOOKUPS,
+            move |_| {
+                let failed = repo_lookup::refresh_named(&reads, &dir, &cache, &read_at).err();
+                let subject = format!("{REPOSITORY_LOOKUPS} in {}", dir.display());
+                failed
+                    .map(|error| Failure::new(&subject, &EngineError::from(error)))
+                    .into_iter()
+                    .collect()
+            },
+            report,
+        );
+    }
+
+    /// Starts a step that may wait for something outside the archive; what
+    /// it says is taken when it ends ([`Self::take_results`]).
+    pub(crate) fn start(
+        &mut self,
+        step: &str,
+        work: impl FnOnce(&std::sync::atomic::AtomicBool) -> Vec<Failure> + Send + 'static,
+        report: &mut Report,
+    ) {
+        if let Err(error) = self.background.start(step, self.wake.clone(), work) {
+            let failure = Failure::new(step, &EngineError::Io(error));
+            self.failed(step, failure, report);
         }
-        started.map(|_| ()).map_err(|e| {
-            Failure::new(
-                format_args!("repository lookups in {}", dir.display()),
-                &EngineError::from(e),
-            )
-        })
     }
 
     /// Finds the files to compare: every file under every source when a
@@ -765,19 +788,20 @@ impl Capture {
         for path in unseen {
             activity::progressed();
             let location = &self.locations[&path];
+            if location.facts.is_none() {
+                continue;
+            }
+            // Read before the look: bytes stored after it are not judged gone.
+            let head = self
+                .reads
+                .reader()?
+                .latest_stored_chain(&location.input_id)?;
             let gone = path.try_exists().is_ok_and(|exists| !exists)
                 || (location.origin.native_documents
                     && path.is_symlink()
                     && collect::instruction_target(&self.config, &path)?.is_none());
-            if location.facts.is_some() && gone {
-                let mut batch = batch(
-                    input_key(location.input_id.clone(), location.origin, false),
-                    Change::Disappeared,
-                    location.stored,
-                );
-                batch.observation = Some(self.config.observation(&path, None));
-                self.writer.archive().observe(batch)?;
-                self.locations.get_mut(&path).expect("known").facts = None;
+            if let (Some(over), true) = (head, gone) {
+                self.sighted(&path, Op::Gone { over }, None)?;
             }
         }
         Ok(())
@@ -856,11 +880,7 @@ impl Capture {
             {
                 return Ok(None);
             }
-            let context = self.source_read_context(&file.path, file.origin.name);
-            let point =
-                self.reads
-                    .reader()?
-                    .unchanged_watched_alias(&input, &context.source, now)?;
+            let point = self.watched_alias(&input, file.origin, &file.path, now)?;
             let mut location = Location::new(input, file.origin);
             if let Some(point) = &point {
                 location.stored = point.length;
@@ -868,15 +888,7 @@ impl Capture {
             }
             self.locations.insert(file.path.clone(), location);
             if let Some(point) = point {
-                self.observe(
-                    &file.path,
-                    now,
-                    Change::Observed {
-                        revision: point.number,
-                        chain: point.chain,
-                    },
-                    point.length,
-                )?;
+                self.observe(&file.path, now, point)?;
             } else {
                 self.changed.insert(target);
             }
@@ -968,12 +980,7 @@ impl Capture {
         };
         if !grown && !self.in_flight.contains_key(&known.input_id) {
             // The same file seen at another spelling of its path.
-            let context = self.source_read_context(&file.path, known.origin.name);
-            let alias = self.reads.reader()?.unchanged_watched_alias(
-                &known.input_id,
-                &context.source,
-                now,
-            )?;
+            let alias = self.watched_alias(&known.input_id, known.origin, &file.path, now)?;
             if let Some(point) = alias
                 && self.location_id(&file.path) == known.input_id
             {
@@ -983,11 +990,7 @@ impl Capture {
                     .expect("a tracked location");
                 known.stored = point.length;
                 known.chain = Some(point.chain);
-                let change = Change::Observed {
-                    revision: point.number,
-                    chain: point.chain,
-                };
-                self.observe(&file.path, now, change, point.length)?;
+                self.observe(&file.path, now, point)?;
                 self.works(file.path.as_path());
                 return Ok(None);
             }
@@ -1036,7 +1039,6 @@ impl Capture {
                 Named::Provider(_) => Framing::Stream,
                 Named::Location { .. } => Framing::of(origin, &file.path),
             },
-            context: self.source_read_context(&file.path, origin.name),
             references: crate::local_files::ReferenceCapture::of(
                 origin,
                 &self.config,
@@ -1054,28 +1056,110 @@ impl Capture {
         paths.insert(path);
     }
 
-    /// Records the path and facts of a file found holding bytes the archive
-    /// already has: a stored revision, or a prefix of its chain.
+    /// The input's newest revision, when the same file was seen at another
+    /// spelling of `path` with the facts it has now.
+    fn watched_alias(
+        &self,
+        input: &str,
+        origin: &OriginSpec,
+        path: &Path,
+        now: FileFacts,
+    ) -> Result<Option<RevisionPoint>, EngineError> {
+        Ok(self.reads.reader()?.unchanged_watched_alias(
+            input,
+            origin.name,
+            &self.config.machine,
+            path.as_os_str().as_encoded_bytes(),
+            now,
+        )?)
+    }
+
+    /// Records the path and facts of a file found holding a stored revision.
     fn observe(
         &mut self,
         path: &Path,
         now: FileFacts,
-        change: Change,
-        length: u64,
+        point: RevisionPoint,
     ) -> Result<(), EngineError> {
-        let known = &self.locations[path];
-        let mut batch = batch(
-            input_key(known.input_id.clone(), known.origin, false),
-            change,
-            length,
-        );
-        batch.observation = Some(self.config.observation(path, Some(now)));
-        self.writer.archive().observe(batch)?;
-        let known = self.locations.get_mut(path).expect("a tracked location");
-        known.facts = Some(now);
-        known.unread = None;
+        self.sighted(path, Op::Seen { over: point, point }, Some(now))?;
+        self.locations
+            .get_mut(path)
+            .expect("a tracked location")
+            .unread = None;
         self.refresh_instruction_aliases(path, now);
         Ok(())
+    }
+
+    /// Queues a look at `path` that brings no bytes and takes its facts; the
+    /// archive's answer is taken later ([`Self::take_sightings`]).
+    fn sighted(
+        &mut self,
+        path: &Path,
+        op: Op,
+        facts: Option<FileFacts>,
+    ) -> Result<(), EngineError> {
+        let seen = self.config.observation(path, facts);
+        let known = self.locations.get_mut(path).expect("a tracked location");
+        let input = input_key(known.input_id.clone(), known.origin, false);
+        let step = Store::new(input, op, Some(seen));
+        let answer = self
+            .writer
+            .archive()
+            .enqueue_originals(vec![vec![step]], false)?;
+        self.sightings.push(Sighting {
+            path: path.to_path_buf(),
+            input: known.input_id.clone(),
+            before: known.facts,
+            facts,
+            answer,
+        });
+        known.facts = facts;
+        Ok(())
+    }
+
+    /// Takes the archive's answers to the looks that brought no bytes. The
+    /// location of a refused one is known as before it, so the next look at
+    /// the file compares it again. One made against a revision that is no
+    /// longer the newest is no failure.
+    fn take_sightings(&mut self, report: &mut Report) {
+        for sighting in std::mem::take(&mut self.sightings) {
+            let answer = match sighting.answer.try_recv() {
+                Err(TryRecvError::Empty) => {
+                    self.sightings.push(sighting);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => Err(polylogue_store::StoreError::WriterGone),
+                Ok(group) => group.one(),
+            };
+            let Sighting {
+                path,
+                input,
+                before,
+                facts,
+                ..
+            } = sighting;
+            let error = match answer {
+                Ok(_) => {
+                    self.works(path);
+                    continue;
+                }
+                Err(error) => EngineError::from(error),
+            };
+            if let Some(known) = self.locations.get_mut(&path)
+                && known.input_id == input
+                && known.facts == facts
+            {
+                known.facts = before;
+            }
+            if error.source_changed() {
+                self.look_again(path);
+                continue;
+            }
+            let failure = Failure::new(path.display(), &error).doing("record a look at a file");
+            report.errors.push(failure.clone());
+            let after = Instant::now() + crate::retry::RETRY_AFTER;
+            self.retries.failed(path.into(), failure, Some(after));
+        }
     }
 
     fn refresh_instruction_aliases(&mut self, path: &Path, facts: FileFacts) {
@@ -1246,23 +1330,6 @@ impl Capture {
             after = Some(Instant::now() + crate::retry::RETRY_AFTER);
         }
         self.retries.failed(file.path.into(), failure, after);
-    }
-}
-
-/// A batch for `input` that carries no observation, bytes or rows: callers
-/// set the fields they carry.
-pub(crate) fn batch(input: polylogue_store::InputKey, change: Change, length: u64) -> Batch {
-    Batch {
-        input,
-        change,
-        observation: None,
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
-        length,
-        parse: Vec::new(),
-        capture_read: None,
-        release: InFlight::default(),
     }
 }
 

@@ -32,6 +32,7 @@ mod live_work;
 mod new_index;
 mod one_worker;
 mod parse_version;
+mod reference_links;
 #[cfg(feature = "faults")]
 mod refused_parts;
 mod returning_files;

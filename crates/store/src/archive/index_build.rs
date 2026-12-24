@@ -180,9 +180,7 @@ impl Archive {
         owners.lock_shared()?;
         let path = path.canonicalize()?;
         let metadata = fs::metadata(&path)?;
-        let directory = path
-            .parent()
-            .ok_or_else(|| StoreError::internal("the index file has no directory"))?;
+        let directory = directory_of(&path);
         let pin = File::open(directory)?;
         pin.lock_shared()?;
         drop(owners);
@@ -535,6 +533,7 @@ fn create_empty(
         .rand_bytes(GENERATION_NAME_LENGTH)
         .permissions(fs::metadata(&parent)?.permissions())
         .tempdir_in(&parent)?;
+    super::no_cow(generation.path());
     let candidate = generation.path().join("index.db");
     {
         let index = open_setup(&candidate)?;
@@ -568,12 +567,8 @@ fn install_empty(
 
 /// Makes the candidate's directory entry synced and prepares the relative selector.
 fn prepare_selector(paths: &crate::paths::HomePaths, candidate: &Path) -> Result<PathBuf> {
-    let directory = candidate
-        .parent()
-        .ok_or_else(|| StoreError::internal("an index file has no directory"))?;
-    let name = directory
-        .file_name()
-        .ok_or_else(|| StoreError::internal("an index directory has no name"))?;
+    let directory = directory_of(candidate);
+    let name = directory.file_name().expect("a generation is named");
     let selection = directory.join("select");
     let target = Path::new(name).join("index.db");
     if let Err(error) = symlink(&target, &selection)
@@ -648,10 +643,13 @@ fn generation_name(name: &std::ffi::OsStr) -> bool {
         })
 }
 
+/// The directory of an index's generation, which holds its other files.
+fn directory_of(index: &Path) -> &Path {
+    index.parent().expect("an index lies in its generation")
+}
+
 fn collect_search(selected: &Path, index: &Connection) -> Result<()> {
-    let directory = selected
-        .parent()
-        .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    let directory = directory_of(selected);
     let pin = File::open(directory)?;
     if can_collect(&pin)? {
         crate::search::files::sweep(index, directory)?;
@@ -677,9 +675,7 @@ pub(crate) fn sweep(archive: &Archive) -> Result<bool> {
         return Ok(false);
     }
     let selected = paths.index_db().canonicalize()?;
-    let selected_directory = selected
-        .parent()
-        .ok_or_else(|| StoreError::internal("the selected index has no directory"))?;
+    let selected_directory = directory_of(&selected);
     let mut all_released = true;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;

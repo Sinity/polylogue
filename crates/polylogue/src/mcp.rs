@@ -251,6 +251,17 @@ fn tool_call_id(meta: &serde_json::Map<String, Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a relaunched server says when the installed program is refused as
+/// well: the daemon is not the installed build.
+fn daemon_not_installed(mismatch: &command_surface::Failure) -> command_surface::Failure {
+    let mismatch = serde_json::to_value(mismatch).expect("failure serializes");
+    let daemon = mismatch["reason"]["fields"]["daemon"]
+        .as_str()
+        .unwrap_or("not recorded")
+        .to_owned();
+    crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled { daemon })
+}
+
 /// Runs one operation as the typed request the call names. A tool call
 /// brings the policy `answer_call` decoded; completion builds its arguments
 /// from the typed struct and its policy is computed with its budget.
@@ -362,9 +373,17 @@ pub(crate) fn relaunch(
 struct Server {
     displays: Displays,
     target: Target,
-    /// This process relaunched as the installed program: a daemon that
-    /// still speaks another protocol is not the installed build.
-    relaunched: bool,
+    relaunching: Option<mcp_relaunch::Relaunching>,
+}
+
+impl Server {
+    /// Whether this process relaunched as the program installed now: a
+    /// daemon that still speaks another protocol is not the installed build.
+    fn is_installed_program(&self) -> bool {
+        self.relaunching
+            .as_ref()
+            .is_some_and(mcp_relaunch::Relaunching::is_installed_program)
+    }
 }
 
 impl ServerHandler for Server {
@@ -454,17 +473,10 @@ impl ServerHandler for Server {
                 .filter(|failure| failure.is(polylogue_model::Code::DaemonProtocolMismatch))
                 .cloned()
         });
+        let relaunches = mismatch.is_some() && !self.is_installed_program();
         let answer = match &mismatch {
-            Some(failure) if self.relaunched => {
-                let failure = serde_json::to_value(failure).expect("failure serializes");
-                let daemon = failure["reason"]["fields"]["daemon"]
-                    .as_str()
-                    .unwrap_or("not recorded")
-                    .to_owned();
-                let failure =
-                    crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled {
-                        daemon,
-                    });
+            Some(failure) if !relaunches => {
+                let failure = daemon_not_installed(failure);
                 Ok((error_text(&failure), Answer::error(failure)))
             }
             _ => answer,
@@ -473,7 +485,7 @@ impl ServerHandler for Server {
             .as_ref()
             .is_ok_and(|(_, answer)| answer.value().is_some_and(|value| value["kind"] == "steps"));
         let mut result = tool_result(answer, format);
-        if mismatch.is_some() && !self.relaunched {
+        if relaunches {
             mcp_relaunch::mark_refused(&mut result);
         }
         if steps {
@@ -512,7 +524,7 @@ impl ServerHandler for Server {
             arguments,
             deadline_ms(&context),
             &context.ct,
-            self.relaunched,
+            || self.is_installed_program(),
         )
         .await
     }
@@ -636,9 +648,7 @@ where
     let server = Server {
         displays: Default::default(),
         target,
-        relaunched: relaunching
-            .as_ref()
-            .is_some_and(mcp_relaunch::Relaunching::relaunched),
+        relaunching: relaunching.clone(),
     };
     let transport = EndsWithInput {
         displays: server.displays.clone(),

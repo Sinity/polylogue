@@ -207,6 +207,7 @@ impl CatchUp {
 
     /// The archive frontier accepted for discovery. Read the actual chain
     /// states to establish visibility of any particular import.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn looked_through(&self) -> u64 {
         self.looked_through
     }
@@ -406,6 +407,7 @@ impl CatchUp {
             }
             polylogue_store::activity::progressed();
             phases.enter("parsing stored files");
+            polylogue_store::fault::check("catch_up.walk_page", "")?;
             let reader = self.reads.reader()?;
             let page = reader.pending_chains(parser_versions(), after.as_ref(), *through, page)?;
             if let Some(reached) = page

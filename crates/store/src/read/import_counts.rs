@@ -64,13 +64,20 @@ impl Reader<'_> {
     /// The current interpretation, including a refusal to expand an opaque
     /// member, and the checkpoint of a confirmed immutable import.
     pub fn imported_input(&self, input: &str) -> Result<Option<ImportedInput>> {
-        let Some(chain) = self.latest_chain(input)?.filter(|chain| chain.imported) else {
+        let Some(chain) = self.latest_chain(input)? else {
             return Ok(None);
         };
-        let (origin, not_expanded) = self
+        let (origin, not_expanded, imported): (_, _, bool) = self
             .conn()?
-            .prepare_cached("SELECT format, not_expanded FROM inputs.input_reading WHERE id = ?1")?
-            .query_row([input], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            .prepare_cached(
+                "SELECT format, not_expanded, (SELECT kind = 'imported' FROM inputs.revision
+                     WHERE input = ?1 ORDER BY number DESC LIMIT 1)
+                 FROM inputs.input_reading WHERE id = ?1",
+            )?
+            .query_row([input], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        if !imported {
+            return Ok(None);
+        }
         Ok(Some(ImportedInput {
             origin,
             not_expanded,

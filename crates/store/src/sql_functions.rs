@@ -21,11 +21,13 @@
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
 //!   percentiles of the known values; a `p` outside 0 to 100 is refused;
+//! - `pl_median(x)`: the median of the known values, the mean of the middle
+//!   two of an even number, also over a moving window;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
 //! - `pl_directories_above(path)`: a JSON array of the directory and each
-//!   one above it, in the stored `repository.path` form;
+//!   one above it, in the form directories are stored in;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
@@ -46,6 +48,8 @@
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
 //! Calendar labels and similarities depend on the explicit operation scope.
+//! The functions over directories ([`crate::places::attribution`]) read the
+//! index's `checkout` rows once per revision of them.
 //! `pl_composed_keys(session_pk, id)` reads the current snapshot's ordered
 //! message keys, NULL for an incomplete history.
 
@@ -118,6 +122,7 @@ pub(crate) fn register_with_prices(
     register_index(conn)?;
     crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
+    crate::places::attribution::register(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
         2,
@@ -170,6 +175,20 @@ pub(crate) fn register_with_prices(
         Ok(crate::summary::VERSIONS
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
+    })?;
+    // The first text of an agent's message and the block naming its sender
+    // and recipient, as stored.
+    conn.create_scalar_function("pl_from_peer", 2, FLAGS, |ctx| {
+        let parties: Option<serde_json::Value> = ctx
+            .get::<Option<String>>(1)?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let text = ctx.get_raw(0).as_str_or_null()?;
+        Ok(polylogue_model::from_peer(
+            text.unwrap_or_default(),
+            parties.as_ref().and_then(|body| body.get("data")),
+        ))
     })?;
     conn.create_scalar_function("pl_is_prompt", 2, FLAGS, |ctx| {
         let role: String = ctx.get(0)?;

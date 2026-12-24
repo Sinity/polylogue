@@ -132,13 +132,14 @@ impl Engine {
     /// retries, the chains catch-up retries in the serving index and in
     /// one being built, and the loop's own last step.
     fn failing(&self) -> Vec<Failure> {
+        let waiting = self.capture.references.lock().expect("waiting references");
         self.capture
             .retries
             .failures()
             .chain(self.catch_up.retries.failures())
             .chain(&self.loop_failure)
             .cloned()
-            .chain(self.capture.references.failures())
+            .chain(waiting.failures().cloned())
             .chain(
                 self.new_index
                     .iter()
@@ -315,11 +316,12 @@ impl Engine {
         }
     }
 
-    /// A step failed part way: what it read and did not use is read again.
+    /// A step failed part way: capture compares the sources again with what
+    /// the archive holds. Catch-up keeps its place: each of its parts leaves
+    /// what it did not finish to the next step.
     fn step_failed(&mut self) {
         self.capture.reload();
         self.capture.walk();
-        self.catch_up.walk_again();
     }
 
     /// At a stop, however it was asked for: tasks no worker started are
@@ -335,6 +337,7 @@ impl Engine {
     }
 
     /// Commits what the serving index's writer holds and counts it.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn flush(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.catch_up.commit(report)?;
         if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {
@@ -492,6 +495,20 @@ impl Engine {
         } else {
             None
         };
+        let _comparing: Option<crate::growth::Comparing> = self
+            .capture
+            .watcher
+            .as_ref()
+            .map(|roots| {
+                crate::growth::Comparing::start(
+                    Arc::clone(&roots.growth),
+                    self.config.clone(),
+                    Arc::clone(&self.reads),
+                    Arc::clone(status),
+                    &stop,
+                )
+            })
+            .transpose()?;
         let summary =
             polylogue_store::cancellation::under(&stop, || self.serve(&tx, &rx, status, lifetime));
         self.new_index = None;

@@ -137,10 +137,6 @@ fn export_shape_refuses_bad_ranges_counts_and_ordinal() {
         );
     }
     assert_eq!(
-        ReadRange::Bytes { start: 2, end: 1 }.validate(),
-        Err(ExportDeliveryError::InvalidSourceRange)
-    );
-    assert_eq!(
         ExportDeliverySource::Item { start: 2, end: 1 }.validate(),
         Err(ExportDeliveryError::InvalidSourceRange)
     );

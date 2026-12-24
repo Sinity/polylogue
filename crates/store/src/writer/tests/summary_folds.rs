@@ -43,6 +43,9 @@ const COMMANDS: &[(&str, &str)] = &[
         "https://github.com/owner/repo/pull/7\n",
     ),
     ("ls", "a b"),
+    ("cd /w/api && make", "ok"),
+    ("git -C /w/web status", "clean"),
+    ("cat /w/api/a.rs /w/docs/b.md", "text"),
 ];
 
 const HOOKS: &[&str] = &[
@@ -291,7 +294,7 @@ fn write(
 /// Parses the stored input again, whole, into the same records.
 fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
     let head = w.head(INPUT).unwrap();
-    let length = head.stored;
+    let length = head.length;
     let mut counts = RecordCounts {
         records: records.len() as u64,
         ..RecordCounts::default()
@@ -340,6 +343,20 @@ fn summaries(w: &WriterArchive) -> Json {
              FROM session_timing p JOIN session s ON s.pk = p.session_pk ORDER BY s.id",
         ),
         (
+            "tokens",
+            "SELECT s.id, state, model, day, service_tier, speed, prompt_band, reported, responses,
+                    input, output, cache_read, cache_write, reasoning, cache_write_long,
+                    provider_cost_nusd, provider_costs
+             FROM session_tokens t JOIN session s ON s.pk = t.session_pk
+             ORDER BY s.id, state, model, day, service_tier, speed, prompt_band, reported",
+        ),
+        (
+            "triage",
+            "SELECT s.id, unanswered_prompt, unfinished_tool_call, unrecovered_failures,
+                    failure_streak
+             FROM session_triage t JOIN session s ON s.pk = t.session_pk ORDER BY s.id",
+        ),
+        (
             "time",
             "SELECT s.id, party, key, ms FROM session_party_time t JOIN session s ON s.pk = t.session_pk
              ORDER BY s.id, party, key",
@@ -364,6 +381,18 @@ fn summaries(w: &WriterArchive) -> Json {
             "pulls",
             "SELECT s.id, l.repo, l.number, l.url, l.evidence FROM pull_request_link l
              JOIN session s ON s.pk = l.session_pk ORDER BY s.id, l.repo, l.number",
+        ),
+        (
+            "spans",
+            // Which message it starts at: a span no message starts is wrong.
+            "SELECT s.id, (SELECT m.id FROM message m WHERE m.session_pk = w.session_pk
+                 AND m.session_order = w.from_order) AS from_message, w.places, w.basis
+             FROM work_span w JOIN session s ON s.pk = w.session_pk ORDER BY s.id, w.from_order",
+        ),
+        (
+            "places",
+            "SELECT s.id, p.directory, p.calls, p.mentions, p.at FROM session_place p
+             JOIN session s ON s.pk = p.session_pk ORDER BY s.id, p.directory",
         ),
         (
             "intervals",

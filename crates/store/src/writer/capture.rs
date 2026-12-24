@@ -8,36 +8,44 @@ use std::collections::BTreeMap;
 
 #[cfg(any(test, feature = "fixture"))]
 mod fixtures;
-#[cfg(test)]
-use fixtures::read_replay_results;
 #[cfg(any(test, feature = "fixture"))]
 pub(super) use fixtures::stored_answer;
 
-/// Prepared callbacks travel with the source batch (and its memory charge).
+/// Prepared callbacks travel with the chain they were read from and their
+/// memory charge.
 pub(super) struct ParsedBatch {
-    pub source: Batch,
+    pub source: ParsedChain,
     pub parts: Vec<PreparedPart>,
+    /// Held until the parts are committed or refused.
+    pub _release: InFlight,
 }
 
 impl ParsedBatch {
     pub(super) fn prepare(
         writer: &WriterSender,
-        mut source: Batch,
+        source: ParsedChain,
+        parts: Vec<ParsePart>,
+        release: InFlight,
         decoded: &[PreparedBytes],
     ) -> Result<Self> {
         let mut snapshot = attachments::Snapshot::default();
         snapshot.pending(decoded);
-        let parts = prepare_parts(writer, &mut source, &mut snapshot)?;
-        Ok(Self { source, parts })
+        let parts = prepare_parts(writer, &source.input.id, parts, &mut snapshot)?;
+        Ok(Self {
+            source,
+            parts,
+            _release: release,
+        })
     }
 }
 
 fn prepare_parts(
     writer: &WriterSender,
-    batch: &mut Batch,
+    input: &str,
+    parts: Vec<ParsePart>,
     snapshot: &mut attachments::Snapshot,
 ) -> Result<Vec<PreparedPart>> {
-    std::mem::take(&mut batch.parse)
+    parts
         .into_iter()
         .map(|part| {
             let part = crate::timing::time(crate::timing::TimedStage::Store, || {
@@ -46,7 +54,7 @@ fn prepare_parts(
                     crate::memory::PREPARED_VALUES,
                 )
             })?;
-            part.input_events().check(&batch.input.id)?;
+            part.input_events().check(input)?;
             Ok(part)
         })
         .collect()
@@ -92,18 +100,6 @@ pub(super) enum Reply {
     },
 }
 
-impl Batch {
-    /// This replay needs only the stored chain. Derived attachments or
-    /// observations must go through the archive writer first.
-    pub(crate) fn replays_stored_bytes(&self) -> bool {
-        matches!(self.change, Change::Reparse { .. })
-            && self.new_blob.is_none()
-            && self.observation.is_none()
-            && self.blobs.is_empty()
-            && self.capture_read.is_none()
-    }
-}
-
 impl WriterSender {
     /// No parse can send another part before publication. A yielded
     /// parser resumes from the committed checkpoint.
@@ -121,18 +117,21 @@ impl WriterSender {
     /// decoded by this parse need commit before its index unit.
     pub fn enqueue_parse(
         &self,
-        batch: Batch,
+        parsed: Parsed,
         decoded: Vec<PreparedBytes>,
         waits: Waits,
-        checkpoint: ParseCheckpoint,
     ) -> Result<Receiver<Result<ParseCheckpoint>>> {
-        if batch.parse.is_empty() || !batch.replays_stored_bytes() {
-            return Err(StoreError::internal(
-                "a continuation needs a parse of stored bytes",
-            ));
+        let Parsed {
+            parts,
+            checkpoint,
+            release,
+        } = parsed;
+        if parts.is_empty() {
+            return Err(StoreError::internal("a parse without parts"));
         }
-        let input = batch.input.id.clone();
-        let parsed = ParsedBatch::prepare(self, batch, &decoded)?;
+        let source = checkpoint.read_from();
+        let input = source.input.id.clone();
+        let parsed = ParsedBatch::prepare(self, source, parts, release, &decoded)?;
         self.archive.store_blobs(decoded)?;
         let (reply, wait) = sync_channel(1);
         self.index.send(IndexWriterMessage::Batch(ParsedGroup {

@@ -136,16 +136,13 @@ fn evaluate(
         query::page(reader, ask)
     }
     .map_err(|failure| failure.error.message)?;
-    if matches!(answer.outcome, query::Outcome::Incomplete) {
+    if answer.value.is_incomplete() {
         return Err("query incomplete".into());
     }
     let rows = answer
         .value
         .into_rows()
         .map_err(|failure| format!("check did not return rows: {}", failure.message))?;
-    if !rows.incomplete.is_empty() {
-        return Err("incomplete index".into());
-    }
     if rows.unknown.values().any(|n| *n > 0) {
         return Err("unknown values in query".into());
     }

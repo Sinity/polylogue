@@ -33,13 +33,16 @@ fn bundle_keeps_authorship_apart_from_import_observation() {
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
     assert_eq!(report.packages[0].sessions, 1);
-    assert_eq!(report.user_state.applied, 1);
+    assert_eq!(report.work.authored.applied, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND key='browser.actions' AND json_extract(value,'$.value.value')=1 AND author='operator' AND via='cli' AND machine='exported-machine' AND created_at=1767225600000"),1);
     assert_eq!(import_actors(&engine), ["script:polylogue-import"]);
     let again = engine.import(std::slice::from_ref(&path)).unwrap();
     assert!(again.work.errors.is_empty(), "{again:?}");
-    assert_eq!((again.user_state.applied, again.user_state.present), (0, 1));
+    assert_eq!(
+        (again.work.authored.applied, again.work.authored.present),
+        (0, 1)
+    );
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
 }
 
@@ -175,7 +178,7 @@ fn importing_again_finishes_an_interrupted_import() {
         let report = engine.import(&[path]).unwrap();
         assert!(report.refused.is_empty(), "{report:?}");
         assert!(report.work.errors.is_empty(), "{report:?}");
-        assert_eq!(report.user_state.applied, 1 - restored as u64);
+        assert_eq!(report.work.authored.applied, 1 - restored as u64);
         assert_eq!(requests(), 1);
         assert_eq!(
             w.count(
@@ -209,7 +212,7 @@ fn explicit_receiver_after_interruption_does_not_rewrite_historical_authorship()
         .unwrap();
     assert!(report.refused.is_empty(), "{report:?}");
     assert!(report.work.errors.is_empty(), "{report:?}");
-    assert_eq!(report.user_state.present, 1);
+    assert_eq!(report.work.authored.present, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND kind='setting' AND author='operator' AND via='cli' AND machine='exported-machine' AND json_extract(value,'$.value.value')=1"), 1);
     assert_eq!(
@@ -237,7 +240,7 @@ fn import_collision_reported_and_rest_restored() {
     let original = String::from_utf8(authored_bundle()).unwrap();
     fs::write(&path, &original).unwrap();
     let (mut engine, _lock) = engine(&w, 64);
-    assert_eq!(engine.import(&[path]).unwrap().user_state.applied, 1);
+    assert_eq!(engine.import(&[path]).unwrap().work.authored.applied, 1);
     let mut lines = original.lines();
     let mut manifest: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
     manifest["data"]["counts"]["authored"] = json!(2);
@@ -258,7 +261,7 @@ fn import_collision_reported_and_rest_restored() {
     let failure = &report.work.errors[0];
     assert_eq!(failure.code, polylogue_model::Code::Conflict);
     assert_eq!(failure.subject, "setting-request");
-    assert_eq!(report.user_state.applied, 1);
+    assert_eq!(report.work.authored.applied, 1);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 2);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND machine='exported-machine'"),1);
 }

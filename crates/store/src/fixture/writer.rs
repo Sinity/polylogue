@@ -3,9 +3,9 @@
 //! parser's output and reads back the rows. Its synthetic record bytes use
 //! the production source store; no provider file or parser is involved.
 
-use crate::blobs::Change;
-use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
-use crate::writer::{Batch, InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
+use super::changes::{Batch, Change, PreparedBatch};
+use crate::staging::{PreparedBytes, StoredInput};
+use crate::writer::{InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
 use crate::{Archive, ReadPool, StoreError, Writer};
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
@@ -26,7 +26,7 @@ pub struct WriterArchive {
     /// Events sent with the next write.
     pub events: Vec<polylogue_model::Event>,
     /// Repository lookups sent with the next write.
-    pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
     /// The next write's parse stops short of its input's stored end, as a
@@ -156,9 +156,6 @@ pub fn batch(
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
         length: start + 100,
         parse: vec![{
             let mut step = ParsePart::new(
@@ -177,7 +174,6 @@ pub fn batch(
             step.parse_version = "synthetic=1".into();
             step
         }],
-        capture_read: None,
         release: InFlight::default(),
     }
 }
@@ -216,6 +212,29 @@ fn message_rows(messages: Vec<Message>, start: u64) -> Vec<MessageRow> {
         .collect()
 }
 
+/// The directory of a synthetic checkout whose remote is `repo`. A session
+/// the fixture writes there comes with its source's statement of that
+/// repository, as a Codex header's.
+pub fn checkout_of(repo: &str) -> String {
+    format!("{CHECKOUTS}{repo}")
+}
+
+const CHECKOUTS: &str = "/checkouts/";
+
+/// What the source of `s` states about a directory of [`checkout_of`].
+pub fn checkout_statement(s: &Session) -> Option<polylogue_model::DirectoryStatement> {
+    let cwd = s.cwd.first()?;
+    let remote = cwd.strip_prefix(CHECKOUTS)?;
+    let at = s
+        .started
+        .filter(|_| s.started_quality == polylogue_model::TimeQuality::Intrinsic);
+    Some(polylogue_model::DirectoryStatement::inside(
+        cwd,
+        at,
+        polylogue_model::RepositoryIdentity::of_remote(remote),
+    ))
+}
+
 fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
     let rows = message_rows(messages, start);
     // This fixture writes one harness session file. Rows naming another
@@ -237,6 +256,7 @@ fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
         })
         .collect();
     Output {
+        directories: checkout_statement(&s).into_iter().collect(),
         sessions: vec![s],
         messages: rows,
         copies,
@@ -331,6 +351,26 @@ pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block 
         data: None,
         attachments: vec![],
         output_file: None,
+    }
+}
+
+/// An undated statement that `path` holds a checkout.
+pub fn checkout(
+    path: &str,
+    remote: Option<&str>,
+    roots: &[&str],
+) -> polylogue_model::DirectoryStatement {
+    polylogue_model::DirectoryStatement {
+        path: path.into(),
+        at: None,
+        until: None,
+        was: polylogue_model::DirectoryWas::Checkout {
+            repository: polylogue_model::RepositoryIdentity {
+                remote: remote.map(Into::into),
+                root_commits: roots.iter().map(|root| (*root).into()).collect(),
+            },
+            main: None,
+        },
     }
 }
 
@@ -557,7 +597,7 @@ impl WriterArchive {
             links: vec![],
             events: vec![],
             mid_parse: false,
-            repo_lookups: vec![],
+            directories: vec![],
             requests: Default::default(),
         }
     }
@@ -606,13 +646,13 @@ impl WriterArchive {
     }
 
     /// The archive's current head, including bytes accepted without a parse.
-    pub fn head(&self, input: &str) -> Option<crate::read::ArchivedChain> {
+    pub fn head(&self, input: &str) -> Option<crate::read::RevisionPoint> {
         self.source_reader().latest_stored_chain(input).unwrap()
     }
 
     /// First byte of the next synthetic record of this input.
     pub fn next_byte(&self, input: &str) -> u64 {
-        self.head(input).map_or(0, |head| head.stored)
+        self.head(input).map_or(0, |head| head.length)
     }
 
     /// Stops the writer and starts a new one on the same archive.
@@ -732,7 +772,7 @@ impl WriterArchive {
         let mut output = session_output(s, messages, start);
         output.links = std::mem::take(&mut self.links);
         output.events = self.events.drain(..).map(Into::into).collect();
-        output.repo_lookups = std::mem::take(&mut self.repo_lookups);
+        output.directories.append(&mut self.directories);
         let batch = step(input, "claude-code", &path, output, start, records);
         self.write_step(batch, snapshot_from, derive);
     }
@@ -821,16 +861,19 @@ impl WriterArchive {
         readings: impl IntoIterator<Item = (Batch, PreparedBytes)>,
     ) -> crate::Result<Vec<(StoredInput, Batch)>> {
         let mut parses = Vec::new();
-        let mut units = Vec::new();
+        let mut group = Vec::new();
         for (mut batch, file) in readings {
             // Clone only the source metadata. The commit callback stays
             // with the parsed payload until the index accepts or refuses it.
             let parts = std::mem::take(&mut batch.parse);
-            units.push(vec![PreparedBatch::new(batch.clone(), vec![file])]);
+            group.push(PreparedBatch::new(batch.clone(), vec![file]));
             batch.parse = parts;
             parses.push(batch);
         }
-        let receipts = self.writer.archive().commit_groups(units)?.outcome;
+        let archive = self.writer.archive();
+        let steps = archive.steps(group)?;
+        let units = steps.into_iter().map(|step| vec![step]).collect();
+        let receipts = archive.commit_groups(units)?.outcome;
         assert_eq!(receipts.len(), parses.len());
         receipts
             .into_iter()
@@ -1001,7 +1044,7 @@ impl WriterArchive {
             )
             .unwrap();
         drop(reader);
-        let length = head.stored;
+        let length = head.length;
         assert!(
             output.messages.iter().all(|row| row.end < length),
             "a re-parse reads only the stored bytes"
@@ -1353,7 +1396,7 @@ impl WriterArchive {
                             .expect("prepare source bytes"),
                     ]
                 };
-                crate::staging::PreparedBatch::new(
+                PreparedBatch::new(
                     Batch {
                         input: InputKey {
                             id: step.input.to_owned(),
@@ -1362,11 +1405,7 @@ impl WriterArchive {
                         },
                         change: step.change,
                         observation: step.observation,
-                        continues: false,
-                        new_blob: None,
-                        blobs: vec![],
                         length: step.length,
-                        capture_read: None,
                         release: Default::default(),
                         parse: vec![],
                     },
@@ -1377,7 +1416,7 @@ impl WriterArchive {
         let owners = self
             .writer
             .archive()
-            .commit_group(group)
+            .commit_batches(group)
             .expect("commit source bytes");
         self.writer
             .followed(owners.position, None)
@@ -1420,11 +1459,7 @@ pub fn step(
             crate::Change::Appended { from: start }
         },
         observation: Some(seen("m", path, 1)),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
         length,
-        capture_read: None,
         release: Default::default(),
         parse: vec![{
             let mut step = ParsePart::new(output, counts, start..length, true);

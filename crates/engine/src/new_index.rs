@@ -64,7 +64,6 @@ enum State {
 struct Online {
     writer: Writer,
     catch_up: CatchUp,
-    import_reads: polylogue_store::ReadPool,
     serving: ServingWriter,
 }
 
@@ -114,7 +113,6 @@ impl NewIndex {
             )?;
             engine.pool.lend_to(&catch_up.writer);
             self.state = State::Online(Box::new(Online {
-                import_reads: writer.read_pool(1, memory)?,
                 writer,
                 catch_up,
                 serving: Arc::clone(serving),
@@ -186,7 +184,6 @@ impl NewIndex {
             engine
                 .capture
                 .serve(engine.writer.sender(), Arc::clone(&engine.reads));
-            std::mem::swap(&mut engine.import_reads, &mut index.import_reads);
             engine.recompute_stage = None;
         }
         engine.recomputing = false;

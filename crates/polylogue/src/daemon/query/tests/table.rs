@@ -416,3 +416,89 @@ fn queries_inside_queries_give_their_rows() {
         ],
     );
 }
+
+/// A row's snippet beside its cells, live and kept alike.
+#[test]
+fn combined_words_give_each_row_its_snippet() {
+    let snippet = |session: &str, message: &str, text: &str, marks: Value| {
+        json!({
+            "id": format!("claude-code:{message}"),
+            "snippet": {
+                "text": text, "marks": marks,
+                "session": format!("claude-code:{session}"),
+                "message": format!("claude-code:{message}"),
+            },
+        })
+    };
+    let asked = || snippet("talk", "t1", "why chrono", json!([[4, 10]]));
+    let both = |marks| snippet("talk", "t2", "chrono has the parser we need", marks);
+    let parser = || snippet("work", "w1", "please fix the parser", json!([[15, 21]]));
+    check(
+        &Ingested::new(&two_sessions()),
+        &[
+            (
+                "messages where parser | union (messages where chrono) | sort by id",
+                Cells(json!([asked(), both(json!([[0, 6], [15, 21]])), parser()])),
+            ),
+            (
+                "messages where parser | except (messages where chrono)",
+                Cells(json!([parser()])),
+            ),
+            // Only the left query's words are looked for.
+            (
+                "messages where parser | except (messages where please) | sort by id",
+                Cells(json!([both(json!([[15, 21]]))])),
+            ),
+            // The tool call holds no word that was looked for.
+            (
+                "messages where parser | union (messages where role:assistant) | sort by id",
+                Cells(json!([
+                    both(json!([[15, 21]])),
+                    parser(),
+                    {"id": "claude-code:w2", "snippet": null},
+                ])),
+            ),
+        ],
+    );
+}
+
+/// `kid` is in the archive, `gone` is only named by its link.
+#[test]
+fn a_link_names_its_child_whether_or_not_it_is_in_the_archive() {
+    use polylogue_model::{LinkKind, Session, SessionId, SessionKind};
+    use polylogue_store::fixture::writer::{link, prompt_in};
+    let mut w = WriterArchive::new();
+    for child in ["claude-code:kid", "claude-code:gone"] {
+        w.links
+            .push(link(LinkKind::Spawn, "claude-code:top", child));
+    }
+    for id in ["claude-code:top", "claude-code:kid"] {
+        w.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            vec![prompt_in(id, &format!("{id}-p"), 1_000)],
+        );
+    }
+    let to = |child: &str| json!({"child": child, "reason": null});
+    let (gone, kid) = (to("claude-code:gone"), to("claude-code:kid"));
+    check(
+        &w,
+        &[
+            ("session_links", Cells(json!([gone, kid]))),
+            (
+                "session_links where child:claude-code:kid",
+                Cells(json!([kid])),
+            ),
+            (
+                "session_links where NOT child:claude-code:kid",
+                Cells(json!([gone])),
+            ),
+            // A condition takes the ID of a session in the archive: no row
+            // meets one on any other ID, and every row meets its NOT.
+            ("session_links where child:claude-code:gone", Ids(&[])),
+            (
+                "session_links where NOT child:claude-code:gone",
+                Cells(json!([gone, kid])),
+            ),
+        ],
+    );
+}

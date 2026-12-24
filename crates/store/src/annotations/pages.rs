@@ -5,7 +5,7 @@
 use super::standing_at::StandingAt;
 use super::*;
 use crate::Reader;
-use polylogue_model::annotation::NewAnnotation;
+use polylogue_model::annotation::{NewAnnotation, NewAnnotationLink};
 
 /// The page a reference names.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,24 +45,51 @@ fn texts(conn: &Connection, sql: &str, value: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn ambiguous(reference: &RevisionReference, roots: Vec<String>) -> StoreError {
-    StoreError::Ambiguous {
-        reference: Reference::Page(reference.clone()).to_string(),
-        candidates: roots
-            .iter()
-            .map(|root| polylogue_model::page::page_reference(root).to_string())
-            .collect(),
+/// The kinds a reference names by a name of their own, and by root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    Page,
+    Study,
+}
+
+impl Named {
+    fn kind(self) -> AnnotationKind {
+        match self {
+            Self::Page => AnnotationKind::Page,
+            Self::Study => AnnotationKind::Study,
+        }
+    }
+    fn reference(self, revision: RevisionReference) -> Reference {
+        match self {
+            Self::Page => Reference::Page(revision),
+            Self::Study => Reference::Study(revision),
+        }
+    }
+    fn ambiguous(self, reference: &RevisionReference, roots: Vec<String>) -> StoreError {
+        StoreError::Ambiguous {
+            reference: self.reference(reference.clone()).to_string(),
+            candidates: roots
+                .into_iter()
+                .map(|root| {
+                    self.reference(RevisionReference {
+                        root,
+                        revision: None,
+                    })
+                    .to_string()
+                })
+                .collect(),
+        }
     }
 }
 
-fn current_named(conn: &Connection, name: &str) -> Result<Vec<String>> {
-    texts(
-        conn,
+fn current_named(conn: &Connection, kind: Named, name: &str) -> Result<Vec<String>> {
+    let mut statement = conn.prepare_cached(
         "SELECT DISTINCT a.root FROM authored.annotation a
          JOIN authored.revision_standing c ON c.kind='annotation' AND c.id=a.id AND c.state='current'
-         WHERE a.kind='page' AND a.key=?1 ORDER BY a.root",
-        name,
-    )
+         WHERE a.kind=?1 AND a.key=?2 ORDER BY a.root",
+    )?;
+    let rows = statement.query_map([kind.kind().as_str(), name], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// The page `reference` names, by root or by name. A name resolves to the
@@ -81,19 +108,28 @@ pub(crate) fn lookup_at(
     reference: &RevisionReference,
     standing: &mut StandingAt<'_>,
 ) -> Result<Option<StoredPage>> {
+    named_at(conn, Named::Page, reference, standing)
+}
+
+fn named_at(
+    conn: &Connection,
+    kind: Named,
+    reference: &RevisionReference,
+    standing: &mut StandingAt<'_>,
+) -> Result<Option<StoredPage>> {
     let asked = &reference.root;
     let written = |standing: &StandingAt<'_>, id: &str| -> Result<Option<Annotation>> {
         Ok(get(conn, id)?.filter(|found| standing.written(found)))
     };
-    let is_root = is_page_root(conn, asked)? && written(standing, asked)?.is_some();
+    let is_root = is_named_root(conn, kind, asked)? && written(standing, asked)?.is_some();
     let root = if is_root {
         asked.clone()
     } else {
         let mut named = if standing.is_now() {
-            current_named(conn, asked)?
+            current_named(conn, kind, asked)?
         } else {
             let mut named = Vec::new();
-            for root in carried(conn, standing, asked)? {
+            for root in carried(conn, kind, standing, asked)? {
                 for head in standing.heads(&root)? {
                     if written(standing, &head)?
                         .is_some_and(|head| head.fact.key.as_deref() == Some(asked.as_str()))
@@ -106,12 +142,12 @@ pub(crate) fn lookup_at(
             named
         };
         if named.is_empty() {
-            named = carried(conn, standing, asked)?;
+            named = carried(conn, kind, standing, asked)?;
         }
         match named.len() {
             0 => return Ok(None),
             1 => named.remove(0),
-            _ => return Err(ambiguous(reference, named)),
+            _ => return Err(kind.ambiguous(reference, named)),
         }
     };
     let heads = standing.heads(&root)?;
@@ -119,21 +155,23 @@ pub(crate) fn lookup_at(
     // chosen, though each remains readable by its exact revision.
     if heads.len() > 1 && reference.revision.is_none() {
         return Err(StoreError::Ambiguous {
-            reference: Reference::Page(reference.clone()).to_string(),
+            reference: kind.reference(reference.clone()).to_string(),
             candidates: heads
                 .iter()
                 .map(|id| {
-                    Reference::Page(RevisionReference::exact(root.clone(), id.clone())).to_string()
+                    kind.reference(RevisionReference::exact(root.clone(), id.clone()))
+                        .to_string()
                 })
                 .collect(),
         });
     }
     let stored = |id: &str| -> Result<Annotation> {
         written(standing, id)?
-            .filter(|found| found.fact.root == root && found.fact.kind == AnnotationKind::Page)
+            .filter(|found| found.fact.root == root && found.fact.kind == kind.kind())
             .ok_or_else(|| {
                 StoreError::NotFound(
-                    Reference::Page(RevisionReference::exact(root.clone(), id.into())).to_string(),
+                    kind.reference(RevisionReference::exact(root.clone(), id.into()))
+                        .to_string(),
                 )
             })
     };
@@ -157,7 +195,7 @@ pub(crate) fn lookup_at(
                     break;
                 }
             }
-            newest.ok_or_else(|| StoreError::stored_data("a page family has no revision"))?
+            newest.ok_or_else(|| StoreError::stored_data("a named family has no revision"))?
         }
     };
     let earlier_name = (!is_root
@@ -175,13 +213,18 @@ pub(crate) fn lookup_at(
 }
 
 /// The pages that carried `name` in any revision written by the position.
-fn carried(conn: &Connection, standing: &StandingAt<'_>, name: &str) -> Result<Vec<String>> {
+fn carried(
+    conn: &Connection,
+    kind: Named,
+    standing: &StandingAt<'_>,
+    name: &str,
+) -> Result<Vec<String>> {
     let mut roots = Vec::new();
     let mut statement = conn.prepare_cached(
-        "SELECT id,root FROM authored.annotation WHERE kind='page' AND key=?1 ORDER BY root,id",
+        "SELECT id,root FROM authored.annotation WHERE kind=?1 AND key=?2 ORDER BY root,id",
     )?;
     let rows = statement
-        .query_map([name], |row| {
+        .query_map([kind.kind().as_str(), name], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -228,12 +271,12 @@ pub(crate) fn slots_at(
     Ok(placed)
 }
 
-fn is_page_root(conn: &Connection, id: &str) -> Result<bool> {
+fn is_named_root(conn: &Connection, kind: Named, id: &str) -> Result<bool> {
     Ok(conn
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?1 AND kind='page')",
+            "SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE id=?1 AND root=?1 AND kind=?2)",
         )?
-        .query_row([id], |row| row.get(0))?)
+        .query_row([id, kind.kind().as_str()], |row| row.get(0))?)
 }
 
 fn no_page(reference: &Reference) -> StoreError {
@@ -266,11 +309,11 @@ pub(crate) fn append(
     let root = if ensure {
         // Earlier names and withdrawn records hold no name. An Ensure
         // selects only a current claimant, never a historical alias.
-        let mut roots = current_named(conn, &asked)?;
+        let mut roots = current_named(conn, Named::Page, &asked)?;
         match roots.len() {
             0 => None,
             1 => roots.pop(),
-            _ => return Err(ambiguous(&reference, roots)),
+            _ => return Err(Named::Page.ambiguous(&reference, roots)),
         }
     } else {
         Some(asked.clone())
@@ -278,7 +321,7 @@ pub(crate) fn append(
     let found = if let Some(root) = root {
         // An incomplete restored family must not fall through to a
         // different Page that happens to have its root as a name.
-        if !is_page_root(conn, &root)? {
+        if !is_named_root(conn, Named::Page, &root)? {
             return Err(no_page(&page_reference(&root)));
         }
         lookup(
@@ -386,6 +429,75 @@ pub(crate) fn append(
     Ok((statements, reused))
 }
 
+/// What is said about a study, or about a record in one, belongs to that
+/// study unless its author gave it another scope.
+fn join_study(conn: &Connection, statement: &mut NewAnnotation) -> Result<()> {
+    if !matches!(
+        statement.kind,
+        AnnotationKind::Note
+            | AnnotationKind::Claim
+            | AnnotationKind::Finding
+            | AnnotationKind::Decision
+            | AnnotationKind::Lesson
+            | AnnotationKind::Question
+            | AnnotationKind::Goal
+            | AnnotationKind::Problem
+            | AnnotationKind::Handoff
+            | AnnotationKind::Correction
+            | AnnotationKind::Forecast
+    ) || statement
+        .links
+        .iter()
+        .any(|link| matches!(link.role, LinkRole::Scope | LinkRole::Revises))
+    {
+        return Ok(());
+    }
+    let mut studies = std::collections::BTreeSet::new();
+    for link in &statement.links {
+        if link.role != LinkRole::About {
+            continue;
+        }
+        match &link.reference {
+            Reference::Study(study) => {
+                studies.insert(Reference::Study(RevisionReference {
+                    root: study.root.clone(),
+                    revision: None,
+                }));
+            }
+            Reference::Annotation(record) => {
+                let id = match &record.revision {
+                    Some(id) => Some(id.clone()),
+                    None => {
+                        current_revisions::head_ids(conn, Entity::Annotation, &record.root)?.pop()
+                    }
+                };
+                let Some(found) = id.map(|id| get(conn, &id)).transpose()?.flatten() else {
+                    continue;
+                };
+                studies.extend(
+                    found
+                        .fact
+                        .links
+                        .into_iter()
+                        .filter(|link| {
+                            link.role == LinkRole::Scope
+                                && matches!(link.reference, Reference::Study(_))
+                        })
+                        .map(|link| link.reference),
+                );
+            }
+            _ => {}
+        }
+    }
+    statement
+        .links
+        .extend(studies.into_iter().map(|reference| NewAnnotationLink {
+            role: LinkRole::Scope,
+            reference,
+        }));
+    Ok(())
+}
+
 /// An earlier Page edition in this transaction identifies its actual
 /// family. A pre-existing edition ID is never a substitute for a root.
 pub(super) fn bind_links(
@@ -394,7 +506,25 @@ pub(super) fn bind_links(
     counter: i64,
 ) -> Result<()> {
     use rusqlite::OptionalExtension as _;
+    join_study(conn, statement)?;
     for link in &mut statement.links {
+        // A link to a study holds its root, so renaming the study keeps
+        // every record that belongs to it. A name no study has is refused:
+        // the record would belong to nothing.
+        if let Reference::Study(study) = &link.reference
+            && matches!(
+                link.role,
+                LinkRole::Scope | LinkRole::RepliesTo | LinkRole::About
+            )
+        {
+            let found = named_at(conn, Named::Study, study, &mut StandingAt::new(conn, None)?)?
+                .ok_or_else(|| StoreError::NotFound(link.reference.to_string()))?;
+            link.reference = Named::Study.reference(RevisionReference {
+                root: found.root,
+                revision: None,
+            });
+            continue;
+        }
         let Reference::Page(RevisionReference {
             root,
             revision: None,
@@ -489,6 +619,23 @@ impl Reader<'_> {
     ) -> Result<Option<StoredPage>> {
         let conn = self.conn()?;
         let found = lookup_at(conn, reference, &mut StandingAt::new(conn, at)?)?;
+        self.check()?;
+        Ok(found)
+    }
+
+    /// The study a `study:` reference names, found as a page is.
+    pub fn study_at(
+        &self,
+        reference: &RevisionReference,
+        at: Option<polylogue_model::read::AnnotationAt>,
+    ) -> Result<Option<StoredPage>> {
+        let conn = self.conn()?;
+        let found = named_at(
+            conn,
+            Named::Study,
+            reference,
+            &mut StandingAt::new(conn, at)?,
+        )?;
         self.check()?;
         Ok(found)
     }

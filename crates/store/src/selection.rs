@@ -26,9 +26,10 @@ pub use shipped::shipped_bindings;
 mod keyed;
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-/// Fields a session reading can project together when its deadline is lifted,
-/// in the order it attempts them individually under a step allowance.
-pub const SESSION_RESPONSE_FIELDS: &[&str] = &["model", "cost", "subagent_cost", "cost_complete"];
+/// The session fields that depend on its responses.
+#[cfg(test)]
+pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
+    &["model", "cost", "subagent_cost", "cost_complete"];
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).
@@ -89,11 +90,11 @@ impl PreparedSelection<'_> {
         &mut self,
         reader: &Reader<'_>,
         near: Option<&NearFn<'_>>,
-    ) -> Result<Option<Arc<crate::vectors::Similarity>>, StoreError> {
+    ) -> Result<(), StoreError> {
         self.program.ranking(reader, near)
     }
 
-    /// Transfer the executable root and its witnessed context to a paged listing.
+    /// Transfer the executable root and what its context read to a paged listing.
     pub fn into_execution(self) -> (Plan, Program, CursorContext) {
         (self.plan, self.program, self.context)
     }
@@ -526,28 +527,10 @@ impl Reader<'_> {
             Err(error) => return Err(error),
         };
         let mut row = None;
-        if fields == SESSION_RESPONSE_FIELDS {
-            // Use the same reference population as individual fields,
-            // including sessions that only have recorded events.
-            let keys = self.query_keys(prepared.program())?;
-            if let Some(&pk) = keys.first() {
-                row = self
-                    .query(
-                        &crate::query::fields::session_responses(),
-                        &[SqlValue::Int(pk)],
-                    )?
-                    .pop();
-                if let Some(row) = &mut row {
-                    crate::query::execute::present(prepared.program(), row)?;
-                }
-            }
-            prepared.scope.check()?;
-        } else {
-            self.visit_query_values(prepared.program(), None, |value| {
-                row = Some(value);
-                Ok::<_, StoreError>(ControlFlow::Break(()))
-            })?;
-        }
+        self.visit_query_values(prepared.program(), |value| {
+            row = Some(value);
+            Ok::<_, StoreError>(ControlFlow::Break(()))
+        })?;
         let Some(row) = row else {
             return Ok(Vec::new());
         };
@@ -555,6 +538,9 @@ impl Reader<'_> {
             .program()
             .columns
             .iter()
+            // An answer adds the unpriced count behind a cost; the caller
+            // gets the fields it named.
+            .take(fields.len())
             .map(|column| SessionField {
                 value: row[&column.name].clone(),
                 unit: match column.kind {
@@ -579,13 +565,12 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         from: crate::read::VisitFrom<&OrderPosition>,
-        near: Option<&NearFn<'_>>,
         mut visit: impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StoreError>,
     {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             use crate::read::VisitFrom;
             let (after, reverse) = match from {
                 VisitFrom::First => (None, false),
@@ -697,11 +682,10 @@ impl Reader<'_> {
     pub fn visit_occurrences<E: From<StoreError>>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         capture: bool,
         mut visit: impl FnMut(usize, SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let mut ordinal = 0;
             self.visit_selection_scoped_in_direction(
                 selection,
@@ -809,7 +793,6 @@ impl Reader<'_> {
     pub fn visit_selection_matches<E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         visit: impl FnMut(Value) -> Result<ControlFlow<()>, E>,
     ) -> Result<Option<Program>, E>
     where
@@ -824,12 +807,13 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        let program = self
+        let mut program = self
             .with_clock(&options.clock, || {
                 self.lower_bound_plan(&selection.plan, Some(&bound), options)
             })
             .map_err(E::from)?;
-        self.visit_query_values(&program, near, visit)?;
+        program.similarity.clone_from(&selection.program.similarity);
+        self.visit_query_values(&program, visit)?;
         selection.scope.check().map_err(E::from)?;
         Ok(Some(program))
     }
@@ -839,14 +823,13 @@ impl Reader<'_> {
     pub fn with_selection<T, E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         run: impl FnOnce(&Program) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<StoreError>,
     {
         selection.check_owner(self).map_err(E::from)?;
-        self.with_query_context(&selection.program, near, || {
+        self.with_query_context(&selection.program, || {
             let result = run(&selection.program);
             selection.scope.check().map_err(E::from)?;
             result
@@ -886,12 +869,11 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         reference: &Reference,
-        near: Option<&NearFn<'_>>,
     ) -> Result<bool, StoreError> {
         if selection.visiting.get() {
             return self.selection_contains_scoped(selection, reference);
         }
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let _visit = VisitGuard {
                 previous: selection.visiting.replace(true),
                 cell: &selection.visiting,

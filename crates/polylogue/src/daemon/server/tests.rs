@@ -240,8 +240,7 @@ fn shutdown_cancels_a_started_socket_read_before_joining_its_transport() {
 
 #[test]
 fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
-    use polylogue_store::writer::DispatchStage;
-    for phase in [DispatchStage::BeforeParentCheck, DispatchStage::Owned] {
+    for phase in ["write.user_queued", "write.user_owned"] {
         let dir = tempfile::tempdir().unwrap();
         let config = crate::test_daemon::empty_home(dir.path().to_owned(), 2);
         let root = dir.path().join("archive");
@@ -266,10 +265,7 @@ fn shutdown_cancels_reads_without_revoking_a_handed_over_write() {
                 .wait_for_checkouts(1..=1, Duration::from_secs(10)),
             "the read took its reader"
         );
-        let pause = runtime
-            .daemon
-            .writer()
-            .pause_user_dispatch_for_test("handed-over-setting", phase);
+        let pause = polylogue_store::fault::pause(phase, "handed-over-setting");
         let mut writing = crate::socket::connect(&runtime.daemon.address().socket).unwrap();
         writing
             .set_read_timeout(Some(Duration::from_secs(5)))

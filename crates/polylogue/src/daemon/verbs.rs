@@ -11,6 +11,7 @@ mod presentation;
 pub(crate) mod read;
 pub(crate) mod resume;
 pub(crate) mod save;
+pub(crate) mod study;
 
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;

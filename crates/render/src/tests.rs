@@ -3919,6 +3919,31 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
         "tool results removed from context"
     );
 }
+/// A boundary without a list of removed messages says so; an empty list is
+/// the harness's statement that it removed none.
+#[test]
+fn a_compaction_line_tells_an_unrecorded_removal_from_none() {
+    let text = |data| {
+        let event: polylogue_model::Event =
+            serde_json::from_value(json!({"kind":"compaction","data":data})).unwrap();
+        layout::event_indicator(&event).unwrap().1
+    };
+    for (data, expected) in [
+        (json!({}), "removed messages not recorded"),
+        (json!({"evicted":null}), "removed messages not recorded"),
+        (json!({"evicted":[]}), "no messages removed"),
+        (json!({"evicted":["test:m1"]}), "1 message removed"),
+        (
+            json!({"evicted":["test:m1", "test:m2"]}),
+            "2 messages removed",
+        ),
+    ] {
+        assert_eq!(
+            text(data),
+            format!("compacted (tokens not recorded) · {expected}")
+        );
+    }
+}
 /// A Codex message between agents whose body the harness encrypted says so
 /// where the body would be, and carries no ciphertext into the reading.
 #[test]

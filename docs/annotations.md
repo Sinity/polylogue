@@ -89,6 +89,7 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `seen` | the target's reference | `{position}` | one per (key, author) | — | reads shown to their reader ([reading.md](reading.md#ranges)) | — |
 | `role` | name | `{instructions, harness}` ([session-control.md](session-control.md#roles)) | one per name | — | `import` | — |
 | `page` | page name | `{title, layout: linear\|board\|table, brief: off\|contents\|full}` ([pages.md](pages.md#page)) | one per name | its subject (optional) | `note --as page`, `save page:NAME`, `edit` and `import` of its working copy | — |
+| `study` | study name | `{question, answer_shape?}` ([studies.md](studies.md)) | one per name | — | `study:NAME note QUESTION --as study` | — |
 | `slot` | — | `{parent?, position, mode: current\|fixed, form?, heading?, query?, caption?, x?, y?, w?, h?}` ([pages.md](pages.md#slot)) | many (`slot_of` one page) | what it shows (absent for headings and live queries) | `save page:NAME`, `note --section`, `note --as heading`, `edit` and `import` of the page's working copy | `page=`, `section=`, `::heading`, `::slot` |
 | `member` | alias | — | one per (key, page) | a session | `note ALIAS --as member` | — |
 | `saved_query` | name | `{text, hash, denominator?}` | one per name | — | `save` | — |
@@ -110,7 +111,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 |---|---|---|
 | `about` | what the annotation is about (one or more): the selected row | — |
 | `evidence` | what supports it, kept apart from what it is about | `--evidence` |
-| `scope` | where it applies (`repo:`, `cwd:`) | `--scope` |
+| `scope` | where it applies (`repo:`, `cwd:`), or the study it belongs to (`study:`, [studies.md](studies.md#a-study-and-its-records)) | `--scope` |
 | `origin` | where it came from: the message a marker was in, the rubric run or import it belongs to | — |
 | `revises` | it is a new revision of the named revision | written by `edit` |
 | `withdraws` | it withdraws the named revision, root, alternate or withdrawal | written by `withdraw` |
@@ -226,6 +227,10 @@ A tag the row already has with that value is skipped and the reply says
 "already tagged". If every row is already tagged, the step records its outcome
 without creating an annotation. A retry returns its original written and skipped rows, even if
 the current tags have since changed.
+
+A tag `project:NAME` on a directory (`cwd:PATH`) or a repository
+(`repo:NAME`) makes that place part of the project NAME, which `project:` and
+`worked_in:` then answer ([measures.md](measures.md#session-structure)).
 
 Completion after `tag` lists the tags in use with counts, so tags converge.
 A uniform label over a query is one line:

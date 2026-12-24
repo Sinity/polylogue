@@ -9,10 +9,9 @@
 //! [`states`]) or, where the generator of worlds draws them, as [`Turn`]s,
 //! [`StatedEvent`]s and the like.
 
+use super::changes::{Batch, Change, PreparedBatch};
 use super::writer::{WriterArchive as TestArchive, batch, counts, row, sid, text_message};
-use crate::blobs::Change;
-use crate::staging::PreparedBatch;
-use crate::writer::{Batch, ParsePart, Replacement};
+use crate::writer::{ParsePart, Replacement};
 use crate::{ReadPool, Reader};
 use polylogue_model::bundle::ShownBlocks;
 use polylogue_model::read::TraceStep;
@@ -261,7 +260,7 @@ pub struct Header {
     pub title: Option<u8>,
     /// The session records the copy as its alias.
     pub records_copy: bool,
-    /// The session ran in the directory a repository lookup can state.
+    /// The session ran in the directory a statement can place.
     pub in_directory: bool,
 }
 
@@ -837,13 +836,13 @@ pub fn reading(
         }
     }));
     let repositories = part.repository.iter();
-    output.repo_lookups.extend(
-        repositories.map(|remote| polylogue_model::batch::RepoLookup {
-            path: "/work/project".into(),
-            remote: Some(format!("https://example.invalid/remote-{remote}")),
-            root_commits: vec![format!("{remote:040}")],
-        }),
-    );
+    output.directories.extend(repositories.map(|remote| {
+        super::writer::checkout(
+            "/work/project",
+            Some(&format!("https://example.invalid/remote-{remote}")),
+            &[&format!("{remote:040}")],
+        )
+    }));
     step.counts =
         counts((read_whole + part.turns.len() + filler.len() + part.documents.len()) as u64);
     read

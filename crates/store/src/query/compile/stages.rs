@@ -68,7 +68,7 @@ impl<'a> Compiler<'a> {
             Unit::Sessions => {
                 session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
             }
-            Unit::Turns => field == "cost",
+            Unit::Turns | Unit::Orders | Unit::Messages => field == "cost",
             _ => false,
         }
     }
@@ -104,20 +104,23 @@ impl<'a> Compiler<'a> {
                 ColKind::Number,
             ));
         }
-        // Partly priced rows contribute a lower bound. A tree cost is
-        // also partial when a spawning call names an unstored child.
-        if matches!(scope.unit, Unit::Sessions | Unit::Turns)
-            && matches!(function, AggregateFunction::Sum | AggregateFunction::Avg)
-        {
+        // Partly priced rows contribute a lower bound, and the responses
+        // without a price say by how much of the work. A tree cost is also
+        // partial when a spawning call names an unstored child.
+        if matches!(function, AggregateFunction::Sum | AggregateFunction::Avg) {
             let s = &scope.a.s;
             let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
             let partial = match (scope.unit, field) {
                 (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
-                (Unit::Sessions, "cost") => Some(unpriced(&format!("SELECT {s}.pk"))),
+                (Unit::Orders, "cost") => Some(format!(
+                    "NOT {}",
+                    crate::query::orders::cost_complete(&scope.a)
+                )),
+                (Unit::Sessions, "cost") => Some(format!("{} > 0", unpriced(&format!("{s}.pk")))),
                 (Unit::Sessions, "tree_cost") => {
                     let tree = fields::spawn_tree(s);
                     Some(format!(
-                        "({} OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
+                        "({} > 0 OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
                      WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree})))",
                         unpriced(&tree)
                     ))
@@ -128,6 +131,24 @@ impl<'a> Compiler<'a> {
                 out.push((
                     format!("partial_{flat_field}"),
                     format!("count(CASE WHEN ({expr}) IS NOT NULL AND {partial} THEN 1 END)"),
+                    ColKind::Number,
+                ));
+            }
+            let responses = match (scope.unit, field) {
+                (Unit::Turns, "cost") => Some(scope.a.expand("{r}.unpriced_responses")),
+                (Unit::Orders, "cost") => Some(crate::query::orders::unpriced_responses(&scope.a)),
+                (Unit::Sessions, "cost") => Some(unpriced(&format!("{s}.pk"))),
+                (Unit::Sessions, "tree_cost") => Some(unpriced(&fields::spawn_tree(s))),
+                (Unit::Messages, "cost") => Some(format!(
+                    "({} AND ({expr}) IS NULL)",
+                    crate::session_sql::own_response(&scope.a.m)
+                )),
+                _ => None,
+            };
+            if let Some(responses) = responses {
+                out.push((
+                    format!("unpriced_{flat_field}"),
+                    format!("coalesce(sum({responses}),0)"),
                     ColKind::Number,
                 ));
             }

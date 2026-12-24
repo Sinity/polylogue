@@ -999,36 +999,36 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), DriveError> {
 
 /// The origin's collector: Google's Drive, the token the operator
 /// explicitly authorized, and the origin's spool.
+impl Drive {
+    fn at(paths: &super::CollectorPaths) -> Self {
+        Self {
+            endpoints: Endpoints::default(),
+            token_path: token_path(&paths.state),
+            spool: paths.spool.clone(),
+        }
+    }
+}
+
 pub(crate) const COLLECTOR: super::Collector = super::Collector {
     advance: Some(|paths, accepted| {
-        let state = paths.state;
-        if !token_path(state).is_file() {
+        if !token_path(&paths.state).is_file() {
             return Ok(());
         }
-        Drive {
-            endpoints: Endpoints::default(),
-            token_path: token_path(state),
-            spool: paths.spool.to_path_buf(),
-        }
-        .advance(accepted)
-        .map_err(|e| e.to_string())
+        Drive::at(paths)
+            .advance(accepted)
+            .map_err(|e| e.to_string())
     }),
     sync: |paths, stop| {
-        let state = paths.state;
-        if needs_authorization(state) {
+        if needs_authorization(&paths.state) {
             return Vec::new();
         }
-        Drive {
-            endpoints: Endpoints::default(),
-            token_path: token_path(state),
-            spool: paths.spool.to_path_buf(),
-        }
-        .sync(stop)
-        .err()
-        .filter(|error| !matches!(error, DriveError::Stopped))
-        .map(|e| e.to_string())
-        .into_iter()
-        .collect()
+        Drive::at(paths)
+            .sync(stop)
+            .err()
+            .filter(|error| !matches!(error, DriveError::Stopped))
+            .map(|e| e.to_string())
+            .into_iter()
+            .collect()
     },
 };
 
