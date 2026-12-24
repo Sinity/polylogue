@@ -90,7 +90,7 @@ pub(crate) fn register(conn: &Connection, catalog: Arc<Catalog>) -> rusqlite::Re
         exact
             .price_tokens(model.as_deref(), at, &usage, prompt)
             .ok()
-            .map(|pico| i64::try_from(pico).map_err(|_| too_large("a cost")))
+            .map(|pico| i64::try_from(pico).ok().ok_or_else(|| too_large("a cost")))
             .transpose()
     })?;
     conn.create_scalar_function("pl_cost", 10, flags, move |ctx| {

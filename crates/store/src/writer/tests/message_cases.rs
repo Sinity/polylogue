@@ -1027,7 +1027,10 @@ fn fields_are_lent_only_by_a_statement_that_agrees_with_every_block() {
         ];
         inputs.extend(others);
         check(&Case::new(name, world(inputs), move |r| {
-            assert_eq!(shown(r, "chatgpt:original"), [expected.clone()]);
+            assert_eq!(
+                shown(r, "chatgpt:original"),
+                std::slice::from_ref(&expected)
+            );
         }));
     }
 
@@ -1054,7 +1057,10 @@ fn fields_are_lent_only_by_a_statement_that_agrees_with_every_block() {
             "one chain, two versions",
             world(vec![source]),
             move |r| {
-                assert_eq!(shown(r, "chatgpt:original"), [expected.clone()]);
+                assert_eq!(
+                    shown(r, "chatgpt:original"),
+                    std::slice::from_ref(&expected)
+                );
             },
         ));
     }
