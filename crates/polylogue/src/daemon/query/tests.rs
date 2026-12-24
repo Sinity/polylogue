@@ -128,7 +128,7 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
         .versions
         .insert("catalog".into(), "past-catalog".into());
     assert!(matches!(
-        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        polylogue_query::plan::check_declarations(&retained.binding.replay),
         Err(polylogue_query::QueryError::StaleCursor { .. })
     ));
     write(&mut archive, SECOND);
@@ -171,7 +171,7 @@ fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
         .versions
         .insert("catalog".into(), "historical-catalog-edition".into());
     assert!(matches!(
-        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        polylogue_query::plan::check_declarations(&retained.binding.replay),
         Err(polylogue_query::QueryError::StaleCursor { .. })
     ));
     let result = save_selected(

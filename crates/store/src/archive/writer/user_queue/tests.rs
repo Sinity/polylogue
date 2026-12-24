@@ -101,12 +101,12 @@ fn closing_wakes_enqueue_and_keeps_queued_writes() {
 fn receiver_exit_drops_replies_and_refuses_new_writes() {
     let queue = Arc::new(UserQueue::default());
     let (reply, received) = std::sync::mpsc::sync_channel(1);
-    let object = polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default())
+    let objects = polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default())
         .unwrap()
-        .query_object()
+        .query_objects()
         .unwrap();
     queue
-        .try_push(UserMsg::QueryObject(Box::new(object), None, reply))
+        .try_push(UserMsg::QueryObjects(objects, None, reply))
         .unwrap_or_else(|_| panic!("initial capacity"));
     queue.disconnect();
     assert!(received.recv().is_err());

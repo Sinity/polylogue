@@ -843,7 +843,11 @@ fn recorded_history_only_invalidates_counts_that_read_it() {
         .unwrap()
         .query_object()
         .unwrap();
-    fixture.writer.archive().query_object(object, None).unwrap();
+    fixture
+        .writer
+        .archive()
+        .query_objects(vec![object], None)
+        .unwrap();
 
     let mut fresh = opts;
     fresh.clock.now = "2026-10-29T12:00:01Z".parse().unwrap();

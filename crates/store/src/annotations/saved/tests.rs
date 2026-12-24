@@ -231,7 +231,7 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
     let first_plan =
         polylogue_query::plan::prepare("sessions", &polylogue_query::Bindings::default()).unwrap();
     let first_object = first_plan.query_object().unwrap();
-    crate::query_objects::apply_object(&conn, &first_object, 1).unwrap();
+    crate::query_objects::tests::apply_object(&conn, &first_object, 1).unwrap();
     let mut bindings = polylogue_query::Bindings::default();
     bindings
         .add_saved("focus", &first_plan, "first", "family")
@@ -240,7 +240,7 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
         .unwrap()
         .query_object()
         .unwrap();
-    crate::query_objects::apply_object(&conn, &dependent, 2).unwrap();
+    crate::query_objects::tests::apply_object(&conn, &dependent, 2).unwrap();
     let mut first = fact("first", "focus", 1, None);
     first.created_at = None;
     first.value = Some(

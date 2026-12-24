@@ -691,8 +691,9 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .map(|row| row.target.unwrap().to_string())
         .collect();
     assert_eq!(saved_ids, ["message:test:a"]);
-    let object = explicit.query_object().unwrap();
-    polylogue_query::plan::CheckedQuery::check(object.clone()).unwrap();
+    let stored = explicit.query_objects().unwrap();
+    let again = polylogue_query::plan::rerun(&stored, Default::default()).unwrap();
+    assert_eq!(again.query_id(), explicit.query_id());
     let event = address(&reader, &format!("event:{event_id}"), &options);
     assert_eq!(
         event.direct_target(),
