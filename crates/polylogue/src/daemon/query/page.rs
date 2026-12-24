@@ -237,7 +237,7 @@ pub(super) fn context(
 }
 
 /// A listing seals its binding and concrete definitions in addition to the
-/// shared positions, clock, seed and time witnesses of the preparation.
+/// positions, clock, seed and times the preparation read.
 pub(super) fn listing_context(
     mut context: CursorContext,
     options: &Options,

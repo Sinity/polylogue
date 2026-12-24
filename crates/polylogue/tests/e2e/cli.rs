@@ -725,7 +725,7 @@ fn named_session_tail_attributes_work_in_the_daemon_read_record() {
 #[test]
 fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored_bytes() {
     use polylogue_model::Reference;
-    use polylogue_model::bundle::SelectionProof;
+    use polylogue_model::bundle::BundleSelection;
     use polylogue_model::read::{ItemKind, ReadHeader, ReadItem, SelectionKey, ValueState};
 
     const ADDRESS: &str = "session:ai-studio:drive-id";
@@ -798,7 +798,7 @@ fn ai_studio_drive_prompt_and_title_read_identically_after_a_rebuild_from_stored
         assert_eq!(manifest.selector, ADDRESS);
         assert!(manifest.execution.is_none());
         assert!(
-            matches!(manifest.selection, SelectionProof::Fixed { references, .. }
+            matches!(manifest.selection, BundleSelection::Fixed { references, .. }
             if references == [Reference::parse(ADDRESS).unwrap()])
         );
         records

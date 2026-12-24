@@ -706,6 +706,7 @@ pub fn turns() -> String {
            (SELECT min(lx.at) FROM message lx WHERE lx.session_pk=g.session_pk AND lx.role='assistant' AND lx.written_by='model' AND lx.at>=g.last_prompt_at)-g.last_prompt_at AS latency,
            (g.answer IS NULL AND g.turn=max(g.turn) OVER (PARTITION BY g.session_pk)) AS abandoned,
            sum({input_tokens}) AS input_tokens,sum({output_tokens}) AS output_tokens,
+           sum({reasoning_tokens}) AS reasoning_tokens,
            sum({cost}) AS cost_nusd,sum({unpriced}) AS unpriced_responses,NOT max({unknown_cost}) AS cost_complete
          FROM bounds g JOIN message m ON m.session_pk=g.session_pk AND m.duplicate_of IS NULL
            AND (m.session_order,m.id)>=(CASE WHEN g.first_turn THEN X'' ELSE g.first_order END,CASE WHEN g.first_turn THEN '' ELSE g.first_id END)
@@ -715,6 +716,7 @@ pub fn turns() -> String {
         unpriced = crate::session_sql::response_unpriced(),
         input_tokens = crate::session_sql::response_value("m.input_tokens"),
         output_tokens = crate::session_sql::response_value("m.output_tokens"),
+        reasoning_tokens = crate::session_sql::response_value("m.reasoning_tokens"),
         cost = crate::session_sql::response_value(crate::cost::COST),
         unknown_cost = crate::session_sql::response_cost_unknown(),
     )

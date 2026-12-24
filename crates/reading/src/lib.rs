@@ -6,7 +6,7 @@ use command_surface::Deadline;
 pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
-use polylogue_model::bundle::{ReadSnapshot, SelectionProof};
+use polylogue_model::bundle::{BundleSelection, ReadSnapshot};
 use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
@@ -82,11 +82,11 @@ pub struct FixedRun {
 impl ReadRequest {
     /// A result address selects its stored rows. Only the name can move,
     /// and the plan already resolved it on the reader that visits those rows.
-    fn pinned_result(&self, proof: &SelectionProof) -> Option<ReadRequest> {
+    fn pinned_result(&self, selection: &BundleSelection) -> Option<ReadRequest> {
         let [written @ Reference::Result { .. }] = self.references.as_deref()? else {
             return None;
         };
-        let SelectionProof::Fixed { references, .. } = proof else {
+        let BundleSelection::Fixed { references, .. } = selection else {
             return None;
         };
         let [reference @ Reference::Result { .. }] = references.as_slice() else {
@@ -419,12 +419,12 @@ enum ReadSelection<'a> {
 }
 
 impl ReadSelection<'_> {
-    fn proof(&self, references: Option<&[Reference]>) -> Result<SelectionProof, Error> {
+    fn bundled(&self, references: Option<&[Reference]>) -> Result<BundleSelection, Error> {
         let fixed = match self {
             Self::Fixed(selection) => selection.references(),
             Self::Query { selection, .. } => {
                 let Some([Reference::Result { row, .. }]) = references else {
-                    return Ok(SelectionProof::Query {
+                    return Ok(BundleSelection::Query {
                         query: polylogue_model::BlobHash(selection.query_id().0),
                     });
                 };
@@ -443,11 +443,11 @@ impl ReadSelection<'_> {
             }
         };
         if fixed.is_empty() {
-            return Ok(SelectionProof::Empty {
+            return Ok(BundleSelection::Empty {
                 query: polylogue_model::BlobHash(self.query_id().0),
             });
         }
-        SelectionProof::fixed(fixed).map_err(Error::internal)
+        BundleSelection::fixed(fixed).map_err(Error::internal)
     }
 
     fn query(&self) -> Option<&PreparedSelection<'_>> {
@@ -520,7 +520,7 @@ struct CompiledTarget<'a> {
 impl CompiledTarget<'_> {
     fn page_version(&self) -> Result<polylogue_model::BlobHash, Error> {
         // History already includes the bound query ID. Other queries over
-        // kept rows must witness their result bindings even if the new
+        // kept rows must name their result bindings even if the new
         // population has exactly the same row keys as the old one.
         if let Some(history) = self.history {
             return history.version();
@@ -596,7 +596,7 @@ fn present<T>(
     let program = selection.query().map(PreparedSelection::program);
     let question = reading.target.clone();
     let snapshot = ReadSnapshot {
-        selection: selection.proof(reading.references.as_deref())?,
+        selection: selection.bundled(reading.references.as_deref())?,
         selector: question.clone(),
         execution: None,
         ran_at: operation.invocation().at,
@@ -628,10 +628,10 @@ fn present<T>(
         }],
     };
     let target = match &snapshot.selection {
-        SelectionProof::Query { query } | SelectionProof::Empty { query } => {
+        BundleSelection::Query { query } | BundleSelection::Empty { query } => {
             format!("query:{query}")
         }
-        SelectionProof::Fixed { references, .. } => match references.as_slice() {
+        BundleSelection::Fixed { references, .. } => match references.as_slice() {
             [reference] => reference.to_string(),
             _ => question.clone(),
         },
@@ -919,7 +919,7 @@ fn addressed_snapshot(
     source: Reference,
 ) -> Result<ReadSnapshot, Error> {
     Ok(ReadSnapshot {
-        selection: SelectionProof::fixed(vec![source]).map_err(Error::internal)?,
+        selection: BundleSelection::fixed(vec![source]).map_err(Error::internal)?,
         selector: request.target.clone(),
         execution: None,
         ran_at: operation.invocation().at,
@@ -1303,7 +1303,8 @@ pub fn page(
                 operation,
                 &reading,
                 |compiled, snapshot, header| {
-                    let executes_query = matches!(snapshot.selection, SelectionProof::Query { .. });
+                    let executes_query =
+                        matches!(snapshot.selection, BundleSelection::Query { .. });
                     let execute = || {
                         rows_page(
                             reader,
@@ -1389,13 +1390,13 @@ fn rows_page(
     let digest = request.row_digest();
     let framing = match (&snapshot.selection, &snapshot.execution) {
         (_, Some(run)) => ReadFraming::Object { run: run.clone() },
-        (SelectionProof::Query { query } | SelectionProof::Empty { query }, None) => {
+        (BundleSelection::Query { query } | BundleSelection::Empty { query }, None) => {
             ReadFraming::Query {
                 query_id: query_language::identity::QueryId(query.0),
             }
         }
         (
-            SelectionProof::Fixed {
+            BundleSelection::Fixed {
                 identity,
                 references,
             },
@@ -1593,7 +1594,7 @@ pub fn stream(
         operation,
         &reading,
         |compiled, snapshot, header| {
-            let record = matches!(snapshot.selection, SelectionProof::Query { .. });
+            let record = matches!(snapshot.selection, BundleSelection::Query { .. });
             let execute = || {
                 rows_stream(
                     operation,
@@ -1674,7 +1675,7 @@ fn rows_stream(
         // occurrence selected a row. A row address never exports its peers.
         if reading.options.annotations()
             && let Some(snapshot) = &header.snapshot
-            && let SelectionProof::Fixed { references, .. } = &snapshot.selection
+            && let BundleSelection::Fixed { references, .. } = &snapshot.selection
             && let [result @ Reference::Result { row: None, .. }] = references.as_slice()
         {
             authored::reference(reader, result, &mut |record, _facts| {

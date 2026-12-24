@@ -207,7 +207,7 @@ impl<S> CopyRun<S> {
 pub enum CopyObservation {
     Source {
         run: CopyRun,
-        /// A projected bundle can carry fewer witnesses than this reading.
+        /// A projected bundle can carry fewer copied messages than this reading.
         expected_members: Option<u64>,
     },
     Member {

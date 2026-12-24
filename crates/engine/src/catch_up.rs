@@ -406,6 +406,7 @@ impl CatchUp {
             }
             polylogue_store::activity::progressed();
             phases.enter("parsing stored files");
+            polylogue_store::fault::check("catch_up.walk_page", "")?;
             let reader = self.reads.reader()?;
             let page = reader.pending_chains(parser_versions(), after.as_ref(), *through, page)?;
             if let Some(reached) = page
