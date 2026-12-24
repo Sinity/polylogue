@@ -406,7 +406,7 @@ pub(crate) fn start_owned(
     steps.next("starting the status worker");
     runtime.status_worker = Some(crate::daemon::scope::StatusWorker::start(
         Arc::clone(&runtime.daemon),
-        Some(runtime.daemon.writer().content_and_authored_commits()),
+        runtime.daemon.writer().content_and_authored_commits(),
         runtime.worker_events.clone(),
     )?);
     steps.next("starting the loop");

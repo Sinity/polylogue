@@ -429,6 +429,13 @@ impl AnnotationFact {
         }
         Ok(value)
     }
+    /// The validated value of an annotation of a kind the caller selected.
+    pub fn value_as<T>(&self) -> Result<Box<T>, AssertionError>
+    where
+        Box<T>: TryFrom<values::Value, Error = values::ShapeError>,
+    {
+        Ok(self.validate()?.try_into()?)
+    }
     pub fn about(&self) -> impl Iterator<Item = &Reference> {
         self.links
             .iter()

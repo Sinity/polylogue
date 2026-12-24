@@ -1,6 +1,6 @@
 //! Translate confirmed local revisions and complete selections into observations.
 use super::*;
-use polylogue_model::{Reference, RevisionReference, authorship::Channel};
+use polylogue_model::{Reference, authorship::Channel};
 use polylogue_reading::operation::Context;
 use polylogue_store::{Reader, read::authored_read::AuthoredRead};
 use shared_signals::{
@@ -58,13 +58,9 @@ fn confirmed(
     machine: &str,
 ) -> Result<Option<Author>, HeldNoticeBody> {
     let reference = annotation.fact.reference();
-    let root = RevisionReference {
-        root: annotation.fact.root.clone(),
-        revision: None,
-    };
     if !reader
-        .annotation_family_state(&root)?
-        .is_some_and(|s| s.heads.as_slice() == std::slice::from_ref(&reference))
+        .annotation_family_heads(&annotation.fact.root)?
+        .is_some_and(|heads| heads.as_slice() == std::slice::from_ref(&annotation.fact.id))
     {
         return Ok(None);
     }
@@ -325,11 +321,8 @@ impl Worker {
                 && !authored.iter().any(|r| r.version.id == old.version.id)
                 && !held.iter().any(|h| h.id.as_ref() == Some(&old.version.id))
                 && !reader
-                    .annotation_family_state(&RevisionReference {
-                        root: root.into(),
-                        revision: None,
-                    })?
-                    .is_some_and(|s| s.withdrawn())
+                    .annotation_family_heads(root)?
+                    .is_some_and(|heads| heads.is_empty())
             {
                 held.push(held_rule(&old.version.id));
             }
