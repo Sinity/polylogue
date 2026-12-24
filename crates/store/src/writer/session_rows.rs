@@ -546,6 +546,8 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
+            composed: 0,
+            written: 0,
         }
     }
 }
