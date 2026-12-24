@@ -41,11 +41,11 @@
   ],
   "claude-code": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=8,inline-bytes=1",
-    "1dc8d975787abc2b04ccdfc7dde93dcc4bcb881ef63238b379d74e5ff28c17a2"
+    "db22fba35848a2c5e4a9877e6844457150f8cd7e91aa4b159f30aacdcf519096"
   ],
   "claude-code-history": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,claude-code=8,claude-code-side-files=3,inline-bytes=1",
-    "92acebf5b2e325829b05a23fbae4b3dcbfdb4f354196541a71ca2f8c418e12f2"
+    "635061702dddf8cb20ea4d17b9740b0c6dbe7dde3311b9ec6cd7c074d2474638"
   ],
   "claude-code-side": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,native-documents=1,claude-code=8,claude-code-side-files=3,inline-bytes=1",
@@ -69,7 +69,7 @@
   ],
   "direct-llm-api": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=8,inline-bytes=1,openai-chat=3",
-    "7c34ffbb1a9096ff5ad2caeddff7469d7c5578c7236b3ada4b2215893d09ea0f"
+    "1bc40177acbebceab208cef1234fc7fc734f8f7828e2cc63739e7ad3fe1a032c"
   ],
   "gemini-app": [
     "record-readers=2,commands=1,content-names=2,export-reader=2,origin-table=1,gemini-app=3",
