@@ -211,5 +211,6 @@ pub(super) fn rerun_inputs(
     );
     options.origins.clone_from(&current_options.origins);
     options.conversation_session = current_options.conversation_session;
-    Ok((reader.rerun(&binding.replay)?, options))
+    let plan = reader.rerun(&binding.replay, &options)?;
+    Ok((plan, options))
 }

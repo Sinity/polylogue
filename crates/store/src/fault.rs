@@ -11,7 +11,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "capture.after_commit",
     "capture.between_put_and_commit",
     "capture.writer_taken",
-    "catch_up.walk_page",
+    "catch_up.list",
     "database.after_gone",
     "database.after_row",
     "drive.before_retire",

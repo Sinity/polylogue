@@ -166,6 +166,23 @@ pub(super) fn capture_matches(
     }))
 }
 
+/// The output names of the columns that name a group.
+fn group_keys(program: &Program) -> Vec<String> {
+    let RowKind::Group { columns } = &program.row_kind else {
+        return Vec::new();
+    };
+    columns
+        .iter()
+        .filter_map(|slot| {
+            program
+                .column_slots
+                .iter()
+                .find(|(_, column)| *column == slot)
+                .map(|(name, _)| name.clone())
+        })
+        .collect()
+}
+
 pub(super) fn describe_saved(
     reader: &Reader<'_>,
     text: &str,
@@ -203,12 +220,13 @@ pub(super) fn describe_saved(
             reference: None,
         });
     }
-    let output_metadata = polylogue_model::saved_result::OutputMetadata::captured(schema, None);
+    let mut output_metadata = polylogue_model::saved_result::OutputMetadata::captured(schema, None);
+    output_metadata.basis = reader.basis(program)?;
+    output_metadata.keys = group_keys(program);
     polylogue_query::SavedResultSource {
         output_metadata: polylogue_model::saved_result::OutputMetadata {
-            question: None,
-            rows: output_metadata.rows.clone(),
             matches: matches.and_then(|part| part.schema.clone()),
+            ..output_metadata.clone()
         },
         shape: Some(program.shape),
         row_identity: program.shape == Shape::Rows
@@ -582,10 +600,11 @@ pub(super) fn save_measure(
             reference: None,
         },
     ];
-    let output_metadata = polylogue_model::saved_result::OutputMetadata::captured(
+    let mut output_metadata = polylogue_model::saved_result::OutputMetadata::captured(
         polylogue_query::SavedResultSource::summary_output(&columns),
         None,
     );
+    output_metadata.basis = reader.basis(program)?;
     polylogue_query::SavedResultSource {
         output_metadata: output_metadata.clone(),
         shape: Some(Shape::Summary),

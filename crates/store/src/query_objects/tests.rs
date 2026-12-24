@@ -426,7 +426,11 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         );
         assert_eq!(binding.replay.access_fingerprint, None);
         assert_eq!(binding.replay.original_text, text);
-        let restored = pool.reader().unwrap().rerun(&binding.replay).unwrap();
+        let restored = pool
+            .reader()
+            .unwrap()
+            .rerun(&binding.replay, &options)
+            .unwrap();
         assert_eq!(restored.query_id(), object.id);
         assert_eq!(restored.query_object().unwrap(), object);
         let rerun_options = crate::query::execute::options_from_snapshot(

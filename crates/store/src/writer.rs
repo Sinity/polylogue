@@ -2226,10 +2226,7 @@ impl IndexWriterThread {
             if !flushes.is_empty()
                 && let Err(error) = self.follow_archive_fully()
             {
-                self.report.errors.push(polylogue_model::Failure::new(
-                    "following the archive",
-                    &error,
-                ));
+                self.following_failed(&error);
             }
             for (reply, search, archive_report) in flushes.drain(..) {
                 let mut report = std::mem::take(&mut self.report);
@@ -2284,11 +2281,19 @@ impl IndexWriterThread {
 
     fn follow_and_report(&mut self) {
         if let Err(error) = self.follow_archive() {
-            self.report.errors.push(polylogue_model::Failure::new(
-                "following the archive",
-                &error,
-            ));
+            self.following_failed(&error);
         }
+    }
+
+    /// The commits not taken in announce themselves only once: the next
+    /// message to the writer makes it follow them again.
+    fn following_failed(&mut self, error: &StoreError) {
+        self.report.errors.push(polylogue_model::Failure::new(
+            "following the archive",
+            error,
+        ));
+        // A full channel already holds a wake.
+        self.follow.wake_handle().try_send(()).ok();
     }
 
     /// Apply all previously sent archive commits before answering a flush.

@@ -38,13 +38,11 @@ impl Engine {
     }
 }
 
-/// An archive larger than a page with nothing pending: capture has its turn
-/// before the walk has passed every input.
+/// With nothing pending, a start plans no input: the first step ends it.
 #[test]
-fn a_walk_that_finds_nothing_leaves_capture_its_turn() {
-    use polylogue_model::SessionId;
+fn a_start_with_nothing_pending_ends_at_its_first_step() {
     let home = ClaudeHome::new();
-    for n in 0..2 * PAGE_INPUTS_PER_WORKER {
+    for n in 0..3 * READ_AHEAD_PER_WORKER {
         let session = format!("stored-{n}");
         home.append(
             &format!("{session}.jsonl"),
@@ -54,31 +52,21 @@ fn a_walk_that_finds_nothing_leaves_capture_its_turn() {
     let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
     engine.run_until_idle().unwrap();
     engine.catch_up.walk_again();
-    home.append("arrived.jsonl", &claude_user("arrived", "arrived", "new"));
-    engine.capture.walk();
-
-    let arrived = SessionId::parse("claude-code:arrived").unwrap();
     let mut report = Report::default();
     engine
         .catch_up
         .step(&engine.pool, false, false, &mut report, &mut engine.phases)
         .unwrap();
-    assert!(!engine.catch_up.walked());
-    engine.drive(&mut report, None, Engine::quiet).unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let reader = engine.reads.reader().unwrap();
-    assert_eq!(reader.messages(&arrived, false).unwrap().len(), 1);
+    assert!(engine.catch_up.walked() && engine.catch_up.quiet());
 }
 
-/// A step that fails once, as on a locked database, costs the walk no page
-/// it has read.
-#[cfg(feature = "faults")]
+/// A list longer than the workers read ahead: a file captured meanwhile is
+/// parsed before the rest of the list.
 #[test]
-fn a_failed_step_leaves_the_walk_where_it_was() {
-    use polylogue_store::fault::{self, Action};
-    fault::clear();
+fn a_long_list_leaves_capture_its_turn() {
+    use polylogue_model::SessionId;
     let home = ClaudeHome::new();
-    for n in 0..3 * PAGE_INPUTS_PER_WORKER {
+    for n in 0..3 * READ_AHEAD_PER_WORKER {
         let session = format!("stored-{n}");
         home.append(
             &format!("{session}.jsonl"),
@@ -87,31 +75,77 @@ fn a_failed_step_leaves_the_walk_where_it_was() {
     }
     let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
     engine.run_until_idle().unwrap();
-    let mut report = Report::default();
-    let mut steps_to_walked = |engine: &mut Engine| {
-        let mut steps = 0;
-        while !engine.catch_up.walked() {
-            engine
-                .catch_up
-                .step(&engine.pool, false, false, &mut report, &mut engine.phases)
-                .unwrap();
-            steps += 1;
-        }
-        steps
-    };
-    engine.catch_up.walk_again();
-    let whole = steps_to_walked(&mut engine);
-    assert!(whole > 2, "the walk takes {whole} steps");
-
-    engine.catch_up.walk_again();
-    fault::arm("catch_up.walk_page", "", Action::Fail, 2, 1);
     engine
-        .drive_catch_up(&mut Report::default(), None, |engine| {
-            Ok(engine.catch_up.walked())
+        .writer
+        .again(polylogue_store::writer::Again::Origin("claude-code".into()))
+        .unwrap();
+    engine.catch_up.walk_again();
+    let mut report = Report::default();
+    engine
+        .catch_up
+        .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+        .unwrap();
+    engine.capture_line(&home, "arrived", "arrived", 9);
+    let arrived = SessionId::parse("claude-code:arrived").unwrap();
+    engine
+        .drive_catch_up(&mut report, None, |engine| {
+            let reader = engine.reads.reader()?;
+            Ok(!reader.messages(&arrived, false)?.is_empty())
         })
-        .unwrap_err();
+        .unwrap();
+    assert!(!engine.catch_up.walked());
+    engine.finish_catch_up(&mut report).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+/// A step that fails once, as on a locked database, leaves the list wanted.
+#[cfg(feature = "faults")]
+#[test]
+fn a_failed_listing_is_made_again() {
+    use polylogue_store::fault::{self, Action};
     fault::clear();
-    assert_eq!(steps_to_walked(&mut engine), whole - 2);
+    let home = ClaudeHome::new();
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.capture_line(&home, "stored", "stored", 1);
+    engine.catch_up.walk_again();
+    fault::arm("catch_up.list", "", Action::Fail, 0, 1);
+    let mut report = Report::default();
+    engine.finish_catch_up(&mut report).unwrap_err();
+    fault::clear();
+    assert!(!engine.catch_up.walked());
+    engine.finish_catch_up(&mut report).unwrap();
+    assert_eq!(home.texts("stored"), ["stored"]);
+}
+
+/// After an upgrade that fills the table of stored chains again, that
+/// recompute comes first: a list made before it would leave inputs out.
+#[test]
+fn the_list_waits_for_the_stored_chains_to_be_refilled() {
+    use polylogue_store::writer::Again;
+    let home = ClaudeHome::new();
+    home.append("one.jsonl", &claude_user("one", "one", "one"));
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.run_until_idle().unwrap();
+    engine.capture_line(&home, "two", "two", 2);
+    engine
+        .writer
+        .again(Again::Group("capture_facts".into()))
+        .unwrap();
+    engine.recomputing = true;
+    engine.catch_up.walk_again();
+    let mut report = Report::default();
+    engine.catch_up.begin_walk().unwrap();
+    assert!(!engine.catch_up.walked() && engine.catch_up.waits_for_tables());
+    engine.finish_catch_up(&mut report).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(home.texts("two"), ["two"]);
+    let reader = engine.reads.reader().unwrap();
+    assert!(
+        !reader
+            .file_counts(&crate::parser_contracts())
+            .unwrap()
+            .counting
+    );
 }
 
 #[cfg(feature = "faults")]

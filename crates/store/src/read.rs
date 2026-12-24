@@ -52,7 +52,7 @@ mod tool_outcomes;
 mod tool_pairs;
 pub use captured::CapturedSession;
 pub(crate) use pending_chains::reads_path;
-pub use pending_chains::{FailedChain, OrderKey, Page, PendingChain};
+pub use pending_chains::{FailedChain, PendingChain};
 pub(crate) use tool_pairs::tool_result_reference;
 mod order;
 mod record_seek;

@@ -445,7 +445,7 @@ fn restart_after_kill_at_other_points() {
         |point| !write_point(point) && !capture_point(point) && !contended_point(point),
         &[
             "bytes.rows",
-            "catch_up.walk_page",
+            "catch_up.list",
             "export.delivery",
             "import.rows",
             "parse",

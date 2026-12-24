@@ -262,6 +262,68 @@ pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Re
     })
 }
 
+/// The inputs with a chain to parse under the parser `versions`, or with a
+/// role a later import declared for bytes already parsed, newest activity
+/// first. `None` while the table leaves chains out ([`unfollowed`]).
+///
+/// The totals say which kinds of chains lag, by the model's rule; one read of
+/// the table then finds theirs, and none is made when no kind lags.
+pub(crate) fn pending_inputs(
+    conn: &Connection,
+    versions: &[(String, String)],
+) -> Result<Option<Vec<String>>> {
+    if unfollowed(conn)?.is_none() {
+        return Ok(None);
+    }
+    let mut lagging = Vec::new();
+    for total in conn.all(&ChainTotal::ALL, [])? {
+        let contract =
+            versions
+                .iter()
+                .find(|(name, _)| *name == total.format)
+                .map(|(origin, version)| ParserContract::Expected {
+                    origin: origin.clone(),
+                    version: version.clone(),
+                });
+        if total.state(contract.as_ref())?.missing().is_some() {
+            lagging.push(serde_json::json!([
+                total.format,
+                i64::from(total.reads),
+                i64::from(total.refused),
+                i64::from(total.finished),
+                i64::from(total.parsed),
+                total.parser_version,
+                total.failure,
+                i64::from(total.grew),
+                i64::from(total.waits),
+            ]));
+        }
+    }
+    let chains = if lagging.is_empty() {
+        ""
+    } else {
+        "SELECT input FROM main.stored_chain
+         WHERE (format, reads, refused, finished, parsed, parser_version, failure, grew, waits) IN (
+             SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4,
+                 value ->> 5, value ->> 6, value ->> 7, value ->> 8 FROM json_each(?1))
+         UNION "
+    };
+    let inputs = conn.values(
+        &format!(
+            "SELECT p.input FROM ({chains}
+                 SELECT m.input FROM main.import_member m
+                 WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL AND ?1 IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
+                       WHERE s.input = m.input AND s.revision = m.revision
+                         AND s.sidecar = m.sidecar AND s.version = ?2)) p
+             LEFT JOIN main.catch_up_order w ON w.input = p.input
+             ORDER BY w.observed_at DESC, p.input DESC"
+        ),
+        rusqlite::params![serde_json::to_string(&lagging)?, crate::assets::RULES],
+    )?;
+    Ok(Some(inputs))
+}
+
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {

@@ -61,7 +61,7 @@ impl<'a> SavedPreparation<'a> {
     fn figure_denominator(plan: &Plan, denominator: Option<QueryId>) -> Result<()> {
         if plan.requires_denominator() && denominator.is_none() {
             return Err(QueryError::Invalid {
-                message: "a saved measure or aggregate figure requires a denominator query".into(),
+                message: "a saved measure or aggregate needs the rows its figure is out of: add --denominator 'QUERY'".into(),
                 position: 0,
             }
             .into());

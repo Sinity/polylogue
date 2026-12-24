@@ -240,6 +240,10 @@ struct WriterShared {
     report: Arc<Mutex<WriteReport>>,
     /// The commit numbers committed so far, which the index writer follows.
     followed: Arc<Mutex<Position>>,
+    /// These writers' own commits, for those who follow the archive.
+    archive_commits: crate::completion::CommitEvents,
+    /// Every change to what readers see. The index writer announces its
+    /// commits here too, so it must not follow the archive by it.
     commits: crate::completion::CommitEvents,
     /// Set when the writers are asked to stop: a thread that ends before
     /// it is a failure ([`crate::writer_exit`]).
@@ -363,6 +367,7 @@ impl ArchiveWriter {
             pending: Mutex::default(),
             report: Arc::default(),
             followed: Arc::new(Mutex::new(position)),
+            archive_commits: crate::completion::CommitEvents::default(),
             commits,
             closed: std::sync::atomic::AtomicBool::new(false),
         });
@@ -685,7 +690,7 @@ impl ArchiveSender {
     pub(crate) fn commit_reader(&self) -> ArchiveCommitReader {
         ArchiveCommitReader {
             position: Arc::clone(&self.0.followed),
-            events: self.0.commits.clone(),
+            events: self.0.archive_commits.clone(),
         }
     }
 
@@ -1032,6 +1037,7 @@ impl WriterThread {
             *followed
         };
         self.shared.report.locked().transactions += 1;
+        self.shared.archive_commits.committed(what);
         self.shared.commits.committed(what);
         position
     }

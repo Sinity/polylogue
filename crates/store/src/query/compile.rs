@@ -201,6 +201,9 @@ pub struct Program {
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
     pub definitions: Vec<Definition>,
+    /// The fields defined in the archive that the query names.
+    #[serde(skip)]
+    pub asked: Vec<String>,
     /// The instant and zone the times were resolved against.
     pub clock: query_language::time::Clock,
     /// Shared expression resolutions carried unchanged by every continuation.
@@ -538,11 +541,13 @@ fn compile_plan(
     compiler.methods = methods;
     compiler.counts = true;
     compiler.explains = explains;
-    let relation = compiler
+    let mut relation = compiler
         .lower_relation(bound, RowPurpose::answer())
         .map_err(|error| plan.locate_diagnostic(error))?;
+    relation.show_kept(&opts.fields)?;
     let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
     let mut program = compiler.finish_answer(relation);
+    program.asked = plan.bindings().asked.keys().cloned().collect();
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -873,6 +878,7 @@ impl<'a> Compiler<'a> {
             similarity: None,
             counts_near: relation.counts_near,
             definitions: self.definitions,
+            asked: Vec::new(),
             clock: self.opts.clock.clone(),
             resolved_times: self.resolved_times.into_inner(),
             measure: relation.measure,

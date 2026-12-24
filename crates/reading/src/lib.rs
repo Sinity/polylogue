@@ -1626,6 +1626,33 @@ pub fn stream(
     )
 }
 
+/// Streams `items` made by the caller about `source`, as a page of them
+/// would show them.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_items(
+    reader: &Reader<'_>,
+    services: &impl ReadServices,
+    request: &ReadRequest,
+    operation: &Context,
+    source: Reference,
+    header: ReadHeader,
+    items: Vec<ReadItem>,
+    output: &mut dyn Write,
+) -> Result<ReadFooter, Error> {
+    let check = || still_wanted(reader);
+    let snapshot = addressed_snapshot(reader, services, request, operation, source)?;
+    let header = ReadHeader {
+        snapshot: Some(Box::new(snapshot)),
+        options: Some(Box::new(request.options.clone())),
+        ..header
+    };
+    let mut stream = output::Stream::begin(output, &check, &header)?;
+    for item in items {
+        stream.item(item)?;
+    }
+    stream.finish(ReadFooter::default())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rows_stream(
     operation: &Arc<Context>,

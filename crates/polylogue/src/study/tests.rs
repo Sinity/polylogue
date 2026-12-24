@@ -320,3 +320,169 @@ fn a_half_finished_run_shows_how_far_its_rows_are_answered() {
     let brief = shown(&d, "brief", "study:morrow/tides", "brief");
     assert!(brief.contains(&one), "{brief}");
 }
+
+#[test]
+fn an_imported_line_of_a_study_is_about_the_study() {
+    let d = test_daemon::start("first prompt");
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study"}),
+    );
+    let line = json!({"kind":"claim","value":"The moon moves it",
+                      "links":[{"role":"scope","reference":"study:morrow/tides"}]});
+    let answer = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"import-lines","lines":line.to_string()}]}),
+    )
+    .id("import")
+    .answer(&d.daemon);
+    let outcome = crate::test_answers::line(answer)["reply"]["steps"][0]["outcome"].clone();
+    assert_eq!(
+        outcome["reply"]["reply"]["accepted"],
+        json!([1]),
+        "{outcome}"
+    );
+    let kept = references(&d, "annotations where scope:study:morrow/tides open:false");
+    assert_eq!(kept, ["annotation:import-1@import-1"], "{kept:?}");
+}
+
+#[test]
+fn a_report_over_sessions_cites_the_exact_results_it_rests_on() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    note(
+        &d,
+        "ask",
+        "study:morrow/work",
+        json!({"text":"What failed on the way?","as":"study"}),
+    );
+    let save = |id: &str, step: Value| {
+        let answer = Call::new(
+            "rows",
+            json!({"selection":"sessions | measure outcomes","steps":[step],"all":true}),
+        )
+        .id(id)
+        .answer(&d.daemon);
+        crate::test_answers::line(answer)["reply"]["steps"][0]["outcome"].clone()
+    };
+    let refused = save("no-rows", json!({"verb":"save","name":"outcomes"}));
+    assert!(refused.to_string().contains("--denominator"), "{refused}");
+    let kept = |id: &str| {
+        let saved = save(
+            id,
+            json!({"verb":"save","name":"outcomes","denominator":"sessions"}),
+        );
+        saved["reply"]["reply"]["saved_rows"]["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{saved}"))
+            .to_owned()
+    };
+    let first = kept("first");
+    let finding = json!({"text":"Few calls failed","as":"finding","replies_to":["study:morrow/work"],
+                         "evidence":["result:outcomes"]});
+    note(&d, "answer", "study:morrow/work", finding);
+    let named = "annotations where kind:finding links_to:result:outcomes";
+    assert_eq!(references(&d, named).len(), 1);
+    // Another result takes the name; the finding keeps the one it used.
+    let second = kept("second");
+    assert_ne!(first, second);
+    assert!(references(&d, named).is_empty());
+    let outline = shown(&d, "read", "study:morrow/work", "read");
+    assert!(outline.contains(&format!("rests on {first}")), "{outline}");
+    assert!(!outline.contains("proposed"), "{outline}");
+
+    let unknown = act(
+        &d,
+        "unknown",
+        "study:morrow/work",
+        json!({"verb":"note","text":"From nowhere","as":"finding","evidence":["result:nothing"]}),
+    );
+    assert!(
+        unknown
+            .to_string()
+            .contains("no saved result named nothing"),
+        "{unknown}"
+    );
+}
+
+#[test]
+fn an_outline_pages_in_written_order_while_other_records_are_written() {
+    let d = tides();
+    let lines: Vec<String> = (1..=30)
+        .map(|n| {
+            json!({"kind":"finding","value":format!("Reading {n:02} {}", "of the gauge ".repeat(40)),
+                   "links":[{"role":"about","reference":"study:morrow/tides"},{"role":"scope","reference":"study:morrow/tides"}]})
+            .to_string()
+        })
+        .collect();
+    let written = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"import-lines","lines":lines.join("\n")}]}),
+    )
+    .id("many")
+    .answer(&d.daemon);
+    crate::test_answers::line(written);
+    let mut text = String::new();
+    let mut step = json!({"verb":"read","budget":1500});
+    let mut pages = 0;
+    loop {
+        let outcome = act(&d, &format!("page-{pages}"), "study:morrow/tides", step);
+        assert_eq!(outcome["status"], "done", "{outcome}");
+        text.push_str(&outcome["reply"].to_string());
+        pages += 1;
+        note(
+            &d,
+            &format!("other-{pages}"),
+            "study:morrow/tides",
+            json!({"text":"Not of the study","as":"finding","scope":["repo:morrow"]}),
+        );
+        let next =
+            &outcome["reply"]["reply"]["document"]["footer"]["next"]["arguments"]["steps"][0];
+        if next.is_null() {
+            break;
+        }
+        step = next.clone();
+    }
+    assert!(pages > 1, "{text}");
+    let at: Vec<usize> = (1..=30)
+        .map(|n| {
+            text.find(&format!("Reading {n:02}"))
+                .unwrap_or_else(|| panic!("no reading {n} in {pages} pages"))
+        })
+        .collect();
+    assert!(at.is_sorted(), "{at:?}");
+}
+
+#[test]
+fn a_brief_names_every_record_and_keeps_the_open_questions_together() {
+    let d = tides();
+    let claim = note(
+        &d,
+        "moon",
+        "study:morrow/tides",
+        json!({"text":format!("The moon moves it\n\n{}", "Long reasoning. ".repeat(4000)),"as":"claim"}),
+    );
+    note(
+        &d,
+        "ask-under",
+        &claim,
+        json!({"text":"Does it hold in winter?","as":"question","derived_from":[claim]}),
+    );
+    for n in 0..40 {
+        note(
+            &d,
+            &format!("reading-{n}"),
+            "study:morrow/tides",
+            json!({"text":format!("Reading {n:02}\n\n{}", "of the gauge ".repeat(100)),"as":"finding"}),
+        );
+    }
+    let text = shown(&d, "brief", "study:morrow/tides", "brief");
+    let open = text.find("Open questions:").unwrap();
+    let others = text.find("Other records:").unwrap();
+    let nested = text.find("Does it hold in winter?").unwrap();
+    assert!(open < nested && nested < others, "{text}");
+    for n in 0..40 {
+        assert!(text.contains(&format!("Reading {n:02}")), "no reading {n}");
+    }
+}

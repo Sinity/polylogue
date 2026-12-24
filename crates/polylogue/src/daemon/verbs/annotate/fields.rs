@@ -147,8 +147,10 @@ fn statement(
 fn answers(step: &FillStep, call: &Call<'_>) -> Result<Vec<super::lines::Read>, Failure> {
     let reader = call.reader()?;
     let read = |line: serde_json::Result<AnswerLine>| {
-        line.map_err(|error| error.to_string())
-            .and_then(|line| statement(line, &reader))
+        super::lines::Input::Statement(
+            line.map_err(|error| error.to_string())
+                .and_then(|line| statement(line, &reader)),
+        )
     };
     Ok(match &step.answers {
         Answers::Lines(text) => text

@@ -251,6 +251,21 @@ fn results_of(objects: &[QueryObject]) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// The saved result `name` names now: the one with that ID, else the newest
+/// kept under that name.
+pub(crate) fn saved_result_id(conn: &Connection, name: &str) -> crate::Result<String> {
+    use rusqlite::OptionalExtension as _;
+    conn.prepare_cached(
+        "SELECT id FROM authored.saved_result WHERE id=?1 OR name=?1
+         ORDER BY id=?1 DESC,ran_at DESC,id DESC LIMIT 1",
+    )?
+    .query_row([name], |row| row.get(0))
+    .optional()?
+    .ok_or_else(|| StoreError::Selection {
+        code: polylogue_model::Code::NotFound,
+        message: format!("no saved result named {name}"),
+    })
+}
 fn named_saved_result_bindings<'a>(
     conn: &Connection,
     ids: impl IntoIterator<Item = &'a str>,
@@ -258,27 +273,16 @@ fn named_saved_result_bindings<'a>(
     BTreeMap<String, polylogue_query::SavedResultSource>,
     BTreeMap<String, String>,
 )> {
-    use rusqlite::OptionalExtension;
     let ids = ids.into_iter().collect::<BTreeSet<_>>();
     let mut saved_results = saved_results_named(conn, ids.iter().copied())?;
     let mut names = BTreeMap::new();
-    let mut lookup = conn.prepare_cached(
-        "SELECT id FROM authored.saved_result WHERE name=?1 ORDER BY ran_at DESC,id DESC LIMIT 1",
-    )?;
     for name in ids {
         // Client request IDs are opaque. An exact existing ID always remains
         // addressable, even when it could also be a saved name.
         if saved_results.contains_key(name) {
             continue;
         }
-        let id = lookup
-            .query_row([name], |row| row.get::<_, String>(0))
-            .optional()?
-            .ok_or_else(|| StoreError::Selection {
-                code: polylogue_model::Code::NotFound,
-                message: format!("no saved result named {name}"),
-            })?;
-        names.insert(name.to_owned(), id);
+        names.insert(name.to_owned(), saved_result_id(conn, name)?);
     }
     saved_results.extend(saved_results_named(
         conn,

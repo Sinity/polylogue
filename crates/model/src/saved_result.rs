@@ -10,6 +10,14 @@ pub struct OutputMetadata {
     /// The bound question, never reconstructed from today's definition of a saved name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<crate::BlobHash>,
+    /// What the values were computed under, by name: the price list, the
+    /// wording of each field the query names, each derivation's version, or
+    /// the program that made an outside table. Empty when not recorded.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub basis: std::collections::BTreeMap<String, String>,
+    /// The columns whose values name a group's row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
     pub rows: Option<OutputSchema>,
     pub matches: Option<OutputSchema>,
 }
@@ -17,6 +25,8 @@ impl OutputMetadata {
     pub fn captured(rows: OutputSchema, matches: Option<OutputSchema>) -> Self {
         Self {
             question: None,
+            basis: Default::default(),
+            keys: Vec::new(),
             rows: Some(rows),
             matches,
         }
