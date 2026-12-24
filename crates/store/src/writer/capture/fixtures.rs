@@ -30,6 +30,22 @@ fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
 }
 
 impl Batch {
+    /// The parse this states of stored bytes, going on from `checkpoint`.
+    pub fn parsed(self, checkpoint: ParseCheckpoint) -> Parsed {
+        Parsed {
+            parts: self.parse,
+            checkpoint,
+            release: self.release,
+        }
+    }
+
+    /// It names stored bytes and brings none.
+    fn replays(&self) -> bool {
+        matches!(self.change, Change::Reparse { .. })
+            && self.new_blob.is_none()
+            && self.observation.is_none()
+    }
+
     /// Bind synthetic parser output to the synced source result.
     pub(crate) fn into_parsed(mut self, stored: &StoredInput) -> Self {
         self.input.id.clone_from(&stored.input);
@@ -49,13 +65,18 @@ impl Batch {
 impl WriterSender {
     /// Queue a synthetic parse or observation. Failures after submission
     /// are reported at the next flush.
-    pub fn send(&self, batch: Batch) -> Result<()> {
+    pub fn send(&self, mut batch: Batch) -> Result<()> {
         if batch.new_blob.is_some() || !batch.blobs.is_empty() {
             return Err(StoreError::invalid("source bytes require a prepared batch"));
         }
-        if batch.replays_stored_bytes() {
+        if batch.replays() {
+            let (parts, release) = (
+                std::mem::take(&mut batch.parse),
+                std::mem::take(&mut batch.release),
+            );
+            let source = batch.parsed_chain()?;
             return self.index.send(IndexWriterMessage::Batch(ParsedGroup {
-                batches: vec![ParsedBatch::prepare(self, batch, &[])?],
+                batches: vec![ParsedBatch::prepare(self, source, parts, release, &[])?],
                 atomic: false,
                 replay: true,
                 waits: Waits::Nobody,
@@ -96,26 +117,26 @@ impl WriterSender {
         reply: Option<SyncSender<Vec<Result<Committed>>>>,
     ) -> Result<()> {
         let atomic = is_atomic_capture_group(&group);
-        let replay = group.iter().all(|item| caught_up_input(item.batch()));
+        let replay = group.iter().all(|item| item.batch().replays());
         let mut snapshot = attachments::Snapshot::default();
         snapshot.pending(group.iter().flat_map(PreparedBatch::files));
         let mut readings = Vec::new();
         for (at, item) in group.iter_mut().enumerate() {
             let original = item.batch_mut();
-            let parts = prepare_parts(self, original, &mut snapshot)?;
+            let parts = std::mem::take(&mut original.parse);
+            let parts = prepare_parts(self, &original.input.id, parts, &mut snapshot)?;
             if !parts.is_empty() {
                 // The payload and its memory charge stay together up to
                 // commit to the index transaction.
-                let mut source = original.clone();
-                source.release = std::mem::take(&mut original.release);
-                readings.push((at, ParsedBatch { source, parts }));
+                let release = std::mem::take(&mut original.release);
+                readings.push((at, original.input.clone(), parts, release));
             }
         }
         drop(snapshot);
         let position = self.archive.committed_position();
         let receipts = if group
             .iter()
-            .all(|item| item.files().is_empty() && item.batch().replays_stored_bytes())
+            .all(|item| item.files().is_empty() && item.batch().replays())
         {
             let conn = open_archive_reads(&self.index.location)?;
             read_replay_results(&conn, position.inputs, &group)?
@@ -136,11 +157,21 @@ impl WriterSender {
         };
         let mut positions = Vec::new();
         let mut batches = Vec::new();
-        for (at, mut batch) in readings {
+        for (at, input, parts, release) in readings {
             if let Ok(receipt) = &stored[at] {
-                batch.source = batch.source.into_parsed(receipt);
                 positions.push(at);
-                batches.push(batch);
+                batches.push(ParsedBatch {
+                    source: ParsedChain {
+                        input: InputKey {
+                            id: receipt.input.clone(),
+                            ..input
+                        },
+                        chain: receipt.chain,
+                        length: receipt.length,
+                    },
+                    parts,
+                    _release: release,
+                });
             }
         }
         let reply = if let Some(reply) = reply {

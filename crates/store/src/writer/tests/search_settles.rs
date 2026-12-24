@@ -693,7 +693,7 @@ impl GatedParse {
         });
         let accepted = w
             .writer
-            .enqueue_parse(parse, vec![], Waits::Nobody, base)
+            .enqueue_parse(parse.parsed(base), vec![], Waits::Nobody)
             .unwrap();
         Self {
             entered,

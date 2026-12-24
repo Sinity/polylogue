@@ -441,7 +441,7 @@ pub(crate) fn replay_results<'a>(
         .map(|batch| {
             Ok(StoredInput {
                 input: batch.input.id.clone(),
-                chain: stored_parse_chain(conn, batch)?,
+                chain: batch.stored_chain(conn)?,
                 revision: None,
                 length: batch.length,
                 already_stored: true,
@@ -497,7 +497,7 @@ fn store_item(
             StoredInput {
                 input: b.input.id.clone(),
                 revision: None,
-                chain: stored_parse_chain(tx, b)?,
+                chain: b.stored_chain(tx)?,
                 length: b.length,
                 already_stored: true,
                 bytes_written: 0,
@@ -602,12 +602,11 @@ fn store_item(
 // A chain only grows. Seek the latest revision first so replay of
 // a long append history does not revisit that history for every parsed chunk.
 // Older chains keep their original existence check, including sparse inputs.
-pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64> {
-    let Change::Reparse { chain } = batch.change else {
-        return Err(StoreError::Invalid(
-            "a stored parse must name its chain".into(),
-        ));
-    };
+pub(crate) fn stored_parse_chain(
+    conn: &Connection,
+    batch: &crate::writer::ParsedChain,
+) -> Result<i64> {
+    let chain = batch.chain;
     let length = crate::to_i64(batch.length, "input exceeds archive address space")?;
     let latest = conn.maybe(&RevisionLength::LATEST, [&batch.input.id])?;
     let stored = match latest {
@@ -621,12 +620,31 @@ pub(crate) fn stored_parse_chain(conn: &Connection, batch: &Batch) -> Result<i64
         }
         None => false,
     };
-    if batch.new_blob.is_some() || !stored {
+    if !stored {
         return Err(StoreError::Invalid(
             "a reparse must name stored bytes".into(),
         ));
     }
     Ok(chain)
+}
+
+impl Batch {
+    pub(crate) fn parsed_chain(&self) -> Result<crate::writer::ParsedChain> {
+        let Change::Reparse { chain } = self.change else {
+            return Err(StoreError::Invalid(
+                "a stored parse must name its chain".into(),
+            ));
+        };
+        Ok(crate::writer::ParsedChain {
+            input: self.input.clone(),
+            chain,
+            length: self.length,
+        })
+    }
+
+    fn stored_chain(&self, conn: &Connection) -> Result<i64> {
+        stored_parse_chain(conn, &self.parsed_chain()?)
+    }
 }
 
 /// What one step of an input adds to the archive, from the input's latest

@@ -327,7 +327,14 @@ fn atomic_members_share_one_commit_and_rollback() {
             .map(|(stored, batch)| {
                 (
                     Ok(stored.clone()),
-                    ParsedBatch::prepare(&sender, batch.clone(), &[]).unwrap(),
+                    ParsedBatch::prepare(
+                        &sender,
+                        batch.parsed_chain().unwrap(),
+                        batch.parse.clone(),
+                        InFlight::default(),
+                        &[],
+                    )
+                    .unwrap(),
                 )
             })
             .unzip();

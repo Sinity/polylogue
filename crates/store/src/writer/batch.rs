@@ -216,6 +216,25 @@ impl ParsePart {
     }
 }
 
+/// The chain a parse read, through the stored length the parse was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedChain {
+    pub input: InputKey,
+    pub chain: i64,
+    pub length: u64,
+}
+
+/// Rows parsed from stored bytes, for the index writer. The checkpoint
+/// names the input, the chain and the stored length they were read from,
+/// and the state they go on from.
+#[derive(Debug)]
+pub struct Parsed {
+    pub parts: Vec<ParsePart>,
+    pub checkpoint: ParseCheckpoint,
+    /// Releases the parts' memory after commit or refusal, or when dropped.
+    pub release: InFlight,
+}
+
 /// What the writer stores for one input in one step. `new blob` holds the new
 /// bytes (already saved when they are a file); `parse` holds the rows
 /// parsed from them, if the origin is parsed.
@@ -432,6 +451,14 @@ pub(super) struct CheckpointState {
 }
 
 impl ParseCheckpoint {
+    pub(super) fn read_from(&self) -> ParsedChain {
+        ParsedChain {
+            input: self.input.clone(),
+            chain: self.chain,
+            length: self.length,
+        }
+    }
+
     pub fn receipt(&self) -> Option<&CommitResult> {
         self.receipt.as_ref()
     }

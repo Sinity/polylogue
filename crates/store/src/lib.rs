@@ -115,7 +115,7 @@ pub use read::{
 pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{
     ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
+    InputKey, Observation, ParsePart, Parsed, WriteReport, Writer, WriterSender,
 };
 
 #[derive(Debug, thiserror::Error)]
