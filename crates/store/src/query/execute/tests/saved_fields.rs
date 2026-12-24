@@ -8,6 +8,7 @@ use polylogue_model::{
 };
 
 mod parent_cost;
+mod triage;
 
 fn all_columns_options() -> crate::query::Options {
     let mut opts = super::options();
