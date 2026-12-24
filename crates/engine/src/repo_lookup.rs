@@ -347,7 +347,7 @@ fn write_lookup(
     read_at: &str,
 ) -> io::Result<bool> {
     use polylogue_model::Timestamp;
-    let Some(mut document) = document else {
+    let Some(document) = document else {
         return Ok(false);
     };
     let path = path.display().to_string();
@@ -364,6 +364,7 @@ fn write_lookup(
             .all(|key| old[*key] == document[*key])
     };
     let mut since = read_at.to_owned();
+    let mut confirmed_at = None;
     if let Some(old) = old.filter(same) {
         let time = |key: &str| old[key].as_str().and_then(Timestamp::parse_rfc3339);
         let confirmed = time("confirmed_at").or_else(|| time("read_at"));
@@ -378,12 +379,21 @@ fn write_lookup(
         if let Some(first) = old["read_at"].as_str() {
             since = first.to_owned();
         }
-        document["confirmed_at"] = read_at.into();
+        confirmed_at = Some(read_at);
     }
-    document["path"] = path.into();
-    document["read_at"] = since.into();
+    // The parser knows the document by `path` coming first.
+    let mut written = serde_json::json!({ "path": path });
+    if let (Some(written), serde_json::Value::Object(document)) =
+        (written.as_object_mut(), document)
+    {
+        written.extend(document);
+    }
+    written["read_at"] = since.into();
+    if let Some(confirmed_at) = confirmed_at {
+        written["confirmed_at"] = confirmed_at.into();
+    }
     fs::create_dir_all(dir)?;
-    let bytes = serde_json::to_vec(&document)?;
+    let bytes = serde_json::to_vec(&written)?;
     crate::atomic_write::write_atomic(&file, &bytes, None)?;
     Ok(true)
 }

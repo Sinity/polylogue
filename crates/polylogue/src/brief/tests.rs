@@ -623,8 +623,13 @@ fn a_brief_in_a_directory_called_repo_reads_the_notes_of_the_one_above() {
                 vec![text("a prompt")],
             )],
         );
-        f.note("note", None, Some("keep the parser small"), "repo:morrow");
-        f.note("note", None, Some("another project's note"), "repo:kestrel");
+        f.note("lesson", None, Some("keep the parser small"), "repo:morrow");
+        f.note(
+            "lesson",
+            None,
+            Some("another project's note"),
+            "repo:kestrel",
+        );
         let pool = f.reads().unwrap();
         let reader = pool.reader().unwrap();
         let ask = BriefRequest::SessionStart {
@@ -1231,10 +1236,10 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     assert_eq!(
         late,
         [
+            "repository names",
             "operator notes",
             "live sessions",
             "recent sessions",
-            "repository scope",
             "pages",
             "method checks",
             "open Beads",
