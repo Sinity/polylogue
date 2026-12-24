@@ -112,6 +112,20 @@ verbs! {
         r#"polylogue import-lines '{"kind":"note","value":"Check the totals","links":[{"role":"about","reference":"session:codex:example"}]}'"#,
     ];
     Tag(TagStep) => "tag", Write, &["polylogue 'sessions where repo:morrow since:7d' tag reviewed --all"];
+    Field(FieldStep, boxed) => "field", Write, &[
+        "polylogue field order/end 'How did the order end?' --type enum --values report,stopped,none --on orders",
+        "polylogue field order/end 'How did the order end, read to its last message?' --meaning same",
+    ];
+    Set(SetStep) => "set", Write, &[
+        "polylogue message:codex:019d0f2a set order/end=report --why 'the last message is the report'",
+        "polylogue message:codex:019d0f2a set order/end --cannot-say 'still running'",
+    ];
+    Sheet(SheetStep) => "sheet", Read, &[
+        "polylogue 'orders where repo:morrow since:7d' sheet --fields order/end --part 2/5",
+    ];
+    Fill(FillStep) => "fill", Write, &[
+        r#"polylogue fill '{"target":"message:codex:019d0f2a","field":"order/end","value":"report"}'"#,
+    ];
     Edit(EditStep) => "edit", Write, &["polylogue annotation:ID edit 'the corrected text'"];
     Withdraw(WithdrawStep) => "withdraw", Write, &["polylogue annotation:ID withdraw --reason superseded"];
     Judge(JudgeStep) => "judge", Write, &["polylogue annotation:ID judge accept"];
@@ -142,6 +156,11 @@ impl Step {
             Self::Send(step) => Some(&step.text),
             _ => None,
         }
+    }
+
+    /// Whether the step says itself what it is about, and takes no rows.
+    pub(crate) fn names_its_rows(&self) -> bool {
+        matches!(self, Self::ImportLines(_) | Self::Fill(_) | Self::Field(_))
     }
 
     /// Whether the step's own text sends a message.

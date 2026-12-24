@@ -50,7 +50,6 @@ pub mod price;
 pub mod query_objects;
 mod quota;
 mod reference;
-pub mod rubrics;
 pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, ReferenceKind, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds,

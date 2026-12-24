@@ -491,18 +491,18 @@ fn stored_heads_keep_forks_and_follow_withdrawals() {
 }
 
 #[test]
-fn an_annotation_applied_before_its_rubric_occupies_one_slot() {
+fn an_answer_applied_before_its_field_occupies_one_slot() {
     let conn = archive();
     let mut annotation = annotation(
         "answer",
         "answer",
-        AnnotationKind::RubricValue,
+        AnnotationKind::Value,
         &[
             (LinkRole::About, "message:codex:row"),
-            (LinkRole::DerivedFrom, "annotation:rubric@rubric"),
+            (LinkRole::DerivedFrom, "annotation:field@field"),
         ],
     );
-    annotation.key = Some("clear".into());
+    annotation.key = Some("review/clear".into());
     annotation.value = Some(serde_json::json!({"value": true}));
     apply(&conn, std::slice::from_ref(&annotation), 1).unwrap();
     let slots: i64 = conn

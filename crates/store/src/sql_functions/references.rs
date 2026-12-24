@@ -3,9 +3,10 @@
 //! apart or escapes an ID itself (docs/references.md#escapes):
 //!
 //! - `pl_reference(kind, id[, revision])`: the printed reference of a
-//!   `message` ID, of an `annotation`, `alternate` or `page` root and
-//!   optional revision, of a `tool` call in a session by its call ID (NULL
-//!   without one), or of a `block` in a message by its number;
+//!   `message`, `document` or `delivery` ID, of an `annotation`,
+//!   `alternate` or `page` root and optional revision, of a `tool` call in a
+//!   session by its call ID, or of a `block` in a message by its number
+//!   (NULL without the call ID or number);
 //! - `pl_reference_page(reference)`: the root or name a `page:` reference
 //!   without a revision holds; NULL otherwise;
 //! - `pl_reference_message(reference)`: the message a reference names or
@@ -27,8 +28,9 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let Some(id) = ctx.get::<Option<String>>(1)? else {
             return Ok(None);
         };
+        let kind_named = ReferenceKind::from_name(&kind);
         // Within a session or message: the call's or block's own part.
-        match ReferenceKind::from_name(&kind) {
+        match kind_named {
             Some(ReferenceKind::Tool) => {
                 let Some(call) = ctx.get::<Option<String>>(2)? else {
                     return Ok(None);
@@ -39,21 +41,23 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                 return Ok(Some(Reference::ToolCall(session, call).to_string()));
             }
             Some(ReferenceKind::Block) => {
+                let Some(n) = ctx.get::<Option<u64>>(2)? else {
+                    return Ok(None);
+                };
                 let message = MessageId::parse(&id).map_err(|error| {
                     rusqlite::Error::UserFunctionError(error.to_string().into())
                 })?;
-                return Ok(Some(
-                    Reference::Block {
-                        message,
-                        n: ctx.get(2)?,
-                    }
-                    .to_string(),
-                ));
+                return Ok(Some(Reference::Block { message, n }.to_string()));
             }
             _ => {}
         }
         let revision = if ctx.len() > 2 { ctx.get(2)? } else { None };
-        let reference = match ReferenceKind::from_name(&kind) {
+        let reference = match kind_named {
+            Some(ReferenceKind::Document) => Reference::Document(
+                polylogue_model::DocumentId::parse(&id)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?,
+            ),
+            Some(ReferenceKind::Delivery) => Reference::Delivery(id),
             Some(ReferenceKind::Message) => {
                 return Ok(Some(polylogue_model::message_reference(&id)));
             }
