@@ -1,6 +1,7 @@
 use super::*;
-use crate::completion::{CommitEvents, CommittedParts};
-use std::sync::{Arc, mpsc};
+use crate::cancellation::Cancellation;
+use crate::completion::{CommitEvents, CommitWait, CommittedParts};
+use std::sync::mpsc;
 use std::time::Duration;
 
 fn now() -> Timestamp {
@@ -10,18 +11,15 @@ fn now() -> Timestamp {
 #[test]
 fn repeated_failure_logs_once_and_recovery_once() {
     let events = CommitEvents::default();
-    let subscription = events.subscribe();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    let wake = subscription.wake_handle();
+    let stop = Cancellation::default();
+    let commits = CommitWait::new(events.subscribe(), &stop);
     let (sent, attempts) = mpsc::channel();
     let (changed, changes) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         let mut attempt = 0;
         follow(
             "five failures test",
-            Some(&subscription),
-            &stopped,
+            &commits,
             now,
             || changed.send(()).unwrap(),
             || None,
@@ -48,10 +46,8 @@ fn repeated_failure_logs_once_and_recovery_once() {
     }
     assert_eq!(attempts.recv().unwrap(), 6);
     changes.recv().unwrap();
-    stop.store(true, Ordering::Release);
-    // The stop flag is authoritative. The worker can observe it before this wake.
-    wake.try_send(()).ok();
-    assert!(thread.join().unwrap());
+    stop.cancel();
+    thread.join().unwrap();
     let lines: Vec<_> = crate::log::recent(crate::log::KEPT)
         .into_iter()
         .filter(|line| line.text.starts_with("five failures test:"))
@@ -75,16 +71,13 @@ fn repeated_failure_logs_once_and_recovery_once() {
 #[test]
 fn a_failing_worker_waits_for_a_commit() {
     let events = CommitEvents::default();
-    let subscription = events.subscribe();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    let wake = subscription.wake_handle();
+    let stop = Cancellation::default();
+    let commits = CommitWait::new(events.subscribe(), &stop);
     let (sent, attempts) = mpsc::channel();
     let thread = std::thread::spawn(move || {
         follow(
             "waiting test",
-            Some(&subscription),
-            &stopped,
+            &commits,
             now,
             || {},
             || None,
@@ -106,10 +99,8 @@ fn a_failing_worker_waits_for_a_commit() {
     );
     events.committed(CommittedParts::default());
     attempts.recv().unwrap();
-    stop.store(true, Ordering::Release);
-    // The stop flag is authoritative. The worker can observe it before this wake.
-    wake.try_send(()).ok();
-    assert!(thread.join().unwrap());
+    stop.cancel();
+    thread.join().unwrap();
 }
 
 #[test]
@@ -122,10 +113,8 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
         Cause::Request,
     ] {
         let events = CommitEvents::default();
-        let subscription = events.subscribe();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let wake = subscription.wake_handle();
+        let stop = Cancellation::default();
+        let commits = CommitWait::new(events.subscribe(), &stop);
         let (changed, changes) = mpsc::channel();
         let (sent, attempts) = mpsc::channel();
         let error = Failure::stated("", cause, polylogue_model::Code::Refused, "cannot read");
@@ -135,8 +124,7 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
             .spawn(move || {
                 follow(
                     "halted test",
-                    Some(&subscription),
-                    &stopped,
+                    &commits,
                     now,
                     || changed.send(()).unwrap(),
                     || None,
@@ -165,10 +153,8 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
             attempts.recv_timeout(Duration::from_millis(150)),
             Err(mpsc::RecvTimeoutError::Timeout)
         );
-        stop.store(true, Ordering::Release);
-        // The stop flag is authoritative. The worker can observe it before this wake.
-        wake.try_send(()).ok();
-        assert!(thread.join().unwrap());
+        stop.cancel();
+        thread.join().unwrap();
     }
 }
 
@@ -176,12 +162,12 @@ fn unrecoverable_worker_error_halts_and_shows_halted() {
 fn failure_lines_carry_error_priority() {
     const CHILD: &str = "POLYLOGUE_FOLLOW_JOURNAL_TEST";
     if std::env::var_os(CHILD).is_some() {
+        let stop = Cancellation::default();
         follow(
             "priority test",
-            None,
-            &AtomicBool::new(false),
+            &CommitWait::new(CommitEvents::default().subscribe(), &stop),
             now,
-            || {},
+            || stop.cancel(),
             || None,
             || Err(StoreError::internal("synthetic failure")),
         );
@@ -208,8 +194,8 @@ fn failure_lines_carry_error_priority() {
 #[test]
 fn a_changed_error_is_logged_once_more() {
     let events = CommitEvents::default();
-    let subscription = events.subscribe();
-    let stop = AtomicBool::new(false);
+    let stop = Cancellation::default();
+    let commits = CommitWait::new(events.subscribe(), &stop);
     let mut messages = [
         "database busy",
         "database busy",
@@ -217,10 +203,9 @@ fn a_changed_error_is_logged_once_more() {
         "reader busy",
     ]
     .into_iter();
-    assert!(follow(
+    follow(
         "changed failure test",
-        Some(&subscription),
-        &stop,
+        &commits,
         now,
         || {},
         || None,
@@ -234,11 +219,11 @@ fn a_changed_error_is_logged_once_more() {
                     message,
                 )))
             } else {
-                stop.store(true, Ordering::Release);
+                stop.cancel();
                 Ok(())
             }
         },
-    ));
+    );
     let lines: Vec<_> = crate::log::recent(crate::log::KEPT)
         .into_iter()
         .filter(|line| line.text.starts_with("changed failure test:"))
@@ -270,17 +255,14 @@ fn a_changed_error_is_logged_once_more() {
 fn a_wake_time_applies_only_after_work_that_succeeded() {
     for cause in [Cause::Transient, Cause::StoredData] {
         let events = CommitEvents::default();
-        let subscription = events.subscribe();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        let wake = subscription.wake_handle();
+        let stop = Cancellation::default();
+        let commits = CommitWait::new(events.subscribe(), &stop);
         let (sent, attempts) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let mut attempt = 0;
             follow(
                 "wake time test",
-                Some(&subscription),
-                &stopped,
+                &commits,
                 now,
                 || {},
                 || Some(std::time::Instant::now()),
@@ -318,9 +300,7 @@ fn a_wake_time_applies_only_after_work_that_succeeded() {
                 Err(mpsc::RecvTimeoutError::Timeout)
             );
         }
-        stop.store(true, Ordering::Release);
-        // The stop flag is authoritative. The worker can observe it before this wake.
-        wake.try_send(()).ok();
+        stop.cancel();
         thread.join().unwrap();
     }
 }

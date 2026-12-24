@@ -1,17 +1,13 @@
 //! Independently paced status snapshots. Foreground reads never wait for this worker.
 
-use polylogue_store::completion::CommitSubscription;
+use polylogue_store::cancellation::Cancellation;
+use polylogue_store::completion::{CommitSubscription, CommitWait};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::thread::JoinHandle;
 
-const TERMINATED: &str = "status worker terminated";
-
 pub(crate) struct StatusWorker {
-    stop: Arc<AtomicBool>,
-    expected_exit: Arc<AtomicBool>,
-    wake: Option<SyncSender<()>>,
+    stop: Cancellation,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -19,26 +15,22 @@ impl StatusWorker {
     /// Follow commit notifications and the snapshot's refresh schedule.
     pub fn start(
         daemon: Arc<super::service::Daemon>,
-        subscription: Option<CommitSubscription>,
+        subscription: CommitSubscription,
         worker_events: tokio::sync::watch::Sender<Option<&'static str>>,
     ) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&stop);
-        let expected_exit = Arc::new(AtomicBool::new(false));
-        let completed = Arc::clone(&expected_exit);
-        let wake = subscription.as_ref().map(CommitSubscription::wake_handle);
+        let stop = daemon.archive.stop().child();
+        let commits = CommitWait::new(subscription, &stop);
         let thread = polylogue_model::spawn_named("polylogue-status", move || {
+            let ended = Arc::new(AtomicBool::new(false));
             let _exit: super::lifecycle::WorkerExit = super::lifecycle::WorkerExit::new(
                 worker_events,
-                TERMINATED,
-                Some(Arc::clone(&completed)),
+                "status worker terminated",
+                Some(Arc::clone(&ended)),
             );
-            let archive_stop = daemon.archive.stop();
-            let expected = polylogue_store::cancellation::under(archive_stop, || {
+            polylogue_store::cancellation::under(daemon.archive.stop(), || {
                 polylogue_store::activity::follow::follow(
                     "status snapshot",
-                    subscription.as_ref(),
-                    &stopped,
+                    &commits,
                     || daemon.config.requests.now(),
                     || daemon.status.changed(),
                     || {
@@ -67,32 +59,23 @@ impl StatusWorker {
                         result?;
                         Ok(())
                     },
-                )
+                );
             });
-            completed.store(expected, Ordering::Release);
+            ended.store(true, Ordering::Release);
         })?;
         Ok(Self {
             stop,
-            expected_exit,
-            wake,
             thread: Some(thread),
         })
     }
 
     /// Stops and joins the worker.
     pub(crate) fn shutdown(&mut self) -> std::io::Result<()> {
-        self.stop.store(true, Ordering::Release);
-        if let Some(wake) = &self.wake {
-            // A queued wake suffices. A disconnected worker is joined below.
-            wake.try_send(()).ok();
+        self.stop.cancel();
+        match self.thread.take() {
+            Some(thread) => super::lifecycle::join_worker(thread, "status worker"),
+            None => Ok(()),
         }
-        if let Some(thread) = self.thread.take() {
-            super::lifecycle::join_worker(thread, "status worker")?;
-            if !self.expected_exit.load(Ordering::Acquire) {
-                return Err(std::io::Error::other(TERMINATED));
-            }
-        }
-        Ok(())
     }
 }
 

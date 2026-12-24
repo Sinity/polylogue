@@ -28,3 +28,34 @@ fn selected_commits_queue_one_wake_until_the_subscriber_reads_them() {
     events.committed(CommittedParts::CONTENT);
     assert_eq!(wakes.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn every_commit_wakes_a_wait_again_and_a_stop_ends_it() {
+    use std::time::{Duration, Instant};
+    let events = CommitEvents::default();
+    let stop = crate::cancellation::Cancellation::default();
+    let wait = CommitWait::new(events.subscribe_to_changes(CommittedParts::AUTHORED), &stop);
+    let soon = || Some(Instant::now() + Duration::from_secs(60));
+    for _ in 0..3 {
+        events.committed(CommittedParts::AUTHORED);
+        assert_eq!(
+            wait.wait(soon()),
+            Woken::Committed(CommittedParts::AUTHORED)
+        );
+    }
+    // A wait for the stop alone passes over a commit and keeps it.
+    events.committed(CommittedParts::AUTHORED);
+    assert!(!wait.stopped_within(Duration::from_millis(20)));
+    assert_eq!(
+        wait.wait(soon()),
+        Woken::Committed(CommittedParts::AUTHORED)
+    );
+    assert_eq!(wait.wait(Some(Instant::now())), Woken::TimedOut);
+    // A stop ends the wait however long it has left, and comes first.
+    let stopping = stop.clone();
+    let thread = std::thread::spawn(move || stopping.cancel());
+    assert_eq!(wait.wait(None), Woken::Stopped);
+    thread.join().unwrap();
+    events.committed(CommittedParts::AUTHORED);
+    assert_eq!(wait.wait(soon()), Woken::Stopped);
+}
