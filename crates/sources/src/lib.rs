@@ -51,6 +51,7 @@ pub mod schema;
 pub mod session_references;
 pub mod time;
 mod tool_output;
+mod walk;
 
 pub use lines::Record;
 pub use origin::{Arrival, Capture, InputIdentity, ORIGINS, OriginSpec, Root, Support};

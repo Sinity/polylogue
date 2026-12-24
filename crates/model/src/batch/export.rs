@@ -45,25 +45,6 @@ impl ExportDeliverySource {
     }
 }
 
-/// The bytes a native reading covered, or the actual source of an export callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ReadRange {
-    Bytes { start: u64, end: u64 },
-    Export { source: ExportDeliverySource },
-}
-impl ReadRange {
-    pub fn validate(&self) -> Result<(), ExportDeliveryError> {
-        match self {
-            Self::Bytes { start, end } if start > end => {
-                Err(ExportDeliveryError::InvalidSourceRange)
-            }
-            Self::Export { source } => source.validate(),
-            _ => Ok(()),
-        }
-    }
-}
-
 /// One immutable callback body and its position in the delivery prefix.
 /// `ordinal` counts actual callbacks, independently of message display order or
 /// raw item position. The caller computes body_hash from the delivered semantics.

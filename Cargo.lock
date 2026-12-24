@@ -204,7 +204,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "authored"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "canonical-json",
@@ -216,7 +216,7 @@ dependencies = [
 [[package]]
 name = "authored-generator"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "authored",
  "proptest",
@@ -460,7 +460,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 [[package]]
 name = "canonical-json"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "serde",
@@ -616,7 +616,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "command-surface"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "canonical-json",
@@ -887,7 +887,7 @@ dependencies = [
 [[package]]
 name = "devkit"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "clap",
@@ -906,7 +906,7 @@ dependencies = [
 [[package]]
 name = "devkit-macros"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1308,7 +1308,7 @@ dependencies = [
 [[package]]
 name = "git-identity"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "serde",
  "tempfile",
@@ -1347,7 +1347,7 @@ dependencies = [
 [[package]]
 name = "hashed-blobs"
 version = "0.1.1"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -1714,7 +1714,7 @@ version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "mcp-relaunch"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "rmcp",
  "rustix",
@@ -2508,6 +2508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stacker",
  "tempfile",
  "thiserror",
  "workspace-hack",
@@ -2697,7 +2698,7 @@ checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 [[package]]
 name = "query-language"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "canonical-json",
@@ -2786,7 +2787,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2976,7 +2977,7 @@ dependencies = [
 [[package]]
 name = "references"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "percent-encoding",
  "serde",
@@ -3456,7 +3457,7 @@ dependencies = [
 [[package]]
 name = "signal-delivery"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "futures-util",
  "http",
@@ -3502,7 +3503,7 @@ dependencies = [
 [[package]]
 name = "signals"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "blake3",
  "jiff",
@@ -4364,7 +4365,7 @@ dependencies = [
 [[package]]
 name = "web-shell"
 version = "0.1.0"
-source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#f4709bd1d8e3126fb1119c0c1770535d82dede5e"
+source = "git+https://github.com/Sinity/polylogue-sinex-common?branch=master#68b51429a2cfdb8ac49f0dce530307e778d47dda"
 dependencies = [
  "command-surface",
  "http",

@@ -45,6 +45,10 @@ fn reference_link_from_delivery_send_and_mention() {
         "timestamp":"2026-03-01T10:00:00Z", "origin":{"kind":"peer"},
         "message":{"role":"user",
             "content":format!("Another Claude session sent a message:\n{message}")}});
+    let queued = json!({"type":"attachment", "uuid":"queued", "sessionId":"sent-during-a-turn",
+        "timestamp":"2026-03-01T10:00:00Z",
+        "attachment":{"type":"queued_command", "commandMode":"prompt", "prompt":message,
+            "origin":{"kind":"peer", "body":message}}});
     use ReferenceReason::{Briefing, Mention, Send};
     for (name, text, reason, evidence) in [
         (
@@ -75,6 +79,12 @@ fn reference_link_from_delivery_send_and_mention() {
         (
             "peer-sent",
             format!("{peer}\n"),
+            Send,
+            "the author in the delivered message's header",
+        ),
+        (
+            "sent-during-a-turn",
+            format!("{queued}\n"),
             Send,
             "the author in the delivered message's header",
         ),

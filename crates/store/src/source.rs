@@ -237,21 +237,36 @@ pub(crate) fn committed_through(
     Ok(None)
 }
 
+/// The inputs.db commit that captured what a parse read, and the observation
+/// of its file it came with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParseCommit {
+    pub sequence: i64,
+    pub observation: Option<String>,
+    pub observed_at_ms: Option<i64>,
+}
+
 /// The commit and location that captured a chain's prefix through `through`:
 /// the input's latest observation committed with or before its last byte.
-/// An append at an unchanged location records none of its own.
+/// An append at an unchanged location records none of its own. `before` is
+/// the answer for an earlier part of the chain, which stands while the
+/// commit is the same.
 pub(crate) fn parse_commit(
     conn: &Connection,
     input: &str,
     chain: i64,
     through: u64,
-) -> Result<crate::wire_shapes::ParseCommit> {
+    before: Option<ParseCommit>,
+) -> Result<ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
         .ok_or_else(|| StoreError::internal("a parse has no committed source prefix"))?;
     let sequence = crate::to_i64(
         sequence,
         "source commit position exceeds SQLite's integer range",
     )?;
+    if let Some(before) = before.filter(|before| before.sequence == sequence) {
+        return Ok(before);
+    }
     let observation = conn
         .query_row(
             "SELECT o.id,o.seen_at FROM inputs.observation o WHERE o.input=?1 AND o.commit_number<=?2
@@ -262,9 +277,8 @@ pub(crate) fn parse_commit(
         .optional()?;
     let (observation, observed_at_ms) =
         observation.map_or((None, None), |(id, time)| (Some(id), Some(time)));
-    Ok(crate::wire_shapes::ParseCommit {
+    Ok(ParseCommit {
         sequence,
-        id: None,
         observation,
         observed_at_ms,
     })

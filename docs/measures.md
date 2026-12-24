@@ -75,7 +75,7 @@ Derived data is kept current through one path, with no separate pass and no refr
 
   Within an index, starting a session's summary charges for messages, events, blocks, calls and decoded payload size before either phase can materialize its outputs. The foreground worker reserves one eighth of the summary allowance. The background worker uses the remaining share, including folds it runs on parse workers that would otherwise be idle. A session that exceeds that share runs alone on the background worker and publishes before it takes another session. Small requests can still use their reserved share. These charges estimate memory. The largest accepted session can still exceed the allowance by itself, and individual row sizes and per-session state vary. Pending marks and the earliest changed row are the correctness record throughout. The two-second rule changes when a summary is computed.
 - **Reads of pending sessions:** an aggregate that reads session summaries counts pending sessions as `pending` and never shows their old values as current. The counts summary groups failed calls by tool from the same snapshot as the total error count and publishes both together. Queries count the calls directly for a pending session. Transcript reads use the lines committed with the rows, even while figures are pending. See [transcript lines](transcripts.md#transcript-lines).
-- **Versions:** rule edits bump `Rules(n)`; built-in tables (command classes) are versioned by content hash; no stored derivation reads the price catalog, so changing prices re-derives nothing, so a forgotten bump cannot ship. Changing a derivation's version re-derives exactly that derivation; there is no index-wide version. The ordered summaries share one checkpoint and run and publish together, so a session stores one stamp for them all (`summary_state` name `ordered`): a digest of their declared names and rule versions in order and of the checkpoint encoding. Moving any one rule moves that stamp, which marks every session pending once and folds each from its first row; a session already stamped with the current digest is not folded again. Each ordered summary keeps its name and version for diagnostics: meta `summary_versions` records every stamp and the rules and codec the ordered stamp covers, and the log line of a rule change names the rule that moved. A reader asking whether one ordered summary is current checks the shared stamp. Lineage, session facts, repository and command normalization keep their own stamps. A golden-output test per derivation fails when output changes without a version change.
+- **Versions:** rule edits bump `Rules(n)`; built-in tables (command classes) are versioned by content hash; no stored derivation reads the price catalog, so changing prices re-derives nothing, so a forgotten bump cannot ship. Changing a derivation's version re-derives exactly that derivation; there is no index-wide version. The ordered summaries share one checkpoint and run and publish together, so a session stores one stamp for them all (`summary_state` name `ordered`): a digest of their declared names and rule versions in order and of the checkpoint encoding. Moving any one rule moves that stamp, which marks every session pending once and folds each from its first row; a session already stamped with the current digest is not folded again. Each ordered summary keeps its name and version for diagnostics: meta `summary_versions` records every stamp and the rules and codec the ordered stamp covers, and the log line of a rule change names the rule that moved. A reader asking whether one ordered summary is current checks the shared stamp. Lineage, session facts, repository, open and triage facts and command normalization keep their own stamps. A golden-output test per derivation fails when output changes without a version change.
 - **Comparison and time.** Only a selection containing exactly one distinct session may compute a pending fold at read time. A page of one session from a larger selection keeps its pending values unknown. The row and the whole-selection summary use the same rule, separately for counts and timing. Comparison reports `cost_nusd` as integer nano-USD. A known zero and an unknown value differ.
 
 - **Re-parse:** a chain whose parse is replaced or removed changes the rows of its sessions, which marks them pending like any other change.
@@ -143,6 +143,7 @@ Store: **row** (a column on a parsed row), **session** (stored at session grain)
 | Session counts | messages, words, tool calls, errors, … | session | exact |
 | Prompt count | `human_prompts` | session | extracted |
 | Message cost | `cost` on a response | row | exact |
+| Open and triage facts | `ends_open`, `unrecovered_failures`, `failure_streak`, `outlier`; `triage_score` | session, read | exact |
 | Session cost | `cost`, `cost_with_parents`, `tree_cost`, `subagent_cost`, `cost_complete` | session | exact |
 | Usage over a selection | `measure usage` | read | exact |
 | Responses behind usage | `measure responses` | read | exact |
@@ -192,6 +193,20 @@ Hermes uses the platform or tool message ID when both the state database and the
 **Prompt count.** `human_prompts` counts the messages a person wrote as prose. Harnesses and other agents also write user messages, and those are told apart by the markers their text carries, so the count is extracted: on 2026-12-22, 191 of 197 sampled rows (0.97) were a person's. The rest were messages another agent sent without a marker.
 
 **Session counts.** Messages, human prompts, human commands, words, words per author, thinking messages, compactions, tool calls, errors and calls by action, over the session's own rows. Stored as session columns, because they are fields sorted and grouped across the archive. A threshold such as "substantive" messages is stated in the query (`messages where words>=3`), never stored.
+
+**Open and triage facts.** `session_triage` stores, for each session, what its own rows say for `ends_open` and `triage_score`:
+
+- `unanswered_prompt`: its last shown message is a person's and not a command;
+- `unfinished_tool_call`: a shown call has no result;
+- `unrecovered_failures`: the normalized commands whose latest decided run failed;
+- `failure_streak`: the most failures of one normalized command in a row.
+
+A run of a search command that exits with 1 found nothing and is not a decided run. A reader computes these from the rows for a session whose summary is pending. The harness's open todo is read from the session's live facts.
+
+Two parts are joined when a query reads, because one change would otherwise rewrite many rows, or rows it does not reach:
+
+- **Annotations** (a partial outcome, an unanswered handoff, corrections, open questions and problems, the `triaged` tag) are written to `authored.db`, apart from the index. A query finds them from the session's reference, or counts them once for all sessions, starting from the annotations.
+- **`outlier`** is true when the session's cost or wall span is at least three times the median of its repository's sessions last active in the 30 days before it. The repository is its root commit; a session without one is compared with every session of the same repository name. A query computes the set of outliers once, in one pass over the sessions in time order, and prices each session's own responses once for it, as the field `cost` does. Stored, each session's change would rewrite the answer of every session in the next 30 days.
 
 ## Cost and usage
 

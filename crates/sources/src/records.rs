@@ -2,11 +2,10 @@
 //!
 //! Its output is versioned by [`crate::parse::PART`].
 
-use crate::fields::{Fields, Places};
+use crate::fields::{Fields, Found, Source};
 use polylogue_model::{CountMismatch, Json, RecordCounts, RecordOutcome};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 
 /// A parse step's record counts. Parsers supply record outcomes and field
 /// declarations; only the framework can finish and expose the counts.
@@ -18,19 +17,15 @@ pub struct Records {
     line_count_supplied: bool,
     field_checks: u64,
     wire_origin: Option<&'static str>,
-    observations: BTreeMap<Scope, Observed>,
+    /// Where the record being read ends in its input, when records are read
+    /// one by one.
+    end: Option<u64>,
+    /// What the records of each scope held, by each declaration that read
+    /// them, in the order first used.
+    found: BTreeMap<Scope, Vec<(&'static Fields, Found)>>,
 }
 
-/// What the records of one scope held. Records of one public kind can be
-/// read by several declarations; each accounts by its own.
-#[derive(Default, Clone)]
-struct Observed {
-    /// In the order first used, each named by where its rules are.
-    declarations: Vec<(usize, Places)>,
-    unknown_tables: u64,
-}
-
-/// The public part of a wire key common to all paths of a record.
+/// What names the fields of a record beside their paths.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Scope {
     kind: Cow<'static, str>,
@@ -47,6 +42,11 @@ impl Records {
             line_count_supplied: true,
             ..Self::default()
         }
+    }
+
+    /// The records that follow end at `end` of their input.
+    pub(crate) fn read_to(&mut self, end: u64) {
+        self.end = Some(end);
     }
 
     /// Counts one record. For a document this also counts it as read;
@@ -74,8 +74,8 @@ impl Records {
             .unread(kind, &format!("{path} (repeated key; earlier value)"));
     }
 
-    /// Count unused leaves and derived shapes in one walk.
-    pub fn fields(&mut self, kind: &str, value: &Json, declared: &Fields) {
+    /// Compares one record with its declaration in one walk.
+    pub fn fields(&mut self, kind: &str, value: &Json, declared: &'static Fields) {
         self.account(kind, value, declared, None, false);
     }
 
@@ -89,7 +89,7 @@ impl Records {
         &mut self,
         kind: &str,
         value: &Json,
-        declared: &Fields,
+        declared: &'static Fields,
         table: Option<&str>,
         unknown: bool,
     ) {
@@ -102,23 +102,22 @@ impl Records {
             },
             table: table.map(str::to_owned),
         };
-        let observed = self.observations.entry(scope).or_default();
-        observed.unknown_tables += u64::from(unknown);
-        let rules = std::ptr::from_ref(declared).addr();
-        let at = observed
-            .declarations
+        let read = self.found.entry(scope).or_default();
+        let at = read
             .iter()
-            .position(|(known, _)| *known == rules)
+            .position(|(known, _)| std::ptr::eq(*known, declared))
             .unwrap_or_else(|| {
-                observed.declarations.push((rules, Places::default()));
-                observed.declarations.len() - 1
+                read.push((declared, Found::default()));
+                read.len() - 1
             });
+        let source = Source {
+            end: self.end,
+            unknown_table: unknown,
+        };
         let counts = &mut self.counts;
-        observed.declarations[at]
+        read[at]
             .1
-            .walk(value, declared, self.field_checks, |path| {
-                counts.unread(kind, path)
-            });
+            .walk(value, declared, source, |path| counts.unread(kind, path));
     }
 
     /// Source database table names are schema identifiers. Row scalar bodies
@@ -141,7 +140,7 @@ impl Records {
         &mut self,
         table: &str,
         record: &Json,
-        envelope: &Fields,
+        envelope: &'static Fields,
     ) {
         self.account(
             "row envelope",
@@ -204,8 +203,7 @@ impl Records {
                 ("timestamp", Rule::Read(T::StringOrNumber)),
             ],
         );
-        // Each declaration has a kind of its own: a parse declares one
-        // shape per kind and path.
+        // Each declaration has a kind of its own, which names it.
         static PAYLOAD: Fields = Fields::new(
             "event_payload",
             &[
@@ -230,38 +228,15 @@ impl Records {
 
     pub(crate) fn finish(mut self) -> Result<RecordCounts, CountMismatch> {
         self.counts.check()?;
-        for (Scope { kind, table }, observed) in self.observations {
-            let mut shapes: Vec<_> = observed
-                .declarations
-                .iter()
-                .flat_map(|(_, places)| places.shapes())
-                .collect();
-            // Where two declarations say something of one path, the one
-            // that met it first is kept.
-            shapes.sort_by_key(|(met, _)| *met);
-            for (_, mut shape) in shapes {
-                let path = &shape.path;
-                let key = match &table {
-                    Some(table) => serde_json::to_string(&(&kind, table, path)),
-                    None => serde_json::to_string(&(&kind, path)),
-                }
-                .expect("string tuple");
-                shape.record_kind = kind.to_string();
-                shape.table.clone_from(&table);
-                match self.counts.wire_shapes.entry(key) {
-                    Entry::Occupied(mut known) => known.get_mut().merge(&shape),
-                    Entry::Vacant(new) => {
-                        if shape.path.is_empty() {
-                            shape.unknown_table_count = observed.unknown_tables;
-                        }
-                        new.insert(shape);
-                    }
-                }
+        for (Scope { kind, table }, read) in self.found {
+            for (declared, found) in read {
+                found.finish(declared, &kind, table.as_deref(), &mut self.counts);
             }
         }
+        self.counts.combine_fields();
         Ok(self.counts)
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -71,9 +71,9 @@ fn missing_or_local_summary_times_stay_unknown_and_invalid_rows_are_accounted() 
     assert_eq!(step.counts.skipped.values().sum::<u64>(), 2);
     assert!(
         step.counts
-            .wire_shapes
-            .values()
-            .any(|shape| shape.unknown_table_count == 1)
+            .unexpected_fields
+            .iter()
+            .any(|field| field.unknown_table && field.count == 1)
     );
 }
 
