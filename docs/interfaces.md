@@ -162,7 +162,7 @@ Verbs act on the selected rows. Each row states why it exists.
 | `field NAME [INSTRUCTION]` | define a question asked of rows, or word it anew | a write | [studies.md](studies.md#fields-and-values) |
 | `set FIELD=VALUE` | answer a field for each row | a write per row | [studies.md](studies.md#answering) |
 | `sheet --fields F` | the rows you have not answered, with the instruction and what they hold | a read | [studies.md](studies.md#answering) |
-| `fill ANSWERS` | return many answers; good ones are kept and bad ones named | a write of many answers in one request | [studies.md](studies.md#answering) |
+| `fill LINES` | return many answers; good ones are kept and bad ones named | a write of many answers in one request | [studies.md](studies.md#answering) |
 | `tag NAME` | label each row (`NAME` or `NAME:VALUE`) | the most common write, with its own completion of tags in use | [annotations.md](annotations.md#tag) |
 | `edit [TEXT]` | write a new revision of each annotation; with no text on a terminal, open them, or a page, in your editor and check in what you save | a write on annotations | [annotations.md](annotations.md#edit), [page-working-copy.md](page-working-copy.md#editing-in-your-editor) |
 | `withdraw` | take each annotation back; nothing is deleted | a write on annotations | [annotations.md](annotations.md#withdraw) |

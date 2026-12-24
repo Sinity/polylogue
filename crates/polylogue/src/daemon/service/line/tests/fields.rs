@@ -62,6 +62,12 @@ fn sheet(
     *sheet
 }
 
+/// Answers as the lines `fill` takes.
+fn lines(answers: Value) -> String {
+    let answers = answers.as_array().unwrap().iter();
+    answers.map(|answer| format!("{answer}\n")).collect()
+}
+
 fn answer(session: &str, value: &str) -> Value {
     json!({"target":format!("session:claude-code:{session}"),"field":"work/done","value":value})
 }
@@ -95,13 +101,13 @@ fn two_agents_differ_and_the_operator_settles_it() {
         &d,
         agent("codex"),
         "fill",
-        json!({"steps":[{"verb":"fill","answers":[
+        json!({"steps":[{"verb":"fill","lines":lines(json!([
             answer("s1", "yes"),
             answer("s2", "perhaps"),
             {"target":"message:claude-code:u1","field":"work/done","value":"yes"},
             {"target":"session:claude-code:s2","field":"work/other","value":"yes"},
             {"target":"session:claude-code:s2","field":"work/done"},
-        ]}]}),
+        ]))}]}),
     )
     else {
         panic!("expected answers")
@@ -123,6 +129,11 @@ fn two_agents_differ_and_the_operator_settles_it() {
     let theirs = sheet(&d, agent("claude-code"), "theirs", json!({}));
     assert_eq!(theirs.left, 2, "each author answers for themselves");
     assert!(theirs.rows.iter().all(|row| row.answers.is_empty()));
+    let material = serde_json::to_string(&theirs).unwrap();
+    assert!(
+        !material.contains("work/done=") && !material.contains("codex:"),
+        "{material}"
+    );
     let shown = sheet(
         &d,
         agent("claude-code"),
@@ -132,12 +143,11 @@ fn two_agents_differ_and_the_operator_settles_it() {
     let shown: Vec<_> = shown.rows.iter().flat_map(|row| &row.answers).collect();
     assert_eq!(shown.len(), 1);
 
-    let lines = [answer("s1", "no"), answer("s2", "no")].map(|line| line.to_string());
     by(
         &d,
         agent("claude-code"),
         "fill-lines",
-        json!({"steps":[{"verb":"fill","answers":lines.join("\n")}]}),
+        json!({"steps":[{"verb":"fill","lines":lines(json!([answer("s1", "no"), answer("s2", "no")]))}]}),
     );
     assert_eq!(
         ids(&d, "sessions where work/done.why:disagree"),
@@ -181,7 +191,7 @@ fn new_words_say_whether_earlier_answers_still_count() {
         &d,
         agent("codex"),
         "fill",
-        json!({"steps":[{"verb":"fill","answers":[answer("s1","yes")]}]}),
+        json!({"steps":[{"verb":"fill","lines":lines(json!([answer("s1","yes")]))}]}),
     );
     let silent = define(&d, "silent", json!({"instruction":"Is the work finished?"}));
     let refused = crate::test_answers::refusal(silent);
@@ -302,7 +312,7 @@ fn two_kept_results_name_the_new_row_the_changed_answer_and_the_new_price() {
             d,
             agent("codex"),
             id,
-            json!({"steps":[{"verb":"fill","answers":answers}]}),
+            json!({"steps":[{"verb":"fill","lines":lines(answers)}]}),
         )
     };
     fill(
@@ -390,7 +400,7 @@ fn kept_groups_are_compared_by_what_names_them() {
             &d,
             agent("codex"),
             id,
-            json!({"steps":[{"verb":"fill","answers":answers}]}),
+            json!({"steps":[{"verb":"fill","lines":lines(answers)}]}),
         )
     };
     let save = |id: &str| {

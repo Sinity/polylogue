@@ -469,12 +469,12 @@ fn a_brief_names_every_record_and_keeps_the_open_questions_together() {
         &claim,
         json!({"text":"Does it hold in winter?","as":"question","derived_from":[claim]}),
     );
-    for n in 0..40 {
+    for n in 0..180 {
         note(
             &d,
             &format!("reading-{n}"),
             "study:morrow/tides",
-            json!({"text":format!("Reading {n:02}\n\n{}", "of the gauge ".repeat(100)),"as":"finding"}),
+            json!({"text":format!("Reading {n:03}\n\n{}", "of the gauge ".repeat(20)),"as":"finding"}),
         );
     }
     let text = shown(&d, "brief", "study:morrow/tides", "brief");
@@ -482,8 +482,8 @@ fn a_brief_names_every_record_and_keeps_the_open_questions_together() {
     let others = text.find("Other records:").unwrap();
     let nested = text.find("Does it hold in winter?").unwrap();
     assert!(open < nested && nested < others, "{text}");
-    for n in 0..40 {
-        assert!(text.contains(&format!("Reading {n:02}")), "no reading {n}");
+    for n in 0..180 {
+        assert!(text.contains(&format!("Reading {n:03}")), "no reading {n}");
     }
 }
 

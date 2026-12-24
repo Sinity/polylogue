@@ -47,7 +47,7 @@ Within a part the records are in the order they were written. `polylogue study:N
 
 ## Continuing a study
 
-`polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. All open questions are together there, wherever they were asked. Every record is first named on one line with how it stands; what room is left goes to their relations and texts. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
+`polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. All open questions are together there, wherever they were asked. Every record is first named on one line with how it stands, as many as fit; what room is left goes to authors, relations and texts. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
 
 ## Fields and values
 
@@ -71,9 +71,9 @@ polylogue 'orders where order/end:known | group by order/end | agg count(), sum(
 ### Answering
 
 - **`set`** answers one field for the selected rows: `polylogue REF set order/end=report --why 'the last message is the report'`. `--cannot-say REASON` records that you looked and there is no answer.
-- **`sheet`** gives the rows of a selection that you have not answered: the instruction, what the rows hold, and one line to complete for each answer. It never shows what others answered unless asked with `--with-answers`. The answers are themselves the record of progress, so the same call continues after a pause or a compaction, and rows that join the selection later are the only ones offered then.
+- **`sheet`** gives the rows of a selection that you have not answered: the instruction, what the rows hold, and one line to complete for each answer. It hands out as many rows as it can show whole. What others answered or noted about a row is left out, so that an answer is your own; `--with-answers` adds the answers. The answers are themselves the record of progress, so the same call continues after a pause or a compaction, and rows that join the selection later are the only ones offered then.
 - **`--part 2/5`** gives one of five disjoint parts, the same for everyone who asks, so five agents can share the rows without arranging anything. Two agents who take the same part give a second opinion.
-- **`fill`** takes many answers, as JSON lines or over MCP as a list. Each has `target`, `field` and `value`, or `cannot_say` with the reason; `why` and `evidence` are optional. Good answers are kept, and each bad one is named by its number with what is wrong.
+- **`fill`** takes many answers as JSON lines (`polylogue fill - < answers.jsonl` reads them from a file). Each has `target`, `field` and `value`, or `cannot_say` with the reason; `why` and `evidence` are optional. Good answers are kept, and each bad one is named by its number with what is wrong.
 
 An answer is an annotation of kind `value`: it has an author, can be cited, judged, challenged and withdrawn, and links the exact wording it was made under. Answering again revises your own answer.
 

@@ -62,7 +62,12 @@ pub fn from_peer(text: &str, parties: Option<&serde_json::Value>) -> bool {
     }
     match text.strip_prefix("<teammate-message") {
         Some(rest) => !rest.trim_start().starts_with("teammate_id=\"team-lead\""),
-        None => text.starts_with("Another Claude session sent a message"),
+        // Between turns the harness says so in a sentence of its own; news
+        // that reaches an agent during its turn has only the tag.
+        None => {
+            text.starts_with("Another Claude session sent a message")
+                || text.starts_with("<agent-message from=")
+        }
     }
 }
 
