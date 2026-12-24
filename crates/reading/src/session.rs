@@ -17,7 +17,6 @@ use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
-use polylogue_store::selection::SESSION_RESPONSE_FIELDS;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -192,6 +191,11 @@ const SUMMARY_FIELDS: &[&str] = &[
     "live",
 ];
 
+/// The header fields that depend on the session's responses, cheapest
+/// first: costs come from its stored token sums while they are current, and
+/// `model` reads every message.
+const RESPONSE_FIELDS: &[&str] = &["cost", "cost_complete", "subagent_cost", "model"];
+
 /// The parties of a session's time its header names. A session has one for
 /// every distinct command it ran, and the header is part of every page.
 const HEADER_PARTIES: usize = 8;
@@ -211,8 +215,7 @@ pub const FIGURE_STEPS: u64 = 25_000;
 ///
 /// Under a deadline the summary and each response field have separate
 /// allowances of [`FIGURE_STEPS`]. A response field that needs more and
-/// those after it are deferred with the command that computes them. With
-/// the deadline lifted all response fields can share one scan.
+/// those after it are deferred with the command that computes them.
 pub(super) fn figures(
     reader: &Reader<'_>,
     session: &SessionId,
@@ -224,12 +227,8 @@ pub(super) fn figures(
     let mut deferred = vec![false; HEADER_FIELDS.len()];
     let limit = polylogue_store::read::limit::ReadLimit::current()
         .filter(|limit| limit.deadline().is_some());
-    let mut groups = vec![SUMMARY_FIELDS];
-    if limit.is_some() {
-        groups.extend(SESSION_RESPONSE_FIELDS.iter().map(std::slice::from_ref));
-    } else {
-        groups.push(SESSION_RESPONSE_FIELDS);
-    }
+    let groups =
+        std::iter::once(SUMMARY_FIELDS).chain(RESPONSE_FIELDS.iter().map(std::slice::from_ref));
     // Once one row field needs more than its allowance, the costlier ones
     // after it would too: they are deferred without reading.
     let mut rows_deferred = false;

@@ -65,7 +65,7 @@ fn bytes_only_origins_and_empty_files_leave_replies_ok_with_rows_and_empty_witho
     let rows = listing(&d, ROWS);
     assert_eq!(rows.exit_code(), 0, "{rows:?}");
     let rows = test_answers::ok(rows);
-    assert_eq!(rows["reply"]["rows"].as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows["reply"]["rows"].as_array().unwrap().len(), 4, "{rows}");
     let none = listing(&d, NO_ROWS);
     assert_eq!(none.exit_code(), 1, "{none:?}");
     test_answers::empty(none);

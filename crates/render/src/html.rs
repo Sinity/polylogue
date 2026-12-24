@@ -213,6 +213,7 @@ pub fn reference_url(reference: &str) -> Option<String> {
                     | Reference::Request(_)
                     | Reference::Query { .. }
                     | Reference::Page(_)
+                    | Reference::Study(_)
                     | Reference::Delivery(_)
             ) =>
         {
@@ -313,9 +314,6 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
             }
             @if let Some(state)=data["resolutions"][id]["state"].as_str(){
                 p class="meta" { "Calibration · " (state) }
-            }
-            @if let Some(remaining)=data["rubric_progress"][id]["remaining"].as_u64() {
-                p { (data["rubric_progress"][id]["answered"]) " answered · " (remaining) " remaining" }
             }
             @if let Ok(registration) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(data["registrations"][id].clone()) {
                 p class="meta" { (registration) }

@@ -66,7 +66,11 @@ client keeps its original instructions until it reconnects.
 A terminal session never relaunches. If no executable is available, the
 server forwards the refusal. If the new process cannot read the handoff,
 it exits with a diagnostic. If the daemon refuses the replacement too,
-the server reports the installed build mismatch and stops retrying.
+the server reports the installed build mismatch and stops retrying until
+another program is installed; then it relaunches again, so one session
+lasts through any number of activations. With `POLYLOGUE_MCP_COMMAND` that
+means another launcher file: one that stays the same is followed only the
+first time.
 
 ### Three tools, nested by access
 
@@ -114,7 +118,7 @@ schema. The table above gives what each tool holds.
 
 ### Resources
 
-List the manual with `resources/list` and the three reference templates with `resources/templates/list`. Supply the part after the reference kind as one URI-encoded path segment. Use the returned next call to continue a reading.
+List the manual with `resources/list` and the reference templates with `resources/templates/list`. Supply the part after the reference kind as one URI-encoded path segment. Use the returned next call to continue a reading.
 
 Resources cost no tool-list tokens: a client lists them once and reads one when it needs it.
 
@@ -124,6 +128,7 @@ Resources cost no tool-list tokens: a client lists them once and reads one when 
 | `polylogue://session/<id>` | a session read as `read` reads it for a model, paged with the same continuation |
 | `polylogue://annotation/<id>` | an annotation with its links, judgments and current revision |
 | `polylogue://page/<root>/contents` | a page's table of contents, as `read --view contents` ([pages.md](pages.md#reading)): an agent's starting point on any page, from which it reads the sections it needs |
+| `polylogue://study/<name>` | a study's outline: its question, what is established, what is open and everything recorded in it |
 | `polylogue://result/<id>` | a saved result's rows |
 
 A resource read is a read like any other: the caller identity, trust rendering and budgets are the same as for the `rows` call that reads the same thing.

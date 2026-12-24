@@ -131,6 +131,7 @@ impl Plan {
             clock: &options.clock,
             conversation_session: options.conversation_session,
             saved: &self.bindings.saved,
+            asked: &self.bindings.asked,
             catalog: &self.catalog,
             expanding: &[],
             fields: &options.fields,
@@ -383,9 +384,7 @@ fn prepare_inner(
                 }
             }
         }
-        let query_id =
-            query_language::identity::query_id(&identity, &identity_catalog, &BTreeMap::new())
-                .map_err(|e| QueryError::language(e, text))?;
+        let query_id = objects::query_id(&identity, &identity_catalog, &options.asked)?;
         let mut diagnostics = Diagnostics::new(text);
         let (expanded, expanded_text) = if splices_saved_source {
             let expanded = expand_bound(original.query(), &catalog, options, &mut diagnostics)?;
@@ -488,6 +487,7 @@ pub fn named_references(mut query: Query) -> Vec<polylogue_model::Reference> {
         let Some(unit) = scope.and_then(Unit::from_name) else {
             return Ok(());
         };
+        // No field defined in the archive takes a session by its ID.
         let id = fields::lookup_with_session(unit, field);
         let target = match id {
             Some(FieldId::SessionsParent | FieldId::ToolCallsChild) => Some(Unit::Sessions),

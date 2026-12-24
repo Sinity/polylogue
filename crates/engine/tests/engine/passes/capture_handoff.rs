@@ -217,12 +217,8 @@ fn late_parse_cannot_move_reading_backward_after_live_append() {
         input: input_key.clone(),
         change: polylogue_store::Change::Reparse { chain },
         observation: None,
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length: mid_len,
         parse: vec![stale_part],
-        capture_read: None,
         release: Default::default(),
     };
     writer

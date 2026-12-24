@@ -15,7 +15,7 @@ cargo-fuzz = true
 libfuzzer-sys = { version = "0.4", default-features = false }
 jiff.workspace = true
 polylogue = { path = "../crates/polylogue" }
-polylogue-engine.workspace = true
+polylogue-engine = { workspace = true, features = ["fixture"] }
 polylogue-model.workspace = true
 polylogue-store.workspace = true
 tempfile.workspace = true

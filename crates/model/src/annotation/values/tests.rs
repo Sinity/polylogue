@@ -31,20 +31,9 @@ fn saved_denominator_is_a_query_hash_not_a_name() {
 fn number(text: &str) -> serde_json::Number {
     serde_json::from_str(text).unwrap()
 }
-fn numeric(kind: FieldType, minimum: Option<&str>, maximum: Option<&str>) -> Field {
-    Field {
-        name: "score".into(),
-        value_type: kind,
-        enum_values: None,
-        minimum: minimum.map(number),
-        maximum: maximum.map(number),
-        required: None,
-        description: None,
-    }
-}
 
 #[test]
-fn probabilities_and_rubric_ranges_preserve_exact_decimal_boundaries() {
+fn probabilities_preserve_exact_decimal_boundaries() {
     for text in [
         "0",
         "-0",
@@ -87,126 +76,6 @@ fn probabilities_and_rubric_ranges_preserve_exact_decimal_boundaries() {
             "{text}"
         );
     }
-    let field = numeric(FieldType::Number, Some("0"), Some("1"));
-    field.validate().unwrap();
-    assert!(field.allows(&serde_json::from_str("1e-1000000").unwrap()));
-    assert!(!field.allows(&serde_json::from_str("-1e-1000000").unwrap()));
-    assert!(!field.allows(&serde_json::from_str("1.000000000000000000000001").unwrap()));
-    assert!(!field.allows(&Json::Bool(true)));
-    let field = numeric(
-        FieldType::Number,
-        Some("9007199254740993"),
-        Some("9007199254740994"),
-    );
-    assert!(!field.allows(&serde_json::from_str("9007199254740992.9999999999999999999").unwrap()));
-    assert!(field.allows(&serde_json::from_str("9007199254740993.0000000000000000001").unwrap()));
-    assert!(!field.allows(&serde_json::from_str("9007199254740994.0000000000000000001").unwrap()));
-    assert_eq!(
-        numeric(FieldType::Number, Some("1"), Some("1")).validate(),
-        Ok(())
-    );
-    assert_eq!(
-        numeric(FieldType::Number, Some("1.0000000000000000001"), Some("1")).validate(),
-        Err("field score has minimum above maximum".into())
-    );
-}
-#[test]
-fn numeric_ranges_compare_exponent_carries_without_expanding_them() {
-    let range = numeric(
-        FieldType::Number,
-        Some("1e999999999999999999999999"),
-        Some("1e1000000000000000000000000"),
-    );
-    range.validate().unwrap();
-    for text in [
-        "10e999999999999999999999999",
-        "99e999999999999999999999998",
-        "1e1000000000000000000000000",
-    ] {
-        assert!(range.allows(&serde_json::from_str(text).unwrap()), "{text}");
-    }
-    for text in [
-        "9e999999999999999999999998",
-        "10.0000000000000000001e999999999999999999999999",
-        "1e1000000000000000000000001",
-    ] {
-        assert!(
-            !range.allows(&serde_json::from_str(text).unwrap()),
-            "{text}"
-        );
-    }
-    let range = numeric(
-        FieldType::Number,
-        Some("-1e1000000000000000000000000"),
-        Some("-1e999999999999999999999999"),
-    );
-    range.validate().unwrap();
-    assert!(range.allows(&serde_json::from_str("-10e999999999999999999999999").unwrap()));
-    assert!(!range.allows(
-        &serde_json::from_str("-10.0000000000000000001e999999999999999999999999").unwrap()
-    ));
-}
-
-#[test]
-fn rubric_integer_ranges_and_enum_numbers_have_one_mathematical_meaning() {
-    let field = numeric(FieldType::Integer, None, None);
-    for text in [
-        "0",
-        "-0.0",
-        "1.00",
-        "1.5e1",
-        "1e999999999999999999999999999999999999999",
-    ] {
-        assert!(field.allows(&serde_json::from_str(text).unwrap()), "{text}");
-    }
-    for text in [
-        "0.1",
-        "1.5000001e1",
-        "-1e-999999999999999999999999999999999999999",
-        "true",
-    ] {
-        assert!(
-            !field.allows(&serde_json::from_str(text).unwrap()),
-            "{text}"
-        );
-    }
-    let mut field = Field {
-        name: "label".into(),
-        value_type: FieldType::Enum,
-        enum_values: Some(vec![
-            serde_json::from_str("1").unwrap(),
-            serde_json::from_str("1.0").unwrap(),
-        ]),
-        minimum: None,
-        maximum: None,
-        required: None,
-        description: None,
-    };
-    assert_eq!(
-        field.validate(),
-        Err("field label has duplicate enum values".into())
-    );
-    field.enum_values = Some(vec![number("1").into(), number("2").into()]);
-    assert_eq!(field.validate(), Ok(()));
-    field.enum_values = Some(vec![number("1").into()]);
-    for text in ["1", "1.0", "10e-1"] {
-        assert!(field.allows(&serde_json::from_str(text).unwrap()), "{text}");
-    }
-    assert!(!field.allows(&serde_json::from_str("2").unwrap()));
-    assert!(!field.allows(&Json::String("1".into())));
-    field.enum_values = Some(vec![
-        Json::String("clear".into()),
-        Json::String("uncertain".into()),
-    ]);
-    field.validate().unwrap();
-    assert!(field.allows(&Json::String("clear".into())));
-    assert!(!field.allows(&Json::String("invented".into())));
-    assert!(!field.allows(&Json::Null));
-    field.minimum = Some(number("0"));
-    assert_eq!(
-        field.validate(),
-        Err("field label has a range on a nonnumeric type".into())
-    );
 }
 #[test]
 fn comparison_values_round_trip_and_refuse_forged_verdict_shapes() {
@@ -258,38 +127,6 @@ fn comparison_values_round_trip_and_refuse_forged_verdict_shapes() {
         );
     }
 }
-#[test]
-fn rubric_declarations_keep_python_types_and_ranges() {
-    let rubric:Rubric=serde_json::from_value(serde_json::json!({
-        "instructions":"Assess the visible evidence and abstain when it is missing.",
-        "unit_query":"messages role:assistant",
-        "fields":[
-            {"name":"applicable","value_type":"boolean"},
-            {"name":"confidence","value_type":"number","minimum":0,"maximum":1},
-            {"name":"directive_mode","value_type":"enum","enum_values":["imperative","collaborative","not_observed"]}
-        ],"abstain":true,"confidence":true,"rationale":true
-    })).unwrap();
-    rubric.validate().unwrap();
-    let mut duplicate = rubric.clone();
-    duplicate.fields.push(duplicate.fields[0].clone());
-    assert_eq!(
-        duplicate.validate(),
-        Err("duplicate rubric field applicable".into())
-    );
-    let mut with_author = serde_json::to_value(&rubric).unwrap();
-    assert_eq!(
-        serde_json::from_value::<Rubric>(with_author.clone()).unwrap(),
-        rubric
-    );
-    with_author["author"] = "operator".into();
-    assert_eq!(
-        serde_json::from_value::<Rubric>(with_author)
-            .unwrap_err()
-            .to_string(),
-        "unknown field `author`, expected one of `instructions`, `unit_query`, `fields`, `abstain`, `confidence`, `rationale`"
-    );
-}
-
 #[test]
 fn setting_resolves_target_host_keeping_accepting_host() {
     use crate::settings::{Error, SettingMode, Value};
@@ -509,35 +346,26 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
             })),
             K::Comparison => Value::Comparison(Box::new(Comparison {
                 verdict: Verdict::Tie,
-                rubric: None,
                 blind: None,
                 reason: None,
             })),
-            K::Rubric => Value::Rubric(Box::new(Rubric {
-                instructions: "Assess clarity".into(),
-                unit_query: "messages".into(),
-                fields: vec![Field {
-                    name: "clear".into(),
-                    value_type: FieldType::Boolean,
-                    enum_values: None,
-                    minimum: None,
-                    maximum: None,
-                    required: None,
-                    description: None,
-                }],
-                abstain: true,
-                confidence: false,
-                rationale: None,
+            K::Field => Value::Field(Box::new(Field {
+                value_type: crate::annotation::fields::FieldType::Bool,
+                values: None,
+                minimum: None,
+                maximum: None,
+                on: vec!["messages".into()],
+                instruction: "Assess clarity".into(),
+                evidence: false,
+                meaning: None,
             })),
-            K::RubricRun => Value::RubricRun(Box::new(RubricRun {
-                rubric: Some(reference("annotation:rubric@revision")),
-                population: Some(reference("result:population")),
-                counts: BTreeMap::from([("covered".into(), 2)]),
-            })),
-            K::RubricValue => Value::RubricValue(Box::new(RubricValue {
+            K::Value => Value::FieldValue(Box::new(FieldValue::Answer {
                 value: Json::Bool(true),
-                confidence: None,
                 rationale: None,
+            })),
+            K::Study => Value::Study(Box::new(Study {
+                question: "What moves the tide gauge?".into(),
+                answer_shape: None,
             })),
             K::Method => Value::Method(Box::new(Method {
                 inputs: vec!["archive".into()],
@@ -686,12 +514,12 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     );
     assert!(matches!(
         decode(
-            K::RubricValue,
-            Some("score"),
-            Some(&serde_json::json!({"value":{"rubric_specific":"value"}}))
+            K::Value,
+            Some("text/score"),
+            Some(&serde_json::json!({"value":{"the field":"decides"}}))
         )
         .unwrap(),
-        Value::RubricValue(_)
+        Value::FieldValue(_)
     ));
 }
 #[test]

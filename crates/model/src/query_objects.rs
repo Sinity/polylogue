@@ -66,12 +66,13 @@ pub struct FrozenDefinition {
     pub ast: Query,
 }
 
-/// Repository paths and recorded repository identities captured for this execution.
+/// Repository paths and the keys of the repositories recorded there, captured
+/// for this execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HereScope {
     pub paths: Vec<String>,
-    pub repo_roots: Vec<String>,
+    pub repositories: Vec<String>,
 }
 
 /// Execution choices that remain after semantic references have been bound.
@@ -103,6 +104,9 @@ pub struct RerunBinding {
     pub context: CursorContext<ClockWire>,
     pub access_fingerprint: Option<String>,
     pub original_text: String,
+    /// The archive's fields the query names, as they were at the run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, crate::annotation::fields::Shape>,
 }
 
 impl PartialEq for RerunBinding {
@@ -118,6 +122,7 @@ impl PartialEq for RerunBinding {
             && self.context.versions == other.context.versions
             && self.access_fingerprint == other.access_fingerprint
             && self.original_text == other.original_text
+            && self.asked == other.asked
     }
 }
 

@@ -556,7 +556,7 @@ pub(crate) fn apply_resolving(
             }
             // One deliberate write of a single-valued mark revises it; a bulk
             // write over several rows never does. Systematic labelling goes
-            // through a rubric field, whose slot includes its author.
+            // through a field, whose slot includes its author.
             if annotation.kind.spec().single_valued_mark() && resolved.len() > 1 {
                 return Err(polylogue_model::Reason::SingleValuedBulk {
                     kind: annotation.kind.as_str().into(),

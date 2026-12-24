@@ -121,9 +121,12 @@ pub fn declared(unit: Unit) -> &'static [DefaultId] {
         Unit::Sessions => &[LogicalSessions, NotStub, SessionsVisible],
         Unit::Messages | Unit::Blocks => &[NotDuplicate, OnActivePath, Visible],
         Unit::ToolCalls => &[NotDuplicate, OnActivePath, CountedCalls, Visible],
-        Unit::Files | Unit::Events | Unit::Turns | Unit::LiveIntervals | Unit::Processes => {
-            &[Visible]
-        }
+        Unit::Files
+        | Unit::Events
+        | Unit::Turns
+        | Unit::Orders
+        | Unit::LiveIntervals
+        | Unit::Processes => &[Visible],
         Unit::Annotations => &[NotWithdrawalOrSeen, CurrentAnnotation, NotWithdrawn],
         Unit::Alternates => &[CurrentAlternate],
         Unit::Feed => &[NotSeen],

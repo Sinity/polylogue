@@ -5,6 +5,7 @@ use polylogue_model::{Block, Message, Role, Session, SessionId, SessionKind, Too
 mod every_field;
 mod hidden_totals;
 mod lineage;
+mod orders;
 mod saved_fields;
 mod search;
 mod shared_rules;

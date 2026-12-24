@@ -3,7 +3,13 @@
 //! capture finds them. Their workers belong to the engine and finish before
 //! it closes. What they fetch is parsed by the origin's parser in the
 //! sources crate.
-use std::path::Path;
+use polylogue_model::{Cause, Code, Failure};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
 pub mod antigravity_server;
 pub mod drive;
@@ -25,7 +31,7 @@ pub struct Collector {
     /// Writes new inputs into the spool and returns the errors for the pass.
     /// Collectors check the stop flag between files; the Antigravity server
     /// collector also checks it while a request waits.
-    pub sync: fn(&CollectorPaths<'_>, &std::sync::atomic::AtomicBool) -> Vec<String>,
+    pub sync: fn(&CollectorPaths, &AtomicBool) -> Vec<String>,
 }
 
 /// Whether the complete input bytes have reached the archive. In primary
@@ -34,93 +40,110 @@ pub(crate) type CollectorAcceptance<'a> =
     dyn Fn(&Path, polylogue_model::BlobHash, u64) -> Result<bool, String> + 'a;
 
 pub(crate) type AdvanceCollector =
-    fn(&CollectorPaths<'_>, &CollectorAcceptance<'_>) -> Result<(), String>;
+    fn(&CollectorPaths, &CollectorAcceptance<'_>) -> Result<(), String>;
 
 /// Configured directories a collector reads from and writes to.
-pub struct CollectorPaths<'a> {
-    pub home: &'a Path,
+pub struct CollectorPaths {
+    pub home: PathBuf,
     /// Polylogue's state directory (`$XDG_STATE_HOME/polylogue`).
-    pub state: &'a Path,
-    pub spool: &'a Path,
+    pub state: PathBuf,
+    pub spool: PathBuf,
 }
 
-use std::collections::HashMap;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::thread::JoinHandle;
-
-#[derive(Default)]
-pub(crate) struct Collectors {
-    stop: Arc<AtomicBool>,
-    tasks: HashMap<&'static str, JoinHandle<Vec<polylogue_model::Failure>>>,
-}
-
-impl Collectors {
-    pub fn run(
-        &mut self,
-        name: &'static str,
-        collector: &'static Collector,
-        paths: &CollectorPaths<'_>,
-        archive: CollectorArchive,
-    ) -> Vec<polylogue_model::Failure> {
-        use polylogue_model::{Cause, Code, Failure};
-        let subject = format!("{name} collector");
-        let mut errors = Vec::new();
-        if let Some(task) = self.tasks.get(name) {
-            if !task.is_finished() {
-                return errors;
-            }
-            let task = self.tasks.remove(name).expect("known collector");
-            match task.join() {
-                Ok(reported) => errors.extend(reported),
-                Err(panic) => errors.push(Failure::new(
-                    &subject,
-                    &polylogue_model::CaughtPanic {
-                        message: polylogue_model::cause::panic_message(panic.as_ref()),
-                        location: None,
-                    },
-                )),
-            }
+impl Collector {
+    /// One run for `origin`, and what failed in it.
+    pub(crate) fn run(
+        &self,
+        origin: &str,
+        paths: &CollectorPaths,
+        archive: &CollectorArchive,
+        stop: &AtomicBool,
+    ) -> Vec<Failure> {
+        let subject = format!("{origin} collector");
+        if let Err(error) = archive.advance(origin, self, paths) {
+            return vec![Failure::new(&subject, &error)];
         }
-        let home = paths.home.to_path_buf();
-        let state = paths.state.to_path_buf();
-        let spool = paths.spool.to_path_buf();
-        let stop = Arc::clone(&self.stop);
-        let task = polylogue_model::spawn_named(format!("collect-{name}"), move || {
-            let paths = CollectorPaths {
-                home: &home,
-                state: &state,
-                spool: &spool,
-            };
-            if let Err(error) = archive.advance(name, collector, &paths) {
-                return vec![Failure::new(&subject, &error)];
-            }
-            (collector.sync)(&paths, &stop)
-                .into_iter()
-                .map(|error| Failure::stated(&subject, Cause::Environment, Code::Io, error))
-                .collect()
-        });
-        match task {
-            Ok(task) => {
-                self.tasks.insert(name, task);
-            }
-            Err(error) => errors.push(Failure::new(
-                format_args!("{name} collector"),
-                &crate::EngineError::Io(error),
-            )),
-        }
-        errors
+        (self.sync)(paths, stop)
+            .into_iter()
+            .map(|error| Failure::stated(&subject, Cause::Environment, Code::Io, error))
+            .collect()
     }
 }
 
-impl Drop for Collectors {
+/// What ended: the step and what failed in it.
+type Ended = (String, Vec<Failure>);
+
+/// Steps that wait for something outside the archive (a provider, a slow
+/// filesystem), each on a thread of its own and one run of it at a time. The
+/// loop hears of a run when it ends, so a step that still runs is neither
+/// working nor failed.
+pub(crate) struct Background {
+    stop: Arc<AtomicBool>,
+    running: HashMap<String, JoinHandle<()>>,
+    ended: (Sender<Ended>, Receiver<Ended>),
+}
+
+impl Default for Background {
+    fn default() -> Self {
+        Self {
+            stop: Default::default(),
+            running: HashMap::new(),
+            ended: channel(),
+        }
+    }
+}
+
+impl Background {
+    /// Starts `step` unless its last run has not been taken yet
+    /// ([`Self::ended`]), and wakes the loop when it ends.
+    pub fn start(
+        &mut self,
+        step: &str,
+        wake: Option<crossbeam_channel::Sender<crate::LoopMsg>>,
+        work: impl FnOnce(&AtomicBool) -> Vec<Failure> + Send + 'static,
+    ) -> std::io::Result<()> {
+        if self.running(step) {
+            return Ok(());
+        }
+        let stop = Arc::clone(&self.stop);
+        let ended = self.ended.0.clone();
+        let name = step.to_owned();
+        let thread = polylogue_model::spawn_named(step, move || {
+            let failures = polylogue_model::caught(|| work(&stop))
+                .unwrap_or_else(|panic| vec![Failure::new(&name, &panic)]);
+            // A loop that has ended takes no result and needs no wake.
+            ended.send((name, failures)).ok();
+            if let Some(wake) = wake {
+                wake.send(crate::LoopMsg::Changed).ok();
+            }
+        })?;
+        self.running.insert(step.to_owned(), thread);
+        Ok(())
+    }
+
+    pub fn running(&self, step: &str) -> bool {
+        self.running.contains_key(step)
+    }
+
+    /// The runs that ended since the last call.
+    pub fn ended(&mut self) -> Vec<Ended> {
+        let ended: Vec<Ended> = self.ended.1.try_iter().collect();
+        for (step, _) in &ended {
+            if let Some(thread) = self.running.remove(step) {
+                // Its panic, if any, is among its failures.
+                thread.join().ok();
+            }
+        }
+        ended
+    }
+}
+
+impl Drop for Background {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        for (_, task) in self.tasks.drain() {
-            // Drop has no next pass to receive collector errors. Join even during unwinding.
-            task.join().ok();
+        for (_, thread) in self.running.drain() {
+            // Join even during unwinding: no result is taken any more.
+            thread.join().ok();
         }
     }
 }
@@ -152,7 +175,7 @@ impl CollectorArchive {
         &self,
         origin: &str,
         collector: &Collector,
-        paths: &CollectorPaths<'_>,
+        paths: &CollectorPaths,
     ) -> Result<(), crate::EngineError> {
         let Some(advance) = collector.advance else {
             return Ok(());

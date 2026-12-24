@@ -36,7 +36,6 @@ pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
-mod export_cursor;
 pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
@@ -71,7 +70,7 @@ pub mod read;
 pub mod reference;
 mod resident;
 pub use resident::{Prepared, ResidentOrder, ResidentSummary, ResidentView};
-mod repo_lookup;
+mod places;
 pub mod requests;
 pub(crate) mod row;
 pub mod schema;
@@ -83,7 +82,6 @@ mod session_row;
 pub(crate) mod session_sql;
 pub mod sessions_by_directory;
 pub mod source;
-pub mod source_read;
 pub(crate) mod sql_functions;
 pub(crate) mod sql_views;
 pub mod staging;
@@ -104,10 +102,12 @@ pub mod verify;
 pub mod writer;
 
 pub use archive::{Archive, ArchiveLock};
-pub use blobs::{Change, Chunk, FileFacts, NewBlob};
+pub use blobs::FileFacts;
 pub use context::{
     DeliveryRow, Neighbour, OpenItems, Passage, Prompt, SessionSummary, StartedSession,
 };
+#[cfg(any(test, feature = "fixture"))]
+pub use fixture::changes::{Batch, Change};
 pub use read::{
     CaptureFault, CaptureFaultCategory, CapturedSession, ChainCounts, ConnectionClass,
     ImportedInput, KnownInput, LatestChain, OrderKey, Page, ParserContract, PendingChain, ReadPool,
@@ -115,8 +115,8 @@ pub use read::{
 };
 pub use sessions_by_directory::{NearbySession, OpenBead, ScopeSession, ScopedLiveSession};
 pub use writer::{
-    ArchiveWriteWork, Batch, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
-    InputKey, Observation, ParsePart, WriteReport, Writer, WriterSender,
+    ArchiveWriteWork, ContainerDirectory, DatabaseLog, ImportMember, InContainer, InFlight,
+    InputKey, Observation, ParsePart, Parsed, WriteReport, Writer, WriterSender,
 };
 
 #[derive(Debug, thiserror::Error)]

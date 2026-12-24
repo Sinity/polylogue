@@ -6,9 +6,6 @@ use crate::{BlobHash, Document, Event, Link, Message, Session, SessionId, ToolOu
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub mod export;
-pub use export::{ExportCursor, ExportDelivery, ExportDeliveryError, ExportDeliverySource};
-
 /// Rows one parse step produced. Sessions and messages are upserts keyed by
 /// their IDs: a later step may send a longer version of the same message
 /// (one still being written), and writing it again is harmless.
@@ -37,9 +34,10 @@ pub struct Output {
     /// Bytes the input carried inline (base64 images), for the blob store.
     /// Blocks refer to them by hash.
     pub blobs: Vec<ExtractedBlob>,
-    /// Repository lookups (a `polylogue-repo-lookup` input holds one).
+    /// What the source records about directories: Polylogue's own lookups,
+    /// and what a harness wrote about the checkout it ran in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repo_lookups: Vec<RepoLookup>,
+    pub directories: Vec<crate::DirectoryStatement>,
 }
 
 /// A value a parser leaves in the stored bytes rather than the index: an
@@ -60,21 +58,6 @@ pub struct StoredField {
     pub start: u64,
     pub end: u64,
     pub pointer: String,
-}
-
-/// What a repository directory is, as read on this host: where its `.git`
-/// is, its `origin` remote and its root commits. Sessions whose working
-/// directory lies under `path` belong to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RepoLookup {
-    pub path: String,
-    /// The remote's URL with any credentials removed.
-    pub remote: Option<String>,
-    /// The repository's root commits as common's `git-identity` reads them:
-    /// every root reachable from `HEAD`, sorted, shallow-clone boundaries left
-    /// out. Empty when they could not be read.
-    #[serde(default)]
-    pub root_commits: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -228,6 +211,27 @@ impl Output {
         self.events.push(event.into());
     }
 
+    /// Adds what a record says of a directory. A source that repeats it with
+    /// every record makes one statement of a step, over their period.
+    pub fn state_directory(&mut self, statement: crate::DirectoryStatement) {
+        let repeated = self
+            .directories
+            .iter_mut()
+            .rev()
+            .find(|said| said.path == statement.path)
+            .filter(|said| said.was == statement.was);
+        if let (Some(said), Some(at)) = (repeated, statement.at)
+            && let Some(first) = said.at
+        {
+            let last = said.until.unwrap_or(first).max(at);
+            let first = first.min(at);
+            said.at = Some(first);
+            said.until = (last > first).then_some(last);
+        } else {
+            self.directories.push(statement);
+        }
+    }
+
     /// Adds another step's rows after these. Every field is named, so a new
     /// one cannot be left behind.
     pub fn append(&mut self, next: Self) {
@@ -241,7 +245,7 @@ impl Output {
             copies,
             background,
             blobs,
-            repo_lookups,
+            directories,
         } = next;
         self.sessions.extend(sessions);
         self.messages.extend(messages);
@@ -252,7 +256,7 @@ impl Output {
         self.copies.extend(copies);
         self.background.extend(background);
         self.blobs.extend(blobs);
-        self.repo_lookups.extend(repo_lookups);
+        self.directories.extend(directories);
     }
 }
 

@@ -388,7 +388,7 @@ fn a_sparse_message_lists_its_blocks_by_their_place_in_the_whole() {
             assert_eq!(
                 found,
                 [
-                    (None, EntryKind::Header, (0, 15, 15)),
+                    (None, EntryKind::Header, (0, 13, 13)),
                     (Some(0), EntryKind::Text, (7, 3, 3)),
                     (Some(2), EntryKind::Call, (22, 9, 15)),
                     (Some(4), EntryKind::Result, (7, 0, 3)),

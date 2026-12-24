@@ -899,15 +899,13 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
             .archive
             .prepare_bytes([b'1' + contents; 100].as_slice())
             .unwrap();
-        crate::staging::PreparedBatch::new(back, vec![file])
+        crate::fixture::changes::PreparedBatch::new(back, vec![file])
     };
-    let results = build
-        .w
-        .writer
-        .archive()
-        .commit_group(vec![saved_back(0), saved_back(2)])
-        .unwrap()
-        .outcome;
+    // The second save was compared with the first, which returned to chain 1.
+    let archive = build.w.writer.archive();
+    let units = [saved_back(0), saved_back(2).with_expected_head(4, 1, 100)]
+        .map(|save| archive.steps(vec![save]).unwrap());
+    let results = archive.commit_groups(units.into()).unwrap().outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     crate::fixture::arrivals::settled(&build.w);
     assert_eq!(differences(&reference, &build.w), "");
@@ -1912,7 +1910,13 @@ fn a_repository_a_replaced_parse_no_longer_states_leaves_its_sessions() {
         &[vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }]],
     );
     assert_eq!(
-        query(&w, "SELECT repo FROM session WHERE id = 'claude-code:s'"),
+        query(
+            &w,
+            &format!(
+                "SELECT {} AS repo FROM session s WHERE id = 'claude-code:s'",
+                crate::places::attribution::session("s", "repo")
+            )
+        ),
         [json!({"repo": null})]
     );
 }
@@ -2088,7 +2092,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let (reply, ready) = std::sync::mpsc::sync_channel(1);
         w.writer
             .sender()
-            .send_chain(batch.input, head.chain, head.stored, parse, reply)
+            .send_chain(batch.input, head.chain, head.length, parse, reply)
             .unwrap();
         ready
     };

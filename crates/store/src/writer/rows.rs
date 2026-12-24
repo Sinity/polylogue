@@ -12,13 +12,6 @@ use polylogue_model::chain::ChainState;
 
 mod state;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendMode {
-    Step,
-    ReplacementStart,
-    ReplacementPart,
-}
-
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
@@ -29,7 +22,8 @@ pub(crate) struct AppendWrite<'a> {
     /// the writer's open batch nothing reads the attached archive files,
     /// whose state the transaction would then keep for its whole length.
     pub inputs: &'a Connection,
-    pub mode: AppendMode,
+    /// The step belongs to a parse that replaces the chain's whole.
+    pub replacement: bool,
     pub changes: &'a ChangeSummary,
     /// What the replaced chain states, if a worker has compared the
     /// replacement with it ([`super::compare`]).
@@ -38,49 +32,33 @@ pub(crate) struct AppendWrite<'a> {
 
 /// The refusals [`write_append`] would meet for `parts` of `chain`, read
 /// from the stored state before the unit changes a row: a part that does
-/// not start where the state ends, a replacement that a longer reading
-/// overtook, a range outside the stored input. An export delivery's state
-/// follows what is already applied, so the check stops at the first one.
+/// not start where the state ends, or a range outside the stored input.
 pub(crate) fn preflight<'p>(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     chain: i64,
-    mode: AppendMode,
     parts: impl IntoIterator<Item = &'p PreparedPart>,
 ) -> Result<()> {
     let mut previous = crate::parse_state::state_of_input(tx, &b.input.id, chain)?;
-    for (n, p) in parts.into_iter().enumerate() {
+    for p in parts {
         validate_range(b, p)?;
-        if p.delivery.is_some() {
-            break;
-        }
-        if n == 0 && mode == AppendMode::ReplacementStart && previous.seen_to() > b.length {
-            return Err(longer_reading());
-        }
-        state::check_start(&b.input.id, chain, &previous, p)?;
+        state::check_start(&b.input.id, chain, b.length, &previous, p)?;
         previous = state::next(&previous, p, b.length)?;
     }
     Ok(())
-}
-
-fn longer_reading() -> StoreError {
-    StoreError::SourceChanged("a longer reading of this chain committed before its replacement")
 }
 
 /// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     p: &PreparedPart,
     w: AppendWrite<'_>,
     touched: &mut ChangedNames,
 ) -> Result<ChainState> {
     let chain = w.chain;
     validate_range(b, p)?;
-    if !crate::export_cursor::accept(tx, &b.input.id, chain, b.length, p)? {
-        return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    }
     let known: Option<(i64, bool, bool)> = tx
         .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
@@ -113,11 +91,12 @@ pub(crate) fn write_append(
             (pk, ChainState::Unparsed)
         }
     };
-    let first_replacement = w.mode == AppendMode::ReplacementStart;
-    if first_replacement && previous.seen_to() > b.length {
-        return Err(longer_reading());
+    if w.replacement && p.reset && previous.seen_to() > b.length {
+        return Err(StoreError::SourceChanged(
+            "a longer reading of this chain committed before its replacement",
+        ));
     }
-    state::check_start(&b.input.id, chain, &previous, p)?;
+    state::check_start(&b.input.id, chain, b.length, &previous, p)?;
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
     // A new input has no parse rows to retract. A known input can have
@@ -155,7 +134,6 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    crate::export_cursor::write(tx, input_pk, chain, b.length, p)?;
     crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     // A replacement can change names without moving the parser cursor.
@@ -279,6 +257,7 @@ impl Pending {
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;
         }
+        crate::places::compose(tx, &std::mem::take(&mut touched.directories))?;
         super::session_rows::fold_order(tx, touched)?;
         super::session_rows::validate_sparse(tx, touched)?;
         crate::meta_set(tx, "parsing_position", touched.counter)
@@ -334,7 +313,7 @@ pub(crate) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &PreparedPart) -> Result<()> {
+fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()

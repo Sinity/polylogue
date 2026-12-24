@@ -10,6 +10,7 @@
 //! `{from}` and the condition on it as `{cond}`.
 
 use super::fields::STRUCTURAL_KINDS;
+use super::orders;
 use crate::content::EVENT_DATA_SQL;
 use crate::query::compile::ColKind;
 use crate::query::fields::{self, Aliases, CALL_OUTCOME_VALUE, Expr};
@@ -524,6 +525,10 @@ pub(crate) fn none_identifies(unit: Unit, part: usize) -> bool {
 
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]
+}
+
+fn session_repo(a: &Aliases) -> String {
+    crate::places::attribution::session(&a.s, "repo")
 }
 
 fn display_title(a: &Aliases) -> String {

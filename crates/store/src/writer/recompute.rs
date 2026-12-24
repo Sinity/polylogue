@@ -93,6 +93,7 @@ impl IndexWriterThread {
         let cursor: Option<String> = crate::meta_get(&tx, CURSOR_KEY)?;
         let (finished, progress) = match group.as_str() {
             "summary" => (true, mark_every_session(&tx, None)?),
+            "places" => (true, crate::places::compose_all(&tx)?),
             "live" => (true, replay_live(&tx)?),
             "capture_facts" => {
                 self.consult(&tx, &tx, ArchiveSchema::Inputs)?;

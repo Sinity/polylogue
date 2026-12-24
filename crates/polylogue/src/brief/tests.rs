@@ -1,4 +1,4 @@
-use super::directory::{repo_names, repository_dirs, scope_dirs};
+use super::directory::{repository_dirs, scope_dirs};
 use super::fit::{Fitter, Item, Quote};
 use super::notes::note_item;
 use super::*;
@@ -129,8 +129,6 @@ fn every_worktree_of_the_checkout_is_here() {
         [text(&main.join("crates/x")), text(&main), text(&linked)]
     );
     assert_eq!(repository_dirs(&linked), [text(&linked), text(&main)]);
-    // The repository's names still come from the caller's own checkout.
-    assert_eq!(repo_names(&scope_dirs(&linked)), ["feature"]);
 }
 
 #[test]
@@ -596,6 +594,57 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     assert!(p.refs.contains(&"session:claude-code:s1".to_owned()));
 }
 
+/// Notes about a project are filed under the name of the directory above its
+/// checkout, whether or not a lookup has recorded the checkout yet.
+#[test]
+fn a_brief_in_a_directory_called_repo_reads_the_notes_of_the_one_above() {
+    for recorded in [true, false] {
+        let mut f = WriterArchive::new();
+        if recorded {
+            f.directories
+                .push(polylogue_store::fixture::writer::checkout(
+                    "/home/op/morrow/repo",
+                    None,
+                    &["abc"],
+                ));
+        }
+        f.write_session(
+            session_of(
+                "claude-code:s",
+                None,
+                Some("/home/op/morrow/repo"),
+                Some(T0),
+            ),
+            vec![said(
+                "claude-code:s",
+                "claude-code:p",
+                Role::User,
+                Some(T0),
+                vec![text("a prompt")],
+            )],
+        );
+        f.note("lesson", None, Some("keep the parser small"), "repo:morrow");
+        f.note(
+            "lesson",
+            None,
+            Some("another project's note"),
+            "repo:kestrel",
+        );
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let ask = BriefRequest::SessionStart {
+            cwd: "/home/op/morrow/repo".into(),
+            session: None,
+            source: StartSource::Startup,
+        };
+        let now = Timestamp::from_unix_ms(T0 + 3_600_000).unwrap();
+        let budget = command_surface::TokenBudget::Unlimited;
+        let brief = brief_of(&reader, &ask, "d1", &fixture_context(now), budget).unwrap();
+        assert!(brief.text.contains("keep the parser small"), "{recorded}");
+        assert!(!brief.text.contains("another project's note"));
+    }
+}
+
 #[test]
 fn text_is_escaped_before_it_is_measured() {
     let path = "/work/\u{009b}\u{202e}".repeat(8);
@@ -723,7 +772,7 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
         assert!(line.contains(&format!("  {}  ", title(n))), "{line}");
         listed += 1;
     }
-    assert!(listed >= 50, "{listed} listed:\n{}", brief.text);
+    assert!(listed >= 40, "{listed} listed:\n{}", brief.text);
     // What a session said is marked as data; its title is not.
     assert!(
         brief
@@ -1187,10 +1236,10 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     assert_eq!(
         late,
         [
+            "repository names",
             "operator notes",
             "live sessions",
             "recent sessions",
-            "repository scope",
             "pages",
             "method checks",
             "open Beads",

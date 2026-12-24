@@ -1,8 +1,10 @@
 //! Field expressions and product-specific predicate rules.
 use super::ast::Unit;
 use super::compile::custom_fields::{self as custom, CustomFieldRule};
+use super::orders;
 use crate::annotations::sql as annotation_sql;
 use crate::content::EVENT_DATA_SQL;
+use crate::places::attribution as places;
 use crate::{alternates, session_sql};
 use Unit::*;
 
@@ -455,7 +457,14 @@ macro_rules! field_rules {
     ($($(#[$doc:meta])* $id:ident = $declaration:expr => $rule:expr,)*) => {
         /// How the store reads each published field.
         pub fn rule(id: FieldId) -> Rule {
-            match id { $(FieldId::$id => $rule,)* }
+            match id {
+                $(FieldId::$id => $rule,)*
+                // [`expr`] gives its SQL.
+                FieldId::Asked(asked) if asked.declaration().kind == Kind::Special => {
+                    Rule::NONE.custom(super::compile::custom_fields::one_of_several)
+                }
+                FieldId::Asked(_) => Rule::NONE,
+            }
         }
     };
 }
@@ -463,6 +472,44 @@ macro_rules! field_rules {
 polylogue_query::polylogue_field_declarations!(field_rules);
 
 pub use polylogue_query::fields::lookup;
+
+/// The SQL of a field's value.
+pub fn expr(id: FieldId, a: &Aliases, now: i64) -> Option<String> {
+    match id {
+        FieldId::Asked(asked) => {
+            let field = asked.declaration();
+            answer(field.unit, field.name, a)
+        }
+        id => rule(id).expr(a, now),
+    }
+}
+
+/// The settled answer to the archive's field `name` for a row of `unit`, or
+/// for `name.why` the reason it has one or none. The row's cells are found
+/// by the reference an answer is stored under.
+pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
+    let target = a.expand(match unit {
+        Unit::Sessions => "'session:' || {s}.id",
+        Unit::Messages => "pl_reference('message', {m}.id)",
+        Unit::Orders => "pl_reference('message', {r}.id)",
+        Unit::ToolCalls => "pl_reference('block', {m}.id, {cb}.position)",
+        Unit::Blocks => "pl_reference('block', {m}.id, {b}.position)",
+        Unit::Documents => "pl_reference('document', {r}.id)",
+        Unit::Annotations => "pl_reference('annotation', {r}.root, {r}.id)",
+        Unit::Deliveries => "pl_reference('delivery', {r}.id)",
+        _ => return None,
+    });
+    let base = name
+        .strip_suffix(polylogue_query::asked::WHY)
+        .unwrap_or(name);
+    debug_assert!(polylogue_model::annotation::fields::valid_name(base));
+    let cells = format!("c.field = '{base}' AND c.target = {target}");
+    Some(if base == name {
+        crate::annotations::fields::settled(&cells)
+    } else {
+        crate::annotations::fields::standing(&cells)
+    })
+}
 
 /// SQL over the aliases a unit's row is read through.
 #[derive(Debug, Clone)]
@@ -697,11 +744,12 @@ pub(crate) fn sessions_peers(a: &Aliases, now: i64) -> String {
     format!(
         "(SELECT group_concat(pe.id, ' ') FROM (SELECT pp.id FROM session pp WHERE pp.pk <> {s}.pk \
          AND pp.live_last_at IS NOT NULL AND {mine} AND {theirs} \
-         AND ((pp.repo_root IS NOT NULL AND pp.repo_root = {s}.repo_root) \
-         OR ((pp.repo_root IS NULL OR {s}.repo_root IS NULL) AND pp.cwd = {s}.cwd)) \
+         AND coalesce({theirs_key} = {mine_key}, pp.cwd = {s}.cwd) \
          ORDER BY pp.id) pe)",
         mine = active(s),
         theirs = active("pp"),
+        mine_key = places::session(s, "key"),
+        theirs_key = places::session("pp", "key"),
     )
 }
 
@@ -837,50 +885,13 @@ pub fn spawn_tree(s: &str) -> String {
 /// The priced responses of spawned sessions. A priced session with no spawn
 /// links has zero subagent cost; an unresolved or unpriced subtree stays unknown.
 fn subagent_cost(a: &Aliases) -> String {
-    let own = crate::measure::cost_of(&format!("SELECT {}.pk", a.s));
-    subagent_cost_with_own(&a.s, &own)
-}
-
-fn subagent_cost_with_own(s: &str, own: &str) -> String {
+    let s = &a.s;
+    let own = crate::measure::cost_of(&format!("{s}.pk"));
     let tree = spawn_tree(s);
     let children = crate::measure::cost_of(&format!("SELECT pk FROM ({tree}) WHERE pk <> {s}.pk"));
     format!(
         "(CASE WHEN EXISTS (SELECT 1 FROM session_link l WHERE l.parent_id = {s}.id AND l.kind='spawn')
           THEN {children} ELSE 0 * {own} END)"
-    )
-}
-
-/// Project the four response fields together for the selected session key `?1`.
-/// The values fold counts all nonempty model names, including duplicates and
-/// abandoned branches. Check for empty names during the cost scan. Leave ties
-/// to the listing's GROUP BY, whose ordering does not specify a tie break.
-pub(crate) fn session_responses() -> String {
-    let model = rule(FieldId::SessionsModel)
-        .expr(&Aliases::plain(), 0)
-        .expect("the session model has a value expression");
-    format!(
-        "WITH totals AS (
-             SELECT sum({cost}) AS cost,
-                    count(*) FILTER (WHERE m.duplicate_of IS NULL AND {unknown}) AS missing,
-                    count(*) FILTER (WHERE m.model='') AS empty_names
-             FROM message m WHERE m.session_pk=?1
-         ), leaders AS MATERIALIZED (
-             SELECT value, count FROM session_field_count
-             WHERE session_pk=?1
-               AND field='model' ORDER BY count DESC LIMIT 2
-         )
-         SELECT CASE WHEN {current} AND totals.empty_names=0
-                          AND NOT (SELECT count(*)=2 AND min(count)=max(count) FROM leaders)
-                     THEN (SELECT value FROM leaders ORDER BY count DESC LIMIT 1)
-                     ELSE {model} END AS model,
-                totals.cost AS cost, {children} AS subagent_cost,
-                (totals.missing=0 AND NOT {boundaries}) AS cost_complete
-         FROM session s CROSS JOIN totals WHERE s.pk=?1",
-        cost = session_sql::response_value(crate::cost::COST),
-        unknown = session_sql::message_cost_unknown(),
-        current = session_sql::current("s", "values"),
-        children = subagent_cost_with_own("s", "totals.cost"),
-        boundaries = session_sql::session_boundaries_unknown("s.pk"),
     )
 }
 

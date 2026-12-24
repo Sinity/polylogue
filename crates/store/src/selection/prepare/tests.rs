@@ -34,7 +34,7 @@ fn accepting_preparation_uses_original_rows() {
     let mut fixture = WriterArchive::new();
     fixture.write_session(
         polylogue_model::Session {
-            repo: Some("unnamed".into()),
+            cwd: vec!["/checkouts/unnamed".into()],
             ..polylogue_model::Session::new(
                 polylogue_model::SessionId::parse("test:latest").unwrap(),
                 polylogue_model::SessionKind::Main,

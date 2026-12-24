@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 9);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 10);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -473,6 +473,14 @@ impl ClaudeCode {
         }
         if let Some(branch) = v.text("gitBranch") {
             s.git_branch = Some(branch.to_owned());
+            // `HEAD` is written outside a checkout too.
+            if let Some(cwd) = v.text("cwd").filter(|_| branch != "HEAD") {
+                let at = v.get("timestamp").and_then(time::rfc3339);
+                let at = at.map(|at| at.timestamp());
+                let unnamed = polylogue_model::RepositoryIdentity::default();
+                let inside = polylogue_model::DirectoryStatement::inside(cwd, at, unnamed);
+                out.state_directory(inside);
+            }
         }
         if let Some(version) = v.text("version") {
             s.tool_version = Some(version.to_owned());

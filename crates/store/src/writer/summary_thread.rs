@@ -406,10 +406,10 @@ impl Worker {
         if let Err(error) = pass.answer(
             conn,
             &mut |write| {
-                #[cfg(any(test, feature = "fixture"))]
-                self.queue
-                    .dispatch
-                    .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
+                crate::fault::check(
+                    "summary.requested_computed",
+                    &self.queue.location.root.to_string_lossy(),
+                )?;
                 self.publish(write, true)
             },
             &|| self.stopping.is_cancelled(),
@@ -472,10 +472,10 @@ impl Worker {
         let result = pass.run(
             conn,
             &mut |write| {
-                #[cfg(any(test, feature = "fixture"))]
-                self.queue
-                    .dispatch
-                    .reach(SUMMARY_COMPUTED, DispatchStage::Owned)?;
+                crate::fault::check(
+                    "summary.computed",
+                    &self.queue.location.root.to_string_lossy(),
+                )?;
                 // Background folds can share the open batch. Any earlier
                 // step that the folds read is answered after it commits.
                 self.publish(write, every)
@@ -501,34 +501,18 @@ impl Worker {
     }
 }
 
-/// The pause point between a step's computation and its write, for tests
-/// that hold a derivation as if it computed slowly.
-#[cfg(any(test, feature = "fixture"))]
-pub(super) const SUMMARY_COMPUTED: &str = "summary: computed";
-
-#[cfg(any(test, feature = "fixture"))]
-const REQUESTED_SUMMARY_COMPUTED: &str = "requested summary: computed";
-
 #[cfg(any(test, feature = "fixture"))]
 impl WriterSender {
     /// Holds the summary thread once it computed its next step, before the
     /// writer is sent anything, until the pause is released.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn pause_summary_for_test(&self) -> DispatchPause {
-        self.index
-            .dispatch
-            .pause(SUMMARY_COMPUTED, DispatchStage::Owned)
+    pub fn pause_summary_for_test(&self) -> crate::fault::Pause {
+        let archive = self.index.location.root.to_string_lossy();
+        crate::fault::pause("summary.computed", archive)
     }
 
     /// Holds the step computed for a summary request before it is applied.
-    pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
-        self.index
-            .dispatch
-            .pause(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)
-    }
-
-    /// Holds the archive writer at `phase` of the user write `id`.
-    pub fn pause_user_dispatch_for_test(&self, id: &str, phase: DispatchStage) -> DispatchPause {
-        self.archive.pause_user_dispatch_for_test(id, phase)
+    pub fn pause_requested_summary_for_test(&self) -> crate::fault::Pause {
+        let archive = self.index.location.root.to_string_lossy();
+        crate::fault::pause("summary.requested_computed", archive)
     }
 }

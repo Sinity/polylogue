@@ -340,14 +340,19 @@ pub fn prepare(
             cwd,
             for_session,
             continuation,
-        } => rows::rows(
-            &brief,
-            references,
-            cwd.as_deref(),
-            for_session.as_ref(),
-            continuation.as_ref(),
-            budget,
-        ),
+        } => {
+            if let [Reference::Study(asked)] = references.as_slice() {
+                return study::study(&brief, asked, budget);
+            }
+            rows::rows(
+                &brief,
+                references,
+                cwd.as_deref(),
+                for_session.as_ref(),
+                continuation.as_ref(),
+                budget,
+            )
+        }
         BriefRequest::Words {
             text,
             cwd,
@@ -416,6 +421,7 @@ mod recall;
 mod rows;
 mod search;
 mod session;
+mod study;
 
 pub(crate) use session::missing_session;
 

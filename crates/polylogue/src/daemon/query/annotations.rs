@@ -58,25 +58,69 @@ pub(crate) fn ids(
     conditions: &str,
     context: &std::sync::Arc<polylogue_reading::operation::Context>,
 ) -> Result<Vec<RevisionReference>, StoreError> {
+    let mut ids = Vec::new();
+    visit(reader, conditions, &FIELDS, context, |row| {
+        if let (Some(root), Some(id)) = (row["root"].as_str(), row["id"].as_str()) {
+            ids.push(RevisionReference::exact(root.to_owned(), id.to_owned()));
+        }
+    })?;
+    Ok(ids)
+}
+
+/// The revisions `annotations where CONDITIONS` selects, with how each
+/// stands and whether it is open.
+pub(crate) fn standings(
+    reader: &Reader<'_>,
+    conditions: &str,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+) -> Result<Vec<(RevisionReference, String, bool)>, StoreError> {
+    let mut found = Vec::new();
+    visit(
+        reader,
+        conditions,
+        &["root", "id", "standing", "open"],
+        context,
+        |row| {
+            if let (Some(root), Some(id), Some(standing)) = (
+                row["root"].as_str(),
+                row["id"].as_str(),
+                row["standing"].as_str(),
+            ) {
+                let open = row["open"].as_bool() == Some(true) || row["open"].as_i64() == Some(1);
+                found.push((
+                    RevisionReference::exact(root.to_owned(), id.to_owned()),
+                    standing.to_owned(),
+                    open,
+                ));
+            }
+        },
+    )?;
+    Ok(found)
+}
+
+/// Every row `annotations where CONDITIONS` selects, in one pass.
+fn visit(
+    reader: &Reader<'_>,
+    conditions: &str,
+    fields: &[&str],
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+    mut row: impl FnMut(&serde_json::Value),
+) -> Result<(), StoreError> {
     let text = text(conditions);
-    let fields = FIELDS.map(str::to_owned);
+    let fields: Vec<String> = fields.iter().map(|field| (*field).to_owned()).collect();
     let ask = QueryRequest {
         fields: &fields,
         ..QueryRequest::new(&text, std::sync::Arc::clone(context))
     };
-    let mut ids = Vec::new();
     (|| -> Result<(), crate::daemon::Failure> {
         let options = super::execution_options(reader, &ask, 0)?;
         let prepared = reader.prepare_query_selection(&text, &options)?;
-        reader.visit_query_values(prepared.program(), |row| {
-            if let (Some(root), Some(id)) = (row["root"].as_str(), row["id"].as_str()) {
-                ids.push(RevisionReference::exact(root.to_owned(), id.to_owned()));
-            }
+        reader.visit_query_values(prepared.program(), |value| {
+            row(&value);
             Ok::<_, crate::daemon::Failure>(std::ops::ControlFlow::Continue(()))
         })
     })()
-    .map_err(|f| store_error(&f, &text))?;
-    Ok(ids)
+    .map_err(|f| store_error(&f, &text))
 }
 
 /// The columns an annotation's revision is read from.

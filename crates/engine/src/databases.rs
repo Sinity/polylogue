@@ -3,7 +3,7 @@
 use crate::capture::{Capture, Location};
 use crate::*;
 use polylogue_store::activity;
-use polylogue_store::staging::{PreparedBatch, PreparedBytes, StoredInput};
+use polylogue_store::staging::{Op, PreparedBody, Store, StoredInput};
 use polylogue_store::tool_databases::{DatabaseError, DatabaseReader};
 use std::sync::mpsc::{TryRecvError, channel, sync_channel};
 use std::thread::JoinHandle;
@@ -12,7 +12,7 @@ pub(super) struct DatabaseInput {
     pub path: PathBuf,
     pub input: InputKey,
     pub observation: Observation,
-    pub source_read: crate::source_read::SourceReadContext,
+    pub clock: polylogue_model::WallClock,
 }
 #[derive(Default)]
 pub(super) struct DatabaseCaptureResult {
@@ -105,7 +105,7 @@ impl Databases {
                     }
                 };
                 let observation = Observation {
-                    seen_at_ms: source.source_read.clock.now_ms(),
+                    seen_at_ms: source.clock.now_ms(),
                     ..source.observation.clone()
                 };
                 let outcome = polylogue_model::caught(|| {
@@ -119,9 +119,9 @@ impl Databases {
                     )
                 });
                 match outcome {
-                    Ok(Ok(report)) => {
+                    Ok(Ok(_)) => {
                         completed.changed = true;
-                        if let Err(error) = queue.enqueue_staged(report.snapshot) {
+                        if let Err(error) = queue.enqueue() {
                             reader.forget(&source.path);
                             completed.errors.push(
                                 polylogue_model::Failure::new(source.path.display(), &error)
@@ -272,9 +272,12 @@ struct InputWriter<'a> {
     archive: &'a Archive,
     writer: &'a polylogue_store::archive::writer::ArchiveSender,
     source: &'a DatabaseInput,
-    length: u64,
-    head: Option<polylogue_store::read::ArchivedChain>,
-    staged: Vec<(polylogue_store::Batch, Option<PreparedBytes>)>,
+    head: Option<polylogue_store::read::RevisionPoint>,
+    /// What one consistent read found: stored by one commit, with the
+    /// observation it made.
+    body: PreparedBody,
+    seen: Option<Observation>,
+    bytes: u64,
     acknowledgment: Option<Acknowledgment>,
 }
 impl<'a> InputWriter<'a> {
@@ -290,110 +293,57 @@ impl<'a> InputWriter<'a> {
             archive,
             writer,
             source,
-            length: head.map_or(0, |p| p.stored),
             head,
-            staged: Vec::new(),
+            body: PreparedBody::default(),
+            seen: None,
+            bytes: 0,
             acknowledgment: None,
         };
         Ok(out)
     }
     fn append(&mut self, bytes: Vec<u8>, observation: &Observation) -> Result<(), DatabaseError> {
-        let from = self.length;
-        let file = if bytes.is_empty() {
-            None
-        } else {
-            let file =
-                polylogue_store::timing::time(polylogue_store::timing::TimedStage::Store, || {
-                    self.archive.prepare_bytes(bytes.as_slice())
-                })?;
-            self.length += file.len();
-            Some(file)
-        };
-        let first = self.staged.is_empty();
-        let change = if first && self.head.is_none() {
-            Change::First
-        } else if file.is_some() {
-            Change::Appended { from }
-        } else {
-            Change::Unchanged
-        };
-        let mut batch = crate::capture::batch(self.source.input.clone(), change, self.length);
-        batch.observation = first.then(|| observation.clone());
-        batch.continues = !first;
-        batch.capture_read = file.as_ref().map(|file| {
-            self.source.source_read.finish(
-                polylogue_store::source_read::RawRange {
-                    start: from,
-                    end: self.length,
-                },
-                file.hash(),
-            )
-        });
-        // Keep each closed encoding with the receipt made at read time.
-        // The transaction's snapshot token arrives after its last callback.
-        self.staged.push((batch, file));
+        self.seen.get_or_insert_with(|| observation.clone());
+        if !bytes.is_empty() {
+            use polylogue_store::timing::{TimedStage, time};
+            self.bytes += bytes.len() as u64;
+            self.body.push(time(TimedStage::Store, || {
+                self.archive.prepare_bytes(bytes.as_slice())
+            })?);
+        }
         activity::progressed();
         Ok(())
     }
-    fn enqueue_staged(
-        &mut self,
-        snapshot: Option<polylogue_store::source_read::DatabaseSnapshotToken>,
-    ) -> Result<(), DatabaseError> {
-        if self.staged.is_empty() {
-            return Ok(());
-        }
-        let snapshot = snapshot.ok_or_else(|| {
-            polylogue_store::StoreError::internal("database sample has no consistent-read token")
-        })?;
-        let window = polylogue_store::source_read::RawRange {
-            start: self.head.map_or(0, |head| head.stored),
-            end: self.length,
+    fn enqueue(&mut self) -> Result<(), DatabaseError> {
+        let body = std::mem::take(&mut self.body);
+        let op = match self.head {
+            Some(head) if self.bytes == 0 => Op::Seen {
+                over: head,
+                point: head,
+            },
+            Some(to) => Op::Append { to, body },
+            None => Op::Replace {
+                over: None,
+                first: true,
+                body,
+            },
         };
-        let mut group = Vec::with_capacity(self.staged.len());
-        for (mut batch, file) in self.staged.drain(..) {
-            if let Some(read) = &mut batch.capture_read {
-                read.file_state = Some(polylogue_store::source_read::SourceFileState::Database {
-                    stream: polylogue_store::source_read::RawStream {
-                        source: read.source.clone(),
-                        input: batch.input.clone(),
-                        role: polylogue_store::source_read::RawStreamRole::DatabaseDump,
-                    },
-                    snapshot: snapshot.clone(),
-                    window,
-                });
-                read.raw_total = (read.range.end == window.end).then_some(window.end);
-            }
-            let mut item = PreparedBatch::new(batch, file.into_iter().collect());
-            // The rest of this atomic group continues the first commit.
-            if group.is_empty() {
-                item = match self.head {
-                    Some(head) => item.with_expected_head(head.revision, head.chain, head.stored),
-                    None => item.expect_missing(),
-                };
-            }
-            group.push(item);
-        }
-        self.acknowledgment = Some(self.writer.enqueue_originals(vec![group], false)?);
+        let step = Store::new(self.source.input.clone(), op, self.seen.take());
+        self.acknowledgment = Some(self.writer.enqueue_originals(vec![vec![step]], false)?);
         Ok(())
     }
     fn finish(&mut self) -> Result<Option<StoredDatabase>, DatabaseError> {
         let Some(ack) = self.acknowledgment.take() else {
             return Ok(None);
         };
-        let results = ack
+        let input = ack
             .recv()
-            .map_err(|std::sync::mpsc::RecvError| polylogue_store::StoreError::WriterGone)?;
-        let mut input = None;
-        for result in results.outcome {
-            input = Some(result?);
-        }
-        let input = input.ok_or_else(|| {
-            polylogue_store::StoreError::internal("a database commit returned no input")
-        })?;
+            .map_err(|std::sync::mpsc::RecvError| polylogue_store::StoreError::WriterGone)?
+            .one()?
+            .outcome;
         Ok(Some(StoredDatabase {
             path: self.source.path.clone(),
             input,
-            bytes: self.length - self.head.map_or(0, |head| head.stored),
+            bytes: self.bytes,
         }))
     }
 }
@@ -495,7 +445,7 @@ impl Capture {
                     route: polylogue_model::Route::Live,
                 },
                 observation: self.config.observation(&path, None),
-                source_read: self.source_read_context(&path, origin.name),
+                clock: self.config.clock.clone(),
                 path,
             })
             .collect();

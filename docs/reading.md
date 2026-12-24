@@ -45,7 +45,7 @@ polylogue_read {"arguments": {"selection": "tool_calls where outcome:error since
 - **A page** (`page:NAME`) renders its sections and slots in order, each slot in its [form](pages.md#forms) ([pages.md](pages.md#reading)). Its text's citations print as footnotes under the slot that holds them ([page-text.md](page-text.md#how-a-citation-shows)).
 - **A line's fixed rows stay fixed through reading.** The reading visits accepted references in order and at their own grains, including repetitions. An empty population keeps its accepted query identity. A multi-reference header shows the number of selected references. The continuation names the recorded population and authenticates the starting ordinal in its cursor.
 - **A saved result keeps its place across pages.** A fresh read of `result:NAME` opens the latest result under that name. Next and previous calls use the accepted result ID and keep the zero-based ordinal in a `#ROW` address. A query such as `result:NAME | limit 10` keeps its query text. If it resolves to a different result on continuation, or its cursor predates result binding, the read returns `stale_cursor` and offers a fresh start.
-- **Attached notes and marks share the target's read.** Session cards and message headers include current, unexpired annotations prepared from that same reader snapshot. Keys, values and authors remain explicit. Hiding annotations removes them from presentation, and a withdrawn revision stops appearing. The finite page and stream layouts use the same annotation preparation.
+- **Attached notes and marks share the target's read.** Session cards and message headers include current, unexpired annotations prepared from that same reader snapshot. Messages sent to a session are not marks on it: they stand in its transcript, and `annotations where kind:message about:REF` lists them. Keys, values and authors remain explicit. Hiding annotations removes them from presentation, and a withdrawn revision stops appearing. The finite page and stream layouts use the same annotation preparation.
 
 - **Documents** show their purpose and authorship, then their blocks, with no chat roles. Asked for `dialogue`, `overview`, `tree`, `changes` or `live`, a document replies that the view does not fit, offering `transcript` and `raw`; in a mixed selection it is an omission line with the same offer. **Events** show their payload, their session and the stored input they were read from. **Annotations, saved queries and deliveries** show the record, then the references it points at as quotations from the archive.
 - A message off the active path renders its branch with the indicator "on an abandoned branch". A missing reference is `not_found`.
@@ -259,8 +259,8 @@ Unknown record ends and unavailable checkpoint evidence are stated explicitly. T
 
 A span trace checks both bounds in the available prefix and points to the original block at the start. A start inside the separator belongs to the preceding block. A span that crosses an unavailable block is refused. A span addressed directly to an available block uses that block's own text.
 
-Matching input bytes identify other stored chains where the recorded prefix
-agreement reaches the cited range. The match describes the bytes at those
-offsets. A reader checkpoint requires separate evidence from an actual reading.
+Matching input bytes identify the other stored chains that hold the cited range
+at the same offsets, found by reading them. The match describes the bytes at
+those offsets. A reader checkpoint requires separate evidence from an actual reading.
 
 It reads the record-to-bytes chain ([archive.md](archive.md#trace-data)). A trace of anything other than a message, span, block, tool call or file line is refused as an invalid query.

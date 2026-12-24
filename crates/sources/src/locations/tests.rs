@@ -50,6 +50,10 @@ fn claude_code_side_files_name_their_session() {
             format!("/home/op/.claude/projects/-home-op-w/{S}/subagents/agent-a1.meta.json"),
             "agent metadata",
         ),
+        (
+            format!("/copy/projects/p/{S}/subagents/workflows/r/agent-a1.meta.json"),
+            "agent metadata",
+        ),
     ] {
         assert_eq!(
             row(side, &path),

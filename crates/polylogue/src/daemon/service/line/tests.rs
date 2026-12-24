@@ -1,9 +1,9 @@
 mod annotation_edits;
 mod compare;
+mod fields;
 mod paging;
 mod query_words;
 mod read_after_write;
-mod rubrics;
 mod saved_queries;
 mod saved_word;
 mod sends;
@@ -1102,13 +1102,10 @@ fn session_notes_are_visible_in_pages_and_hide_or_withdraw_removes_them() {
 
 #[test]
 fn line_deadline_still_applies_after_resolution_journal_handoff() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
+    use polylogue_store::read::limit::ReadLimit;
     use std::time::Instant;
     let d = test_daemon::start("whole line deadline");
-    let pause = d
-        .daemon
-        .writer()
-        .pause_user_dispatch_for_test("line-deadline", DispatchStage::Owned);
+    let pause = polylogue_store::fault::pause("write.user_owned", "line-deadline");
     let limit = ReadLimit::without_deadline(Default::default());
     let request = Call::new(
         "rows",
@@ -1848,13 +1845,10 @@ fn a_save_retry_retains_original_child_revisions_and_undo_after_definition_chang
 
 #[test]
 fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
+    use polylogue_store::read::limit::ReadLimit;
     use std::time::Duration;
     let d = test_daemon::start("atomic Save ownership");
-    let pause = d
-        .daemon
-        .writer()
-        .pause_user_dispatch_for_test("owned-save-1", DispatchStage::Owned);
+    let pause = polylogue_store::fault::pause("write.user_owned", "owned-save-1");
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
         "rows",

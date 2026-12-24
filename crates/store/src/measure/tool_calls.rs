@@ -235,10 +235,10 @@ pub fn process(reader: &Reader<'_>, selection: &Selection, top: usize) -> Result
 /// nothing.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FailingCommand {
-    /// The repository's root commit, or `cwd:<dir>` for sessions in no
-    /// known repository.
+    /// The repository's key (its normalised remote, else `root:` and its
+    /// root commit), or `cwd:<dir>` for sessions in no known repository.
     pub repository: String,
-    /// Its remote or name, when known.
+    /// Its remote, else its name, when known.
     pub repo: Option<String>,
     pub command: String,
     /// The failing run: when, in which session, with which exit code.
@@ -259,9 +259,12 @@ pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Ve
     // A session's latest known clock positions its untimed successors among
     // other sessions. Preserve the actual (possibly absent) time in the reply.
     let sql = format!(
-        "WITH runs AS ({runs}), placed AS (
-           SELECT *, max(at) OVER (PARTITION BY session,command ORDER BY {order}) AS anchor
-           FROM runs WHERE repository IS NOT NULL),
+        "WITH runs AS MATERIALIZED ({runs}), places AS MATERIALIZED (
+           SELECT s.pk, {key} AS key, {repo} AS repo FROM session s
+           WHERE s.pk IN (SELECT session_pk FROM runs)),
+         placed AS (
+           SELECT *, coalesce(key, 'cwd:' || cwd) AS repository, max(at) OVER (PARTITION BY session,command ORDER BY {order}) AS anchor
+           FROM runs JOIN places ON places.pk = runs.session_pk WHERE coalesce(key, cwd) IS NOT NULL),
          ranked AS (
            SELECT *, lead(outcome) OVER w AS following,
                   sum(outcome='ok') OVER w AS successes,
@@ -272,7 +275,9 @@ pub fn failing_commands(reader: &Reader<'_>, selection: &Selection) -> Result<Ve
            FROM ranked)
          SELECT repository,repo,command,at,session,exit_code,last_ok,failures
          FROM counted WHERE following IS NULL AND outcome='error'
-         ORDER BY at DESC NULLS LAST,repository,command"
+         ORDER BY at DESC NULLS LAST,repository,command",
+        key = crate::places::attribution::session("s", "key"),
+        repo = crate::places::attribution::session("s", "repo"),
     );
     let mut stmt = reader.conn()?.prepare(&sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(params), |r| {

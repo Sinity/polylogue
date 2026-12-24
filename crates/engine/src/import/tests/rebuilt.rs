@@ -284,25 +284,24 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
             .is_empty()
     );
     let before = w.count("SELECT count(*) AS n FROM inputs.observation");
-    let mut captured =
-        StagedImport::stream(&e.archive, std::fs::File::open(&path).unwrap()).unwrap();
-    captured.member = Some(polylogue_store::ImportMember {
+    let captured = e
+        .archive
+        .prepare_bytes(std::fs::File::open(&path).unwrap())
+        .unwrap();
+    let member = polylogue_store::ImportMember {
         not_expanded: None,
         version: 1,
         import_id: "competing".into(),
         authorship: None,
         member: "conversations.json".into(),
-        format: None,
-    });
+        format: Some("chatgpt".into()),
+    };
+    let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
+    let step = e
+        .file_import()
+        .import_step(&path, origin, Some(member), captured);
     let mut report = ImportReport::default();
-    e.import_captured(
-        &path,
-        polylogue_sources::origin::by_name("chatgpt").unwrap(),
-        captured,
-        None,
-        &mut report,
-    )
-    .unwrap();
+    e.import_one(&path, step, &mut report).unwrap();
     assert!(report.work.errors.iter().any(|error| {
         error
             .to_string()

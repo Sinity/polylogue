@@ -1,0 +1,3 @@
+{"db":"state.db","at_ms":9,"schema":{"sessions":"CREATE TABLE sessions(id TEXT PRIMARY KEY)","messages":"CREATE TABLE messages(id INTEGER PRIMARY KEY)"},"source":{"machine":"synthetic-machine","path":"/home/op/.hermes/profiles/test/state.db"}}
+{"t":"sessions","k":["s"],"r":{"id":"s","source":"cli","model":"supplied-model","model_config":"{}","parent_session_id":null,"end_reason":null,"started_at":1772359200,"title":"Native title","cwd":"/work/morrow/code","git_branch":"main","git_remote":"https://example.invalid/op/morrow"}}
+{"t":"messages","k":[1],"r":{"id":1,"session_id":"s","role":"user","content":"Why does the build fail?","timestamp":1772359201,"active":1,"compacted":0}}

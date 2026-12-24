@@ -59,10 +59,9 @@ use crate::OptionExt as _;
 use crate::archive::index_build::{IndexFiles, ReadyIndex, Selection, same_cut};
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
-#[cfg(any(test, feature = "fixture"))]
-pub use crate::archive::writer::{DispatchPause, DispatchStage};
 use crate::archive::{Archive, bump_counter};
-use crate::blobs::{Change, FileFacts, NewBlob};
+#[cfg(test)]
+use crate::fixture::changes::{Batch, Change};
 use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -94,7 +93,7 @@ pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
-pub(crate) use batch::{EventFacts, MessageFacts, PreparedPart};
+pub(crate) use batch::{EventFacts, MessageFacts, ParsedChain, PreparedPart};
 pub use chain::Replacement;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
@@ -107,8 +106,8 @@ use crate::archive::writer::captured::stored_parse_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
-    ArchiveWriteWork, Batch, CommitResult, ContainerDirectory, DatabaseLog, ImportMember,
-    InContainer, InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome,
+    ArchiveWriteWork, CommitResult, ContainerDirectory, DatabaseLog, ImportMember, InContainer,
+    InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, Parsed, PublicationOutcome,
     WriteReport,
 };
 use capture::ParsedBatch;
@@ -217,8 +216,6 @@ struct WriterQueue {
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
-    #[cfg(any(test, feature = "fixture"))]
-    dispatch: crate::archive::writer::DispatchPauses,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -644,8 +641,6 @@ impl IndexWriter {
             files: Arc::downgrade(&files),
             commits: commits.clone(),
             published: Arc::default(),
-            #[cfg(any(test, feature = "fixture"))]
-            dispatch: Default::default(),
         });
         let follow = {
             let wake = queue.wake.clone();
@@ -2631,7 +2626,7 @@ impl IndexWriterThread {
                             .is_some_and(|receipt| receipt.outcome().is_none())
                         && let Some(open) = &mut self.batch
                     {
-                        // The export cursor must be synced before the next delivery.
+                        // An export's delivery is synced before its next.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
                             // A lost parser will restart from the committed checkpoint.
@@ -2700,7 +2695,7 @@ impl IndexWriterThread {
         &mut self,
         batches: &[ParsedBatch],
         parsed: &capture::ParsedGroup,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) {
         let start = answers.len();
         self.lost_batch = None;
@@ -2747,57 +2742,23 @@ impl IndexWriterThread {
         batches: &[ParsedBatch],
         unwaited: bool,
         checkpoint: Option<&ParseCheckpoint>,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) -> Result<()> {
         let mut chains = Vec::with_capacity(batches.len());
         for b in batches {
-            if crate::container_members::container_of(&b.source).is_some() {
-                return Err(StoreError::Invalid(
-                    "a container member is stored with its container's group".into(),
-                ));
-            }
             crate::fault::check("write.input", &b.source.input.id)?;
-            if !matches!(b.source.change, Change::Reparse { .. })
-                || b.source.new_blob.is_some()
-                || b.source.observation.is_some()
-            {
-                return Err(StoreError::internal(
-                    "the index writer takes parsed rows of bytes the archive has committed",
-                ));
-            }
-            if let (Some(checkpoint), Change::Reparse { chain }) = (checkpoint, &b.source.change) {
+            if let Some(checkpoint) = checkpoint {
                 for step in &b.parts {
                     checkpoint.check(
                         self,
                         &b.source.input,
-                        *chain,
+                        b.source.chain,
                         b.source.length,
                         &step.parse_version,
                     )?;
                 }
             }
             chains.push(stored_parse_chain(&self.archive_reads, &b.source)?);
-        }
-        let steps = batches
-            .iter()
-            .zip(&chains)
-            .flat_map(|(b, chain)| b.parts.iter().map(move |step| (b, *chain, step)));
-        let mut has_step = false;
-        let mut all_applied = true;
-        for (b, chain, step) in steps {
-            has_step = true;
-            if !self.export_applied(&b.source.input.id, chain, b.source.length, step)? {
-                all_applied = false;
-                break;
-            }
-        }
-        if has_step && all_applied {
-            if let Some(checkpoint) = checkpoint {
-                checkpoint.check_state(&self.index)?;
-                checkpoint.check_source(&self.archive_reads)?;
-            }
-            answers.extend(batches.iter().map(|_| Ok(None)));
-            return Ok(());
         }
         let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
         let settling = Settling::of(batches.iter().map(|b| (b, unwaited)));
@@ -2807,7 +2768,7 @@ impl IndexWriterThread {
                     checkpoint.check_source(archive)?;
                     checkpoint.check_state(tx)?;
                 }
-                rows::preflight(tx, &b.source, *chain, rows::AppendMode::Step, &b.parts)?;
+                rows::preflight(tx, &b.source, *chain, &b.parts)?;
             }
             Ok(())
         };
@@ -2842,7 +2803,7 @@ impl IndexWriterThread {
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
-                                mode: rows::AppendMode::Step,
+                                replacement: false,
                                 changes,
                                 compared: None,
                             },
@@ -2857,7 +2818,9 @@ impl IndexWriterThread {
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
                         report.incarnation = checkpoint.stamp(tx)?;
                     }
-                    answers.push(Ok(report));
+                    answers.push(Ok(report.ok_or_else(|| {
+                        StoreError::internal("a chain was handed over without a part")
+                    })?));
                 }
                 Ok(())
             },
@@ -2873,19 +2836,6 @@ impl IndexWriterThread {
         batch.after.parse_batches += batches.len() as u64;
         batch.after.messages += messages;
         Ok(())
-    }
-
-    /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::export_cursor::accept`]). A unit of such steps needs no write.
-    fn export_applied(
-        &self,
-        input: &str,
-        chain: i64,
-        length: u64,
-        step: &PreparedPart,
-    ) -> Result<bool> {
-        Ok(step.delivery.is_some()
-            && !crate::export_cursor::accept(&self.index, input, chain, length, step)?)
     }
 
     /// Writes parse rows in one index transaction: `write` puts the steps'
@@ -3136,11 +3086,11 @@ fn activity_time(index: &Connection, inputs: &Connection, input: &str) -> Result
         .query_row([input], |row| row.get(0))?)
 }
 
-/// The input bytes a batch was parsed from (or stored, when unparsed).
+/// The input bytes a batch was parsed from.
 fn input_bytes(b: &ParsedBatch) -> u64 {
     match (b.parts.first(), b.parts.last()) {
         (Some(first), Some(last)) => last.parsed_upto.saturating_sub(first.start),
-        _ => b.source.new_blob.as_ref().map_or(0, |p| p.size),
+        _ => 0,
     }
 }
 
@@ -3158,15 +3108,6 @@ fn part_weight(part: &PreparedPart) -> usize {
 
 #[cfg(test)]
 mod tests;
-
-/// Whether a batch only parses bytes stored before: no new bytes and no
-/// new observation, so its rows can be made again from stored bytes.
-#[cfg(any(test, feature = "fixture"))]
-fn caught_up_input(batch: &Batch) -> bool {
-    matches!(batch.change, Change::Reparse { .. })
-        && batch.new_blob.is_none()
-        && batch.observation.is_none()
-}
 
 /// Whether a stop may drop the batch's rows. Every batch the index writer
 /// takes parses stored bytes ([`IndexWriterThread::write_uninterrupted`] refuses any

@@ -1,5 +1,4 @@
 use super::*;
-use polylogue_model::batch::{ExportCursor, ExportDelivery, ExportDeliverySource};
 
 fn source() -> Vec<u8> {
     let mut newer = conversation("new", 2, &[("new-message", "new body")]);
@@ -37,11 +36,13 @@ fn plan_for(
     let path = home.dir.path().join(file);
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
-    let captured =
-        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured = engine
+        .archive
+        .prepare_bytes(&mut fs::File::open(&path).unwrap())
+        .unwrap();
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let due = engine
-        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
     let chain = engine
@@ -66,120 +67,38 @@ fn collect(engine: &Engine, plan: &Stored) -> Vec<ParsePart> {
         &mut *parser(plan),
         &engine.blobs,
         |item| {
-            let (step, cursor) = item.into_parse(&plan.due)?;
-            steps.push(step);
-            Ok(cursor)
+            steps.push(item.into_parse(&plan.due));
+            Ok(())
         },
     )
     .unwrap();
+    for (number, step) in steps.iter().enumerate() {
+        if step.failure.is_none() {
+            assert_eq!(step.delivery, Some(number as u64));
+            assert_eq!(step.reset, number == 0);
+        }
+    }
     steps
 }
 
 #[test]
-fn delivery_order_keeps_nonmonotone_physical_item_ranges() {
+fn deliveries_are_ordered_by_time_and_only_the_last_moves_the_byte_cursor() {
     let home = ClaudeHome::new();
     let raw = source();
     let (engine, _lock, plan) = plan(&home, &raw);
     let steps = collect(&engine, &plan);
-    let mut cursor: Option<ExportCursor> = None;
-    let mut positions = Vec::new();
-    let mut texts = Vec::new();
-    let mut items = 0;
-    for (ordinal, step) in steps.iter().enumerate() {
-        step.validate_export().unwrap();
-        let delivery = step.delivery.unwrap();
-        assert_eq!(delivery.ordinal, ordinal as u64);
-        cursor = Some(match cursor {
-            None => ExportCursor::from_first(&delivery).unwrap(),
-            Some(cursor) => cursor.advance(&delivery).unwrap(),
-        });
-        match delivery.source {
-            ExportDeliverySource::ContainerHeader => {
-                assert_eq!(ordinal, 0);
-                assert_eq!((step.start, step.parsed_upto), (0, 0));
-            }
-            ExportDeliverySource::Item { start, end } => {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&raw[start as usize..end as usize]).unwrap();
-                assert!(value["mapping"].is_object());
-                assert_eq!((step.start, step.parsed_upto), (0, 0));
-                positions.push(start);
-                texts.extend(step.output().messages.iter().map(|row| row.message.text()));
-                items += 1;
-            }
-            ExportDeliverySource::Complete {
-                length,
-                item_count,
-                delivery_count,
-            } => {
-                assert_eq!(ordinal, steps.len() - 1);
-                assert_eq!(length, raw.len() as u64);
-                assert_eq!(item_count, items);
-                assert_eq!(delivery_count, ordinal as u64);
-                assert_eq!(step.parsed_upto, raw.len() as u64);
-                assert!(step.at_end);
-                assert!(step.failure.is_none());
-            }
-        }
-    }
-    assert_eq!(items, 2);
-    assert!(positions.windows(2).any(|pair| pair[0] > pair[1]));
+    let texts: Vec<_> = steps
+        .iter()
+        .flat_map(|step| step.output().messages.iter().map(|row| row.message.text()))
+        .collect();
+    // The file holds the newer conversation first.
     assert_eq!(texts, ["old body", "new body"]);
-    assert_ne!(cursor.unwrap().prefix_hash, ExportDelivery::seed());
-}
-
-#[test]
-fn interrupted_delivery_delivers_the_same_sealed_prefix_again_from_archived_bytes() {
-    let home = ClaudeHome::new();
-    let raw = source();
-    let (engine, _lock, plan) = plan(&home, &raw);
-    let mut prefix = Vec::new();
-    let mut first_item = true;
-    let result = parse_export(
-        &plan.due,
-        &plan.chain,
-        &mut *parser(&plan),
-        &engine.blobs,
-        |item| {
-            let (step, cursor) = item.into_parse(&plan.due)?;
-            let delivery = step.delivery.unwrap();
-            if matches!(delivery.source, ExportDeliverySource::Item { .. }) {
-                if !first_item {
-                    return Err(std::io::Error::other("synthetic interrupted callback").into());
-                }
-                first_item = false;
-            }
-            prefix.push(delivery);
-            Ok(cursor)
-        },
-    );
-    let Err(error) = result else {
-        panic!("the interrupted callback did not stop the parse");
-    };
-    assert!(
-        error.to_string().contains("synthetic interrupted callback"),
-        "{error}"
-    );
-    assert_eq!(
-        prefix
-            .iter()
-            .filter(|delivery| matches!(delivery.source, ExportDeliverySource::Item { .. }))
-            .count(),
-        1
-    );
-    assert!(
-        prefix
-            .iter()
-            .all(|delivery| !matches!(delivery.source, ExportDeliverySource::Complete { .. }))
-    );
-    fs::remove_file(plan.path()).unwrap();
-    let again = collect(&engine, &plan);
-    let deliveries: Vec<_> = again.iter().map(|step| step.delivery.unwrap()).collect();
-    assert_eq!(&deliveries[..prefix.len()], prefix.as_slice());
-    assert!(matches!(
-        deliveries.last().unwrap().source,
-        ExportDeliverySource::Complete { item_count: 2, .. }
-    ));
+    let (last, items) = steps.split_last().unwrap();
+    for step in items {
+        assert_eq!((step.start, step.parsed_upto, step.at_end), (0, 0, false));
+    }
+    assert_eq!((last.start, last.parsed_upto), (0, raw.len() as u64));
+    assert!(last.at_end && last.failure.is_none());
 }
 
 #[test]
@@ -203,49 +122,12 @@ fn keyed_activity_includes_replaced_candidates_before_observation_clamping() {
             .iter()
             .all(|step| step.export_newest_at == Some(observed.unix_ms() + 1_000))
     );
-    assert_eq!(
-        steps.last().unwrap().delivery.unwrap().source,
-        ExportDeliverySource::Complete {
-            length: raw.len() as u64,
-            item_count: 2,
-            delivery_count: 3
-        }
-    );
-    for (step, expected) in steps[1..3].iter().zip([winner, final_item]) {
-        step.validate_export().unwrap();
-        let delivery = step.delivery.unwrap();
-        let start = raw.find(expected).unwrap();
-        let end = start + expected.len();
-        assert_eq!(
-            delivery.source,
-            ExportDeliverySource::Item {
-                start: start as u64,
-                end: end as u64
-            }
-        );
-        assert_eq!(
-            plan.chain
-                .read_range(&engine.blobs, start as u64, end as u64)
-                .unwrap(),
-            expected.as_bytes()
-        );
-        let mut shifted = delivery;
-        shifted.source = ExportDeliverySource::Item {
-            start: start as u64 + 1,
-            end: end as u64 + 1,
-        };
-        assert!(shifted.validate().is_err());
+    for (step, expected) in steps[1..3].iter().zip(["winner", "final"]) {
+        assert_eq!(step.output().messages[0].message.text(), expected);
     }
     let mut export = parser(&plan);
     fs::remove_file(plan.path()).unwrap();
-    let replayed = collect(&engine, &plan);
-    assert_eq!(
-        replayed
-            .iter()
-            .map(|step| step.delivery)
-            .collect::<Vec<_>>(),
-        steps.iter().map(|step| step.delivery).collect::<Vec<_>>()
-    );
+    assert_eq!(collect(&engine, &plan), steps);
     let input = plan.due.input.id.clone();
     let parsed = engine.execute_export(plan.due, &mut *export, &mut Report::default());
     assert!(
@@ -287,26 +169,12 @@ fn rolled_back_otlp_candidates_still_contribute_to_the_scan_clock() {
     );
     assert_eq!(steps[0].counts.unreadable.values().sum::<u64>(), 1);
     let exact = accepted.to_string();
-    let start = raw.find(&exact).unwrap() as u64;
-    assert_eq!(
-        steps[1].delivery.unwrap().source,
-        ExportDeliverySource::Item {
-            start,
-            end: start + exact.len() as u64
-        }
-    );
-    assert!(matches!(
-        steps[2].delivery.unwrap().source,
-        ExportDeliverySource::Complete {
-            item_count: 1,
-            delivery_count: 2,
-            ..
-        }
-    ));
+    assert!(raw.contains(&exact));
+    assert!(steps[2].at_end);
 }
 
 #[test]
-fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
+fn forced_export_reread_corrects_the_clock_of_the_same_deliveries() {
     use polylogue_store::writer::{Again, Replacement};
 
     let home = ClaudeHome::new();
@@ -315,8 +183,7 @@ fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
     let writer = engine.writer();
     let due = &plan.due;
     let input = &due.input.id;
-    // Model a previous scan with an incorrect activity time. The clock
-    // isn't part of the callback seal, so the entire prefix will match.
+    // Model a previous scan with an incorrect activity time.
     let (mut staged, committed) =
         Replacement::of(&writer, due.input.clone(), due.chain, due.stored).unwrap();
     parse_export(
@@ -325,10 +192,10 @@ fn forced_export_reread_corrects_the_clock_with_identical_callbacks() {
         &mut *parser(&plan),
         &engine.blobs,
         |item| {
-            let (mut step, cursor) = item.into_parse(due)?;
+            let mut step = item.into_parse(due);
             step.export_newest_at = Some(500);
             staged.push(step)?;
-            Ok(cursor)
+            Ok(())
         },
     )
     .unwrap();
@@ -405,18 +272,13 @@ fn an_element_the_parser_cannot_read_does_not_refuse_its_siblings() {
         .map(|step| step.counts.unreadable.values().sum::<u64>())
         .sum();
     assert_eq!(unreadable, 1);
-    assert!(matches!(
-        steps.last().unwrap().delivery.unwrap().source,
-        ExportDeliverySource::Complete { item_count: 3, .. }
-    ));
+    // The three elements and the export's end.
+    assert_eq!(steps.len(), 4);
 }
 
 fn assert_refusal(step: &ParsePart) {
-    assert!(matches!(
-        step.delivery.unwrap().source,
-        ExportDeliverySource::ContainerHeader
-    ));
-    step.validate_export().unwrap();
+    assert!(step.failure.is_some() && step.reset);
+    assert_eq!(step.delivery, None);
     assert_eq!((step.start, step.parsed_upto), (0, 0));
     assert!(!step.at_end);
     assert!(step.resume.is_none());
@@ -461,13 +323,6 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
-        assert_eq!(
-            home.count(
-                "SELECT count(*) AS n FROM export_cursor WHERE refused = 1
-                   AND has_header = 1 AND last ->> '$.source.kind' = 'container_header'"
-            ),
-            1
-        );
         let reader = engine.reads.reader().unwrap();
         let report = reader.unexpected_fields(None).unwrap();
         drop(reader);
@@ -527,13 +382,6 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             1
         );
         assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
-        assert_eq!(
-            home.count(
-                "SELECT count(*) AS n FROM export_cursor WHERE refused = 1
-                   AND has_header = 1 AND last ->> '$.source.kind' = 'container_header'"
-            ),
-            1
-        );
     }
 }
 
@@ -589,9 +437,8 @@ fn successful_short_scans_cannot_complete_even_after_a_full_rewound_pass() {
             &mut ShortSuccess { rewind },
             &engine.blobs,
             |item| {
-                let (step, cursor) = item.into_parse(&plan.due)?;
-                steps.push(step);
-                Ok(cursor)
+                steps.push(item.into_parse(&plan.due));
+                Ok(())
             },
         )
         .unwrap();
@@ -608,8 +455,8 @@ fn trailing_whitespace_is_consumed_before_complete() {
     raw.extend_from_slice(b" \n\t");
     let (engine, _lock, plan) = plan(&home, &raw);
     let steps = collect(&engine, &plan);
-    assert!(matches!(steps.last().unwrap().delivery.unwrap().source,
-        ExportDeliverySource::Complete { length, .. } if length == raw.len() as u64));
+    let last = steps.last().unwrap();
+    assert_eq!((last.parsed_upto, last.at_end), (raw.len() as u64, true));
 }
 
 #[cfg(feature = "faults")]

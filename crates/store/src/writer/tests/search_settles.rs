@@ -245,7 +245,6 @@ fn stand_in_queue(w: &TestArchive) -> (Arc<WriterQueue>, Receiver<IndexWriterMes
         files: Weak::new(),
         commits: Arc::default(),
         published: Arc::default(),
-        dispatch: Default::default(),
     });
     (queue, requests)
 }
@@ -693,7 +692,7 @@ impl GatedParse {
         });
         let accepted = w
             .writer
-            .enqueue_parse(parse, vec![], Waits::Nobody, base)
+            .enqueue_parse(parse.parsed(base), vec![], Waits::Nobody)
             .unwrap();
         Self {
             entered,

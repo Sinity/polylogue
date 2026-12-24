@@ -40,7 +40,7 @@ CREATE INDEX parse_state_failed ON parse_state(failure_kind) WHERE state = 'fail
 
 -- What the parser carries at a chain's parsed_length. Apart from parse_state,
 -- whose rows every count of files reads: one checkpoint can take hundreds of
--- kilobytes.
+-- kilobytes. An export's holds how many of its deliveries are committed.
 CREATE TABLE parser_checkpoint (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
@@ -297,22 +297,30 @@ CREATE TABLE text (
 ) STRICT;
 CREATE INDEX text_group_member ON text(group_id);
 
--- Facts parses of repository lookups and of exports state: a recompute of
+-- Facts parses of directories and of exports state: a recompute of
 -- the parse group refills them as the chains are read again.
 
--- One chain's statement of which repository a directory is, from
--- polylogue-repo-lookup inputs.
-CREATE TABLE repository (
+-- One chain's statement of what a directory was at a time: it held a
+-- checkout, was inside one, or was outside any. Statements of different
+-- times stand side by side; the group `places` composes them.
+CREATE TABLE directory_statement (
   input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
   chain             INTEGER NOT NULL,
-  path              TEXT NOT NULL,           -- the directory holding .git
-  remote            TEXT,
-  root_commits      TEXT NOT NULL,           -- JSON array, sorted
-  PRIMARY KEY (input_pk, chain, path)
+  position          INTEGER NOT NULL,        -- its place among the chain's statements
+  path              TEXT NOT NULL,           -- without a trailing '/'
+  from_at           INTEGER,                 -- NULL: the source gives no time
+  until_at          INTEGER,                 -- the last time the same was seen
+  was               TEXT NOT NULL,                     -- checkout | inside | outside
+  repository        TEXT,                    -- the normalised remote, else root:HASH; NULL: not stated
+  remote            TEXT,                    -- the remote as recorded
+  root              TEXT,                    -- the first of its sorted root commits
+  main              TEXT,                    -- a linked worktree's main checkout
+  PRIMARY KEY (input_pk, chain, position),
+  CHECK (until_at IS NULL OR until_at >= from_at),
+  CHECK (was <> 'outside' OR repository IS NULL)
 ) STRICT, WITHOUT ROWID;
--- A session's repository is the nearest stored directory above its cwd:
--- paths are stored without a trailing '/', so lookups seek them exactly.
-CREATE INDEX repository_path ON repository(path);
+CREATE INDEX directory_statement_path ON directory_statement(path);
+CREATE INDEX directory_statement_outside ON directory_statement(path) WHERE was = 'outside';
 
 -- One import's latest change: an index commit number that moves whenever its
 -- members, asset metadata or sidecars change.
@@ -363,18 +371,4 @@ CREATE TABLE import_asset_sidecar (
   version           INTEGER NOT NULL,
   error             TEXT,
   PRIMARY KEY (input, revision, sidecar)
-) STRICT, WITHOUT ROWID;
-
--- How far one export's parse is applied: its last delivery, so that a
--- delivery sent again is recognised and one out of order refused
--- (export_cursor.rs).
-CREATE TABLE export_cursor (
-  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
-  chain             INTEGER NOT NULL,
-  parser_version    TEXT NOT NULL,
-  length            INTEGER NOT NULL,        -- of the export the deliveries are from
-  has_header        INTEGER NOT NULL CHECK (has_header IN (0, 1)),
-  refused           INTEGER NOT NULL CHECK (refused IN (0, 1)),
-  last              TEXT NOT NULL CHECK (json_valid(last)), -- the model ExportDelivery
-  PRIMARY KEY (input_pk, chain)
 ) STRICT, WITHOUT ROWID;

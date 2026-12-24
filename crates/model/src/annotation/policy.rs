@@ -1,5 +1,5 @@
 //! Structural authored policy shared by commands, markup and the Python Polylogue import.
-//! Existence, current revisions, quoted text and configured rubric checks belong to
+//! Existence, current revisions, quoted text and the checks of a field belong to
 //! the accepting store snapshot; this module never resolves a reference.
 use super::{About, AnnotationKind, KeyShape, LinkRole, NewAnnotation};
 use crate::{Reference, RevisionReference};
@@ -117,7 +117,12 @@ pub fn validate_links<'a>(
             });
         }
         let valid = if role == LinkRole::RepliesTo {
-            matches!(reference, Reference::Delivery(_)) || exact_annotation(reference)
+            // A finding that replies to a study answers its question, however
+            // the question is worded later.
+            matches!(
+                reference,
+                Reference::Delivery(_) | Reference::Study(RevisionReference { revision: None, .. })
+            ) || exact_annotation(reference)
         } else if role.requires_exact_annotation() {
             exact_annotation(reference)
         } else {
@@ -128,7 +133,10 @@ pub fn validate_links<'a>(
                 LinkRole::Withdraws => withdrawal_target(reference),
                 LinkRole::Scope => matches!(
                     reference,
-                    Reference::Repo(_) | Reference::Cwd(_) | Reference::Page(_)
+                    Reference::Repo(_)
+                        | Reference::Cwd(_)
+                        | Reference::Page(_)
+                        | Reference::Study(RevisionReference { revision: None, .. })
                 ),
                 // A slot is on the page, never on one revision of its record.
                 LinkRole::SlotOf => matches!(

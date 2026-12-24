@@ -834,7 +834,7 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         columns: &mut Vec<RowColumn>,
     ) -> Result<(), QueryError> {
-        if !matches!(scope.unit, Unit::Sessions | Unit::Turns) {
+        if !matches!(scope.unit, Unit::Sessions | Unit::Turns | Unit::Orders) {
             return Ok(());
         }
         for (cost, unpriced) in polylogue_model::price::UNPRICED_BESIDE {
@@ -887,7 +887,7 @@ impl<'a> Compiler<'a> {
         if let FieldSelection::Added(fields) = &selection.field_selection {
             for field in fields {
                 let name = column_name(field);
-                if polylogue_query::fields::lookup(scope.unit, field).is_none()
+                if polylogue_query::asked::field(&self.bindings.asked, scope.unit, field).is_none()
                     || columns.iter().any(|c| c.name == name)
                     || attached.contains(&name.as_str())
                 {

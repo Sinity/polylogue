@@ -156,11 +156,13 @@ fn record_statement(
         level,
         layout,
         brief,
+        answer_shape,
     } = step;
     if key.is_some()
         || valid_until.is_some()
         || section.is_some()
         || level.is_some()
+        || answer_shape.is_some()
         || [
             evidence,
             replies_to,
