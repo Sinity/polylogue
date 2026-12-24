@@ -193,6 +193,10 @@ pub struct Save {
     pub denominator: Option<String>,
     pub rows_json: String,
     pub read_position: String,
+    /// Of a table made outside: the program and what it read. Its `query`
+    /// is empty and it saves no question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::saved_result::Origin>,
     pub watch: Option<SaveWatch>,
     pub outcomes: Option<SaveReport>,
 }
@@ -437,10 +441,17 @@ impl UserWrite {
                 retained: None,
             },
             Self::Save(save) => Self::Save(Box::new(Save {
+                origin: save.origin.clone(),
                 name: save.name.clone(),
                 query: save.query.clone(),
                 denominator: save.denominator.clone(),
-                rows_json: String::new(),
+                // Rows of a query are resolved when the write runs; a table is
+                // what the caller gave.
+                rows_json: if save.origin.is_some() {
+                    save.rows_json.clone()
+                } else {
+                    String::new()
+                },
                 read_position: String::new(),
                 watch: save.watch.clone(),
                 outcomes: None,

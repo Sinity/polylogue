@@ -153,6 +153,12 @@ pub struct NoteStep {
     /// With as study: what would count as an answer
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_shape: Option<String>,
+    /// With as run: the rows it covers, a result: or query: reference
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub population: Option<String>,
+    /// With as run: the fields it answers
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
 }
 
 /// `import-lines LINES`: import newline-delimited annotation statements as one write.
@@ -326,6 +332,15 @@ pub struct SaveStep {
     /// A query whose count each value of a measure or aggregate figure is divided by
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denominator: Option<String>,
+    /// Keep a table made outside instead of rows: JSON lines, or - for standard input; a `target` in every line names the row it is about
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// With table: the program that made it, a file or NAME@BLAKE3
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// With table: the results or queries the program read
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
     /// With page:NAME: the section the slots go under; a title no heading has makes the section
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
