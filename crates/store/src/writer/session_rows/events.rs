@@ -698,10 +698,12 @@ fn event_statement(
             .repeats_whole_conversations
             .then_some(step.start as i64))
         .unwrap_or(-1);
+    // An event whose reader states no range cites none: the part it was read
+    // in depends on how the input was divided.
     let range = if imported.is_some() {
-        (step.start, step.parsed_upto)
+        Some((step.start, step.parsed_upto))
     } else {
-        event.range.unwrap_or((step.start, step.parsed_upto))
+        event.range
     };
     if let Some(imported) = imported {
         sources.extend(imported.sources.iter().cloned());
@@ -717,8 +719,8 @@ fn event_statement(
         after: event.after.as_ref().map(ToString::to_string),
         route: chain.route,
         position,
-        start: Some(range.0 as i64),
-        length: Some(range.1 as i64 - range.0 as i64),
+        start: range.map(|(start, _)| start as i64),
+        length: range.map(|(start, end)| end as i64 - start as i64),
         kind: event.kind.clone(),
         time: Time {
             at: event.time.at,
