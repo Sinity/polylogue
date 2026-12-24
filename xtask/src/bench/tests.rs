@@ -983,7 +983,7 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
     json!({
         "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
-        "missing": missing,
+        "work": [{"missing": missing}],
         "store": {"search_pending": pending, "summaries_pending": 0, "stored_bytes": 600, "messages": 40},
         "threads": [{"doing": [{"what": "answering a request"}]}],
     })
@@ -1625,7 +1625,7 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
             seconds,
             json!({
                 "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
-                "store":{"search_pending":0}, "missing":missing,
+                "store":{"search_pending":0}, "work":[{"missing":missing}],
             }),
             &[],
             &[],
@@ -1647,10 +1647,10 @@ fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() 
 #[test]
 fn later_checks_of_the_folders_are_not_missing_work_once_the_first_ended() {
     let mut checking = status(false, "complete", "complete", "complete", 0);
-    checking["missing"] = json!([{"kind": "folders_being_checked"}]);
+    checking["work"] = json!([{"missing": [{"kind": "folders_being_checked"}]}]);
     let mut done = status(true, "complete", "complete", "complete", 0);
-    // Status leaves `missing` out when nothing is missing.
-    done.as_object_mut().unwrap().remove("missing");
+    // Status leaves `work` out when there is none.
+    done.as_object_mut().unwrap().remove("work");
     assert!(
         cold::Judged {
             status: &checking,
@@ -1744,7 +1744,7 @@ fn times_from_a_loaded_run_are_not_compared_and_what_ran_beside_is_measured() {
 fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
         let mut status = status(false, "incomplete", "complete", "complete", 0);
-        status["time_left"] = json!({"left_seconds": left, "kinds": [{"kind": "parsing", "unit": "messages", "pending": pending, "estimated": true, "left_seconds": left}]});
+        status["work"] = json!([{"missing": [{"kind": "files_not_read"}], "unit": "messages", "done": 0, "total": pending, "estimated": true, "left_seconds": left}]);
         status["since_start"] = json!({"messages_written": written});
         observation(seconds, status, &[], &[])
     };

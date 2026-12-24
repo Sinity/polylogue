@@ -198,6 +198,22 @@ impl Reader<'_> {
         Ok(crate::index::file::IndexStart::recorded(self.conn()?)?.is_some())
     }
 
+    /// Whether this read's snapshot holds everything the archive held at
+    /// `position`: the index has taken in its commits, and every byte
+    /// committed by then is parsed.
+    pub fn holds(
+        &self,
+        contracts: &[ParserContract],
+        position: &crate::archive::writer::Position,
+    ) -> Result<bool> {
+        check_contracts(contracts)?;
+        let conn = self.conn()?;
+        Ok(
+            crate::index::file::index_position(conn)?.index_covers(position)
+                && crate::stored_chains::parsed_through(conn, contracts, position.inputs)?,
+        )
+    }
+
     /// Every stored file's state by origin, in this read's snapshot.
     pub fn file_counts(&self, contracts: &[ParserContract]) -> Result<FileCounts> {
         check_contracts(contracts)?;

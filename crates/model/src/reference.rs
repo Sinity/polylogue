@@ -7,8 +7,8 @@ pub use span::{
 };
 
 use crate::{DocumentId, IdError, MessageId, RunId, SessionId};
+pub use references::local::TextUnit as SpanUnit;
 use references::local::{self, Body, Form, KeySeparator};
-pub use references::selector::TextUnit as SpanUnit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::borrow::Cow;
 use std::fmt;
@@ -577,7 +577,7 @@ impl fmt::Display for Reference {
                 key: commit.as_str().into(),
                 separator: KeySeparator::At,
             },
-            Self::Sinex(object) => return references::Reference::object(object.clone()).fmt(f),
+            Self::Sinex(object) => return object.fmt(f),
             Self::Span {
                 container,
                 unit,
@@ -608,28 +608,19 @@ pub fn message_reference(id: &str) -> String {
 
 /// Whole objects leave revisions and positions for the Sinex reader to resolve.
 fn sinex_reference(text: &str) -> Result<Reference, ReferenceError> {
-    let Ok(parsed) = references::Reference::parse(text) else {
-        return Err(ReferenceError::Invalid(
-            text.into(),
-            "not a shared Sinex reference",
-        ));
-    };
-    let references::Target::Object(object) = parsed.target() else {
-        return Err(ReferenceError::Invalid(
-            text.into(),
-            "a Sinex reference names an object",
-        ));
-    };
-    if object.product() != references::Product::Sinex {
-        return Err(ReferenceError::UnknownKind(text.into()));
-    }
-    if object.revision().is_some() || parsed.selector().is_some() {
-        return Err(ReferenceError::Invalid(
+    use references::{Object, ObjectError, Product};
+    match Object::parse(text) {
+        Ok(object) if object.product() == Product::Sinex => Ok(Reference::Sinex(object)),
+        Ok(_) => Err(ReferenceError::UnknownKind(text.into())),
+        Err(ObjectError::NotWhole(_)) => Err(ReferenceError::Invalid(
             text.into(),
             "a Sinex reference names a whole object; cite its text with a quote",
-        ));
+        )),
+        Err(_) => Err(ReferenceError::Invalid(
+            text.into(),
+            "not a shared Sinex reference",
+        )),
     }
-    Ok(Reference::Sinex(object.clone()))
 }
 
 impl std::str::FromStr for Reference {

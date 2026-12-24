@@ -39,7 +39,6 @@ pub use cursor_index_instance::{authenticate as authenticate_cursor, open_cursor
 mod chain_state;
 mod hook_fields;
 mod import_counts;
-mod input_totals;
 mod known_inputs;
 mod working_directories;
 pub use import_counts::{ImportCounts, ImportRecordOutcomes, ImportedInput};
@@ -325,7 +324,6 @@ pub struct ReadPool {
     cache_kib: i64,
     counts: Mutex<crate::query::execute::CountCache>,
     side_files: snapshot_cache::SnapshotCache<(i64, Vec<SideFiles>)>,
-    input_totals: snapshot_cache::SnapshotCache<input_totals::InputTotalsAt>,
     session_counts: snapshot_cache::SnapshotCache<session_counts::Count>,
     /// Wakes waiting checkouts when the access scope changes.
     _scope_wake: Arc<scope::ResetWake>,
@@ -539,11 +537,11 @@ pub struct Status {
     pub unapplied_markers: u64,
     pub documents: u64,
     pub tool_calls: u64,
-    pub inputs: u64,
-    pub revisions: u64,
-    /// Bytes of input content stored, decoded: what the inputs hold, not
-    /// what the segment log takes on disk.
+    /// Bytes the stored files hold, decoded, each at every version of its
+    /// content that is kept.
     pub stored_bytes: u64,
+    /// Bytes the stored content takes on disk, compressed and each part once.
+    pub disk_bytes: u64,
     /// The 20 most frequent unread fields.
     pub unused: Vec<(String, u64)>,
     /// The number of distinct unread fields.
@@ -659,7 +657,6 @@ impl ReadPool {
             cache_kib,
             counts: Mutex::default(),
             side_files: Default::default(),
-            input_totals: Default::default(),
             session_counts: Default::default(),
             _scope_wake: scope_wake,
             index_files,
@@ -1884,7 +1881,6 @@ impl Reader<'_> {
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
         let (sessions, sessions_physical) = self.session_counts(transcripts)?;
         let capture = self.read_capture_counts()?;
-        let inputs = self.input_totals()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
         Ok(Status {
             // Sessions (as the `sessions` unit lists them) and documents are
@@ -1900,9 +1896,10 @@ impl Reader<'_> {
             ))?,
             documents: count("SELECT count(*) FROM main.document")?,
             tool_calls,
-            inputs: inputs.inputs,
-            revisions: inputs.revisions,
-            stored_bytes: inputs.stored_bytes,
+            stored_bytes: count("SELECT coalesce(sum(stored), 0) FROM main.chain_total")?,
+            disk_bytes: count(
+                "SELECT coalesce(sum(committed_length), 0) FROM inputs.segment_file",
+            )?,
             unused: capture.top,
             unused_fields: capture.fields,
             capture_faults: capture.faults,

@@ -155,8 +155,6 @@ enum IndexWriterMessage {
     FinishSearch(SearchReply),
     /// How many sessions wait for their summaries.
     SummariesPending(SyncSender<Result<u64>>),
-    /// Finished stages' rates to keep for later estimates.
-    StageRuns(Vec<crate::activity::StageRun>),
     /// Catch-up has walked every input with nothing pending: the index's
     /// first fill, if it was filling, has finished.
     Filled,
@@ -1637,7 +1635,6 @@ impl IndexWriterThread {
         let mut flushes = Vec::new();
         let mut summarize_waits = Vec::new();
         let mut pending_counts = Vec::new();
-        let mut stage_runs = Vec::new();
         let mut filled = false;
         let mut recomputes = Vec::new();
         let mut agains = Vec::new();
@@ -1845,10 +1842,6 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::SummariesPending(reply) => {
                     pending_counts.push(reply);
-                    false
-                }
-                IndexWriterMessage::StageRuns(runs) => {
-                    stage_runs.extend(runs);
                     false
                 }
                 IndexWriterMessage::Filled => {
@@ -2177,20 +2170,6 @@ impl IndexWriterThread {
                 }
                 // The unit has already settled independently of the waiter.
                 reply.send(result).ok();
-            }
-            if !stage_runs.is_empty() {
-                let runs = std::mem::take(&mut stage_runs);
-                let index = &self.index;
-                let steps = crate::write_failure::Steps::new(index, INDEX_WRITER, "stage runs");
-                let written = (|| -> std::result::Result<(), crate::write_failure::StepFailed> {
-                    let tx = steps.step("begin", crate::unit::Unit::begin(index))?;
-                    steps.step("write", capture::write_stage_runs(&tx, &runs))?;
-                    steps.step("commit", tx.commit())
-                })();
-                if let Err(failed) = written {
-                    self.after_lost_unit("stage runs", &failed.error, &[]);
-                    crate::log!(warning, "writer: stage runs: {failed}");
-                }
             }
             if std::mem::take(&mut filled) {
                 self.end_fill(rx, &mut held_back);

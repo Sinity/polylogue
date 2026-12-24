@@ -656,10 +656,7 @@ pub(crate) mod statements;
 pub use statements::{WriterProfile, WriterStatement, enable_writer_profile, writer_profile};
 pub mod pace;
 mod stages;
-pub use stages::{
-    EstimateFrom, STALLED_AFTER, Stage, StageHandle, StageRun, Unit, names, set_earlier_runs,
-    stages, take_finished_runs,
-};
+pub use stages::{STALLED_AFTER, Stage, StageHandle, Unit, names, stages};
 
 #[cfg(test)]
 mod tests;

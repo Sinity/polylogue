@@ -772,7 +772,13 @@ fn status_reports_a_source_walk_and_what_the_loop_then_did() {
     let partial = call("rows", json!({"selection": "sessions"}));
     drop(release_walk);
     assert_eq!(partial.exit_code(), 5, "{partial:?}");
-    assert_eq!(held["missing"][0], json!({"kind": "folders_being_checked"}));
+    let lacking = held["work"].as_array().unwrap().iter();
+    assert!(
+        lacking
+            .flat_map(|row| row["missing"].as_array().into_iter().flatten())
+            .any(|item| *item == json!({"kind": "folders_being_checked"})),
+        "{held}"
+    );
     let threads: Vec<polylogue_store::activity::Thread> =
         serde_json::from_value(held["threads"].clone()).unwrap();
     let walking = threads
