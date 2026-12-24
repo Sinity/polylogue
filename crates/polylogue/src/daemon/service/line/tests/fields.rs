@@ -126,6 +126,18 @@ fn two_agents_differ_and_the_operator_settles_it() {
         ids(&d, "sessions where work/done:yes"),
         json!(["claude-code:s1"])
     );
+    for without in [
+        "work/done.why:not_asked",
+        "work/done:unknown",
+        "NOT work/done:known",
+        "NOT work/done.why:answered",
+    ] {
+        assert_eq!(
+            ids(&d, &format!("sessions where {without}")),
+            json!(["claude-code:s2"]),
+            "{without}"
+        );
+    }
     let theirs = sheet(&d, agent("claude-code"), "theirs", json!({}));
     assert_eq!(theirs.left, 2, "each author answers for themselves");
     assert!(theirs.rows.iter().all(|row| row.answers.is_empty()));
