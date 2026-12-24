@@ -176,6 +176,13 @@ impl Compiler<'_> {
         let mut relation = Relation::new(RowSql::Derived(sql), unit, shape, row_kind);
         relation.columns = projected;
         relation.occurrence = Some("_pk".into());
+        if !matched {
+            relation.kept = Some(relations::KeptRows {
+                result: id.to_owned(),
+                keys: saved_result.output_metadata.keys.clone(),
+                basis: saved_result.output_metadata.basis.clone(),
+            });
+        }
         relation.order = vec![OrderKey {
             not_null: true,
             ..OrderKey::ascending("_pk")
