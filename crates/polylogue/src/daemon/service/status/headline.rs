@@ -325,6 +325,11 @@ fn working_words(status: &Answer, gaps: &[&Missing]) -> String {
     "catching up".into()
 }
 
+/// From this age on a quota reading says when it was taken. A tool at work
+/// reports its use with every response, so an older one is of a time
+/// before a pause, and the use may have been reset since.
+const QUOTA_IS_OLD_MS: u64 = 3_600_000;
+
 /// The one-line form: `first`, the running and waiting counts, and each
 /// measured subscription window, grouped by tool. A window not measured is
 /// left out; the reply's `quota` says why.
@@ -336,10 +341,20 @@ fn line(status: &Answer, first: String, now_ms: i64) -> String {
     }
     let mut tools: Vec<(&str, Vec<String>)> = Vec::new();
     for window in &status.quota {
-        let CurrentUse::Measured { used_percent, .. } = window.state else {
+        let CurrentUse::Measured {
+            used_percent,
+            measured_at,
+            ..
+        } = window.state
+        else {
             continue;
         };
-        let used = format!("{} {used_percent:.0}%", window_name(window.window_minutes));
+        let mut used = format!("{} {used_percent:.0}%", window_name(window.window_minutes));
+        let age = u64::try_from(now_ms.saturating_sub(measured_at.unix_ms())).unwrap_or(0);
+        if age >= QUOTA_IS_OLD_MS {
+            let age = polylogue_render::duration(age, polylogue_render::DurationUnit::Minute);
+            used.push_str(&format!(" ({age} ago)"));
+        }
         match tools.iter_mut().find(|(tool, _)| *tool == window.tool) {
             Some((_, windows)) => windows.push(used),
             None => tools.push((&window.tool, vec![used])),
