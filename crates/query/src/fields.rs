@@ -205,6 +205,16 @@ const SESSION_HAS_NAMES: [&str; 8] = [
 ];
 const MESSAGE_HAS_NAMES: [&str; 4] = ["thinking", "tool_calls", "attachments", "code"];
 pub const LIVE_STATES: &[&str] = polylogue_model::live::LiveState::NAMES;
+/// How an annotation stands, from the first that applies.
+pub const STANDINGS: [&str; 6] = [
+    "withdrawn",
+    "replaced",
+    "rejected",
+    "challenged",
+    "undermined",
+    "stands",
+];
+
 /// The query value for a session with no current outcome annotation.
 pub const NO_SESSION_OUTCOME: &str = "none";
 pub const SESSION_OUTCOMES: &[&str] = &{

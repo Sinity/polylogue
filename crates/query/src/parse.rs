@@ -46,6 +46,7 @@ pub fn with_catalog(
         }
         QueryError::language(error, text)
     })?;
+    crate::sample::expand(&mut query)?;
     bind_result_address(text, catalog, &mut query);
     refuse_unbuilt_unit(text, &query)?;
     select_address_unit(&mut query);
