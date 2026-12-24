@@ -200,126 +200,89 @@ fn value(args: &[String], index: &mut usize, assigned: Option<&str>) -> Result<S
         .cloned()
         .ok_or_else(|| Refusal::new(Code::BadRequest, "option needs a value"))
 }
-/// An option of the whole line, or of the listing before the first verb.
-struct LineOption {
-    name: &'static str,
-    listing: bool,
-    set: Set,
-}
-#[derive(Clone, Copy)]
+/// What an option of the line or its listing sets.
 enum Set {
     Flag(fn(&mut Line, bool)),
     Value(fn(&mut Line, &str) -> Result<(), Refusal>),
 }
-const fn option(name: &'static str, listing: bool, set: Set) -> LineOption {
-    LineOption { name, listing, set }
-}
-static OPTIONS: [LineOption; 14] = [
-    option(
-        "--json",
-        false,
-        Set::Flag(|line, on| {
-            line.request.format = if on { Format::Json } else { Format::Text };
-        }),
-    ),
-    option(
-        "--fresh",
-        false,
-        Set::Flag(|line, on| line.request.fresh = on),
-    ),
-    option(
-        "--dry-run",
-        false,
-        Set::Flag(|line, on| line.request.arguments.dry_run = on),
-    ),
-    option(
-        "--explain",
-        false,
-        Set::Flag(|line, on| line.request.arguments.explain = on),
-    ),
-    option(
-        "--all",
-        false,
-        Set::Flag(|line, on| line.request.arguments.all = on),
-    ),
-    option(
-        "--deadline",
-        false,
-        Set::Value(|line, text| {
-            line.request.deadline = text.parse().map_err(refused)?;
-            Ok(())
-        }),
-    ),
-    option(
-        "--request-id",
-        false,
-        Set::Value(|line, text| {
-            line.request.request_id = text.into();
-            line.names_request = true;
-            Ok(())
-        }),
-    ),
-    option(
-        "--wait",
-        false,
-        Set::Value(|line, text| {
-            line.request.arguments.wait = Some(text.into());
-            Ok(())
-        }),
-    ),
-    option(
-        "--page-size",
-        true,
-        Set::Value(|line, text| {
-            line.request.arguments.page_size = Some(text.parse().map_err(|error| {
-                Refusal::new(
-                    Code::BadValue,
-                    format!("--page-size needs a positive integer: {error}"),
-                )
-            })?);
-            Ok(())
-        }),
-    ),
-    option(
-        "--fields",
-        true,
-        Set::Value(|line, text| {
-            line.request.arguments.fields = text.split(',').map(str::to_owned).collect();
-            Ok(())
-        }),
-    ),
-    option(
-        "--why",
-        true,
-        Set::Flag(|line, on| line.request.arguments.why = on),
-    ),
-    option(
-        "--to",
-        true,
-        Set::Value(|line, text| {
-            line.to = Some(Destination::parse(text)?);
-            Ok(())
-        }),
-    ),
-    option(
-        "--cursor",
-        true,
-        Set::Value(|line, text| {
-            line.request.cursor = Some(text.into());
-            Ok(())
-        }),
-    ),
-    option(
-        "--budget",
-        true,
-        Set::Value(|line, text| {
-            line.request.budget_tokens = text.parse().map_err(refused)?;
-            Ok(())
-        }),
-    ),
-];
-fn line_option(name: &str) -> Option<&'static LineOption> {
-    OPTIONS.iter().find(|option| option.name == name)
+/// The options outside a verb, and whether each belongs to the listing, so
+/// that it stands before the first verb only.
+fn line_option(name: &str) -> Option<(bool, Set)> {
+    use Set::{Flag, Value};
+    Some(match name {
+        "--json" => (
+            false,
+            Flag(|line, on| line.request.format = if on { Format::Json } else { Format::Text }),
+        ),
+        "--fresh" => (false, Flag(|line, on| line.request.fresh = on)),
+        "--dry-run" => (false, Flag(|line, on| line.request.arguments.dry_run = on)),
+        "--explain" => (false, Flag(|line, on| line.request.arguments.explain = on)),
+        "--all" => (false, Flag(|line, on| line.request.arguments.all = on)),
+        "--deadline" => (
+            false,
+            Value(|line, text| {
+                line.request.deadline = text.parse().map_err(refused)?;
+                Ok(())
+            }),
+        ),
+        "--request-id" => (
+            false,
+            Value(|line, text| {
+                line.request.request_id = text.into();
+                line.names_request = true;
+                Ok(())
+            }),
+        ),
+        "--wait" => (
+            false,
+            Value(|line, text| {
+                line.request.arguments.wait = Some(text.into());
+                Ok(())
+            }),
+        ),
+        "--page-size" => (
+            true,
+            Value(|line, text| {
+                line.request.arguments.page_size = Some(text.parse().map_err(|error| {
+                    Refusal::new(
+                        Code::BadValue,
+                        format!("--page-size needs a positive integer: {error}"),
+                    )
+                })?);
+                Ok(())
+            }),
+        ),
+        "--fields" => (
+            true,
+            Value(|line, text| {
+                line.request.arguments.fields = text.split(',').map(str::to_owned).collect();
+                Ok(())
+            }),
+        ),
+        "--why" => (true, Flag(|line, on| line.request.arguments.why = on)),
+        "--to" => (
+            true,
+            Value(|line, text| {
+                line.to = Some(Destination::parse(text)?);
+                Ok(())
+            }),
+        ),
+        "--cursor" => (
+            true,
+            Value(|line, text| {
+                line.request.cursor = Some(text.into());
+                Ok(())
+            }),
+        ),
+        "--budget" => (
+            true,
+            Value(|line, text| {
+                line.request.budget_tokens = text.parse().map_err(refused)?;
+                Ok(())
+            }),
+        ),
+        _ => return None,
+    })
 }
 fn refused(failure: command_surface::Failure) -> Refusal {
     Refusal::new(Code::BadRequest, failure.message)
@@ -333,10 +296,10 @@ fn take_option(
     listing: bool,
 ) -> Result<bool, Refusal> {
     let (word, assigned) = split_option(&args[*index]);
-    let Some(option) = line_option(word).filter(|option| listing || !option.listing) else {
+    let Some((_, set)) = line_option(word).filter(|(of_listing, _)| listing || !of_listing) else {
         return Ok(false);
     };
-    match option.set {
+    match set {
         Set::Flag(set) => set(line, flag_value(word, assigned)?),
         Set::Value(set) => {
             let text = value(args, index, assigned)?;
@@ -388,7 +351,7 @@ fn option_words(
         return Some(1);
     }
     let takes_value = match line_option(name) {
-        Some(option) => matches!(option.set, Set::Value(_)),
+        Some((_, set)) => matches!(set, Set::Value(_)),
         None => {
             let field = option_field(name);
             declarations
@@ -560,7 +523,7 @@ pub(crate) fn names_command(args: &[String]) -> bool {
     command_surface::line::classify_first(
         args.get(index).map(String::as_str),
         &FirstWords,
-        &crate::protocol::verbs::declarations(),
+        crate::protocol::verbs::declarations(),
     ) == FirstWord::Command
 }
 impl Line {
@@ -656,7 +619,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
     if args.get(index).is_some_and(|word| {
         word.starts_with('-') && word != "-" && word != "--" && !rules.is_command(word)
     }) {
-        return Err(unknown_leading_option(args, index, &declarations));
+        return Err(unknown_leading_option(args, index, declarations));
     }
     let selection_index = index;
     let literal_selection = args.get(index).is_some_and(|word| word == "--");
@@ -672,7 +635,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
         command_surface::line::classify_first(
             args.get(index).map(String::as_str),
             rules,
-            &declarations,
+            declarations,
         )
     };
     if parsed.first == FirstWord::Command {
@@ -735,12 +698,12 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
                 // The `--` marker stays its own word, so the suggested line
                 // keeps taking the next word literally.
                 let query_start = selection_index + usize::from(literal_selection);
-                let (joined, verb_options) = joined_text(args, query_start..end, &declarations);
+                let (joined, verb_options) = joined_text(args, query_start..end, declarations);
                 let mut line = args[..query_start].to_vec();
                 line.extend(joined);
                 let verb_at = line.len();
                 line.extend_from_slice(&args[end..]);
-                corrected = with_verb_options(line, verb_at, verb_options, &declarations);
+                corrected = with_verb_options(line, verb_at, verb_options, declarations);
                 message.push_str("; a query is one argument");
             } else if let Some(step) = parsed.request.arguments.steps.last() {
                 let verb = step.verb();
@@ -770,7 +733,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
                     corrected = None;
                 } else if matches!(verb, "note" | "send" | "edit" | "answer") {
                     let (joined, verb_options) =
-                        joined_text(args, last_start + 1..args.len(), &declarations);
+                        joined_text(args, last_start + 1..args.len(), declarations);
                     let mut line = args[..last_start + 1].to_vec();
                     line.extend(joined);
                     line.extend(verb_options);
