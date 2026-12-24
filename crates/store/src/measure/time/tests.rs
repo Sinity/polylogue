@@ -806,7 +806,7 @@ fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
         .into_iter()
         .map(|t| t.session)
         .collect();
-    let commands = command_times(&reader, &ids).unwrap();
+    let commands = command_times(&reader, &ids, None).unwrap();
     assert_eq!(
         serde_json::to_value(&commands).unwrap(),
         json!([
@@ -814,6 +814,14 @@ fn command_times_keep_a_compound_call_whole_and_an_unfinished_call_apart() {
              "no_result": 1, "untimed": 0},
             {"key": "cargo build && cargo test", "timed": 1, "total_ms": 4_000,
              "longest_ms": 4_000, "no_result": 0, "untimed": 0},
+        ])
+    );
+    // The latest two calls are the unfinished one and the last that ended.
+    assert_eq!(
+        serde_json::to_value(command_times(&reader, &ids, Some(2)).unwrap()).unwrap(),
+        json!([
+            {"key": "cargo test", "timed": 1, "total_ms": 6_000, "longest_ms": 6_000,
+             "no_result": 1, "untimed": 0},
         ])
     );
     // The same calls are what the session's tool time attributes.

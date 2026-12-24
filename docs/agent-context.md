@@ -76,7 +76,7 @@ An unanswered prompt is the last active message written by a human, excluding co
 6. **Other agents working in this repository now** ([live sessions](live-sessions.md#live-state)): last event, live state and wait, directory, task, uncommitted-edit count; the caller left out.
 7. **Observed task claims here:** last-observed claims with no observed close or release, without an age cutoff. The heading says that the tracker was not checked; Polylogue does not infer that the work is still active.
 8. **Recent sessions**, latest first: each one's line, then commits, pull requests and files changed, the task it still holds open, the notes on it, its latest observed prose request with its message reference, then its last model message.
-9. The recorded command durations of those sessions per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart. Then the checks that failed here with no later pass.
+9. The recorded command durations of those sessions' latest 2,000 calls per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart. Then the checks that failed here with no later pass.
 10. **Pending notices** addressed to this session or in its directory scope, without an age cutoff; any recorded outcome removes a notice, including an uncertain or failed send. Records with unknown scope or an older signal state are counted with the line that reads them; no global target or unsent state is inferred ([notices to sessions](session-control.md#notices-to-sessions)).
 11. **Left out:** each group with the line that lists it.
 

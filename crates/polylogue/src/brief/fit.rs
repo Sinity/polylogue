@@ -11,6 +11,7 @@ use super::{PreparedBrief, with_notices};
 use polylogue_model::user::LeftOut;
 use polylogue_model::{DeliveryEvent, Reason};
 use polylogue_render::terminal::escape;
+use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Reader, StoreError};
 use std::fmt::Write as _;
 
@@ -239,12 +240,13 @@ impl Section<'_> {
     /// whether any did. The first that does not fit ends the section's
     /// growth: no entry is read that could not be shown.
     fn grow(&mut self, level: usize, left: &mut usize, left_out: &mut Vec<LeftOut>) -> bool {
+        let what = self.what;
         let mut grew = false;
         for (entry, slot) in self.entries.iter_mut().zip(&mut self.shown) {
             let Some(shown) = slot.as_mut().filter(|shown| !shown.whole) else {
                 continue;
             };
-            match entry.form(level).map(escaped) {
+            match ReadLimit::during_stage(what, || entry.form(level)).map(escaped) {
                 Ok(Some(form)) => {
                     let Some(rest) = (*left + shown.text.len()).checked_sub(form.text.len()) else {
                         break;
@@ -377,7 +379,10 @@ impl<'a> Fitter<'a> {
         what: &'static str,
         work: impl FnOnce() -> Result<T, StoreError>,
     ) -> Option<T> {
-        match reader.check().and_then(|()| work()) {
+        match reader
+            .check()
+            .and_then(|()| ReadLimit::during_stage(what, work))
+        {
             Ok(value) => Some(value),
             Err(StoreError::ReadDeadlineExceeded) => {
                 self.late.push(what);
