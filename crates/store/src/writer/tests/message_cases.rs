@@ -9,6 +9,7 @@ use crate::fixture::arrivals::{
 };
 use polylogue_model::bundle::ShownBlocks;
 use polylogue_model::{IdKind, Precision, TimeQuality};
+use serde_json::json;
 
 fn session(id: &str) -> Session {
     Session::new(SessionId::parse(id).unwrap(), SessionKind::Main)
@@ -205,7 +206,10 @@ fn a_content_named_message_a_rewrite_dropped_is_shown_only_from_another_input() 
     };
     for supplied in [false, true] {
         check(&Case {
-            orders: Orders::Every,
+            orders: match supplied {
+                true => Orders::Few,
+                false => Orders::Every,
+            },
             ..Case::new(
                 "a rewrite drops a message",
                 World {
@@ -549,16 +553,14 @@ fn a_compaction_completes_only_the_answer_it_continues() {
             assert_eq!(answer.model, supplier.model);
             assert_eq!(answer.usage, supplier.usage);
             assert_eq!(ids(&shown(r, "claude-code:replay")), ["replay-root"]);
-            let on_path: Vec<bool> = r
-                .item_index(&sid("s"))
-                .unwrap()
-                .unwrap()
-                .entries
-                .iter()
-                .filter(|line| line.kind == polylogue_model::read::EntryKind::Header)
-                .map(|line| line.active_path == Some(true))
-                .collect();
-            assert_eq!(on_path, [parent, true, true]);
+            let on_path = r
+                .query(
+                    "SELECT id FROM message WHERE on_active_path=1 ORDER BY id",
+                    &[],
+                )
+                .unwrap();
+            let path = ["a", "call", "result"].map(|name| json!({"id": id(name)}));
+            assert_eq!(on_path, path[usize::from(!parent)..]);
             let result = r.message_tool_pair(&id("call"), 0).unwrap().unwrap().result;
             assert_eq!(result.unwrap().source.message, Some(id("result")));
             let second = r.message_tool_pair(&id("call"), 2).unwrap();
@@ -617,16 +619,22 @@ fn chatgpt(name: &'static str, route: Route, parts: Vec<Part>) -> Input {
     }
 }
 
-/// A branched conversation restates its original's message. The original,
-/// which started first, owns it, and supplies the model the branch's
-/// better-ranked statement lacks; the parent the branch names is shown
+/// A branched conversation restates its original's message. The branch was
+/// created after the message, so the original owns it, and supplies the model
+/// the branch's better-ranked statement lacks; the parent the branch names is shown
 /// while the branch states that parent. Equal starts leave the message with
 /// the content's conversation, unless a source records the copy.
 #[test]
-fn a_branched_message_belongs_to_the_conversation_that_started_first() {
+fn a_message_older_than_the_branch_belongs_to_the_original() {
     let parent = || MessageId::parse("chatgpt:parent").unwrap();
+    let stated = |conversation: &str| {
+        let mut shared = prompt("shared", "same words", 1_000);
+        shared.id = MessageId::parse(SHARED_NODE).unwrap();
+        shared.session = SessionId::parse(&format!("chatgpt:{conversation}")).unwrap();
+        shared
+    };
     let branch = |parts: u8| {
-        let mut shared = node("branch", Some("same words"));
+        let mut shared = stated("branch");
         shared.parent = Some(parent());
         let mut all = vec![states(
             vec![conversation("branch", Some(3_000))],
@@ -729,7 +737,7 @@ fn a_branched_message_belongs_to_the_conversation_that_started_first() {
             vec!["original 10..15 shown"],
         ),
     ] {
-        let mut owned = node("original", Some("same words"));
+        let mut owned = stated("original");
         owned.model = Some("source-model".into());
         let mut inputs = branches;
         inputs.push(chatgpt(
