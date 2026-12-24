@@ -1302,6 +1302,7 @@ impl WriterArchive {
     pub fn saved_figure(&self, name: &str, text: &str, denominator: &str) -> String {
         self.prepared_user(polylogue_model::user::UserWrite::Save(Box::new(
             polylogue_model::user::Save {
+                origin: None,
                 name: Some(name.into()),
                 query: text.into(),
                 denominator: Some(denominator.into()),
@@ -1344,6 +1345,7 @@ impl WriterArchive {
         let mut request = crate::fixture::authored::operator_request(
             id.into(),
             polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+                origin: None,
                 name: None,
                 query: query.into(),
                 denominator: None,

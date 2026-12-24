@@ -78,8 +78,7 @@ pub fn older_parse(archive: &Archive, origin: &str) -> Result<(u64, u64)> {
          WHERE input_pk IN (SELECT pk FROM input_key WHERE origin = ?1)",
         [origin],
     )?;
-    let counter = crate::archive::bump_counter(&tx)?;
-    crate::meta_set(&tx, "parsing_position", counter)?;
+    crate::archive::bump_counter(&tx)?;
     tx.commit()?;
     Ok(size)
 }

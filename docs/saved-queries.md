@@ -68,6 +68,8 @@ Over MCP the same step is `polylogue_write {"arguments": {"selection": "tool_cal
 
 **`save` with no name** stores the rows only and prints `result:<id>`; this is how a set of rows is fixed for later use, for blind judging ([judging.md](judging.md#blind)) or a pass's population. `--watch` without a name is refused: `a watch needs a name: polylogue 'QUERY' save NAME --watch`.
 
+**`save NAME --table -`** keeps a table that a program outside made, with the program's hash and what it read ([studies.md](studies.md#work-done-outside)). It has no query and saves none; `NAME` only labels the result.
+
 **Saving a saved query by its own name.** When the selection is `query:NAME` (or `NAME` as the first word) and the name given is the same `NAME`, the query is the saved query's current definition, so no revision is written and only a new saved result is: `polylogue failing save failing` records today's rows under the same name. Saving `query:NAME` under another name saves a query that uses `NAME`, fixed to the revision it resolved to ([Saved definitions](#saved-definitions)).
 
 **What later references mean.**

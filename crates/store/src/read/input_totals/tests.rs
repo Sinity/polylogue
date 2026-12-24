@@ -21,7 +21,7 @@ fn store(archive: &WriterArchive, input: &str, from: u64, bytes: &[u8]) -> Store
 }
 
 fn totals(reader: &Reader<'_>) -> (u64, u64, u64) {
-    let status = reader.status(&[]).unwrap();
+    let status = reader.status().unwrap();
     (status.inputs, status.revisions, status.stored_bytes)
 }
 

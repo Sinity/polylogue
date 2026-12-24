@@ -294,17 +294,9 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
             status
                 .missing
                 .iter()
-                .filter(|m| !m.is_note())
                 .map(|m| view.dim(&clean(&m.sentence()))),
         );
     }
-    lines.extend(
-        status
-            .missing
-            .iter()
-            .filter(|m| m.is_note())
-            .map(|m| view.dim(&clean(&m.sentence()))),
-    );
     lines
 }
 
@@ -480,7 +472,7 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         } else {
             format!("{} sessions", count_words(store.sessions))
         };
-        let so_far = if status.missing.iter().any(|m| !m.is_note()) {
+        let so_far = if !status.missing.is_empty() {
             " so far"
         } else {
             ""
@@ -681,8 +673,8 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
     if let Some(store) = &status.store {
         first.push_str(&format!(" ({})", bytes(store.stored_bytes)));
     }
-    if files.from_previous_run {
-        first.push_str(&view.dim(" · counted before the restart"));
+    if files.counting {
+        first.push_str(&view.dim(" · still being counted"));
     }
     lines.push(first);
     let read = total(FileState::Read);

@@ -198,7 +198,7 @@ fn demo_steps_run_through_rows() {
             polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
                 .unwrap();
         let reader = pool.reader().unwrap();
-        reader.status(&[]).unwrap()
+        reader.status().unwrap()
     };
     let daemon = super::cli::start_daemon(&env);
     let status = super::cli::wait_status(&env, |_| true);

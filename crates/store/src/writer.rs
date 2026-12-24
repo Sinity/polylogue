@@ -147,8 +147,6 @@ enum IndexWriterMessage {
     FinishSearch(SearchReply),
     /// How many sessions wait for their summaries.
     SummariesPending(SyncSender<Result<u64>>),
-    /// A file counts to store in place of the last one.
-    Counts(crate::read::FileCounts),
     /// Finished stages' rates to keep for later estimates.
     StageRuns(Vec<crate::activity::StageRun>),
     /// Catch-up has walked every input with nothing pending: the index's
@@ -1175,8 +1173,6 @@ struct OpenBatch {
     /// Replay can be interrupted unless the batch also carries a live write
     /// or a diagnosis which must survive cancellation.
     cancellable: bool,
-    /// Inputs whose parse positions become visible at the outer commit.
-    parsed: Vec<crate::read::completeness::ParsedInputs>,
     /// Priority before this transaction, restored if its units roll back.
     foreground_before: HashSet<i64>,
     started: std::time::Instant,
@@ -1209,7 +1205,6 @@ impl OpenBatch {
             },
             pending,
             cancellable: true,
-            parsed: Vec::new(),
             foreground_before,
             started,
             written: started,
@@ -1283,10 +1278,8 @@ impl IndexWriterThread {
                 return;
             }
         }
-        let committed = self.files.counts.commit_parsing(&batch.parsed, || {
-            crate::fault::check("write.batch_commit", "")?;
-            Ok(self.index.execute_batch("COMMIT")?)
-        });
+        let committed = crate::fault::check("write.batch_commit", "")
+            .and_then(|()| Ok(self.index.execute_batch("COMMIT")?));
         match committed {
             Ok(()) => {
                 batch.publisher.resolve(PublicationOutcome::Visible);
@@ -1625,7 +1618,6 @@ impl IndexWriterThread {
         let mut flushes = Vec::new();
         let mut summarize_waits = Vec::new();
         let mut pending_counts = Vec::new();
-        let mut counts_cache = Vec::new();
         let mut stage_runs = Vec::new();
         let mut filled = false;
         let mut recomputes = Vec::new();
@@ -1827,10 +1819,6 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::SummariesPending(reply) => {
                     pending_counts.push(reply);
-                    false
-                }
-                IndexWriterMessage::Counts(counts) => {
-                    counts_cache.push(counts);
                     false
                 }
                 IndexWriterMessage::StageRuns(runs) => {
@@ -2059,12 +2047,6 @@ impl IndexWriterThread {
                 }
                 // The unit has already settled independently of the waiter.
                 reply.send(result).ok();
-            }
-            if let Some(counts) = counts_cache.drain(..).next_back()
-                && let Err(error) =
-                    crate::run_state::record_counts(&self.location.paths.run_state(), &counts)
-            {
-                crate::log!(warning, "writer: file counts: {error}");
             }
             if !stage_runs.is_empty() {
                 let runs = std::mem::take(&mut stage_runs);
@@ -2532,7 +2514,7 @@ impl IndexWriterThread {
                             .is_some_and(|receipt| receipt.outcome().is_none())
                         && let Some(open) = &mut self.batch
                     {
-                        // The export cursor must be synced before the next delivery.
+                        // An export's delivery is synced before its next.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
                             // A lost parser will restart from the committed checkpoint.
@@ -2611,7 +2593,7 @@ impl IndexWriterThread {
         let progress = self.published.clone();
         // Only the original caller hears the answer; losing it undoes nothing.
         match self.replace_chain(input, chain, length, replacement) {
-            Ok(true) => {
+            Ok(()) => {
                 let open = self.batch.as_mut().expect("a written unit has a batch");
                 open.rows += weight;
                 open.bytes += length;
@@ -2625,9 +2607,8 @@ impl IndexWriterThread {
                     progress.wake();
                 }));
             }
-            // It was applied already, or refused.
-            answer => {
-                reply.send(answer.map(|_| ())).ok();
+            Err(refused) => {
+                reply.send(Err(refused)).ok();
                 progress.wake();
             }
         }
@@ -2640,7 +2621,7 @@ impl IndexWriterThread {
         &mut self,
         batches: &[ParsedBatch],
         parsed: &capture::ParsedGroup,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) {
         let start = answers.len();
         self.lost_batch = None;
@@ -2687,7 +2668,7 @@ impl IndexWriterThread {
         batches: &[ParsedBatch],
         unwaited: bool,
         checkpoint: Option<&ParseCheckpoint>,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) -> Result<()> {
         let mut chains = Vec::with_capacity(batches.len());
         for b in batches {
@@ -2705,27 +2686,6 @@ impl IndexWriterThread {
             }
             chains.push(stored_parse_chain(&self.archive_reads, &b.source)?);
         }
-        let steps = batches
-            .iter()
-            .zip(&chains)
-            .flat_map(|(b, chain)| b.parts.iter().map(move |step| (b, *chain, step)));
-        let mut has_step = false;
-        let mut all_applied = true;
-        for (b, chain, step) in steps {
-            has_step = true;
-            if !self.export_applied(&b.source.input.id, chain, b.source.length, step)? {
-                all_applied = false;
-                break;
-            }
-        }
-        if has_step && all_applied {
-            if let Some(checkpoint) = checkpoint {
-                checkpoint.check_state(&self.index)?;
-                checkpoint.check_source(&self.archive_reads)?;
-            }
-            answers.extend(batches.iter().map(|_| Ok(None)));
-            return Ok(());
-        }
         let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
         let settling = Settling::of(batches.iter().map(|b| (b, unwaited)));
         let preflight = |tx: &Connection, archive: &Connection| {
@@ -2734,7 +2694,7 @@ impl IndexWriterThread {
                     checkpoint.check_source(archive)?;
                     checkpoint.check_state(tx)?;
                 }
-                rows::preflight(tx, &b.source, *chain, rows::AppendMode::Step, &b.parts)?;
+                rows::preflight(tx, &b.source, *chain, &b.parts)?;
             }
             Ok(())
         };
@@ -2768,7 +2728,7 @@ impl IndexWriterThread {
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
-                                mode: rows::AppendMode::Step,
+                                replacement: false,
                                 changes,
                                 compared: None,
                             },
@@ -2783,7 +2743,9 @@ impl IndexWriterThread {
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
                         report.stamp = checkpoint.stamp(tx)?;
                     }
-                    answers.push(Ok(report));
+                    answers.push(Ok(report.ok_or_else(|| {
+                        StoreError::internal("a chain was handed over without a part")
+                    })?));
                 }
                 Ok(())
             },
@@ -2798,19 +2760,6 @@ impl IndexWriterThread {
         }
         batch.after.parse_batches += batches.len() as u64;
         Ok(())
-    }
-
-    /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::export_cursor::accept`]). A unit of such steps needs no write.
-    fn export_applied(
-        &self,
-        input: &str,
-        chain: i64,
-        length: u64,
-        step: &PreparedPart,
-    ) -> Result<bool> {
-        Ok(step.delivery.is_some()
-            && !crate::export_cursor::accept(&self.index, input, chain, length, step)?)
     }
 
     /// Writes parse rows in one index transaction: `write` puts the steps'
@@ -2849,7 +2798,7 @@ impl IndexWriterThread {
         }
     }
 
-    /// Writes one unit and returns its message row changes.
+    /// Writes one unit into the open batch, starting one if none is open.
     /// `preflight` reads the index and the archive before the unit changes
     /// a row: the races it refuses leave an open batch whole.
     fn write_parse_rows(
@@ -2864,7 +2813,6 @@ impl IndexWriterThread {
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<()> {
-        let scope = self.location.scope_token().ok();
         let started = std::time::Instant::now();
         let tx = crate::unit::Unit::begin(&self.index)?;
         crate::fault::check("write.catch_up_rows", "")?;
@@ -2873,7 +2821,6 @@ impl IndexWriterThread {
         let archive = self.archive_reads.unchecked_transaction()?;
         preflight(&tx, &archive)?;
         self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
-        let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let composes = !crate::summary::unread_fill::storing(&tx)?;
         let mut unit = rows::Pending {
@@ -2897,25 +2844,16 @@ impl IndexWriterThread {
         archive.commit()?;
         unit.finish_chains(&tx)?;
         crate::fault::check("write.index_commit", "")?;
-        let parsed = scope.map(|scope| crate::read::completeness::ParsedInputs {
-            scope,
-            before: previous,
-            through: counter,
-            inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
-        });
         tx.release_into_batch()?;
         if let Some(batch) = &mut self.batch {
             batch.pending.merge(unit);
-            batch.parsed.extend(parsed);
         } else {
-            let mut batch = OpenBatch::new(
+            self.batch = Some(OpenBatch::new(
                 self.published.clone(),
                 self.foreground_summaries.clone(),
                 started,
                 unit,
-            );
-            batch.parsed.extend(parsed);
-            self.batch = Some(batch);
+            ));
         }
         Ok(())
     }

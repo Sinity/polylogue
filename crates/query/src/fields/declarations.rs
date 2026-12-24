@@ -39,6 +39,14 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{r}.id").custom(custom::request),
             AnnotationsLinksTo = f(Annotations,"links_to",Special,"").reference_argument()
                 => Rule::NONE.custom(custom::links_to),
+            AnnotationsScope = sp(Annotations,"scope","what it belongs to: study:NAME, repo:NAME, cwd:PATH or page:NAME").reference_argument()
+                => Rule::NONE.custom(custom::scope).sql("(SELECT group_concat(ref, ' ') FROM (SELECT nt.ref FROM authored.annotation_link nt WHERE nt.annotation = {r}.id AND nt.role = 'scope' ORDER BY nt.ref))"),
+            AnnotationsRestsOn = sp(Annotations,"rests_on","what was built on a reference: derived from it, citing it or naming it as evidence, directly or through other records").reference_argument()
+                => Rule::NONE.custom(custom::rests_on),
+            AnnotationsBasisOf = sp(Annotations,"basis_of","what a record rests on, directly or through other records").reference_argument()
+                => Rule::NONE.custom(custom::basis_of),
+            AnnotationsStanding = v(Annotations,"standing",&STANDINGS,"stands; undermined: it rests on a record that was withdrawn, rejected or challenged; challenged, rejected, withdrawn or replaced itself")
+                => Rule::NONE.sql_fn(|a| annotation_sql::standing(&a.row)),
             AnnotationsAnswered = f(Annotations,"answered",Bool,"")
                 => Rule::NONE.sql_fn(|a| session_sql::answered(&a.row)),
             AnnotationsOpen = f(Annotations,"open",Bool,"")
@@ -118,7 +126,11 @@ macro_rules! polylogue_field_declarations {
             RunsUntil = sp(Runs,"until","Time of this row") => Rule::NONE.custom(custom::until),
             ResultsId = f(Results,"id",Prefix,"") => Rule::NONE.sql("'result:'||{r}.id"),
             ResultsName = f(Results,"name",Match,"") => Rule::NONE.sql("{r}.name"),
-            ResultsQuery = f(Results,"query",Match,"") => Rule::NONE.sql("{r}.query"),
+            ResultsQuery = f(Results,"query",Match,"unknown for a table made outside") => Rule::NONE.sql("nullif({r}.query,'')"),
+            ResultsProgram = f(Results,"program",Match,"the program outside that made the table") => Rule::NONE.sql("{r}.origin_json->>'$.program.name'"),
+            ResultsProgramHash = f(Results,"program_hash",Prefix,"BLAKE3 of that program") => Rule::NONE.sql("{r}.origin_json->>'$.program.blake3'"),
+            ResultsInputs = f(Results,"inputs",Match,"what that program read") => Rule::NONE.sql("(SELECT group_concat(value,' ') FROM json_each({r}.origin_json,'$.inputs'))"),
+            ResultsReadPosition = f(Results,"read_position",Match,"the archive position its rows were read at") => Rule::NONE.sql("{r}.read_position"),
             ResultsRanAt = f(Results,"ran_at",Time,"") => Rule::NONE.sql("{r}.ran_at"),
             ResultsRows = f(Results,"rows",Number,"") => Rule::NONE.sql("{r}.row_count"),
             ResultsSince = sp(Results,"since","Time of this row") => Rule::NONE.custom(custom::since),
@@ -1036,6 +1048,8 @@ macro_rules! polylogue_field_declarations {
             MessagesOutput = sp(Messages, "output", "words in tool output") => Rule::NONE.custom(custom::output),
             MessagesThinking = sp(Messages, "thinking", "words in thinking")
                 => Rule::NONE.custom(custom::thinking),
+            BlocksId = f(Blocks, "id", Special, "the block as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('block',{m}.id,{b}.position)").custom(custom::block_id),
             BlocksMessage = f(
                     Blocks,
                     "message",
@@ -1068,6 +1082,8 @@ macro_rules! polylogue_field_declarations {
                     "before the instant or through the logical day",
                 )
                 => Rule::NONE.custom(custom::until),
+            ToolCallsId = f(ToolCalls, "id", Special, "the call as a reference").reference_argument()
+                => Rule::NONE.sql("pl_reference('tool',{s}.id,{t}.call_id)").custom(custom::tool_call_id),
             ToolCallsMessage = f(
                     ToolCalls,
                     "message",
@@ -1306,8 +1322,6 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{r}.kind"),
             AnnotationsOn = f(Annotations,"on",Match,"dimension of a comparison")
                 => Rule::NONE.sql("CASE WHEN {r}.kind='comparison' THEN {r}.key END"),
-            AnnotationsRubricRun = f(Annotations,"rubric_run",Match,"run that produced a rubric value")
-                => Rule::NONE.sql("(SELECT a.id FROM authored.annotation_link l JOIN authored.annotation a ON l.ref=pl_reference('annotation',a.root,a.id) WHERE l.annotation={r}.id AND l.role='origin' AND a.kind='rubric_run')"),
             AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
             AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
             AnnotationsAuthor = f(
@@ -1647,6 +1661,107 @@ macro_rules! polylogue_field_declarations {
                     "a current correction note targets the turn's answer",
                 )
                 => Rule::NONE.sql_fn(turns_corrected),
+            OrdersId = f(
+                    Orders,
+                    "id",
+                    Prefix,
+                    "the instruction's message ID",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql("{r}.id"),
+            OrdersFrom = f(
+                    Orders,
+                    "from",
+                    Prefix,
+                    "the session whose agent started this one",
+                )
+                .reference(Sessions)
+                => Rule::NONE.sql_fn(orders::from_session),
+            OrdersStart = f(
+                    Orders,
+                    "start",
+                    Time,
+                    "when the instruction was given",
+                )
+                => Rule::NONE.sql("{r}.at"),
+            OrdersEnd = f(
+                    Orders,
+                    "end",
+                    Time,
+                    "the latest time of any message before the next instruction",
+                )
+                => Rule::NONE.sql_fn(orders::end),
+            OrdersModel = f(
+                    Orders,
+                    "model",
+                    Match,
+                    "the model of the order's latest response",
+                )
+                => Rule::NONE.sql_fn(orders::model),
+            OrdersAnswer = f(
+                    Orders,
+                    "answer",
+                    Prefix,
+                    "the order's latest response with text",
+                )
+                .reference(Messages)
+                => Rule::NONE.sql_fn(orders::answer),
+            OrdersToolCalls = f(
+                    Orders,
+                    "tool_calls",
+                    Number,
+                    "",
+                )
+                => Rule::NONE.sql_fn(orders::tool_calls),
+            OrdersErrors = f(
+                    Orders,
+                    "errors",
+                    Number,
+                    "tool calls with outcome error",
+                )
+                => Rule::NONE.sql_fn(orders::errors),
+            OrdersInputTokens = f(
+                    Orders,
+                    "input_tokens",
+                    Number,
+                    "",
+                )
+                => Rule::NONE.sql_fn(orders::input_tokens),
+            OrdersOutputTokens = f(
+                    Orders,
+                    "output_tokens",
+                    Number,
+                    "without reasoning_tokens",
+                )
+                => Rule::NONE.sql_fn(orders::output_tokens),
+            OrdersReasoningTokens = f(
+                    Orders,
+                    "reasoning_tokens",
+                    Number,
+                    "reasoning the source counts apart from output_tokens",
+                )
+                => Rule::NONE.sql_fn(orders::reasoning_tokens),
+            OrdersCost = f(
+                    Orders,
+                    "cost",
+                    Money,
+                    "the session's cost from this instruction to the next; its orders add up to it",
+                )
+                => Rule::NONE.sql_fn(orders::cost),
+            OrdersCostComplete = f(
+                    Orders,
+                    "cost_complete",
+                    Bool,
+                    "Every own model response in the order has a known cost",
+                )
+                => Rule::NONE.sql_fn(orders::cost_complete),
+            OrdersUnpricedResponses = f(
+                    Orders,
+                    "unpriced_responses",
+                    Number,
+                    "Own responses in the order without a price",
+                )
+                => Rule::NONE.sql_fn(orders::unpriced_responses),
         }
     };
 }

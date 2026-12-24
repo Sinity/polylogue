@@ -291,13 +291,6 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
 
 mod documents;
 
-fn not_built_what(text: &str) -> String {
-    match compile(text, &opts()) {
-        Err(QueryError::NotBuilt { what }) => what,
-        other => panic!("{text}: expected not_built, got {other:?}"),
-    }
-}
-
 /// A query that starts with the bare name of a unit the build lacks asks
 /// for that unit, on every surface; quoted, the word is searched for
 /// (docs/interfaces.md, the selection word).
@@ -376,16 +369,6 @@ fn a_session_outcome_accepts_the_note_values_and_absence() {
     assert!(
         compile_err("sessions where outcome:pending").contains("solved, partial, abandoned, none")
     );
-}
-
-#[test]
-fn in_result_answers_not_built() {
-    for text in [
-        "sessions where in:result:abc",
-        "messages where in:result:abc role:user",
-    ] {
-        assert!(not_built_what(text).contains("in:result"), "{text}");
-    }
 }
 
 #[test]

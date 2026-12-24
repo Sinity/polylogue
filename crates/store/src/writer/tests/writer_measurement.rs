@@ -45,47 +45,6 @@ fn writer_measurement_counts_deferred_writes_at_the_outer_commit() {
 }
 
 #[test]
-fn writer_measurement_ignores_already_applied_export_deliveries() {
-    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
-
-    let w = test_archive();
-    let mut export = reading("export");
-    export.input.route = Route::Export;
-    export.input.id = blake3::hash(&SOURCE_RECORD).to_string();
-    let mut item = export.parse.remove(0);
-    let mut header = ParsePart::new(Output::default(), Default::default(), 0..0, false);
-    header.parse_version = item.parse_version.clone();
-    header.reset = true;
-    header
-        .seal_export(
-            0,
-            ExportDeliverySource::ContainerHeader,
-            ExportDelivery::seed(),
-        )
-        .unwrap();
-    (item.start, item.parsed_upto, item.at_end, item.reset) = (0, 0, false, false);
-    item.seal_export(
-        1,
-        ExportDeliverySource::Item { start: 0, end: 100 },
-        header.delivery.as_ref().unwrap().prefix_hash,
-    )
-    .unwrap();
-    export.parse = vec![header, item];
-    let export = w.commit_source(export, &SOURCE_RECORD).unwrap();
-    assert_eq!(w.writer.flush_rows().unwrap().messages, 0);
-    w.writer.send(export.clone()).unwrap();
-    let first = w.writer.flush_rows().unwrap();
-    assert!(first.errors.is_empty(), "{first:?}");
-    assert_eq!((first.batches, first.messages), (1, 1));
-
-    w.writer.send(export).unwrap();
-    let second = w.writer.flush_rows().unwrap();
-    assert!(second.errors.is_empty(), "{second:?}");
-    assert_eq!((second.batches, second.messages), (0, 0));
-    assert_eq!(texts(&w, "export"), ["hello"]);
-}
-
-#[test]
 fn construction_work_across_inputs() {
     for inputs in [1, 4, 16, 64] {
         measure(false, inputs, false, false);

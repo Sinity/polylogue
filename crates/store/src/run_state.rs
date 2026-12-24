@@ -1,15 +1,12 @@
 //! What the daemon saw of the files in its runs that the archive does not
-//! determine: the last file counts (counts of stored files by state) and
-//! each machine's last completed walk of its watched folders. A reply shows
-//! the counts as from the previous run until this run has counted, and the
-//! walks say how far discovery reached. Neither is a function of the archive,
-//! so neither is in the index (docs/architecture.md, the archive and the
-//! index): they are kept in `run-state.json` in the archive home, beside the
+//! determine: each machine's last completed walk of its watched folders,
+//! which says how far discovery reached. It is not a function of the
+//! archive, so it is not in the index (docs/architecture.md, the archive and
+//! the index): it is kept in `run-state.json` in the archive home, beside the
 //! index and outside `archive/` (a backup does not copy it), written whole
-//! by the index writer's thread, and a new index starts with them.
+//! by the index writer's thread, and a new index starts with it.
 
 use crate::Result;
-use crate::read::FileCounts;
 use polylogue_model::capture::FileWalk;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -17,10 +14,7 @@ use std::path::Path;
 
 /// The run state as stored.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RunState {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    counts: Option<FileCounts>,
     /// Each machine's last completed walk.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     walks: BTreeMap<String, FileWalk>,
@@ -28,8 +22,8 @@ struct RunState {
 
 /// The stored run state. A missing file is an empty state, and so is one
 /// that cannot be read as a run state (written by another build, or
-/// damaged): it holds nothing the next count and walk do not bring back, so
-/// it never stops a start or a reply, and the next write replaces it.
+/// damaged): it holds nothing the next walk does not bring back, so it
+/// never stops a start or a reply, and the next write replaces it.
 fn read(path: &Path) -> Result<RunState> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
@@ -61,25 +55,6 @@ fn update(path: &Path, change: impl FnOnce(&mut RunState)) -> Result<()> {
     file.sync_all().map_err(at())?;
     std::fs::rename(&staged, path).map_err(crate::StoreError::at(path))?;
     Ok(())
-}
-
-/// Replaces the stored counts with `counts`. Byte counts are left out: a
-/// counts read back in a later run counts files only.
-pub(crate) fn record_counts(path: &Path, counts: &FileCounts) -> Result<()> {
-    let mut counts = counts.clone();
-    counts.from_previous_run = false;
-    for count in &mut counts.counts {
-        count.bytes = 0;
-    }
-    update(path, |state| state.counts = Some(counts))
-}
-
-/// The counts the last run stored, marked as from before this run's count;
-/// empty when none was stored.
-pub(crate) fn stored_counts(path: &Path) -> Result<FileCounts> {
-    let mut counts = read(path)?.counts.unwrap_or_default();
-    counts.from_previous_run = !counts.counts.is_empty();
-    Ok(counts)
 }
 
 /// Keeps `walk` as its machine's last completed walk.

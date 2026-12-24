@@ -3,18 +3,16 @@
 //! module supplies each component's value from the write, and the shared
 //! `authored` crate turns the values into slots. One function serves every
 //! kind: one title per session, one tag per name and value, one annotation per
-//! rubric field and author, one memory per path and scope, one setting per
+//! row, field and author, one memory per path and scope, one setting per
 //! name and host.
 use super::{AnnotationFact, AnnotationKind, LinkRole, NewAnnotation, values};
-use crate::{Author, Reference, RevisionReference};
+use crate::{Author, Reference};
 use authored::{Part, Unique};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
     Structure(#[from] super::policy::InvalidAnnotation),
-    #[error("an annotation's uniqueness key needs its resolved exact rubric revision")]
-    Rubric,
     #[error("the uniqueness key received a value of another kind")]
     Shape,
     #[error("a host setting's uniqueness key needs its resolved target machine")]
@@ -26,15 +24,13 @@ pub enum Error {
 }
 
 /// The slots of one write of `kind`, or `None` for a kind with many. Setting
-/// values must already be resolved to their target host; `rubric` is the
-/// rubric revision an annotation was derived from.
+/// values must already be resolved to their target host.
 pub fn unique<'a>(
     kind: AnnotationKind,
     key: Option<&str>,
     value: &values::Value,
     links: impl IntoIterator<Item = (LinkRole, &'a Reference)>,
     author: &Author,
-    rubric: Option<&Reference>,
 ) -> Result<Option<Unique>, Error> {
     let Some(uniqueness) = kind.spec().uniqueness else {
         return Ok(None);
@@ -62,14 +58,6 @@ pub fn unique<'a>(
                     .as_ref()
                     .map_or(Part::Absent, |value| Part::One(values::canonical(value)))
             }
-            "rubric" => match rubric {
-                Some(
-                    rubric @ Reference::Annotation(RevisionReference {
-                        revision: Some(_), ..
-                    }),
-                ) => Part::One(rubric.to_string()),
-                _ => return Err(Error::Rubric),
-            },
             "machine" => {
                 let values::Value::Setting(setting) = value else {
                     return Err(Error::Shape);
@@ -94,12 +82,7 @@ pub fn unique<'a>(
 impl NewAnnotation {
     /// The slots this write occupies, after its value was decoded and, for a
     /// setting, resolved to its target host.
-    pub fn unique(
-        &self,
-        value: &values::Value,
-        author: &Author,
-        rubric: Option<&Reference>,
-    ) -> Result<Option<Unique>, Error> {
+    pub fn unique(&self, value: &values::Value, author: &Author) -> Result<Option<Unique>, Error> {
         self.validate_links()?;
         unique(
             self.kind,
@@ -107,14 +90,13 @@ impl NewAnnotation {
             value,
             self.links.iter().map(|link| (link.role, &link.reference)),
             author,
-            rubric,
         )
     }
 }
 
 impl AnnotationFact {
     /// The slots a stored annotation occupies; the same function a write uses.
-    pub fn unique(&self, rubric: Option<&Reference>) -> Result<Option<Unique>, Error> {
+    pub fn unique(&self) -> Result<Option<Unique>, Error> {
         let value = self.validate().map_err(|error| match error {
             super::AssertionError::Structure(error) => Error::Structure(error),
             super::AssertionError::Setting(error) => Error::Setting(error),
@@ -126,7 +108,6 @@ impl AnnotationFact {
             &value,
             self.links.iter().map(|link| (link.role, &link.reference)),
             &self.author,
-            rubric,
         )
     }
 }

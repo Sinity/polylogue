@@ -60,6 +60,8 @@ pub(crate) struct Pending {
     checkpoint: Option<ParseCheckpoint>,
     /// What the parser carried at `from`, when the parse goes on there.
     resume: Option<Json>,
+    /// The deliveries of its export the index already holds.
+    delivered: u64,
     /// The bytes its first part holds in memory.
     first_bytes: u64,
     /// A document larger than a part: read whole, in one part that cannot
@@ -105,6 +107,7 @@ impl Pending {
             export,
             checkpoint: None,
             resume: None,
+            delivered: 0,
             path: pending.path,
             chain: pending.chain,
             stored: pending.stored,
@@ -166,10 +169,14 @@ impl Pending {
         } else if !self.checkpoint().current(&reader)? {
             return Ok(false);
         }
-        if self.from == 0 {
+        if self.from == 0 && !(self.export && !self.reparse) {
             return Ok(true);
         }
         let state = reader.chain_state(&self.input.id, self.chain)?;
+        if self.export {
+            self.delivered = state.deliveries(self.stored);
+            return Ok(true);
+        }
         let resume = state.resume().filter(|_| {
             state.parsed_to() == self.from && state.version() == Some(self.version.as_str())
         });
@@ -503,7 +510,8 @@ impl Rows {
         chain: &Pending,
         release: InFlight,
     ) -> polylogue_store::Result<Parts> {
-        // An export needs a committed cursor before its next delivery.
+        // Each delivery of an export commits before the next, so a stop
+        // repeats no more than one.
         // Ordinary imports can continue on the open batch's receipt.
         // Their end or diagnosis still asks for foreground publication,
         // as does every part of a live capture.
@@ -1009,9 +1017,9 @@ impl Records {
 impl Export {
     /// The export's next delivery: its first part scans the stored
     /// export, and each part hands over the items that cover a part's
-    /// bytes of it. Each delivery commits with the export's position,
-    /// which the store keeps, before the next is handed over, so a later
-    /// parse goes on after the last committed one.
+    /// bytes of it. Each delivery commits with its number before the next is
+    /// handed over. A later parse reads the items before the last committed
+    /// one again for what the others go on from, and hands over the rest.
     fn part(
         &mut self,
         chain: &mut Pending,
@@ -1031,14 +1039,21 @@ impl Export {
         let scan = self.scan.as_mut().expect("scanned above");
         let whole = matches!(write, Write::Reparse { .. });
         while let Some(mut item) = scan.next(parser)? {
-            self.rows.prepare_attachments(context, &mut item.output)?;
             let done = item.done;
-            self.covered += item.source_bytes();
-            self.stage.add(item.source_bytes());
+            self.stage.add(item.bytes);
             self.items.add(1);
-            let (part, position) = item.into_parse(chain)?;
-            self.rows.parts.push(part);
-            scan.delivered(position)?;
+            if item.number < chain.delivered {
+                if done {
+                    return Err(EngineError::internal(
+                        "an export ended before the deliveries already committed",
+                    )
+                    .into());
+                }
+                continue;
+            }
+            self.rows.prepare_attachments(context, &mut item.output)?;
+            self.covered += item.bytes;
+            self.rows.parts.push(item.into_parse(chain));
             if whole || done || self.covered >= context.chunk {
                 polylogue_store::fault::check("export.delivery", &chain.input.id)?;
                 self.covered = 0;

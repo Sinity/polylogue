@@ -57,6 +57,9 @@ impl Verb for Read {
         if let Some(page) = super::page::selected(selection)? {
             return super::page::read(step, page, call);
         }
+        if let Some(study) = super::study::selected(selection) {
+            return super::study::read(step, study, call);
+        }
         let fixed_run = step.fixed_run.clone();
         let request = request(step, selection)?;
         Ok(page(request, fixed_run, call)?
@@ -402,10 +405,7 @@ pub(crate) fn stream(
     let missing = call.daemon.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    if footer.counts.is_empty()
-        && footer.coverage.is_empty()
-        && !polylogue_model::missing::degrades(&missing)
-    {
+    if footer.counts.is_empty() && footer.coverage.is_empty() && missing.is_empty() {
         Ok(Answer::empty(footer))
     } else {
         Ok(crate::protocol::read(footer, &missing))

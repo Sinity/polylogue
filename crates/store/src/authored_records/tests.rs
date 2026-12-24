@@ -331,6 +331,7 @@ fn saved_rows_settings_seen_marks_alternates_and_delivery_replay_once() {
         (
             "kept",
             UserWrite::Save(Box::new(Save {
+                origin: None,
                 name: Some("before".into()),
                 query: "sessions".into(),
                 rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),

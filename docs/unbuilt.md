@@ -117,7 +117,7 @@ polylogue_read  {"arguments": {"selection": "messages where \"next friday\" repo
 | Kinds | Rows | `TEXT` | Example |
 |---|---|---|---|
 | `translation:LANG`, `transliteration:LANG`, `simplification`, `summary` | a message, or a session or page with `--parts FILE\|-` (one part per message or per annotation the page shows, as lines) | the text, or `''` with `--parts` | `polylogue @3 note '' --as translation:pl --parts parts.jsonl` |
-| `page` | a `page:NAME` reference | the title; `--template`, `--param`, `--layout`, `--about`, `--scope`, `--brief` set the rest | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template investigation` |
+| `page` | a `page:NAME` reference | the title; `--template`, `--param`, `--layout`, `--about`, `--scope`, `--brief` set the rest | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template report` |
 | `member` | a session | the alias; `--page P`, `--role R` | `polylogue codex:019d0f2a note reviewer --as member --page flaky-ci --role reviewer` |
 
 - **On a page.** On any selection that is not a page, `--page NAME --section S` writes the note about its rows and places it on the page too.
@@ -166,7 +166,7 @@ Alternates are written with `note --as` ([annotations.md](annotations.md#note)).
 | `… --brief ` | `off`, `contents`, `full`, one line each (`full  the page's text goes into briefs for its scope`) |
 | `… answer ` | `allow`, `deny`, and for a waiting question its text as the description |
 | `… --section ` | the headings of the page named in the line, in page order |
-| `… --template ` | templates with their sections (`investigation  Goal, Assumptions, …`) |
+| `… --template ` | templates with their sections (`report  Question, Method, …`) |
 | `… resume --` | the resume options, `--fork` and `--anyway` included |
 | `… resume --in ` | harnesses installed (`codex  continue this work in a new Codex session`) |
 | `… read --` | the read options, `--follow  keep printing what happens, like tail -f` among them |
@@ -509,7 +509,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 ## Page templates and built-in pages
 
-A template gives a new page its sections and query cells; built-in pages are the pages every archive starts with. Investigations and experiments are pages from their templates. The page model is [pages.md](pages.md).
+A template gives a new page its sections and query cells; built-in pages are the pages every archive starts with. Experiments are pages from their template. The page model is [pages.md](pages.md).
 
 ### Templates
 
@@ -521,7 +521,6 @@ Built-in pages and templates are built into the binary and resolved by name, wit
 
 | Template | Sections (t: text written by people or agents; q: live query cell; k: kept) |
 |---|---|
-| `investigation` | Goal (t), Assumptions (t), Alternatives considered (t), Plan (t), Evidence (excerpts, q), Findings (t), Open questions (t), Decision (the decision box) |
 | `decision-record` | Context (t, excerpts), Options (t), Decision (the decision box), Consequences (t), Revisit when (the decision's `reverse_if` check, shown holding or not) |
 | `plan` | Goal, Assumptions, Alternatives considered, Plan, Steps, Checks, Expected artifacts, Decision |
 | `project-understanding` | Overview (t), Components (t), Decisions (q: decisions scoped to `$repo`), Open questions (q), Recent work (q: sessions in `$repo` since `$since`) |
@@ -544,10 +543,6 @@ Built-in pages and templates are built into the binary and resolved by name, wit
 
 Adding a section to a built-in page is an ordinary write that makes the page the operator's: `polylogue questions save page:home --live --section 'Open questions'`.
 
-### Investigations
-
-An investigation is a page from the `investigation` template whose subject is a `question`; it may start as a question and a selection of sessions and messages (on the web, **New page from these**). There is no separate investigation record. Four facts stay separate on it: whether a citation still matches the text it cited (its state), whether something supports a claim (`supports` links), the editorial choice to place it (the slot), and standing acceptance (an accepted judgment of a `lesson` or `method`). An intact citation does not show that a claim is true; it shows what the claim rests on.
-
 ### Experiments
 
 An experiment is a page from the `experiment` template, for real comparisons only.
@@ -565,7 +560,6 @@ Each of these is a page from a built-in template, built with the ordinary verbs 
 - **A report.** `polylogue page:report/first-build note 'First build after the index rewrite' --as page --template report`; figures go on kept (`polylogue 'sessions where repo:morrow since:30d | measure time' save page:report/first-build --kept --as chart --section Results`), and the prose states numbers as values fixed when written ([page-text.md](#values-in-sentences)).
 - **A guide agents read at session start.** `polylogue page:morrow/how-we-land note 'How changes land in Morrow' --as page --template guide --scope repo:morrow --brief full`. Every session that starts in `repo:morrow` gets its text in the brief, every rule citing the message that set it. An agent that finds it wrong edits it, and its revision shows as a tracked change until the operator accepts it; briefs carry the accepted text with `1 proposed change`.
 - **A weekly account.** `polylogue page:week/2026-W46 note 'Week 46' --as page --template week --param week=2026-W46`. The live sections fill from the archive; the Account is prose an agent writes from them, every sentence cited. The operator corrects a sentence with `edit` or rejects it; `polylogue 'pages where template:week'` lists every week, and `polylogue page:week/2026-W46 read --at 2026-11-23` shows the account as it stood.
-- **An investigation notebook.** From a search in the web UI, **New page from these** with template `investigation` places the marked hits in Evidence; with the page active, each further `+` adds an excerpt ([web-views.md](#citing-while-reading)). Agents add findings by markup in their own output (`::finding(page=flaky-ci, section=Findings, evidence=tool:codex:01a20000-0005#call_7): …`).
 - **A comparison.** `polylogue '@1,2,3' save page:retry-design --template comparison --section Answers` places three sessions and keeps them as the page's comparison set, shown side by side, with verdicts recorded by `judge`.
 - **A reading list.** `polylogue @1-6 save page:reading/agents --as card` places six sessions as cards, each `unread` until the reader's seen mark passes it; `polylogue page:reading/agents read --view changes --from seen` shows what is new.
 - **The home page.** Bare `polylogue` is `page:home`; `polylogue questions save page:home --live --section 'Open questions'` adds a section to it.
@@ -603,7 +597,7 @@ A page's working copy is the page as one Markdown file: what `read --format mark
 ---
 page: flaky-ci
 title: Why is CI flaky on Fridays?
-template: investigation
+template: report
 about: annotation:01JA7Q2MXK4V9R3T8N6P0WZ5C1
 layout: linear
 brief: contents
@@ -744,7 +738,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 A page is a named, ordered arrangement of the archive: sections, and under them slots, each holding one thing. A slot holds a paragraph of text, an excerpt of captured text, a live or kept query, a figure, a session or tool call shown as a card, or another page's text. Text is Markdown, and inside it a sentence can link, cite the exact words it rests on, show a value from a query, or include another note or section. A page is how the current state of a piece of work reads without scrolling back through transcripts: a project overview, an investigation, a decision record, a guide agents read at session start, a weekly account, a comparison, a reading list and a context bundle are the same arrangement under different templates.
 
-- **The record.** `page` is an annotation keyed by the page's name, with value `{title, layout: linear|board|table, template?: page:<root>@<rev>, params?: {name: value}, brief: off|contents|full}`. It may link `about` its **subject** (a `question` for an investigation, a `decision` for a decision record, `repo:` or `cwd:` for a project page, a session or a file) and carry `scope` links (`repo:`, `cwd:`) that briefs use to find pages for a session. One page is current per name.
+- **The record.** `page` is an annotation keyed by the page's name, with value `{title, layout: linear|board|table, template?: page:<root>@<rev>, params?: {name: value}, brief: off|contents|full}`. It may link `about` its **subject** (a `decision` for a decision record, `repo:` or `cwd:` for a project page, a session or a file) and carry `scope` links (`repo:`, `cwd:`) that briefs use to find pages for a session. One page is current per name.
 
 | Slot | Fields | Holds | Shown as (default form) |
 |---|---|---|---|
@@ -785,7 +779,7 @@ A form says how a slot shows what it holds. Each kind of target has a default an
 | To | Line |
 |---|---|
 | open a page in your editor (a new name makes a new page) | `polylogue page:flaky-ci edit` |
-| make a page from a template without the editor | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template investigation` |
+| make a page from a template without the editor | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template report` |
 | put a saved chart on it | `polylogue 'tool_calls since:30d \| measure usage' save page:report/first-build --saved --as chart --section Results` |
 | get citation lines to paste | `polylogue @2-4 read --format citation --to clipboard` |
 | move a slot | `polylogue page:flaky-ci#7q2m save page:flaky-ci --section Findings --after page:flaky-ci#4hq1` |
@@ -890,7 +884,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 | Law | Property |
 |---|---|
-| page-holds-references | an investigation built from the template with a message slot, a saved result, a live query and a `::finding(page=…, section=Findings)` marker stores one page record, heading slots, slots and the finding, and no copy of the quoted message text |
+| page-holds-references | a report built from its template with a message slot, a saved result, a live query and a `::finding(page=…, section=Findings)` marker stores one page record, heading slots, slots and the finding, and no copy of the quoted message text |
 
 | Law | Property |
 |---|---|
@@ -920,7 +914,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 ### Fields
 
-- **Annotation fields**, on `annotations` and as conditions on any unit through `kv:`: `kind`, `key`, `value`, `author` (`operator`, `unattributed`, a session ID), `agent`, `via`, `about`, `evidence`, `scope`, `origin`, `current`, `conflict`, `withdrawn`, `judged`, `judged_by`, `expired`, `changed_since`, `waiting`, `pass`, `rubric`, `on` (a comparison's dimension), `answered` (a question with a current reply), `open` (a question, goal or problem whose work is open, or anything blocked; [pages.md](#open-items-and-the-decision-box)), `request` (the request that wrote it, for the undo line of a many-row write), `root` (its first revision, so `root:X withdrawn:*` is a note's history), `links_to` (what links to a reference) and `grounding` (`cited`, `changed`, `uncited` or `none`; [page-text.md](#grounding)). On any unit: `tag:<name>[:<value>]`, `title:`, `kv:<kind>.<key>=<value>`, `hidden:`, `referenced_by:<ref>`. Grain is strict: an annotation about a session never matches its messages.
+- **Annotation fields**, on `annotations` and as conditions on any unit through `kv:`: `kind`, `key`, `value`, `author` (`operator`, `unattributed`, a session ID), `agent`, `via`, `about`, `evidence`, `scope`, `origin`, `current`, `conflict`, `withdrawn`, `judged`, `judged_by`, `expired`, `changed_since`, `waiting`, `on` (a comparison's dimension), `answered` (a question with a current reply), `open` (a question, goal or problem whose work is open, or anything blocked; [pages.md](#open-items-and-the-decision-box)), `request` (the request that wrote it, for the undo line of a many-row write), `root` (its first revision, so `root:X withdrawn:*` is a note's history), `links_to` (what links to a reference) and `grounding` (`cited`, `changed`, `uncited` or `none`; [page-text.md](#grounding)). On any unit: `tag:<name>[:<value>]`, `title:`, `kv:<kind>.<key>=<value>`, `hidden:`, `referenced_by:<ref>`. Grain is strict: an annotation about a session never matches its messages.
 - **Page fields** on `pages`: `name`, `reference` (`page:NAME`), `title`, `layout`, `template`, `about` (the subject), `scope`, `brief`, `shows` (a reference a slot shows), `slots` and `sessions` (counts), `open_items`, `last_change` (the newest write of the page record or one of its slots), `root` (the first revision of the page record, which stored references hold), `author`, `linked_from` (how many pages place, include or link to it; `linked_from:0` finds orphaned pages), `citations`, `changed_sources` (citations whose source changed, went missing or was withdrawn), `uncited` (paragraphs that need a citation) and `proposals` (text awaiting the operator's judgment; [pages.md](pages.md#authorship-and-proposals)). On `slots`: `id`, `reference` and `root` (the slot's annotation), `page` (the page's name), `parent` (the heading slot it sits under), `pos`, `mode` (`current` or `fixed`), `form`, `shows`, `shows_kind` (the kind of target), `heading`, `is_query`, `query` (the live or kept query), `author`, `created_at`, `target_state` and `grounding`. A page a slot or a link names prints by the page's current name; the stored reference holds its root, so a rename changes what prints and nothing stored. `polylogue 'pages where shows:codex:019d0f2a'` lists the pages that place a session; `polylogue 'pages where "zone change"'` matches page titles and the text of the annotations a page shows ([pages.md](pages.md#finding-pages)).
 - **Where a row is placed, linked or cited.** On every unit, the field `pages` lists the pages that place a row, `cited_by` the citations of the row or of something inside it (a citation of a span counts on its message and, rolled up, its session), and `group by page` counts a row under each page. `referenced_by:page:X` matches the rows page X places, at the unit's grain: `polylogue 'messages where referenced_by:page:flaky-ci'` gives the messages its slots show. Nested pages are followed and cycles cut; a live query slot places its query, not the rows it shows. Every link of a current annotation to a target, with its role, is a row of the unit `links` (columns `record`, `record_kind`, `role`, `target`, `target_kind`, `target_state`, `page`, `author` and `at`; roles `about`, `evidence`, `mentions`, `cites`, `embeds`, `slot_of`, …): `polylogue 'links where target:codex:019d0f2a role:cites'`, `polylogue 'links where role:cites target_state:changed'`. `page` names the pages that place the link's record: the page itself for a page record, a slot's page, and the pages whose slots show the record. The `revises` and `withdraws` links are the revision graph, which decides which annotations are current, and are not rows.
 - **Sequences.** `seq all(…)` gives every, overlapping match, and match rows carry `gap_steps` and `gap_time`.
@@ -1309,8 +1303,8 @@ Every view renders four states as a persistent line in the view, never a modal, 
 | Running, Waiting | "Nothing running" with the last ended session | rows `pending` | a source's live lag above its normal range, named | no hooks installed for a harness: rows `unknown (no hooks)` with `polylogue install HARNESS` |
 | Search | "0 rows" with the rows each condition kept and the nearest line that returns rows | results stream in; the coverage line says `partial` | `up_to_date: false` banner naming what is behind | a refused query: kind, the submitted text, the corrected query |
 | Reader | "No messages" (only harness records) with the raw view link | first-page skeleton | session behind its derived products: values computed on the spot or `pending` | not found: the reference and the nearest match by prefix |
-| Pages | "No pages yet" with the templates and the line that makes one (`polylogue page:NAME note TITLE --as page --template investigation`) | slots `pending` independently | a slot whose target is gone from the index: `unresolved reference` with the reference text; a `sinex:<kind>/<id>` slot standalone: `unresolved: Sinex not configured` | a write refused on a moved base: the current revision shown beside the edit; two current revisions shown as a conflict; an `import` of a working copy lists each refused block |
-| Rubric runs | "No rubric runs" with the built-in rubrics and the line that saves a result | figures `pending` | agreement `not measured` until a sample is judged | a refused value or judgment: the reason and the revision it needs |
+| Pages | "No pages yet" with the templates and the line that makes one (`polylogue page:NAME note TITLE --as page --template report`) | slots `pending` independently | a slot whose target is gone from the index: `unresolved reference` with the reference text; a `sinex:<kind>/<id>` slot standalone: `unresolved: Sinex not configured` | a write refused on a moved base: the current revision shown beside the edit; two current revisions shown as a conflict; an `import` of a working copy lists each refused block |
+| Answers to fields | "No fields yet" with the shipped fields and the line that defines one | figures `pending` | agreement `not measured` until a sample is judged | a refused value or judgment: the reason and the revision it needs |
 | Review | "Nothing to review" with the judged count | rows `pending` | judgments by other authors shown apart when the operator's are missing | a refused judgment: the reason and the revision it needs |
 | Cost, Analysis | "No priced sessions in this range" | figures `pending` | `≥ X (N unknown)`, sessions behind counted | measure refused: reason and a narrower query |
 | Timeline, Day | "No activity on this day" | rows `pending` | undated records listed apart | — |
@@ -1418,7 +1412,7 @@ Parts of MK3.1 that do not bind: the redaction policy, redacted paths and "copy 
 | [Pages](#the-page-view): a page | [boards/page.html](web/boards/page.html) (sections, slots, sessions on the page); [mockups/page.html](web/mockups/page.html) (members, the send composer, decision box, saved result, live query) |
 | [Pages](#the-page-routes): the page list | [boards/pages.html](web/boards/pages.html) |
 | [Project story](#project-story) | [boards/story.html](web/boards/story.html) |
-| [Rubric runs](#rubric-runs-judge) | [boards/claims.html](web/boards/claims.html) (sampled items, agreement so far) |
+| [Answers to fields](#answers-to-fields-judge) | [boards/claims.html](web/boards/claims.html) (sampled items, agreement so far) |
 | [Workspaces](#workspaces) | MK3.1 11–14 |
 | [Cost](web-views.md#cost) | [mockups/cost.html](web/mockups/cost.html), chosen where it differs from [boards/cost.html](web/boards/cost.html) (cost by origin, most expensive sessions, the Codex observation subset priced apart) |
 | Extension popup | [boards/extension-popup.html](web/boards/extension-popup.html) |
@@ -1456,7 +1450,7 @@ These views use the [web UI frame](web.md#frame). Session and document reading i
 | [Session reader](#session-reader-ssession) | `/s/SESSION` | `polylogue SESSION read` with every view and show/hide word; `note`, `tag`, `edit`, `withdraw`, `send`, `resume` (with `--in`), `brief` |
 | [Notes, claims, triage](#notes-claims-and-triage-notes-claims-triage) | `/notes`, `/claims`, `/triage` | `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `polylogue triage` |
 | [Review and compare](#review-and-compare-review-compare) | `/review`, `/compare` | `polylogue review`; `judge`; `polylogue result:01JD7Q4M read --view compare --blind` on a saved result; `read --view compare --align prompt\|lineage\|time\|file` |
-| [Rubric runs](#rubric-runs-judge) | `/judge` | `\| sample`, `\| measure agreement`, forecasts' calibration, rubric runs ([judging.md](judging.md)) |
+| [Answers to fields](#answers-to-fields-judge) | `/judge` | `\| sample`, `\| measure agreement`, forecasts' calibration, answers to fields ([judging.md](judging.md)) |
 | [Pages](#the-page-routes) | `/pages`, `/page/NAME` | `polylogue pages`; `polylogue page:NAME read` with its views and `--at`; `save page:NAME`, `note --section`, `edit`, `judge`, `withdraw`, `import` of a working copy; `polylogue 'links where target:REF'` for backlinks |
 | [Project story](#project-story) | `/page/NAME` | a page from the `project-story` template |
 | [Workspaces](#workspaces) | `/w/MODE`, `/page/NAME` | a page from the `workspace` template |
@@ -1535,18 +1529,17 @@ Lines: `polylogue annotations`, `polylogue 'annotations where kind:claim'`, `pol
 
 Lines: `polylogue review`, `polylogue annotation:01JB7Q2M@2 judge accept`, `polylogue 'session:codex:019d0f2a OR session:claude-code:7f3a2c10' read --view compare --align file`, `polylogue 'session:codex:019d0f2a OR session:claude-code:7f3a2c10' save`, `polylogue result:01JD7Q4M read --view compare --blind`, `polylogue result:01JD7Q4M judge A --on correctness --seed 7`.
 
-### Rubric runs `/judge`
+### Answers to fields `/judge`
 
-This view shows how an agent applied a rubric to a saved result. Its rows are annotations. See [Rubrics and rubric runs](judging.md#rubrics-and-rubric-runs).
+This view shows how far a field has been answered and how well the answers hold ([studies.md](studies.md#fields-and-values)).
 
-- **Rubric runs:** each run with its rubric and exact revision, author, population (`result:<id>`), coverage (rows with a value or an abstention against the saved rows), abstentions with their reasons, and refused values; **Withdraw the rubric run** withdraws its whole set in one step.
-- **Sample to judge:** **Draw a sample** keeps a seeded, reproducible sample of the rubric run's values (`polylogue 'annotations where rubric_run:outcomes-r2 | sample 20 seed 7' save`), and the view prints the seed so the same sample can be drawn again. The sample is then judged one card at a time: the card shows the value, its target with its last messages, and the rubric's field and allowed values, with the annotator's identity hidden until the verdict; **Accept** and **Reject** (`a`, `r`) and Defer judge the exact revision shown, as on [Review](#review-and-compare-review-compare). Pairs of rows from a sample go to [Compare blind](#review-and-compare-review-compare).
-- **Agreement:** the rubric run against the operator's judgments (`| measure agreement`), with its denominator and the excluded, incompatible and conflicting counts; a selector chooses whose judgments it is measured against (`judged_by:`). A rubric run with no judged sample shows `not measured`, never a figure.
+- **Fields:** each field with its wording, who has answered, how many rows are answered, cannot be said, disagree or have only answers to an earlier wording.
+- **Sample to judge:** **Draw a sample** keeps a seeded sample of the answers (`polylogue 'annotations where kind:value key:order/end | sample 20 seed 7' save`), judged one card at a time: the answer, its row with its last messages, and what the field takes, with the author hidden until the verdict. **Accept** and **Reject** (`a`, `r`) and Defer judge the exact revision shown, as on [Review](#review-and-compare-review-compare).
+- **Agreement:** the answers against the operator's (`| measure agreement`), with the denominator and the excluded, incompatible and conflicting counts. Without a judged sample it shows `not measured`, never a figure.
 - **Rankings:** over comparisons on one dimension, `| measure ranking` gives win rates and a fitted order, each rank with its number of comparisons; the uncertain pairs are listed as **Compare these** buttons, each the ready `judge` line.
 - **Forecasts' calibration:** forecasts grouped by stated probability against how often they came true, counting only forecasts written before their event resolved, with the count beside every bucket ([judging.md](judging.md#forecasts)).
-- **Run the rubric again:** after the rubric is revised, the same saved result is offered for a new run, with the line that starts an agent on it; the new run's values derive from the new revision, and agreement is shown per revision side by side.
 
-Lines: `polylogue 'annotations where rubric_run:outcomes-r2 | sample 20 seed 7' save`, `polylogue 'annotations where rubric_run:outcomes-r2 | measure agreement'`, `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`, `polylogue annotation:01JB7Q2M judge accept`.
+Lines: `polylogue 'annotations where kind:value key:order/end | sample 20 seed 7' save`, `polylogue 'annotations where kind:value key:order/end | measure agreement'`, `polylogue 'annotations where kind:comparison on:correctness | measure ranking'`, `polylogue annotation:01JB7Q2M judge accept`.
 
 ### The page routes
 
@@ -1758,7 +1751,7 @@ polylogue_read {"arguments": {"selection": "page:flaky-ci", "steps": [{"verb": "
 
 ### The page list
 
-**`/pages`** is the listing of the unit `pages` (`polylogue pages`): title with `page:NAME`, template, subject, slots, members, open items, grounding counts (citations, sources changed, need citations, proposals), last change (`finding from codex:019d0f2a · 14:02`) and whether it is watched, grouped by name prefix and tag. Filters are conditions of the listing: `pages where shows:REF` finds the pages that place a row, `pages where linked_from:0` the pages nothing links to, `pages where "zone change"` the pages whose title or text holds the words ([pages.md](pages.md#finding-pages)). Built-in pages (`home`, `index`, `pinned`, `cost`) and templates (names under `template/`) are listed apart, each marked built-in until revised. **New page** asks for a title, a name and a template and writes the page record (`polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template investigation`), with **Parameters** for a parametric template (`--param repo=morrow`), **Subject** (`--about REF`), **Scope** (`--scope repo:morrow`) and **Brief** (`--brief full`).
+**`/pages`** is the listing of the unit `pages` (`polylogue pages`): title with `page:NAME`, template, subject, slots, members, open items, grounding counts (citations, sources changed, need citations, proposals), last change (`finding from codex:019d0f2a · 14:02`) and whether it is watched, grouped by name prefix and tag. Filters are conditions of the listing: `pages where shows:REF` finds the pages that place a row, `pages where linked_from:0` the pages nothing links to, `pages where "zone change"` the pages whose title or text holds the words ([pages.md](pages.md#finding-pages)). Built-in pages (`home`, `index`, `pinned`, `cost`) and templates (names under `template/`) are listed apart, each marked built-in until revised. **New page** asks for a title, a name and a template and writes the page record (`polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page --template report`), with **Parameters** for a parametric template (`--param repo=morrow`), **Subject** (`--about REF`), **Scope** (`--scope repo:morrow`) and **Brief** (`--brief full`).
 
 ### The page view
 
@@ -1766,7 +1759,7 @@ polylogue_read {"arguments": {"selection": "page:flaky-ci", "steps": [{"verb": "
 
 ```
 ┌ Polylogue  Home  Running(2·1)  Search  Notes  Pages  Review  Saved  Cost  Status  [query…]   Collecting to page:flaky-ci › Evidence ✕ ┐
-├─ contents ──────────┬─ investigation · page:flaky-ci · by operator · changed 2h ago ──────────────┬─ margin ─────────────────────┬─ inspector ───────┤
+├─ contents ──────────┬─ report · page:flaky-ci · by operator · changed 2h ago ──────────────┬─ margin ─────────────────────┬─ inspector ───────┤
 │ Goal             ·  │ Why is CI flaky on Fridays?                                                │                              │ Backlinks         │
 │ Evidence         3  │ linear · board · table · contents · history      since seen ✕              │                              │  placed on 1 page │
 │ Findings       ● 2  │ 14 citations · 1 source changed · 2 need citations · 6 proposals ▸         │                              │  linked from 3    │

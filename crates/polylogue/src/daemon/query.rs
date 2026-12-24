@@ -147,6 +147,10 @@ impl QueryAnswer {
 /// What a listing's count always gets after its page, however late the page.
 const COUNT_MOMENT: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// How long an empty answer looks for the condition that emptied it when its
+/// caller gave a deadline of their own.
+const EMPTYING_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// An answer whose rows are ready before its optional explanation counts
 /// and exact count run.
 pub struct PreparedQuery<'read, 'pool> {
@@ -202,13 +206,19 @@ impl PreparedQuery<'_, '_> {
     ) -> Result<QueryAnswer, Failure> {
         if let (Some(deadline), Some(left)) = (limit.deadline(), limit.remaining()) {
             let reply = deadline - super::service::answer_reserve(left);
+            // What emptied the answer is a hint nobody asked for: without a
+            // condition the rows can be the whole archive, so its counts do not
+            // use up a deadline the caller gave for the rows.
+            let hint = (self.empty && !self.why && self.count_program.is_none())
+                .then(|| std::time::Instant::now() + EMPTYING_BUDGET);
             // Explanation counts were asked for: they keep the whole deadline.
             // A page that used up its budget still leaves the count a moment,
             // which a cached or cheap count needs and a costly one wastes.
             let optional = limit
                 .optional_until()
                 .filter(|_| !self.why)
-                .map(|at| at.max(std::time::Instant::now() + COUNT_MOMENT));
+                .map(|at| at.max(std::time::Instant::now() + COUNT_MOMENT))
+                .or(hint);
             limit.stop_by(optional.map_or(reply, |at| at.min(reply)));
         }
         self.complete()
@@ -629,16 +639,18 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         if why && explanations.is_none() {
             note_unfinished_counts(&mut answer, plan.text());
         }
-        // An answer cut to a number of rows is counted by the page that
-        // holds them all: its count statement would read the cut again.
+        // A first page that holds every row counts them: the count statement
+        // would read them all again. An offset without a cut leaves rows out.
         let counted = match &mut answer.value {
             crate::protocol::query::Answer::Rows(rows)
-                if program.window.is_some_and(|window| window.count.is_some())
+                if program.window.is_none_or(|window| window.count.is_some())
                     && !program.counts_near
                     && ask.cursor.is_none()
                     && rows.next.is_none() =>
             {
-                rows.count = Some(rows.rows.len() as u64);
+                let count = rows.rows.len() as u64;
+                rows.count = Some(count);
+                reader.page_counted(&program, count)?;
                 true
             }
             _ => false,
@@ -1026,7 +1038,9 @@ fn read_page(
 
 /// What one read transaction read: the index instance and the
 /// counters, scoped to the current index.
-fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
+pub(crate) fn read_position(
+    reader: &Reader<'_>,
+) -> Result<crate::protocol::query::Position, Failure> {
     let position = reader.read_position()?;
     let counter = |value: i64| {
         u64::try_from(value).map_err(|error| {

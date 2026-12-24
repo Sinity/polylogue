@@ -7,7 +7,9 @@ pub(crate) mod pages;
 
 use super::*;
 use crate::places::attribution as places;
-use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
+use polylogue_model::{
+    CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, Reference, query_objects::RunOutcome,
+};
 use polylogue_query::filter::{
     FieldTest, Filter, SpecialCondition, Test, TimeTest, closed_set_message,
 };
@@ -97,6 +99,27 @@ impl Call<'_, '_, '_> {
     fn row(&self) -> &str {
         &self.scope.a.row
     }
+}
+
+/// `F:VALUE` on a field that takes several values: one of the answers is it.
+pub(crate) fn one_of_several(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let answer = fields::answer(x.unit, x.name, &x.scope.a)
+        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
+    if let Some(presence) = x.presence(|| format!("{answer} IS NULL")) {
+        return Ok(presence);
+    }
+    let wanted: Vec<String> = x.values().iter().map(|value| c.text_param(value)).collect();
+    if wanted.is_empty() {
+        return Err(x.need_value());
+    }
+    // No answer is unknown, neither the condition nor its opposite.
+    Ok(format!(
+        "(SELECT CASE WHEN fa.answer IS NOT NULL THEN EXISTS (SELECT 1 FROM json_each(fa.answer) fv WHERE fv.value IN ({})) END FROM (SELECT {answer} AS answer) fa)",
+        wanted.join(", ")
+    ))
 }
 
 /// `physical:true` lifts logical-session folding; false is the default form.
@@ -1152,6 +1175,67 @@ pub(crate) fn annotation_about(
     ))
 }
 
+/// The value as a stored reference is written: a study by its root, since a
+/// link outlives the study's name.
+fn stored_reference(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<(polylogue_model::Reference, String), QueryError> {
+    let input = x.value()?;
+    let reference = polylogue_model::Reference::parse(&input)
+        .map_err(|error| x.bad(input.clone(), error.to_string()))?;
+    if let polylogue_model::Reference::Study(study) = &reference {
+        let name = c.text_param(&study.root);
+        return Ok((
+            reference,
+            format!(
+                "coalesce((SELECT pl_reference('study',st.root) FROM authored.annotation st \
+                 JOIN authored.revision_standing sts ON sts.kind='annotation' AND sts.id=st.id AND sts.state='current' \
+                 WHERE st.kind='study' AND st.key={name} LIMIT 1),'study:'||{name})"
+            ),
+        ));
+    }
+    let text = c.text_param(&reference.to_string());
+    Ok((reference, text))
+}
+
+/// `scope:study:NAME`: the record belongs to the study, or to any other
+/// scope named the same way.
+pub(crate) fn scope(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (_, target) = stored_reference(c, x)?;
+    Ok(format!(
+        "EXISTS(SELECT 1 FROM authored.annotation_link sc WHERE sc.annotation={}.id AND sc.role='scope' AND sc.ref={target})",
+        x.row()
+    ))
+}
+
+pub(crate) fn rests_on(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    let names = match &reference {
+        polylogue_model::Reference::Annotation(root) if root.revision.is_none() => {
+            crate::session_sql::names_record("l.ref", &target)
+        }
+        _ => format!("l.ref={target}"),
+    };
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::built_on(&names)
+    ))
+}
+
+pub(crate) fn basis_of(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    if !matches!(reference, polylogue_model::Reference::Annotation(_)) {
+        return Err(x.bad(reference.to_string(), "basis_of takes an annotation".into()));
+    }
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::basis_of(&target)
+    ))
+}
+
 // json_each exposes reference strings as text; they are not JSON documents.
 pub(crate) fn refs(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     delivery_member(c, x, "refs_json", "dj.value")
@@ -1191,6 +1275,49 @@ pub(crate) fn event_text(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
         format!("EXISTS(SELECT 1 FROM json_tree({}) event_text_value WHERE event_text_value.type='text' AND instr(pl_key(event_text_value.atom),pl_key({parameter}))>0)",crate::content::sql_for(crate::content::EVENT_DATA_SQL, x.row()))
     }).collect();
     any_of(x, parts)
+}
+
+/// A tool call by its own reference.
+pub(crate) fn tool_call_id(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::ToolCall(session, call)) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a tool call is tool:SESSION#CALL; session: names the session of the call".into(),
+            ));
+        };
+        let chatgpt = session.origin().as_str() == "chatgpt";
+        let (session, call) = (c.text_param(&session.to_string()), c.text_param(&call));
+        clauses.push(format!(
+            "{}.pk IN ({})",
+            x.scope.a.t,
+            crate::session_sql::tool_call_membership(&session, &call, chatgpt)
+        ));
+    }
+    any_of(x, clauses)
+}
+
+/// A block by its own reference.
+pub(crate) fn block_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::Block { message, n }) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a block is block:MESSAGE#N; message: names the message of the block".into(),
+            ));
+        };
+        let message = c.text_param(&message.to_string());
+        clauses.push(format!(
+            "({r}.message_pk=(SELECT id_message.pk FROM message id_message WHERE id_message.id={message}) AND {r}.position={n})",
+            r = x.scope.a.b
+        ));
+    }
+    any_of(x, clauses)
 }
 
 /// All references made by this annotation, excluding what it is about.

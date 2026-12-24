@@ -122,8 +122,8 @@ fn a_continued_read_keeps_the_earlier_cut() {
     }];
     let reader = reads.reader().unwrap();
     let cut = reader.read_position().unwrap().inputs as u64;
-    let counts = reader.chain_counts_at_position(&contracts).unwrap();
-    assert_eq!(counts.bytes.values().sum::<u64>(), 3);
+    let counts = reader.file_counts(&contracts).unwrap();
+    assert_eq!(counts.counts.iter().map(|c| c.bytes).sum::<u64>(), 3);
     drop(reader);
     let mut continuation = bytes(&w.archive, 3, b"def");
     continuation.batch_mut().change = Change::Continued;
@@ -152,8 +152,8 @@ fn a_continued_read_keeps_the_earlier_cut() {
         reader.captured_inputs_between(cut, through).unwrap(),
         ["input"]
     );
-    let counts = reader.chain_counts_at_position(&contracts).unwrap();
-    assert_eq!(counts.bytes.values().sum::<u64>(), 6);
+    let counts = reader.file_counts(&contracts).unwrap();
+    assert_eq!(counts.counts.iter().map(|c| c.bytes).sum::<u64>(), 6);
     let conn = reader.conn().unwrap();
     let commit =
         |length| crate::source::committed_through(conn, "input", first.chain, length).unwrap();

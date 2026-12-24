@@ -1,0 +1,322 @@
+//! A study as its writers use it: every record goes in through the line,
+//! and the outline and the brief come back out of it.
+use crate::test_daemon::{self, Call, TestDaemon};
+use serde_json::{Value, json};
+
+fn act(d: &TestDaemon, id: &str, selection: &str, step: Value) -> Value {
+    let answer = Call::new("rows", json!({"selection": selection, "steps": [step]}))
+        .id(id)
+        .answer(&d.daemon);
+    let line = crate::test_answers::line(answer);
+    line["reply"]["steps"][0]["outcome"].clone()
+}
+
+#[track_caller]
+fn note(d: &TestDaemon, id: &str, selection: &str, mut step: Value) -> String {
+    step["verb"] = json!("note");
+    let outcome = act(d, id, selection, step);
+    assert_eq!(outcome["status"], "done", "{outcome}");
+    // The undo line names the revision the note wrote, as a link needs it.
+    let undo = outcome["undo"][0]
+        .as_str()
+        .unwrap_or_else(|| panic!("{outcome}"));
+    let written = undo
+        .split('\'')
+        .find(|word| word.starts_with("annotation:"))
+        .unwrap_or_else(|| panic!("{undo}"));
+    written.to_owned()
+}
+
+#[track_caller]
+fn rows(d: &TestDaemon, selection: &str, fields: &[&str]) -> Vec<Value> {
+    let answer =
+        Call::new("rows", json!({"selection": selection, "fields": fields})).answer(&d.daemon);
+    let value = answer
+        .value()
+        .cloned()
+        .unwrap_or_else(|| panic!("{answer:?}"));
+    value["reply"]["rows"].as_array().unwrap().clone()
+}
+
+/// The exact revisions a query lists.
+#[track_caller]
+fn references(d: &TestDaemon, selection: &str) -> Vec<String> {
+    rows(d, selection, &["reference"])
+        .iter()
+        .map(|row| row["reference"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The text a verb's reply shows, as one string.
+#[track_caller]
+fn shown(d: &TestDaemon, id: &str, selection: &str, step: impl Into<Value>) -> String {
+    let step = match step.into() {
+        Value::String(verb) => json!({"verb": verb}),
+        step => step,
+    };
+    let outcome = act(d, id, selection, step);
+    assert_eq!(outcome["status"], "done", "{outcome}");
+    outcome["reply"].to_string()
+}
+
+#[track_caller]
+fn standing(d: &TestDaemon, reference: &str) -> String {
+    rows(
+        d,
+        &format!("annotations where reference:\"{reference}\""),
+        &["standing"],
+    )[0]["standing"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn tides() -> TestDaemon {
+    let d = test_daemon::start("What moves the tide gauge?");
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study","answer_shape":"one cause with a measurement"}),
+    );
+    d
+}
+
+#[test]
+fn a_note_on_a_study_or_on_a_record_in_it_belongs_to_the_study() {
+    let d = tides();
+    let claim = note(
+        &d,
+        "moon",
+        "study:morrow/tides",
+        json!({"text":"The moon moves it","as":"claim"}),
+    );
+    note(
+        &d,
+        "wind",
+        &claim,
+        json!({"text":"Wind moves it as well","as":"finding"}),
+    );
+    note(
+        &d,
+        "elsewhere",
+        &claim,
+        json!({"text":"Kept apart","as":"finding","scope":["repo:morrow"]}),
+    );
+    let values: Vec<Value> = rows(
+        &d,
+        "annotations where scope:study:morrow/tides | sort by at asc",
+        &["value"],
+    )
+    .into_iter()
+    .map(|row| row["value"].clone())
+    .collect();
+    assert_eq!(values.len(), 2, "{values:?}");
+}
+
+#[test]
+fn a_refuted_claim_shows_on_everything_built_on_it() {
+    let d = tides();
+    let claim = note(
+        &d,
+        "moon",
+        "study:morrow/tides",
+        json!({"text":"The moon moves it","as":"claim"}),
+    );
+    let built = note(
+        &d,
+        "table",
+        &claim,
+        json!({"text":"So a moon table predicts it","as":"finding","derived_from":[claim]}),
+    );
+    let further = note(
+        &d,
+        "plan",
+        &built,
+        json!({"text":"So the harbour can plan by it","as":"finding","derived_from":[built]}),
+    );
+    for record in [&claim, &built, &further] {
+        assert_eq!(standing(&d, record), "stands");
+    }
+    let refuted = note(
+        &d,
+        "flat",
+        &claim,
+        json!({"text":"The gauge is flat at new moon","as":"finding","challenges":[claim]}),
+    );
+    assert_eq!(standing(&d, &claim), "challenged");
+    assert_eq!(standing(&d, &built), "undermined");
+    assert_eq!(standing(&d, &further), "undermined");
+    assert_eq!(standing(&d, &refuted), "stands");
+    let on = references(
+        &d,
+        &format!("annotations where rests_on:\"{claim}\" | sort by at asc"),
+    );
+    assert_eq!(on, [built.clone(), further.clone()]);
+    let basis = references(
+        &d,
+        &format!("annotations where basis_of:\"{further}\" | sort by at asc"),
+    );
+    assert_eq!(basis, [claim.clone(), built.clone()]);
+    // Withdrawing the refutation lifts the mark everywhere at once.
+    assert_eq!(
+        act(&d, "undo", &refuted, json!({"verb":"withdraw"}))["status"],
+        "done"
+    );
+    for record in [&claim, &built, &further] {
+        assert_eq!(standing(&d, record), "stands");
+    }
+}
+
+#[test]
+fn the_outline_and_the_brief_carry_the_question_answers_and_open_questions() {
+    let d = tides();
+    let open = note(
+        &d,
+        "why",
+        "study:morrow/tides",
+        json!({"text":"Does wind matter?","as":"question"}),
+    );
+    let settled = note(
+        &d,
+        "when",
+        "study:morrow/tides",
+        json!({"text":"Is the gauge calibrated?","as":"question"}),
+    );
+    note(
+        &d,
+        "yes",
+        &settled,
+        json!({"text":"Checked against the harbour mark","as":"finding","replies_to":[settled]}),
+    );
+    note(
+        &d,
+        "answer",
+        "study:morrow/tides",
+        json!({"text":"The moon, by two metres","as":"finding","replies_to":["study:morrow/tides"]}),
+    );
+    for verb in ["read", "brief"] {
+        let text = shown(&d, &format!("show-{verb}"), "study:morrow/tides", verb);
+        let at = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{verb} lacks {needle:?}: {text}"))
+        };
+        assert!(at("What moves the tide gauge?") < at("The moon, by two metres"));
+        assert!(at("The moon, by two metres") < at("Does wind matter?"));
+        assert!(at("Does wind matter?") < at("Is the gauge calibrated?"));
+        assert!(at("Is the gauge calibrated?") < at("Checked against the harbour mark"));
+        at("one cause with a measurement");
+    }
+    let listed = references(&d, "annotations where scope:study:morrow/tides open:true");
+    assert_eq!(listed, [open]);
+}
+
+#[test]
+fn a_record_cannot_belong_to_a_study_nobody_started() {
+    let d = tides();
+    let outcome = act(
+        &d,
+        "lost",
+        "study:morrow/tides",
+        json!({"verb":"note","text":"x","as":"claim","scope":["study:morrow/tide"]}),
+    );
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert!(rows(&d, "annotations where kind:claim", &["id"]).is_empty());
+}
+
+#[test]
+fn wording_a_question_anew_keeps_the_study_and_what_an_answer_is() {
+    let d = tides();
+    note(
+        &d,
+        "moon",
+        "study:morrow/tides",
+        json!({"text":"The moon moves it","as":"claim"}),
+    );
+    note(
+        &d,
+        "again",
+        "study:morrow/tides",
+        json!({"text":"What moves the gauge at Morrow?","as":"study"}),
+    );
+    let text = shown(&d, "show", "study:morrow/tides", "read");
+    assert!(text.contains("What moves the gauge at Morrow?"), "{text}");
+    assert!(text.contains("one cause with a measurement"), "{text}");
+    assert!(text.contains("The moon moves it"), "{text}");
+}
+
+#[test]
+fn a_half_finished_run_shows_how_far_its_rows_are_answered() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    note(
+        &d,
+        "ask",
+        "study:morrow/tides",
+        json!({"text":"What moves the tide gauge?","as":"study"}),
+    );
+    let asked = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"field","name":"gauge/read","instruction":"Was the gauge read?",
+                         "type":"bool","on":["sessions"]}]}),
+    )
+    .id("define")
+    .answer(&d.daemon);
+    crate::test_answers::line(asked);
+    let sessions: Vec<String> = rows(&d, "sessions | sort by id", &["id"])
+        .iter()
+        .map(|row| format!("session:{}", row["id"].as_str().unwrap()))
+        .collect();
+    assert!(sessions.len() >= 2, "{sessions:?}");
+    let kept = Call::new(
+        "rows",
+        json!({"selection":"sessions","steps":[{"verb":"save"}],"all":true}),
+    )
+    .id("keep")
+    .answer(&d.daemon);
+    let kept = crate::test_answers::line(kept)["reply"]["steps"][0]["outcome"].clone();
+    let population = kept["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{kept}"))
+        .to_owned();
+
+    let refused = act(
+        &d,
+        "no-rows",
+        "study:morrow/tides",
+        json!({"verb":"note","text":"Read them all","as":"run","fields":["gauge/read"]}),
+    );
+    assert!(refused.to_string().contains("--population"), "{refused}");
+    note(
+        &d,
+        "open",
+        "study:morrow/tides",
+        json!({"text":"Read them all","as":"run","population":population,"fields":["gauge/read"]}),
+    );
+    let outline = shown(&d, "before", "study:morrow/tides", "read");
+    let none = format!("gauge/read: 0 of {} answered", sessions.len());
+    assert!(outline.contains(&none), "{outline}");
+
+    let sheet = shown(
+        &d,
+        "sheet",
+        &population,
+        json!({"verb":"sheet","fields":["gauge/read"]}),
+    );
+    assert!(
+        sheet.contains(&format!("\"left\":{}", sessions.len())),
+        "{sheet}"
+    );
+
+    let answered = act(
+        &d,
+        "answer",
+        &sessions[0],
+        json!({"verb":"set","answer":"gauge/read=yes"}),
+    );
+    assert_eq!(answered["status"], "done", "{answered}");
+    let outline = shown(&d, "after", "study:morrow/tides", "read");
+    let one = format!("gauge/read: 1 of {} answered · 1 by ", sessions.len());
+    assert!(outline.contains(&one), "{outline}");
+    let brief = shown(&d, "brief", "study:morrow/tides", "brief");
+    assert!(brief.contains(&one), "{brief}");
+}

@@ -591,25 +591,13 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
 }
 
 /// A read the daemon has not caught up for keeps its value and says what is
-/// missing; a count from before a restart is a note beside a complete read.
+/// missing.
 pub fn read<T>(value: T, missing: &[polylogue_model::missing::Missing]) -> Answer<T> {
-    let (gaps, notes) = polylogue_model::missing::sentences(missing);
-    let mut answer = if gaps.is_empty() {
+    if missing.is_empty() {
         Answer::ok(value)
     } else {
-        command_surface::Answer {
-            outcome: command_surface::Outcome::Degraded {
-                value,
-                missing: gaps,
-            },
-            envelope: command_surface::Envelope {
-                next: vec![],
-                ..Default::default()
-            },
-        }
-    };
-    answer.envelope.notes = notes;
-    answer
+        Answer::degraded(value, polylogue_model::missing::sentences(missing))
+    }
 }
 
 #[cfg(test)]

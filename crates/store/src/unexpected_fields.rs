@@ -6,7 +6,6 @@
 
 use crate::Result;
 use crate::writer::PreparedPart;
-use polylogue_model::batch::ExportDeliverySource;
 use polylogue_model::{HeldFields, UnexpectedField};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -18,12 +17,8 @@ pub use read::{
 /// Adds what `step`'s records held to its chain's. A step that starts the
 /// parse again has had the chain's rows removed with its other statements.
 pub(crate) fn write(tx: &Connection, input_pk: i64, chain: i64, step: &PreparedPart) -> Result<()> {
-    let step_end = match step.delivery.map(|delivery| delivery.source) {
-        Some(ExportDeliverySource::Item { end, .. }) => end,
-        _ => step.parsed_upto,
-    };
     for field in &step.counts.unexpected_fields {
-        write_unexpected(tx, input_pk, chain, field, step_end)?;
+        write_unexpected(tx, input_pk, chain, field, step.parsed_upto)?;
     }
     for fields in &step.counts.held_fields {
         write_held(tx, input_pk, chain, fields)?;

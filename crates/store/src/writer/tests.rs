@@ -461,7 +461,7 @@ fn the_search_thread_indexes_live_writes_without_a_flush() {
         // The hit and the queue are two facts: the summary worker can queue
         // search text after the search thread's write, so wait for both.
         // Emptying the queue is a commit, so the wait sees the last change.
-        if hits == 1 && r.status(&[]).unwrap().search_pending == 0 {
+        if hits == 1 && r.status().unwrap().search_pending == 0 {
             break;
         }
         drop(r);
@@ -1415,7 +1415,7 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
     assert!(!w.writer.flush().unwrap().errors.is_empty());
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 0);
+    assert_eq!(reader.status().unwrap().messages, 0);
     let progress = reader.latest_chain("atomic-position").unwrap().unwrap();
     assert_eq!(progress.state, polylogue_model::chain::ChainState::Unparsed);
     drop(reader);
@@ -1423,7 +1423,7 @@ fn parse_positions_and_rows_commit_atomically_during_build() {
     w.writer.send(parsed).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 1);
+    assert_eq!(reader.status().unwrap().messages, 1);
     let text: i64 = index.query_row(
         "SELECT t.id FROM text t JOIN block b ON b.text_id=t.id JOIN message m ON m.pk=b.message_pk",
         [], |r| r.get(0),

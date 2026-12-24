@@ -142,6 +142,33 @@ impl Reader<'_> {
         })
     }
 
+    /// The rows a program selects, as references, each once and in order;
+    /// `None` when it does not select rows of a unit.
+    pub fn query_references(
+        &self,
+        program: &Program,
+    ) -> Result<Option<Vec<polylogue_model::Reference>>, StoreError> {
+        self.validate_selection(program)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Some(Vec::new());
+        self.with_query_context(program, || {
+            self.visit_page(program, None, None, false, -1, |row| {
+                let Some(reference) = crate::selection::row_reference(program, &row) else {
+                    found = None;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                };
+                if let Some(found) = &mut found
+                    && seen.insert(reference.to_string())
+                {
+                    found.push(reference);
+                }
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .map(drop)
+        })?;
+        Ok(found)
+    }
+
     pub fn query_page(
         &self,
         program: &Program,
@@ -432,6 +459,19 @@ impl Reader<'_> {
         let counted = self.with_clock(&program.clock, || {
             self.query_counts(&sql, &values(&program.params))
         })?;
+        self.keep_count(key, counted)?;
+        Ok(counted)
+    }
+
+    /// Keeps the count of a query whose first page held every row, as
+    /// [`Self::query_count`] would have found it, for
+    /// [`Self::counted_query`]. The program ranks nothing by similarity.
+    pub fn page_counted(&self, program: &Program, count: u64) -> Result<(), StoreError> {
+        let (key, _) = self.count_key(program)?;
+        self.keep_count(key, (count, 0))
+    }
+
+    fn keep_count(&self, key: blake3::Hash, counted: (u64, u64)) -> Result<(), StoreError> {
         let mut cache = self
             .count_cache()
             .lock()
@@ -442,7 +482,7 @@ impl Reader<'_> {
             }
             cache.entries.push_back((key, counted));
         }
-        Ok(counted)
+        Ok(())
     }
 
     /// Visit the rows of one page in order: at most `limit` rows (all for

@@ -1,9 +1,10 @@
 mod annotation_edits;
 mod compare;
+mod fields;
+mod outside_tables;
 mod paging;
 mod query_words;
 mod read_after_write;
-mod rubrics;
 mod saved_queries;
 mod saved_word;
 mod sends;
@@ -1164,10 +1165,10 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
         .reads
         .reader()
         .unwrap()
-        .missing(&polylogue_engine::parser_contracts())
+        .missing(&polylogue_engine::parser_contracts(), None)
         .unwrap();
     assert!(
-        polylogue_model::missing::degrades(&missing),
+        !missing.is_empty(),
         "a stored file not read yet degrades reads"
     );
     let finite = line(

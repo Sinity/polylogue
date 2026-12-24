@@ -201,14 +201,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "export_cursor",
-        // The last delivery of the chain's export.
-        ReadAsStated,
-        &[],
-        None,
-        true,
-    ),
-    statements(
         "unexpected_field",
         // What the chain's records held that their parser does not declare.
         ReadAsStated,
@@ -847,6 +839,14 @@ mod tests {
         (
             "side_file",
             "a file beside an origin's sessions, by the input observed at its path",
+        ),
+        (
+            "stored_chain",
+            "how far each archived chain is parsed, beside parse_state",
+        ),
+        (
+            "chain_total",
+            "how many chains are alike: its column chains is a count",
         ),
         (
             "catch_up_order",

@@ -980,7 +980,6 @@ fn status(caught_up: bool, parsing: &str, search: &str, derivation: &str, pendin
     if derivation != "complete" {
         missing.push(json!({"kind": "session_details", "count": 1}));
     }
-    missing.push(json!({"kind": "count_from_previous_run"}));
     json!({
         "pid": 9, "caught_up": caught_up, "changes": 3, "full_scans": 1,
         "index": {"installed": {"position": {"inputs": 5, "authored": 0, "queries": 0}}},
