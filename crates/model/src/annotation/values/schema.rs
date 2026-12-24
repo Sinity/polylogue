@@ -46,6 +46,7 @@ pub(super) fn value_shape(kind: AnnotationKind) -> Json {
         ValueShape::Rubric => shape::<Rubric>(),
         ValueShape::RubricRun => shape::<RubricRun>(),
         ValueShape::RubricValue => shape::<RubricValue>(),
+        ValueShape::Study => shape::<Study>(),
         ValueShape::Method => shape::<Method>(),
         ValueShape::SavedQuery => shape::<SavedQuery>(),
         ValueShape::Signal => shape::<shared_signals::Rule>(),
