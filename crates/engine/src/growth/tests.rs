@@ -66,6 +66,12 @@ fn files_that_grow_while_the_loop_stands_still_are_a_stall_until_it_goes_on() {
 
     drop(release);
     assert_eq!(wait_for_stall(&status, false), None);
+    // The stall ends with the stored bytes; their parse comes after it.
+    status
+        .wait_for(Instant::now() + Duration::from_secs(60), |status| {
+            !status.busy
+        })
+        .expect("the loop finishes its work");
     assert_eq!(home.texts("arrived"), ["one"]);
     ended.send(LoopMsg::Stop).unwrap();
     run.join().unwrap().unwrap();

@@ -39,16 +39,26 @@ struct Grown {
 
 /// The files seen to change and not yet seen committed at that size.
 #[derive(Default)]
-pub(crate) struct Growth(Mutex<BTreeMap<PathBuf, Grown>>);
+pub(crate) struct Growth {
+    noted: Mutex<BTreeMap<PathBuf, Grown>>,
+    /// The serving index's readers, which keep its files: a new index's
+    /// take their place when it is selected.
+    reads: Mutex<Option<Arc<ReadPool>>>,
+}
 
 impl Growth {
+    /// Compares through `reads` from now on.
+    pub(crate) fn serve(&self, reads: Arc<ReadPool>) {
+        *self.reads.locked() = Some(reads);
+    }
+
     /// Notes the size of a changed file, unless an earlier one still waits.
     pub(crate) fn changed(&self, path: &std::path::Path, now: polylogue_model::Timestamp) {
-        if self.0.locked().contains_key(path) {
+        if self.noted.locked().contains_key(path) {
             return;
         }
         let Some(size) = size(path) else { return };
-        self.0.locked().entry(path.to_owned()).or_insert(Grown {
+        self.noted.locked().entry(path.to_owned()).or_insert(Grown {
             at: Instant::now(),
             since: now,
             size,
@@ -58,15 +68,14 @@ impl Growth {
     /// Forgets the files committed at the size noted, those gone and those
     /// capture does not store. A file that has grown on is noted afresh.
     /// Tool databases are copied by rows, so their size says nothing.
-    fn compare(
-        &self,
-        config: &Config,
-        reads: &ReadPool,
-    ) -> Result<(), polylogue_store::StoreError> {
-        let noted = self.0.locked().clone();
+    fn compare(&self, config: &Config) -> Result<(), polylogue_store::StoreError> {
+        let noted = self.noted.locked().clone();
         if noted.is_empty() {
             return Ok(());
         }
+        let Some(reads) = self.reads.locked().clone() else {
+            return Ok(());
+        };
         let (found, _) = collect::scan_paths(config, &noted.keys().cloned().collect());
         let captured: BTreeSet<PathBuf> = found
             .into_iter()
@@ -77,7 +86,7 @@ impl Growth {
         for (path, grown) in noted {
             let size = size(&path).filter(|size| *size >= grown.size && captured.contains(&path));
             let Some(size) = size else {
-                self.0.locked().remove(&path);
+                self.noted.locked().remove(&path);
                 continue;
             };
             let known =
@@ -86,7 +95,7 @@ impl Growth {
                 known.facts.map_or(0, |facts| facts.size).max(known.stored)
             });
             if committed >= grown.size {
-                self.0.locked().remove(&path);
+                self.noted.locked().remove(&path);
                 if size > committed {
                     self.changed(&path, config.clock.now().into());
                 }
@@ -97,7 +106,7 @@ impl Growth {
 
     /// The files that have waited longer than `after`, if any.
     fn stall(&self, after: Duration) -> Option<CaptureStall> {
-        let noted = self.0.locked();
+        let noted = self.noted.locked();
         let waiting = || {
             noted
                 .iter()
@@ -154,6 +163,7 @@ impl Comparing {
         status: Arc<SharedLoopStatus>,
         stop: &Cancellation,
     ) -> std::io::Result<Self> {
+        growth.serve(reads);
         let stop = stop.child();
         let (wake, ended) = std::sync::mpsc::sync_channel(1);
         let stopped = stop.clone();
@@ -164,9 +174,8 @@ impl Comparing {
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
             ) && !stopped.is_cancelled()
             {
-                let compared = polylogue_store::cancellation::under(&stopped, || {
-                    growth.compare(&config, &reads)
-                });
+                let compared =
+                    polylogue_store::cancellation::under(&stopped, || growth.compare(&config));
                 // Without the archive's sizes nothing new is known.
                 if let Err(error) = compared {
                     if !failing && !stopped.is_cancelled() {
