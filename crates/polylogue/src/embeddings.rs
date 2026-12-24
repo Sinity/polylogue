@@ -486,6 +486,17 @@ impl Provider {
         format!("{}{dims}/document/unit", self.beginning(model))
     }
 
+    /// The models of the space and the chunk length: what a text's stored
+    /// chunks are looked up under, before the dimensions are known.
+    pub(crate) fn looked_up_under(&self) -> String {
+        let keys: Vec<String> = self
+            .space
+            .iter()
+            .map(|model| self.key_of(model, 0))
+            .collect();
+        format!("{} chunks:{CHUNK_CHARS}", keys.join(" "))
+    }
+
     #[cfg(test)]
     pub(crate) fn key(&self, dims: usize) -> String {
         self.key_of(&self.model, dims)
