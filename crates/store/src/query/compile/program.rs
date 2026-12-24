@@ -799,7 +799,11 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
+    pub(super) fn output_field(
+        &mut self,
+        scope: &RowContext,
+        field: &str,
+    ) -> Result<RowColumn, QueryError> {
         let (expression, kind) = self.expr(field, scope, 0)?;
         Ok(RowColumn {
             column: Column {

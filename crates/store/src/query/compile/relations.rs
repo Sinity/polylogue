@@ -508,6 +508,23 @@ impl<'q> RowsRead<'q> {
         read
     }
 
+    /// The columns of the one `fields` stage of a pipeline that otherwise
+    /// only sorts and cuts.
+    fn only_projection<'s>(
+        &self,
+        stages: &'s [Transform],
+    ) -> Option<&'s [query_language::ast::Column]> {
+        let index = match (self.projections.as_slice(), stages.len() - self.stages) {
+            ([index], 0) => *index,
+            ([], 1) => self.stages,
+            _ => return None,
+        };
+        match &stages[index].kind {
+            TransformKind::Fields { columns } => Some(columns),
+            _ => None,
+        }
+    }
+
     /// The cut, when a stage makes one.
     fn window(&self) -> Option<RowWindow> {
         let clamp = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
@@ -552,6 +569,35 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// The names a listing's `fields` would give for `columns`, when each is
+    /// a field of the unit under its own name and nothing else chose fields.
+    fn shown_fields(
+        &self,
+        selection: &Selection,
+        columns: &[query_language::ast::Column],
+    ) -> Option<Vec<String>> {
+        if selection.field_selection != FieldSelection::Default {
+            return None;
+        }
+        let mut trial = self.nested(self.text);
+        let scope = RowContext {
+            unit: selection.unit,
+            a: trial.fresh(),
+        };
+        let mut names: Vec<String> = Vec::with_capacity(columns.len());
+        for column in columns {
+            let Expression::Field { name } = &column.expression else {
+                return None;
+            };
+            let shown = trial.output_field(&scope, name).ok()?.column.name;
+            if column.column() != shown || names.contains(name) {
+                return None;
+            }
+            names.push(name.clone());
+        }
+        Some(names)
+    }
+
     pub(super) fn lower_selection(
         &mut self,
         bound: &QueryBinding,
@@ -570,10 +616,10 @@ impl<'a> Compiler<'a> {
         // where the order has one, and only the rows the cut keeps. They
         // are the answer itself when nothing follows them, and otherwise
         // the rows the stages after them read.
-        let read = if bound.source_condition.is_none()
+        let whole_rows = bound.source_condition.is_none()
             && selection.stages_from == first
-            && !selection.written.iter().any(contains_order)
-        {
+            && !selection.written.iter().any(contains_order);
+        let read = if whole_rows {
             RowsRead::of(&query.transforms[first..], |sort| {
                 self.sorts_by_unit_fields(selection.unit, sort)
             })
@@ -581,12 +627,30 @@ impl<'a> Compiler<'a> {
             RowsRead::default()
         };
         let read_stages: Vec<Transform> = read.sort.into_iter().cloned().collect();
+        // One selection of the unit's own fields beside them is what the
+        // listing's `fields` asks for, so its rows are read a page at a time.
+        let shown = if purpose.answer && whole_rows {
+            read.only_projection(&query.transforms[first..])
+                .and_then(|columns| self.shown_fields(selection, columns))
+        } else {
+            None
+        };
         if purpose.answer
-            && read.stages > 0
-            && read.projections.is_empty()
-            && first + read.stages == query.transforms.len()
+            && (shown.is_some()
+                || read.stages > 0
+                    && read.projections.is_empty()
+                    && first + read.stages == query.transforms.len())
         {
-            let mut relation = self.unit_relation(selection, &read_stages, purpose)?;
+            let shown = shown.map(|fields| Selection {
+                field_selection: FieldSelection::Fields(fields),
+                ..selection.clone()
+            });
+            let selected = shown.as_ref().unwrap_or(selection);
+            let mut relation = self.unit_relation(selected, &read_stages, purpose)?;
+            if shown.is_some() {
+                // The cells a stage made are kept with a result as they were.
+                self.current_fields = None;
+            }
             if let Some(window) = read.window() {
                 relation.cut(window);
             }
