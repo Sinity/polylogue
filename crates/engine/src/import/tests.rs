@@ -72,11 +72,10 @@ impl Engine {
         &self,
         input: &str,
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
-        let pending = self.reads.reader()?.pending_chains_for(
-            &[input],
-            crate::parser_versions(),
-            u64::MAX >> 1,
-        )?;
+        let pending = self
+            .reads
+            .reader()?
+            .pending_chains_for(&[input], crate::parser_versions())?;
         Ok(pending
             .into_iter()
             .find(|chain| chain.current)
