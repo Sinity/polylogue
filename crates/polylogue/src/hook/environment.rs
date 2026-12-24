@@ -88,29 +88,33 @@ fn repo_state(cwd: &Path, deadline: Instant) -> Result<Value, String> {
     git_status(cwd, deadline).map(|output| parse_status(&output))
 }
 
-/// `git status --porcelain=v2 -z --branch` in `cwd`, ended at `deadline`.
-fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    if Instant::now() >= deadline {
-        return Err("repository state: git did not answer before the deadline".into());
-    }
-    let mut child = Command::new("git")
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-        ])
-        .current_dir(cwd)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+/// Git run in `directory` for reading only: optional locks off, no input, its
+/// errors dropped, and none of the caller's variables that would point it at
+/// another repository.
+pub(crate) fn git_command(directory: &Path) -> std::process::Command {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("--no-optional-locks")
+        .current_dir(directory)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// `git status --porcelain=v2 -z --branch` in `cwd`, ended at `deadline`.
+fn git_status(cwd: &Path, deadline: Instant) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    if Instant::now() >= deadline {
+        return Err("repository state: git did not answer before the deadline".into());
+    }
+    let mut child = git_command(cwd)
+        .args(["status", "--porcelain=v2", "-z", "--branch"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("repository state: git: {error}"))?;
     let mut stdout = child.stdout.take().expect("piped stdout");

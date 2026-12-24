@@ -4,7 +4,7 @@ use polylogue_model::{
     Author,
     annotation::{AnnotationKind, NewAnnotation},
     authorship::{Authorship, Channel},
-    bundle::{Record, SelectionProof},
+    bundle::{BundleSelection, Record},
     user::UserWrite,
 };
 use polylogue_model::{
@@ -113,7 +113,7 @@ fn assert_single_object_run(d: &Daemon, reference: &str, begin: &ReadHeader) {
     assert_eq!(count[0]["n"], 1);
     let snapshot = begin.snapshot.as_ref().unwrap();
     assert!(
-        matches!(&snapshot.selection, SelectionProof::Fixed { references, .. }
+        matches!(&snapshot.selection, BundleSelection::Fixed { references, .. }
         if references == &[Reference::parse(reference).unwrap()])
     );
     let id = snapshot.execution.as_ref().expect("object read execution");

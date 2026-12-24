@@ -114,7 +114,7 @@ fn execute<T>(
             scope.check()?;
             let run_reference = Reference::Run(id.clone()).to_string();
             let snapshot = ReadSnapshot {
-                selection: SelectionProof::fixed(vec![reference.clone()])
+                selection: BundleSelection::fixed(vec![reference.clone()])
                     .map_err(Error::internal)?,
                 selector: request.target.clone(),
                 execution: Some(id.clone()),
