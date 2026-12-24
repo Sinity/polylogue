@@ -55,6 +55,11 @@ fn an_unreadable_event_coordinate_is_a_stored_value_failure() {
         let reader = pool.reader().unwrap();
         assert!(reader.event_record(&id).unwrap().is_some());
     }
+    let refused = conn
+        .execute("UPDATE event_parse SET source_start=-1", [])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("CHECK constraint failed"), "{refused}");
     conn.execute_batch("PRAGMA ignore_check_constraints=ON")
         .unwrap();
     conn.execute("UPDATE event_parse SET source_start=0,source_length=-1", [])

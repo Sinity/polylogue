@@ -1363,6 +1363,11 @@ impl IndexWriterThread {
         for owed in batch.owed {
             owed(Some(error));
         }
+        // Summaries in it are due again; no parse need follow to ask for them.
+        if !self.stop.is_cancelled() && !self.filling() {
+            self.summaries
+                .request(summary_thread::SummaryWaiter::Nobody);
+        }
     }
 
     /// A unit failed. One refused before it changed a row leaves the open
@@ -1384,6 +1389,7 @@ impl IndexWriterThread {
         let unit_rolled_back = crate::unit::take_rolled_back();
         if error.is_refusal() {
             facts::unit_refused();
+            crate::log!(info, "writer: {step} refused: {error}");
         }
         if self.index.is_autocommit()
             && let Some(batch) = self.batch.take()

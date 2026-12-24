@@ -869,3 +869,70 @@ fn the_writer_goes_on_after_the_hold() {
     assert!(facts().log.largest_log_bytes > LIMIT);
     reader.execute_batch("COMMIT").unwrap();
 }
+
+/// Whether `session`'s summaries are applied by what the writer does from
+/// here on by itself.
+fn summarized(w: &TestArchive, session: &str) -> bool {
+    let commits = w.writer.sender().completion_commits();
+    let index = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let due: bool = index
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM summary_pending p
+                               JOIN session s ON s.pk = p.session_pk WHERE s.native_id = ?1)",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if !due {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if commits.recv_timeout(left).is_err() {
+            return false;
+        }
+    }
+}
+
+/// The session a refused summary write leaves due has no other cause to be
+/// asked for.
+#[test]
+fn a_refused_summary_write_is_made_again_without_new_input() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let pending = group(&w, &["refused"]);
+    let before = facts().log.units_refused;
+    fault::arm("summary.before_apply", "", Action::Refuse, 0, 1);
+    for answer in w.writer.store_group(pending).unwrap() {
+        answer.unwrap();
+    }
+    let completed = summarized(&w, "refused");
+    fault::clear();
+    assert_eq!(facts().log.units_refused - before, 1);
+    assert!(completed, "the refused summaries are still due");
+}
+
+/// Summaries join the open batch, and one that rolls back takes them along.
+#[test]
+fn summaries_in_a_lost_batch_are_made_again_without_new_input() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    let second = group(&w, &["second"]);
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let written = w.writer.enqueue_group(second, Waits::Nobody).unwrap();
+    written.recv().unwrap();
+    summary.release();
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the summaries of the lost batch are still due");
+    assert_eq!(read(&w).len(), 1);
+}

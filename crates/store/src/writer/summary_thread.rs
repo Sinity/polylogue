@@ -261,6 +261,12 @@ impl BackgroundFailures {
     }
 }
 
+/// How long the worker waits to look again: until background changes have
+/// settled, twice as long after each pass in a row that failed.
+fn pause_after(failures: u32) -> std::time::Duration {
+    crate::summary::QUIET_FOR * (1 << failures.min(5))
+}
+
 impl Worker {
     fn run(
         &mut self,
@@ -268,10 +274,11 @@ impl Worker {
         large_requests: &Receiver<Vec<SummaryRequest>>,
     ) {
         let mut waiting_left = false;
+        let mut failures = 0;
         let mut cache_warm = false;
         loop {
-            let next = if waiting_left {
-                match requests.recv_timeout(crate::summary::QUIET_FOR) {
+            let next = if waiting_left || failures > 0 {
+                match requests.recv_timeout(pause_after(failures)) {
                     Ok(first) => Ok(first),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(SummaryWaiter::Nobody),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
@@ -323,6 +330,19 @@ impl Worker {
                             })
                             .unwrap_or(false))
             });
+            // The sessions a failed pass left stay due, and nothing else may
+            // ever ask for them again.
+            failures = match &result {
+                Err(_) if self.stopping.is_cancelled() => 0,
+                Err(error) => {
+                    crate::log!(
+                        warning,
+                        "summaries: a pass failed and is tried again: {error}"
+                    );
+                    failures + 1
+                }
+                Ok(_) => 0,
+            };
             cache_warm = self.conn.is_some();
             for waiting in waiting {
                 match waiting {
