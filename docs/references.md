@@ -41,8 +41,9 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 The shared `references::local` codec reads and writes these stored forms.
 Polylogue declares each kind's form and checks its domain, including typed
 provider IDs and run IDs, which kinds can hold a span, and which revisions
-and parts can be read. The shared global catalog retains its own
-locator normalization. In particular, a Polylogue `url:` retains the
+and parts can be read. The crate's `Object` reads and writes the global form
+of a Sinex reference, and refuses one with an `@` or `#`, which would name a
+revision or a place. A Polylogue `url:` retains the
 supplied link verbatim, and the tail of a Git `file:` reference keeps the
 commit and any line suffix spelling.
 
