@@ -187,6 +187,9 @@ impl Table {
             "shape": shape,
             "columns": self.columns,
             "rows": self.rows,
+            "output_metadata": {"basis": {
+                format!("program {}", self.origin.program.name): self.origin.program.blake3,
+            }},
         });
         if let Some(ids) = identities {
             body["identities"] = json!(ids);

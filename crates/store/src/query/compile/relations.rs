@@ -194,9 +194,91 @@ pub(super) struct Relation {
     /// a kept result's ordinal: the last term of the row identity, so cuts,
     /// sorts and pages keep every occurrence once.
     pub occurrence: Option<String>,
+    /// The saved result whose rows these are.
+    pub kept: Option<KeptRows>,
+}
+
+/// A saved result as one side of a `diff`.
+#[derive(Clone)]
+pub(super) struct KeptRows {
+    pub result: String,
+    /// The columns that name its groups.
+    pub keys: Vec<String>,
+    pub basis: std::collections::BTreeMap<String, String>,
+}
+
+use query_language::diff::CHANGED_FIELDS;
+
+/// What two saved results were computed under differently, in words.
+fn basis_note(after: &Relation, before: &Relation) -> Option<String> {
+    let (after, before) = match (&after.kept, &before.kept) {
+        (Some(after), Some(before)) => (after, before),
+        (None, None) => return None,
+        _ => {
+            return Some(
+                "only one side is a saved result: save both to see whether prices, wordings or derivations differ".into(),
+            );
+        }
+    };
+    if let Some(unrecorded) = [after, before]
+        .into_iter()
+        .find(|kept| kept.basis.is_empty())
+    {
+        return Some(format!(
+            "result:{} does not record what it was computed under",
+            unrecorded.result
+        ));
+    }
+    let names: std::collections::BTreeSet<&String> =
+        after.basis.keys().chain(before.basis.keys()).collect();
+    let differ: Vec<&str> = names
+        .into_iter()
+        .filter(|name| after.basis.get(*name) != before.basis.get(*name))
+        .map(String::as_str)
+        .collect();
+    Some(if differ.is_empty() {
+        "both results were computed under the same prices, wordings and derivations".into()
+    } else {
+        format!(
+            "the results were computed under different: {}",
+            differ.join(", ")
+        )
+    })
 }
 
 impl Relation {
+    /// The columns whose values say that a row here and a row of another
+    /// answer are the same row.
+    fn compared_by(&self, at: usize) -> Result<Vec<String>, QueryError> {
+        let Some(kept) = &self.kept else {
+            return Ok(self.identity_columns());
+        };
+        // The ordinal in the result tells occurrences apart, not rows.
+        if let RowKind::UnitRows { columns, .. } = &self.row_kind {
+            return Ok(columns.clone());
+        }
+        let keys: Option<Vec<String>> = kept
+            .keys
+            .iter()
+            .map(|name| self.column(name).map(|column| column.slot.clone()))
+            .collect();
+        keys.filter(|keys| !keys.is_empty() || self.shape == Shape::Summary)
+            .ok_or_else(|| QueryError::Invalid {
+                message: format!(
+                    "the rows of result:{} have nothing that names them, so they cannot be compared one by one",
+                    kept.result
+                ),
+                position: at,
+            })
+    }
+
+    fn identity_columns(&self) -> Vec<String> {
+        self.identity_order()
+            .into_iter()
+            .map(|key| key.column)
+            .collect()
+    }
+
     pub(super) fn new(rows: RowSql, unit: Unit, shape: Shape, row_kind: RowKind) -> Self {
         Self {
             rows,
@@ -208,6 +290,7 @@ impl Relation {
             sources: Vec::new(),
             open_fields: false,
             occurrence: None,
+            kept: None,
             main_time: None,
             count: None,
             members: None,
@@ -1858,27 +1941,26 @@ impl Compiler<'_> {
         let before_input = self.input(&mut before);
         let left_keys = relation.identity_order();
         let right_keys = before.identity_order();
-        if left_keys.len() != right_keys.len() || left_keys.is_empty() {
+        let compared = (relation.compared_by(at)?, before.compared_by(at)?);
+        let summaries = relation.shape == Shape::Summary && before.shape == Shape::Summary;
+        if compared.0.len() != compared.1.len() || (compared.0.is_empty() && !summaries) {
             return Err(QueryError::Invalid {
                 message: "diff requires the same row identity on both sides".into(),
                 position: at,
             });
         }
-        let join = left_keys
+        self.notes.extend(basis_note(relation, &before));
+        let matching: Vec<String> = compared
+            .0
             .iter()
-            .zip(&right_keys)
-            .map(|(left, right)| {
-                format!(
-                    "a.{} IS b.{}",
-                    column_sql(&left.column),
-                    column_sql(&right.column)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
+            .zip(&compared.1)
+            .map(|(left, right)| format!("a.{} IS b.{}", column_sql(left), column_sql(right)))
+            .collect();
+        let join = and_all(&matching);
         let ordinal = self.slot();
         let previous = self.slot();
         let change = self.slot();
+        let changed_fields = self.slot();
         let after_rows = format!(
             "SELECT r.*, row_number() OVER (ORDER BY {}) AS {ordinal} FROM {after_input} r",
             relation_order(&relation.order),
@@ -1887,11 +1969,14 @@ impl Compiler<'_> {
             "SELECT r.*, row_number() OVER (ORDER BY {}) AS {previous} FROM {before_input} r",
             relation_order(&before.order),
         );
-        // The public relation carries rows that entered, left, or changed rank.
+        // The public relation carries rows that entered, left, or changed in
+        // a value or in rank.
         relation
             .columns
-            .retain(|column| !matches!(column.name.as_str(), "change" | "old_rank" | "new_rank"));
+            .retain(|column| !query_language::diff::FIELDS.contains(&column.name.as_str()));
         let mut values = vec![];
+        // By name, the order `changed_fields` lists them in.
+        let mut differing = std::collections::BTreeMap::new();
         let mut evidence_slots = Vec::new();
         for column in &relation.columns {
             let left = column_sql(&column.slot);
@@ -1901,6 +1986,11 @@ impl Compiler<'_> {
                 Some(right) => {
                     let right_value =
                         before.display_column_on(self, right, column.kind, at, "b")?;
+                    let differs = format!(
+                        "CASE WHEN ({left_value}) IS NOT ({right_value}) THEN ', {}' ELSE '' END",
+                        column.name.replace('\'', "''")
+                    );
+                    differing.insert(column.name.clone(), differs);
                     format!(
                         "CASE WHEN a.{ordinal} IS NULL THEN {right_value} ELSE {left_value} END"
                     )
@@ -1937,11 +2027,23 @@ impl Compiler<'_> {
                 "CASE WHEN a.{ordinal} IS NULL THEN b.{right} ELSE a.{left} END AS {left}"
             ));
         }
-        values.push(format!("CASE WHEN a.{ordinal} IS NULL THEN 'left' WHEN b.{previous} IS NULL THEN 'joined' ELSE 'moved' END AS {change}"));
+        let mut differing: Vec<String> = differing.into_values().collect();
+        if differing.is_empty() {
+            differing.push("''".into());
+        }
+        values.push(format!(
+            "CASE WHEN a.{ordinal} IS NOT NULL AND b.{previous} IS NOT NULL THEN nullif(substr({}, 3), '') END AS {changed_fields}",
+            differing.join(" || ")
+        ));
         values.push(format!("a.{ordinal} AS {ordinal}"));
         values.push(format!("b.{previous} AS {previous}"));
         let changes = format!(
-            "WITH after_rows AS ({after_rows}), before_rows AS ({before_rows}) SELECT {} FROM after_rows a FULL OUTER JOIN before_rows b ON {join} WHERE a.{ordinal} IS NULL OR b.{previous} IS NULL OR a.{ordinal} != b.{previous} ORDER BY coalesce(a.{ordinal}, b.{previous})",
+            "WITH after_rows AS ({after_rows}), before_rows AS ({before_rows}), \
+             compared AS (SELECT {} FROM after_rows a FULL OUTER JOIN before_rows b ON {join}) \
+             SELECT c.*, CASE WHEN {ordinal} IS NULL THEN 'left' WHEN {previous} IS NULL THEN 'joined' \
+             WHEN {changed_fields} IS NOT NULL THEN 'changed' ELSE 'moved' END AS {change} FROM compared c \
+             WHERE {ordinal} IS NULL OR {previous} IS NULL OR {changed_fields} IS NOT NULL OR {ordinal} != {previous} \
+             ORDER BY coalesce({ordinal}, {previous})",
             values.join(", ")
         );
         let changes = self.set_rows(relation, changes);
@@ -1951,6 +2053,7 @@ impl Compiler<'_> {
         }
         for (name, slot, kind) in [
             ("change", change, ColKind::Text),
+            (CHANGED_FIELDS, changed_fields, ColKind::Text),
             ("new_rank", ordinal.clone(), ColKind::Number),
             ("old_rank", previous, ColKind::Number),
         ] {

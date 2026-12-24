@@ -120,7 +120,7 @@ struct Construct {
 
 ### Citation and figures
 
-- A saved result records the query hash, resolved bounds, rows and the version of every derivation it read. Reading it later shows "computed under prices `<hash>`, now `<hash>`" when they differ.
+- A saved result records the query hash, resolved bounds, rows and the version of every derivation it read. Two saved results compared with `| diff` name which of these differ ([studies.md](studies.md#comparing-results)).
 - A **figure** is a saved `| measure` or `| agg` query with a declared denominator query ([saved-queries.md](saved-queries.md#figures)).
 - Every figure a measure or report returns names its definition (measure or pipeline text), population, unit, and its unknown, partial, pending and untimed counts.
 

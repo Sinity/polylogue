@@ -267,7 +267,12 @@ pub(crate) fn bound_output_metadata(
             }
             TransformKind::Diff { .. } => {
                 let after = &typing.transforms[index].after;
-                for name in ["change", "old_rank", "new_rank"] {
+                for name in [
+                    "change",
+                    query_language::diff::CHANGED_FIELDS,
+                    "old_rank",
+                    "new_rank",
+                ] {
                     if let Some(info) = after.field(name) {
                         schema.fields.push(output_field(info));
                     }

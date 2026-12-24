@@ -521,7 +521,7 @@ fn diff_normalizes_removed_duration_values_without_changing_identity_rank_or_tim
 }
 
 #[test]
-fn diff_moved_rows_keep_after_values_and_unknowns_over_before_values() {
+fn diff_changed_rows_keep_after_values_and_unknowns_over_before_values() {
     let archive = mixed_duration_archive();
     let reads = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = reads.reader().unwrap();
@@ -529,8 +529,8 @@ fn diff_moved_rows_keep_after_values_and_unknowns_over_before_values() {
     assert_eq!(
         read(&reader, text),
         [
-            json!({"id":"claude-code:mixed-duration-c1", "d":null, "change":"moved", "old_rank":1, "new_rank":2}),
-            json!({"id":"claude-code:mixed-duration-c2", "d":2_500, "change":"moved", "old_rank":2, "new_rank":1}),
+            json!({"id":"claude-code:mixed-duration-c1", "d":null, "change":"changed", "old_rank":1, "new_rank":2}),
+            json!({"id":"claude-code:mixed-duration-c2", "d":2_500, "change":"changed", "old_rank":2, "new_rank":1}),
         ]
     );
 }

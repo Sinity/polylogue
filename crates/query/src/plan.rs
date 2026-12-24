@@ -51,6 +51,12 @@ impl Plan {
         let produced = self.output_schema()?;
         crate::compile::schema::relation_scope(&self.expanded, &produced)
     }
+    /// This plan with the asked fields its reader wants as columns: the
+    /// query, and so its identity, stay the same.
+    pub fn with_columns(mut self, asked: crate::asked::AskedFields) -> Result<Self, QueryError> {
+        crate::asked::merge(&mut self.bindings.asked, asked)?;
+        Ok(self)
+    }
     pub fn bindings(&self) -> &Bindings {
         &self.bindings
     }
