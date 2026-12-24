@@ -64,7 +64,7 @@ fn repeated_contents_keep_each_chain_and_its_statements() {
     }
     check(FileCase {
         files: &files,
-        schedules: Schedules::Also(&[Schedule {
+        schedules: Schedules::Saved(&[Schedule {
             chunk: WHOLE_FILES,
             steps,
         }]),
@@ -148,7 +148,7 @@ fn a_reverted_file_that_grows_shows_every_branch() {
     }
     check(FileCase {
         files: &files,
-        schedules: Schedules::Also(&[Schedule {
+        schedules: Schedules::Saved(&[Schedule {
             chunk: WHOLE_FILES,
             steps,
         }]),

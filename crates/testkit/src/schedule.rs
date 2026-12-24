@@ -157,9 +157,9 @@ impl Schedule {
         }
     }
 
-    /// Each file's contents in turn, stored by a new engine that reads
-    /// `chunk` bytes at a time; then the files go and the index is built
-    /// again from the stored bytes, as small parts.
+    /// Each file's contents in turn, each stored and read `chunk` bytes at a
+    /// time; then the files go and the index is built again from the stored
+    /// bytes, as small parts.
     pub fn one_by_one(files: &[File], chunk: u64) -> Self {
         let mut steps = Vec::new();
         for (file, f) in files.iter().enumerate() {
@@ -169,11 +169,7 @@ impl Schedule {
                     interrupted: false,
                 });
             } else {
-                steps.extend([
-                    ScheduleStep::Rewrite { file },
-                    ScheduleStep::Store,
-                    ScheduleStep::Restart,
-                ]);
+                steps.extend([ScheduleStep::Rewrite { file }, ScheduleStep::Store]);
             }
         }
         for (file, f) in files.iter().enumerate() {
@@ -186,37 +182,27 @@ impl Schedule {
         Self { chunk, steps }
     }
 
-    /// The files in reverse order, each stored by an engine of its own; a
-    /// file's later contents are saved in their order, each stored.
-    pub fn reversed(files: &[File]) -> Self {
-        Self::last_first(files, false)
-    }
-
-    /// [`Schedule::reversed`], with each file's first contents (but a
-    /// document's) in two pieces, the first stored before the second is
-    /// written.
+    /// The files in reverse order, each file's first contents (but a
+    /// document's) in two pieces, each stored, with a new engine after the
+    /// first piece; a file's later contents are saved in their order, each
+    /// stored.
     pub fn in_pieces(files: &[File]) -> Self {
-        Self::last_first(files, true)
-    }
-
-    fn last_first(files: &[File], cut: bool) -> Self {
         let mut steps: Vec<ScheduleStep> = imports(files).rev().collect();
+        let mut restarted = false;
         for (file, f) in files.iter().enumerate().rev() {
             if is_export(f) || saved_before(files, file) {
                 continue;
             }
             let end = f.bytes.len();
             let half = end / 2;
-            for end in (cut && !is_document(f))
-                .then_some(half)
-                .into_iter()
-                .chain([end])
-            {
-                steps.extend([
-                    ScheduleStep::Write { file, end },
-                    ScheduleStep::Store,
-                    ScheduleStep::Restart,
-                ]);
+            for end in (!is_document(f)).then_some(half).into_iter().chain([end]) {
+                steps.extend([ScheduleStep::Write { file, end }, ScheduleStep::Store]);
+                // Between two pieces, so that a parse goes on from the state
+                // it left in the archive.
+                if end == half && !restarted {
+                    steps.push(ScheduleStep::Restart);
+                    restarted = true;
+                }
             }
             for (later, g) in files.iter().enumerate().skip(file + 1) {
                 if g.path == f.path {

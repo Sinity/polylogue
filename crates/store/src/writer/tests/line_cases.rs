@@ -3,7 +3,7 @@
 use super::*;
 use crate::Reader;
 use crate::fixture::arrivals::{
-    Case, Input, Part, World, check, input, sorting_before, sources, states,
+    Case, Input, Part, Shows, World, check, input, numbered, sorting_before, sources, states,
 };
 use crate::fixture::writer::{event, result_block, shell_block};
 use polylogue_model::bundle::ShownBlocks;
@@ -58,20 +58,22 @@ fn world(inputs: Vec<Input>) -> World {
     }
 }
 
-fn lines(reader: &Reader<'_>) -> Vec<IndexEntry> {
-    reader.item_index(&sid("s")).unwrap().unwrap().entries
+fn lines(reader: &Reader<'_>, session: &str) -> Vec<IndexEntry> {
+    reader.item_index(&sid(session)).unwrap().unwrap().entries
 }
 
 /// The messages and events the transcript lists, in its order.
-fn units(reader: &Reader<'_>) -> Vec<String> {
-    let units = lines(reader).into_iter().filter_map(|line| match line.key {
-        EntryKey::Message {
-            message,
-            block: None,
-        } => Some(message.native().to_string()),
-        EntryKey::Message { .. } => None,
-        EntryKey::Event { event } => Some(event),
-    });
+fn units(reader: &Reader<'_>, session: &str) -> Vec<String> {
+    let units = lines(reader, session)
+        .into_iter()
+        .filter_map(|line| match line.key {
+            EntryKey::Message {
+                message,
+                block: None,
+            } => Some(message.native().to_string()),
+            EntryKey::Message { .. } => None,
+            EntryKey::Event { event } => Some(event),
+        });
     units.collect()
 }
 
@@ -112,7 +114,8 @@ fn a_changed_event_shows_its_new_statement_in_its_new_place() {
         after: Some(MessageId::parse(&format!("claude-code:{name}")).unwrap()),
         ..event
     };
-    for (name, before, after, last) in [
+    let mut variants: Vec<(_, Shows)> = Vec::new();
+    for (n, (name, before, after, last)) in [
         (
             "data",
             observed(),
@@ -164,7 +167,10 @@ fn a_changed_event_shows_its_new_statement_in_its_new_place() {
             boundary("microcompaction", removed("call-b")),
             "next",
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let stating = |event: &Event| {
             let messages = vec![said("anchor", 1_000), said("next", 2_000)];
             vec![with_event(part(messages), "changed", event.clone())]
@@ -173,19 +179,26 @@ fn a_changed_event_shows_its_new_statement_in_its_new_place() {
             older: Some(stating(&before)),
             ..live("events", stating(&after))
         };
-        check(&Case::new(name, world(vec![input]), move |r| {
-            let found = r.event_record("changed").unwrap().unwrap().event;
-            assert_eq!(found, after);
-            assert_eq!(units(r).last().unwrap(), last);
-            let line = lines(r).into_iter().find(|line| line.event_kind.is_some());
+        let input = input.numbered(n);
+        let after = input.parts[0].stated.events[0].event.clone();
+        let shows = move |r: &Reader<'_>| {
+            let (session, changed) = (numbered("s", n), numbered("changed", n));
+            let found = r.event_record(&changed).unwrap().unwrap().event;
+            assert_eq!(found, after, "{name}");
+            assert_eq!(*units(r, &session).last().unwrap(), numbered(last, n));
+            let line = lines(r, &session)
+                .into_iter()
+                .find(|line| line.event_kind.is_some());
             let line = line.unwrap();
             assert_eq!(line.event_kind.as_deref(), Some(after.kind.as_str()));
             assert_eq!(
                 line.compaction.map(|boundary| boundary.pre_tokens),
                 (name == "compaction").then_some(Some(222))
             );
-        }));
+        };
+        variants.push((vec![input], Box::new(shows)));
     }
+    check(&Case::variants("an event stated otherwise", variants));
 }
 
 /// An event takes the position of the message it follows from the input
@@ -270,7 +283,8 @@ fn events_stand_by_their_message_or_their_time() {
         text: "late".into(),
     }];
     let exported = part(vec![exported]);
-    for (name, messages, pages, expected) in [
+    let mut variants: Vec<(_, Shows)> = Vec::new();
+    for (n, (name, messages, pages, expected)) in [
         (
             "the followed message is not stated",
             vec![opening()],
@@ -318,13 +332,20 @@ fn events_stand_by_their_message_or_their_time() {
             ]
             .to_vec(),
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut inputs = vec![live("messages", messages), live("events", vec![events()])];
         inputs.extend(pages.then(page));
-        check(&Case::new(name, world(inputs), move |r| {
-            assert_eq!(units(r), expected);
-        }));
+        let inputs = inputs.into_iter().map(|input| input.numbered(n)).collect();
+        let shows = move |r: &Reader<'_>| {
+            let expected: Vec<_> = expected.iter().map(|name| numbered(name, n)).collect();
+            assert_eq!(units(r, &numbered("s", n)), expected, "{name}");
+        };
+        variants.push((inputs, Box::new(shows)));
     }
+    check(&Case::variants("events of a session", variants));
 }
 
 /// A message that holds some blocks of a longer one lists a line for each,
@@ -371,8 +392,8 @@ fn a_sparse_message_lists_its_blocks_by_their_place_in_the_whole() {
         "a sparse append",
         world(vec![live("messages", vec![opening, appended])]),
         move |r| {
-            assert_eq!(units(r), ["turn", "sparse", "hook"]);
-            let lines = lines(r);
+            assert_eq!(units(r, "s"), ["turn", "sparse", "hook"]);
+            let lines = lines(r, "s");
             assert_eq!(lines.len(), 7);
             let found: Vec<_> = lines[2..6]
                 .iter()
@@ -447,7 +468,8 @@ fn a_message_with_two_replies_is_a_branch_point() {
     let mut corrected = vec![opening("root, corrected"), chain()];
     let third = part(vec![reply("last-reply", "root", 6_000)]);
     corrected[1].stated.messages.extend(third.stated.messages);
-    for (name, older, parts, text, messages) in [
+    let mut variants: Vec<(_, Shows)> = Vec::new();
+    for (n, (name, older, parts, text, messages)) in [
         ("one reply", None, vec![opening("root")], "root", 2),
         ("a second reply", None, first(), "root", 130),
         (
@@ -457,21 +479,30 @@ fn a_message_with_two_replies_is_a_branch_point() {
             "root, corrected",
             131,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let source = Input {
             older,
             ..live("replies", parts)
         };
-        check(&Case::new(name, world(vec![source]), move |r| {
-            let lines = lines(r);
+        let shows = move |r: &Reader<'_>| {
+            let session = numbered("s", n);
+            let lines = lines(r, &session);
             // A header and a text for each message.
-            assert_eq!(lines.len(), 2 * messages);
-            assert_eq!(units(r)[..2], ["root", "old-tail"]);
-            let root = r.messages(&sid("s"), false).unwrap().remove(0);
+            assert_eq!(lines.len(), 2 * messages, "{name}");
+            assert_eq!(
+                units(r, &session)[..2],
+                ["root", "old-tail"].map(|name| numbered(name, n))
+            );
+            let root = r.messages(&sid(&session), false).unwrap().remove(0);
             assert_eq!(root.text(), text);
             assert_eq!(lines[0].at, Some(1_000));
             assert_eq!(lines[0].branch_point, messages > 2);
             assert!(!lines[2].branch_point);
-        }));
+        };
+        variants.push((vec![source.numbered(n)], Box::new(shows)));
     }
+    check(&Case::variants("replies to one message", variants));
 }

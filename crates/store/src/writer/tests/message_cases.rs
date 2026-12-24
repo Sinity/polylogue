@@ -4,8 +4,8 @@
 use super::*;
 use crate::Reader;
 use crate::fixture::arrivals::{
-    Case, Input, Op, Orders, Part, Rewritten, World, check, input, part, sorting_before, sources,
-    states, texts,
+    Case, Input, Op, Orders, Part, Rewritten, Shows, World, check, input, message_numbered,
+    numbered, part, sorting_before, sources, states, texts,
 };
 use polylogue_model::bundle::ShownBlocks;
 use polylogue_model::{IdKind, Precision, TimeQuality};
@@ -64,6 +64,24 @@ fn shown(reader: &Reader<'_>, session: &str) -> Vec<Message> {
 
 fn ids(messages: &[Message]) -> Vec<&str> {
     messages.iter().map(|m| m.id.native().as_str()).collect()
+}
+
+/// These inputs and what they show, as variant `n` of a case.
+fn variant(
+    n: usize,
+    inputs: Vec<Input>,
+    shows: impl Fn(&Reader<'_>) + 'static,
+) -> (Vec<Input>, Shows) {
+    let inputs = inputs.into_iter().map(|input| input.numbered(n)).collect();
+    (inputs, Box::new(shows))
+}
+
+/// [`sources`] of a message of variant `n`, by the names the variant's
+/// inputs are written with.
+fn sources_in(reader: &Reader<'_>, message: &str, n: usize) -> Vec<String> {
+    let lines = sources(reader, &numbered(message, n));
+    let plain = lines.iter().map(|line| line.replace(&numbered("", n), ""));
+    plain.collect()
 }
 
 /// The live statement is shown over a capture's; a message one input states
@@ -311,7 +329,7 @@ fn repeated_inputs_hand_over_when_the_shown_ones_withdraw() {
             }
         });
         let all = withdrawn.is_empty();
-        check(&Case::new("seven inputs", world(inputs.into()), move |r| {
+        let shows = move |r: &Reader<'_>| {
             let (order, source) = if all {
                 (["second", "first"], "a ")
             } else {
@@ -319,7 +337,11 @@ fn repeated_inputs_hand_over_when_the_shown_ones_withdraw() {
             };
             assert_eq!(texts(r, "claude-code:s")[..2], order);
             assert!(sources(r, "claude-code:a")[0].starts_with(source));
-        }));
+        };
+        check(&Case {
+            restarts: true,
+            ..Case::new("seven inputs", world(inputs.into()), shows)
+        });
     }
 }
 
@@ -339,7 +361,11 @@ fn a_repeat_and_a_late_ancestor_decide_place_and_parent_while_they_are_stated() 
         edge.parent = Some(id("p"));
         edge
     };
-    for (repeats, edges) in [(false, false), (true, true), (false, true)] {
+    let mut variants = Vec::new();
+    for (n, (repeats, edges)) in [(false, false), (true, true), (false, true)]
+        .into_iter()
+        .enumerate()
+    {
         let while_stated = |stated: bool, name, route, message: Message| {
             let whole = in_s(vec![message]);
             if stated {
@@ -361,17 +387,20 @@ fn a_repeat_and_a_late_ancestor_decide_place_and_parent_while_they_are_stated() 
             while_stated(repeats, "a-repeat", Route::Live, reply("p")),
             while_stated(edges, "ancestry", Route::Recorded, edge()),
         ];
-        check(&Case::new("repeat and ancestor", world(inputs), move |r| {
-            let messages = shown(r, "claude-code:s");
+        let reply = ["p", "q"].map(|parent| message_numbered(reply(parent), n));
+        variants.push(variant(n, inputs, move |r| {
+            let messages = shown(r, &numbered("claude-code:s", n));
             let order = if repeats {
                 ["reply", "marker", "p", "q"]
             } else {
                 ["marker", "p", "reply", "q"]
             };
-            assert_eq!(ids(&messages), order);
-            let parent = if edges { "q" } else { "p" };
-            let found = messages.iter().find(|m| m.id == id("reply"));
-            assert_eq!(found, Some(&reply(parent)));
+            assert_eq!(ids(&messages), order.map(|name| numbered(name, n)));
+            let expected = &reply[usize::from(edges)];
+            assert_eq!(
+                messages.iter().find(|m| m.id == expected.id),
+                Some(expected)
+            );
             let competing = if edges {
                 "competing 20..25 parent"
             } else {
@@ -382,9 +411,10 @@ fn a_repeat_and_a_late_ancestor_decide_place_and_parent_while_they_are_stated() 
             } else {
                 vec!["z-original 30..35 shown", competing]
             };
-            assert_eq!(sources(r, "claude-code:reply"), expected);
+            assert_eq!(sources_in(r, "claude-code:reply", n), expected);
         }));
     }
+    check(&Case::variants("repeat and ancestor", variants));
 }
 
 /// A compaction file that holds the finished form of a streaming answer
@@ -444,7 +474,8 @@ fn a_compaction_completes_only_the_answer_it_continues() {
         part
     };
     let another = |part: Part| crate::fixture::arrivals::input("another", Route::Live, vec![part]);
-    for (name, parent, replays, supplied) in [
+    let mut variants = Vec::new();
+    for (n, (name, parent, replays, supplied)) in [
         (
             "extended text",
             true,
@@ -512,7 +543,10 @@ fn a_compaction_completes_only_the_answer_it_continues() {
             vec![once(vec![whole(&extended)], input(dropped()))],
             None,
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut main = call.clone();
         main.parent = parent.then(|| id("a"));
         let mut result = prompt("result", "", 3_000);
@@ -539,41 +573,49 @@ fn a_compaction_completes_only_the_answer_it_continues() {
         )];
         let compactions = replays.len();
         inputs.extend(replays);
-        let supplier = supplied.unwrap_or(&main).clone();
+        let supplier = message_numbered(supplied.unwrap_or(&main).clone(), n);
+        let parent_shown = main.parent.is_some().then(|| id(&numbered("a", n)));
         let promoted = supplied.is_some();
         let calls_twice = name == "another block";
-        check(&Case::new(name, world(inputs), move |r| {
-            let messages = shown(r, "claude-code:s");
-            assert_eq!(ids(&messages), ["a", "call", "result"]);
+        variants.push(variant(n, inputs, move |r| {
+            let named = |name: &str| numbered(name, n);
+            let messages = shown(r, &named("claude-code:s"));
+            assert_eq!(ids(&messages), ["a", "call", "result"].map(named), "{name}");
             assert_eq!(messages[0].prompt_kind, Some(PromptKind::Prose));
             let answer = &messages[1];
-            assert_eq!(answer.parent, main.parent);
+            assert_eq!(answer.parent, parent_shown);
             assert_eq!(answer.blocks, supplier.blocks);
             assert_eq!(answer.stop_reason, supplier.stop_reason);
             assert_eq!(answer.model, supplier.model);
             assert_eq!(answer.usage, supplier.usage);
-            assert_eq!(ids(&shown(r, "claude-code:replay")), ["replay-root"]);
+            assert_eq!(
+                ids(&shown(r, &named("claude-code:replay"))),
+                [named("replay-root")]
+            );
             let on_path = r
                 .query(
-                    "SELECT id FROM message WHERE on_active_path=1 ORDER BY id",
+                    &format!(
+                        "SELECT id FROM message WHERE on_active_path=1 AND id LIKE '%{}' ORDER BY id",
+                        named("")
+                    ),
                     &[],
                 )
                 .unwrap();
-            let path = ["a", "call", "result"].map(|name| json!({"id": id(name)}));
+            let path = ["a", "call", "result"].map(|name| json!({"id": id(&named(name))}));
             assert_eq!(on_path, path[usize::from(!parent)..]);
-            let result = r.message_tool_pair(&id("call"), 0).unwrap().unwrap().result;
-            assert_eq!(result.unwrap().source.message, Some(id("result")));
-            let second = r.message_tool_pair(&id("call"), 2).unwrap();
+            let result = r.message_tool_pair(&answer.id, 0).unwrap().unwrap().result;
+            assert_eq!(result.unwrap().source.message, Some(id(&named("result"))));
+            let second = r.message_tool_pair(&answer.id, 2).unwrap();
             assert_eq!(second.is_some(), calls_twice);
             let withdrawn = name == "the completion withdrawn";
             let in_progress = r
                 .query(
-                    "SELECT in_progress FROM message WHERE id='claude-code:call'",
+                    &format!("SELECT in_progress FROM message WHERE id='{}'", answer.id),
                     &[],
                 )
                 .unwrap();
             assert_eq!(in_progress[0]["in_progress"], i64::from(withdrawn));
-            let shown_from = sources(r, "claude-code:call");
+            let shown_from = sources_in(r, "claude-code:call", n);
             if promoted {
                 assert_eq!(shown_from[0], "compaction-log 30..35 shown");
                 let kept = if parent { " parent" } else { "" };
@@ -589,6 +631,7 @@ fn a_compaction_completes_only_the_answer_it_continues() {
             assert_eq!(shown_from.len(), stated);
         }));
     }
+    check(&Case::variants("compactions of an answer", variants));
 }
 
 const SHARED_NODE: &str = "chatgpt:shared";
@@ -675,7 +718,8 @@ fn a_message_older_than_the_branch_belongs_to_the_original() {
         again
     };
     let both = ["branch 10..15 shown", "original 10..15 model"];
-    for (name, branches, owner, resolved, from) in [
+    let mut variants = Vec::new();
+    for (n, (name, branches, owner, resolved, from)) in [
         (
             "branch alone resolves nothing",
             vec![branch(1)],
@@ -736,23 +780,40 @@ fn a_message_older_than_the_branch_belongs_to_the_original() {
             false,
             vec!["original 10..15 shown"],
         ),
-    ] {
+        (
+            "the original has not arrived",
+            vec![branch(1)],
+            "branch",
+            false,
+            vec!["branch 10..15 shown"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut owned = stated("original");
         owned.model = Some("source-model".into());
         let mut inputs = branches;
-        inputs.push(chatgpt(
-            "original",
-            Route::Capture,
-            vec![states(vec![conversation("original", Some(0))], vec![owned])],
-        ));
-        let case = Case::new(name, world(inputs), move |r| {
-            let shared = MessageId::parse(SHARED_NODE).unwrap();
-            let messages = shown(r, &format!("chatgpt:{owner}"));
+        let arrived = name != "the original has not arrived";
+        if arrived {
+            inputs.push(chatgpt(
+                "original",
+                Route::Capture,
+                vec![states(vec![conversation("original", Some(0))], vec![owned])],
+            ));
+        }
+        variants.push(variant(n, inputs, move |r| {
+            let named = |name: &str| numbered(name, n);
+            let shared = MessageId::parse(&named(SHARED_NODE)).unwrap();
+            let messages = shown(r, &named(&format!("chatgpt:{owner}")));
             let message = messages.iter().find(|m| m.id == shared).unwrap();
-            assert_eq!(message.text(), "same words");
-            assert_eq!(message.model.as_deref(), Some("source-model"));
-            assert_eq!(message.parent, resolved.then(parent));
-            assert_eq!(sources(r, SHARED_NODE), from);
+            assert_eq!(message.text(), "same words", "{name}");
+            assert_eq!(message.model.as_deref(), arrived.then_some("source-model"));
+            let parent = MessageId::parse(&named("chatgpt:parent")).unwrap();
+            if arrived {
+                assert_eq!(message.parent, resolved.then_some(parent));
+            }
+            assert_eq!(sources_in(r, SHARED_NODE, n), from);
             if owner == "branch" || from.len() == 1 {
                 return;
             }
@@ -760,24 +821,24 @@ fn a_message_older_than_the_branch_belongs_to_the_original() {
             // which the branch inherits.
             for (name, inherited) in [("original", false), ("branch", true)] {
                 let mut stated = Vec::new();
-                r.select_messages(&SessionId::parse(&format!("chatgpt:{name}")).unwrap(), true)
-                    .unwrap()
-                    .visit_with_sources(Default::default(), |message, parse| {
-                        if message.id == shared {
-                            stated.push((message.session, message.model, parse.inherited));
-                        }
-                        std::ops::ControlFlow::Continue(())
-                    })
-                    .unwrap();
-                let branch = SessionId::parse("chatgpt:branch").unwrap();
+                r.select_messages(
+                    &SessionId::parse(&named(&format!("chatgpt:{name}"))).unwrap(),
+                    true,
+                )
+                .unwrap()
+                .visit_with_sources(Default::default(), |message, parse| {
+                    if message.id == shared {
+                        stated.push((message.session, message.model, parse.inherited));
+                    }
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+                let branch = SessionId::parse(&named("chatgpt:branch")).unwrap();
                 assert_eq!(stated, [(branch, None, inherited)]);
             }
-        });
-        // Until the original arrives the message is the branch's own.
-        check(&case.after(&[part(0, 0)], |r| {
-            assert_eq!(texts(r, "chatgpt:branch"), ["same words"]);
         }));
     }
+    check(&Case::variants("a branch and its original", variants));
 }
 
 /// Two conversations of one input state a message with different words;
@@ -800,22 +861,25 @@ fn a_joint_input_withdraws_each_conversations_statement_alone() {
             .retain(|row| kept.contains(&row.message.session.native().as_str()));
         part
     };
-    for (kept, from) in [
+    let mut variants = Vec::new();
+    for (n, (kept, from)) in [
         ("original", "both 10..15 shown"),
         ("branch", "both 20..25 shown"),
-    ] {
-        check(&Case::new(
-            "one of two statements stays",
-            world(vec![once(
-                vec![reading(&["original", "branch"])],
-                chatgpt("both", Route::Live, vec![reading(&[kept])]),
-            )]),
-            move |r| {
-                assert_eq!(texts(r, &format!("chatgpt:{kept}")), [kept]);
-                assert_eq!(sources(r, SHARED_NODE), [from]);
-            },
-        ));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let both = once(
+            vec![reading(&["original", "branch"])],
+            chatgpt("both", Route::Live, vec![reading(&[kept])]),
+        );
+        variants.push(variant(n, vec![both], move |r| {
+            let kept_in = numbered(&format!("chatgpt:{kept}"), n);
+            assert_eq!(texts(r, &kept_in), [kept]);
+            assert_eq!(sources_in(r, SHARED_NODE, n), [from]);
+        }));
     }
+    check(&Case::variants("one of two statements stays", variants));
 }
 
 /// In a joint export the conversations that state a message without content
@@ -854,7 +918,8 @@ fn a_joint_exports_empty_statements_lend_their_fields() {
     };
     let timed = "import 20..25 model time usage";
     let model = "import 20..25 model";
-    for (name, older, part, time, lends, from) in [
+    let mut variants = Vec::new();
+    for (n, (name, older, part, time, lends, from)) in [
         (
             "one lender",
             None,
@@ -895,13 +960,17 @@ fn a_joint_exports_empty_statements_lend_their_fields() {
             true,
             vec!["import 20..25 usage", "import 30..35 model"],
         ),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let export = Input {
             older: older.map(|part| vec![part]),
             ..chatgpt("x", Route::Export, vec![part])
         };
-        check(&Case::new(name, world(vec![export]), move |r| {
-            let mut expected = body();
+        let body = message_numbered(body(), n);
+        variants.push(variant(n, vec![export], move |r| {
+            let mut expected = body.clone();
             if let Some(time) = time {
                 expected.at = Timestamp::from_unix_ms(time);
                 expected.at_quality = TimeQuality::Intrinsic;
@@ -911,180 +980,157 @@ fn a_joint_exports_empty_statements_lend_their_fields() {
                 expected.model = Some("second".into());
                 expected.usage.output = Some(17);
             }
-            assert_eq!(shown(r, "chatgpt:original"), [expected]);
             assert_eq!(
-                sources(r, SHARED_NODE),
+                shown(r, &numbered("chatgpt:original", n)),
+                [expected],
+                "{name}"
+            );
+            assert_eq!(
+                sources_in(r, SHARED_NODE, n),
                 [vec!["import 10..15 shown"], from.clone()].concat()
             );
-            let id = MessageId::parse(SHARED_NODE).unwrap();
-            let (stated, _) = r.message_with_block_selection(&id).unwrap().unwrap();
-            assert_eq!(stated, body());
+            let (stated, _) = r.message_with_block_selection(&body.id).unwrap().unwrap();
+            assert_eq!(stated, body);
         }));
     }
+    check(&Case::variants("lenders of a joint export", variants));
 }
 
 /// Statements that hold different blocks of a message show their union, and
 /// another statement lends its fields only when it agrees with the whole
-/// union. With one block missing nothing agrees.
+/// union. With one block missing nothing agrees. Within one chain the first
+/// statement stands, or the last in a chain whose records restate whole
+/// conversations, and the fragments of the chosen version join. A fragment
+/// that replaces a whole statement takes nothing from it, also where its
+/// words differ.
 #[test]
 fn fields_are_lent_only_by_a_statement_that_agrees_with_every_block() {
-    let full = node("original", Some("first"));
-    let full = Message {
-        blocks: vec![text("first"), text("second")],
-        ..full
-    };
-    let fragment = |words: Block, ordinal: u64| {
-        let mut message = full.clone();
-        message.blocks = vec![words];
-        let selection = ShownBlocks {
-            source_version: full.content_hash().unwrap(),
-            block_count: 2,
-            block_ordinals: vec![ordinal],
+    // A fragment names its whole by a hash that covers the message's ID, so
+    // each variant is written with its own names.
+    let variant = |n: usize| -> (Vec<Input>, Shows) {
+        let node = |name: &str, words| message_numbered(node(name, words), n);
+        let chatgpt = |name, route, parts| chatgpt(numbered(name, n).leak(), route, parts);
+        let full = Message {
+            blocks: vec![text("first"), text("second")],
+            ..node("original", None)
         };
-        (message, selection)
-    };
-    let part = |fragment: Option<(Message, ShownBlocks)>, others: Vec<Message>| {
-        let (messages, selections): (Vec<_>, Vec<_>) = fragment.into_iter().unzip();
-        let mut part = states(
-            vec![conversation("original", None), conversation("branch", None)],
-            [messages, others].concat(),
-        );
-        for (row, selection) in part.stated.messages.iter_mut().zip(selections) {
-            row.attributes.block_selection = Some(selection);
-        }
-        part
-    };
-    let lender = |blocks: Vec<Block>| {
-        let mut message = node("branch", None);
-        message.blocks = blocks;
-        message.model = Some("lent-model".into());
-        message.usage.output = Some(1);
-        message
-    };
-    let (first, second) = (
-        || fragment(text("first"), 0),
-        || fragment(text("second"), 1),
-    );
-    let mut finished = node("original", Some("first"));
-    finished.model = Some("short-finished".into());
-    finished.stop_reason = Some("end_turn".into());
-    let finished = || {
-        chatgpt(
-            "finished",
-            Route::Recorded,
-            vec![part(None, vec![finished.clone()])],
-        )
-    };
-    let short = || lender(vec![text("first")]);
-    let whole = || lender(full.blocks.clone());
-    let mut with_fields = full.clone();
-    with_fields.model = whole().model;
-    with_fields.usage = whole().usage;
-    let before = || Some(vec![part(Some(second()), vec![short()])]);
-    for (name, older, export, others, expected) in [
-        (
-            "a shorter lender",
-            None,
-            part(Some(second()), vec![short()]),
-            vec![],
-            full.clone(),
-        ),
-        (
-            "a shorter finished statement",
-            None,
-            part(Some(second()), vec![short()]),
-            vec![finished()],
-            full.clone(),
-        ),
-        (
-            "a lender of both blocks",
-            before(),
-            part(Some(second()), vec![whole()]),
-            vec![],
-            with_fields,
-        ),
-        (
-            "a block is missing",
-            before(),
-            part(None, vec![short()]),
-            vec![],
-            first().0,
-        ),
-        (
-            "no lender",
-            before(),
-            part(Some(second()), vec![]),
-            vec![],
-            full.clone(),
-        ),
-    ] {
-        let mut inputs = vec![
-            chatgpt("capture", Route::Capture, vec![part(Some(first()), vec![])]),
-            Input {
+        let fragment = |words: &str, ordinal: u64| {
+            let mut message = full.clone();
+            message.blocks = vec![text(words)];
+            let selection = ShownBlocks {
+                source_version: full.content_hash().unwrap(),
+                block_count: 2,
+                block_ordinals: vec![ordinal],
+            };
+            (message, selection)
+        };
+        let part = |fragments: Vec<(Message, ShownBlocks)>, others: Vec<Message>| {
+            let (messages, selections): (Vec<_>, Vec<_>) = fragments.into_iter().unzip();
+            let sessions =
+                ["original", "branch"].map(|name| conversation(&numbered(name, n), None));
+            let mut part = states(sessions.to_vec(), [messages, others].concat());
+            for (row, selection) in part.stated.messages.iter_mut().zip(selections) {
+                row.attributes.block_selection = Some(selection);
+            }
+            part
+        };
+        let lender = |blocks: Vec<Block>| {
+            let mut message = node("branch", None);
+            message.blocks = blocks;
+            message.model = Some("lent-model".into());
+            message.usage.output = Some(1);
+            message
+        };
+        let (first, second) = (|| fragment("first", 0), || fragment("second", 1));
+        let (short, whole) = (lender(vec![text("first")]), lender(full.blocks.clone()));
+        let before = || Some(vec![part(vec![second()], vec![short.clone()])]);
+        let lent = |older, export, others: Vec<Input>| {
+            let capture = chatgpt("capture", Route::Capture, vec![part(vec![first()], vec![])]);
+            let export = Input {
                 older,
                 ..chatgpt("x", Route::Export, vec![export])
-            },
-        ];
-        inputs.extend(others);
-        check(&Case::new(name, world(inputs), move |r| {
+            };
+            [vec![capture, export], others].concat()
+        };
+        let (inputs, (expected, selection)) = match n {
+            // A shorter lender, alone and beside a shorter finished statement.
+            0 | 1 => {
+                let mut finished = node("original", Some("first"));
+                finished.model = Some("short-finished".into());
+                finished.stop_reason = Some("end_turn".into());
+                let finished = part(vec![], vec![finished]);
+                let finished = chatgpt("finished", Route::Recorded, vec![finished]);
+                let others = if n == 0 { vec![] } else { vec![finished] };
+                let export = part(vec![second()], vec![short.clone()]);
+                (lent(None, export, others), (full.clone(), None))
+            }
+            // A lender of both blocks.
+            2 => {
+                let mut expected = full.clone();
+                expected.model = whole.model.clone();
+                expected.usage = whole.usage.clone();
+                let export = part(vec![second()], vec![whole.clone()]);
+                (lent(before(), export, vec![]), (expected, None))
+            }
+            // A block is missing.
+            3 => {
+                let export = part(vec![], vec![short.clone()]);
+                (lent(before(), export, vec![]), (first().0, None))
+            }
+            // No lender.
+            4 => {
+                let export = part(vec![second()], vec![]);
+                (lent(before(), export, vec![]), (full.clone(), None))
+            }
+            // One chain, two versions.
+            5 | 6 => {
+                let mut original = node("original", Some("original"));
+                original.at = Timestamp::from_unix_ms(100);
+                let mut chain = part(vec![first(), second()], vec![]);
+                for row in &mut chain.stated.messages {
+                    row.offset += 10;
+                    row.end += 10;
+                }
+                let said = part(vec![], vec![original.clone()]).stated.messages;
+                chain.stated.messages = [said, chain.stated.messages].concat();
+                let repeats = n == 6;
+                let source = Input {
+                    repeats,
+                    ..chatgpt("source", Route::Live, vec![chain])
+                };
+                let expected = if repeats { full.clone() } else { original };
+                (vec![source], (expected, None))
+            }
+            // A fragment after the whole.
+            _ => {
+                let stated = fragment(if n == 7 { "first" } else { "mistaken" }, 0);
+                let source = once(
+                    vec![part(vec![], vec![full.clone()])],
+                    chatgpt(
+                        "source",
+                        Route::Live,
+                        vec![part(vec![stated.clone()], vec![])],
+                    ),
+                );
+                (vec![source], (stated.0, Some(stated.1)))
+            }
+        };
+        let shows = move |r: &Reader<'_>| {
             assert_eq!(
-                shown(r, "chatgpt:original"),
+                shown(r, &numbered("chatgpt:original", n)),
                 std::slice::from_ref(&expected)
             );
-        }));
-    }
-
-    // Within one chain the first statement stands, or the last in a chain
-    // whose records restate whole conversations; the fragments of the
-    // chosen version join.
-    let mut original = node("original", Some("original"));
-    original.at = Timestamp::from_unix_ms(100);
-    for repeats in [false, true] {
-        let mut chain = part(Some(first()), vec![second().0]);
-        chain.stated.messages[1].attributes.block_selection = Some(second().1);
-        let first_said = part(None, vec![original.clone()]).stated.messages;
-        for row in &mut chain.stated.messages {
-            row.offset += 10;
-            row.end += 10;
-        }
-        chain.stated.messages = [first_said, chain.stated.messages].concat();
-        let source = Input {
-            repeats,
-            ..chatgpt("source", Route::Live, vec![chain])
+            if let Some(selection) = &selection {
+                let found = r.message_with_block_selection(&expected.id).unwrap();
+                assert_eq!(found, Some((expected.clone(), selection.clone())));
+            }
         };
-        let expected = if repeats { &full } else { &original }.clone();
-        check(&Case::new(
-            "one chain, two versions",
-            world(vec![source]),
-            move |r| {
-                assert_eq!(
-                    shown(r, "chatgpt:original"),
-                    std::slice::from_ref(&expected)
-                );
-            },
-        ));
-    }
-    // A fragment that replaces a whole statement takes nothing from it, also
-    // where its words differ.
-    for words in ["first", "mistaken"] {
-        let stated = fragment(text(words), 0);
-        let source = once(
-            vec![part(None, vec![full.clone()])],
-            chatgpt(
-                "source",
-                Route::Live,
-                vec![part(Some(stated.clone()), vec![])],
-            ),
-        );
-        check(&Case::new(
-            "a fragment after the whole",
-            world(vec![source]),
-            move |r| {
-                let found = r.message_with_block_selection(&stated.0.id).unwrap();
-                assert_eq!(found, Some(stated.clone()));
-            },
-        ));
-    }
+        (inputs, Box::new(shows))
+    };
+    check(&Case::variants(
+        "fragments and lenders",
+        (0..9).map(variant).collect(),
+    ));
 }
 
 /// A message without a time stays with the message before it, by whatever

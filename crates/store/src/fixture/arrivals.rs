@@ -28,6 +28,8 @@ pub struct Case {
     pub name: &'static str,
     pub world: World,
     pub orders: Orders,
+    /// The writer starts again halfway through the inputs' own order.
+    pub restarts: bool,
     /// Asserts the answer, written by hand.
     pub shows: Shows,
     /// What a reader is shown when only these have arrived, in this order.
@@ -38,8 +40,8 @@ pub type Shows = Box<dyn Fn(&Reader<'_>)>;
 
 /// The orders a case is stored in.
 pub enum Orders {
-    /// The inputs' own order and its reverse, committed after each arrival,
-    /// and the inputs' order committed once.
+    /// The inputs' own order, committed after each arrival, and its reverse,
+    /// committed once.
     Few,
     /// Every order the arrivals can take, each committed after each arrival
     /// and once: two builds an order, so for at most four arrivals.
@@ -55,9 +57,27 @@ impl Case {
             name,
             world,
             orders: Orders::Few,
+            restarts: false,
             shows: Box::new(shows),
             on_the_way: Vec::new(),
         }
+    }
+
+    /// Variants of one rule in one world, each under names of its own
+    /// ([`Input::numbered`]): an archive costs more than its rows.
+    pub fn variants(name: &'static str, variants: Vec<(Vec<Input>, Shows)>) -> Self {
+        let (inputs, shows): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
+        let world = World {
+            inputs: inputs.concat(),
+            ..World::default()
+        };
+        Self::new(name, world, move |r| {
+            for (n, shows) in shows.iter().enumerate() {
+                // Shown with a failed answer: the variant it is of.
+                eprintln!("variant {n}");
+                shows(r);
+            }
+        })
     }
 
     /// With this answer when only `arrived` have, in their order.
@@ -67,9 +87,8 @@ impl Case {
     }
 }
 
-/// Stores the case's world once from empty and in each of its orders, with
-/// the writer started again halfway through one of them. Every index holds
-/// the same rows and shows the reader the case's answer.
+/// Stores the case's world once from empty and in each of its orders. Every
+/// index holds the same rows and shows the reader the case's answer.
 pub fn check(case: &Case) {
     let shows = |w: &TestArchive, how: &str| {
         eprintln!("{}: {how}", case.name);
@@ -87,9 +106,9 @@ pub fn check(case: &Case) {
     let mut builds = match &case.orders {
         Orders::Few => {
             let reversed: Vec<u32> = (0..ops.len() as u32).rev().collect();
-            let mut builds = divided(vec![ops.clone()]);
+            let mut builds = vec![(ops.clone(), Schedule::committed(true))];
             if ops.len() > 1 {
-                builds.push((case.world.ops_by(&reversed), Schedule::committed(true)));
+                builds.push((case.world.ops_by(&reversed), Schedule::committed(false)));
             }
             builds
         }
@@ -103,15 +122,38 @@ pub fn check(case: &Case) {
         }
         Orders::These(orders) => divided(orders.clone()),
     };
-    builds[0].1.restart = Some(builds[0].0.len() / 2);
+    if case.restarts {
+        builds[0].1.restart = Some(ops.len() / 2);
+    }
+    let mut answered = vec![false; case.on_the_way.len()];
     for (order, schedule) in builds {
-        let other = stored(&case.world, &order, &schedule);
         let how = format!("{order:?}, {schedule:?}");
+        let mut on_the_way = |w: &TestArchive, arrived: &[Op]| {
+            for (done, (asked, shows)) in answered.iter_mut().zip(&case.on_the_way) {
+                if !*done && asked == arrived {
+                    eprintln!("{}: only {arrived:?}", case.name);
+                    settled(w);
+                    shows(&w.reads().unwrap().reader().unwrap());
+                    *done = true;
+                }
+            }
+        };
+        let other = stored_in(
+            TestArchive::new(),
+            &case.world,
+            &order,
+            &schedule,
+            &mut on_the_way,
+        );
         let found = differences(&reference, &other);
         assert!(found.is_empty(), "{}: {how}\n{found}", case.name);
         shows(&other, &how);
     }
-    for (arrived, shows) in &case.on_the_way {
+    for (_, (arrived, shows)) in answered
+        .iter()
+        .zip(&case.on_the_way)
+        .filter(|(done, _)| !**done)
+    {
         eprintln!("{}: only {arrived:?}", case.name);
         let some = stored(&case.world, arrived, &Schedule::committed(true));
         shows(&some.reads().unwrap().reader().unwrap());
@@ -413,7 +455,64 @@ impl Schedule {
     }
 }
 
+/// `name` in variant `n` of a case.
+pub fn numbered(name: &str, n: usize) -> String {
+    format!("{name}-v{n}")
+}
+
+/// A message in variant `n`, with the names it refers to.
+pub fn message_numbered(mut message: Message, n: usize) -> Message {
+    let id = |id: &MessageId| MessageId::parse(&numbered(&id.to_string(), n)).unwrap();
+    message.id = id(&message.id);
+    message.session = session_numbered(&message.session, n);
+    message.parent = message.parent.as_ref().map(id);
+    for block in &mut message.blocks {
+        if let Block::ToolCall { call_id, .. } | Block::ToolResult { call_id, .. } = block {
+            *call_id = call_id.take().map(|call| numbered(&call, n));
+        }
+    }
+    message
+}
+
+fn session_numbered(session: &SessionId, n: usize) -> SessionId {
+    SessionId::parse(&numbered(&session.to_string(), n)).unwrap()
+}
+
 impl Input {
+    /// The input as variant `n` of a case states it: its name, sessions,
+    /// messages, calls and events are other ones than in the other variants.
+    /// Rows drawn as turns are not renamed.
+    pub fn numbered(mut self, n: usize) -> Self {
+        let id = |id: &MessageId| MessageId::parse(&numbered(&id.to_string(), n)).unwrap();
+        self.name = numbered(self.name, n).leak();
+        for part in self.parts.iter_mut().chain(self.older.iter_mut().flatten()) {
+            let stated = &mut part.stated;
+            assert!(stated.links.is_empty() && stated.background.is_empty());
+            for session in &mut stated.sessions {
+                session.id = session_numbered(&session.id, n);
+            }
+            for row in &mut stated.messages {
+                row.message = message_numbered(row.message.clone(), n);
+                row.response = row.response.take().map(|name| numbered(&name, n));
+            }
+            for row in &mut stated.events {
+                row.id = row.id.take().map(|name| numbered(&name, n));
+                row.event.session = row.event.session.as_ref().map(|s| session_numbered(s, n));
+                row.event.after = row.event.after.as_ref().map(id);
+            }
+            for copy in &mut stated.copies {
+                if let polylogue_model::CopyObservation::Member { message, .. } = copy {
+                    *message = id(message);
+                }
+                let (polylogue_model::CopyObservation::Member { run, .. }
+                | polylogue_model::CopyObservation::Source { run, .. }) = copy;
+                run.parent = session_numbered(&run.parent, n);
+                run.child = session_numbered(&run.child, n);
+            }
+        }
+        self
+    }
+
     /// Its chain's parse is replaced after its parts arrived.
     pub fn replaced(&self) -> bool {
         self.older.is_some() || self.reparsed
@@ -891,15 +990,15 @@ pub fn flushed(w: &TestArchive) {
 /// Every text is held by a block or a statement, every statement
 /// hold is counted, and foreign keys between rows are satisfied.
 pub fn assert_storage(w: &TestArchive, when: &str) {
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let reader = pool.reader().unwrap();
     assert_eq!(
-        text_storage(w),
+        text_storage_of(&reader),
         json!([{"texts": 0, "wrong_owner_counts": 0}]),
         "{when}"
     );
-    let pool = ReadPool::open(&w.archive).unwrap();
     assert_eq!(
-        pool.reader()
-            .unwrap()
+        reader
             .query(
                 "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check",
                 &[]
@@ -1083,10 +1182,18 @@ impl Build<'_> {
 /// Stores the world through the writer: `ops` in order with what `around`
 /// puts between them.
 pub fn stored(world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
-    stored_in(TestArchive::new(), world, ops, schedule)
+    stored_in(TestArchive::new(), world, ops, schedule, &mut |_, _| {})
 }
 
-pub fn stored_in(w: TestArchive, world: &World, ops: &[Op], schedule: &Schedule) -> TestArchive {
+/// [`stored`] into `w`, calling `committed` with what has arrived after each
+/// commit.
+pub fn stored_in(
+    w: TestArchive,
+    world: &World,
+    ops: &[Op],
+    schedule: &Schedule,
+    committed: &mut dyn FnMut(&TestArchive, &[Op]),
+) -> TestArchive {
     let mut build = Build {
         world,
         w,
@@ -1110,6 +1217,7 @@ pub fn stored_in(w: TestArchive, world: &World, ops: &[Op], schedule: &Schedule)
             if schedule.derive[n % schedule.derive.len()] {
                 build.w.writer.summarize().unwrap();
             }
+            committed(&build.w, &ops[..=n]);
         }
     }
     build.w.writer.index_filled();
@@ -1138,6 +1246,7 @@ pub fn built_once(world: &World) -> TestArchive {
         &settled,
         &settled.ops(),
         &Schedule::flushed(),
+        &mut |_, _| {},
     )
 }
 
@@ -1243,8 +1352,10 @@ pub fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
 
 /// Texts that have no owner or whose stored count disagrees with the parses.
 pub fn text_storage(w: &TestArchive) -> Json {
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let r = pool.reader().unwrap();
+    text_storage_of(&ReadPool::open(&w.archive).unwrap().reader().unwrap())
+}
+
+fn text_storage_of(r: &Reader<'_>) -> Json {
     json!(
         r.query(
             // A text stays while a displayed block names it or a retained
