@@ -104,7 +104,7 @@ impl MessageStatement {
     }
 
     fn display_order(&self) -> Vec<u8> {
-        crate::encoding::message_order_key(
+        polylogue_model::session_order::message_order(
             self.order_time,
             &self.input,
             self.position,
@@ -736,7 +736,10 @@ impl ChangedMessage {
 }
 
 fn order_rank(key: &[u8]) -> (bool, &[u8]) {
-    (crate::encoding::order_time_of(key).is_none(), key)
+    (
+        polylogue_model::session_order::order_time(key).is_none(),
+        key,
+    )
 }
 
 fn touch(existing: &MessageStatement, touched: &mut ChangedNames) {

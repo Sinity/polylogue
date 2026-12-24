@@ -1,8 +1,8 @@
 //! The live summary: each session's live events (hook, process, registry
-//! and git lines with a time) folded in row order, which is time, then the
-//! input's stable identity, then the line's place in it, so lines at one
-//! instant fold alike in every arrival order and a rebuild orders them as
-//! catch-up does. The fold gives the session's `live_facts`
+//! and git lines with a time) folded in row order, which is their time (they
+//! name no message), then the line's place in its input, then its ID, so
+//! lines at one instant fold alike in every arrival order and a rebuild
+//! orders them as catch-up does. The fold gives the session's `live_facts`
 //! ([`polylogue_model::live::apply_live_event`]); the intervals each event
 //! closes go to `live_interval` and process lines to `process`, each row
 //! with the place of the event that wrote it, so a run from a stored state

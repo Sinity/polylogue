@@ -217,7 +217,7 @@ CREATE TABLE message (
   id                TEXT NOT NULL,
   session_pk        INTEGER NOT NULL REFERENCES session(pk),
   statement_pk      INTEGER NOT NULL,
-  session_order     BLOB NOT NULL,           -- order time, input ID, position, as sortable bytes
+  session_order     BLOB NOT NULL,           -- `session_order::message_order`
   role              TEXT NOT NULL,
   written_by        TEXT NOT NULL,
   prompt_kind       TEXT,
@@ -414,7 +414,7 @@ CREATE TABLE event (
   at                INTEGER,
   at_until          INTEGER,
   at_precision      TEXT,
-  session_order     BLOB,
+  session_order     BLOB,                    -- `session_order::event_order`; NULL without a session
   CHECK ((at IS NULL) = (at_precision IS NULL)),
   CHECK (at_until IS NULL OR at_until > at)
 ) STRICT;
@@ -621,7 +621,6 @@ CREATE TABLE transcript_line (
   source_key        BLOB,
   message_pk        INTEGER,
   event_pk          INTEGER,
-  time_bound        INTEGER,
   body              BLOB NOT NULL,
   class             INTEGER NOT NULL,
   call_id           TEXT,

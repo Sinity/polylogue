@@ -2,8 +2,7 @@
 //! order, computed by one driver ([`Run`]) from a stored state.
 //!
 //! A session's rows are its messages and events, in the order of their
-//! [`Key`]: the row's place (`session_order`), then messages before events,
-//! then the row's ID. One ordered read of the rows after a stored state
+//! [`Key`]. One ordered read of the rows after a stored state
 //! serves every fold. The driver keeps the folds' state after the last row
 //! it read, and at every [`EVERY`]th row, so a change before the end starts
 //! again from the nearest state before it, not from the first row; it
@@ -12,6 +11,7 @@
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
 use crate::{Result, StoreError};
+pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
@@ -123,81 +123,6 @@ impl EndStates {
             && *version == EndStateVersion::Candidate(candidate)
         {
             *version = EndStateVersion::Published(commit);
-        }
-    }
-}
-
-/// A row's place in its session's order, as stored bytes: the row's
-/// `session_order`, 0 for a message or 1 for an event, and its ID. No
-/// order is a prefix of another, so nothing separates them. The empty key comes before every row and `FF` after every row.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Key(pub(crate) Vec<u8>);
-
-impl Key {
-    pub(crate) fn start() -> Self {
-        Self(Vec::new())
-    }
-
-    /// After every row: what a cause outside the session's rows marks.
-    pub(crate) fn past_every_row() -> Self {
-        Self(vec![0xFF])
-    }
-
-    pub(crate) fn message(order: &[u8], id: &str) -> Self {
-        Self::of(order, 0, id)
-    }
-
-    pub(crate) fn event(order: &[u8], id: &str) -> Self {
-        Self::of(order, 1, id)
-    }
-
-    fn of(order: &[u8], kind: u8, id: &str) -> Self {
-        let mut bytes = Vec::with_capacity(order.len() + id.len() + 1);
-        bytes.extend_from_slice(order);
-        bytes.push(kind);
-        bytes.extend_from_slice(id.as_bytes());
-        Self(bytes)
-    }
-
-    /// The ID of the message the key names; `None` for an event or a key
-    /// that names no row.
-    pub(crate) fn message_id(&self) -> Option<&str> {
-        if self.is_start() || *self >= Self::past_every_row() {
-            return None;
-        }
-        match self.0[self.order().len()..].split_first() {
-            Some((0, id)) => std::str::from_utf8(id).ok(),
-            _ => None,
-        }
-    }
-
-    /// The `session_order` the key starts with.
-    pub(crate) fn order(&self) -> &[u8] {
-        &self.0[..crate::encoding::ORDER_LENGTH.min(self.0.len())]
-    }
-
-    pub(crate) fn is_start(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The row the key names, as a log line says it.
-    pub(crate) fn row(&self) -> String {
-        if self.is_start() {
-            return "the first row".into();
-        }
-        if *self >= Self::past_every_row() {
-            return "no row".into();
-        }
-        let order = self.order();
-        let rest = &self.0[order.len()..];
-        let order = hex::encode(order);
-        match rest.split_first() {
-            Some((kind, id)) => format!(
-                "{} {} at {order}",
-                if *kind == 0 { "message" } else { "event" },
-                String::from_utf8_lossy(id)
-            ),
-            None => format!("place {order}"),
         }
     }
 }
@@ -625,7 +550,7 @@ impl OrderedSummaryDriver<'_> {
             if self.end_states.is_some()
                 && placed.is_none()
                 && let Some(before) = &last
-                && crate::encoding::is_unplaced(&row.key().0)
+                && row.key().is_unplaced()
             {
                 placed = Some(ResumeState {
                     after: Key::clone(before),

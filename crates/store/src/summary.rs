@@ -21,6 +21,7 @@ mod active_path;
 pub(crate) mod ask;
 pub(crate) mod counts;
 pub(crate) mod duplicates;
+mod event_order;
 mod lineage;
 pub(crate) mod lines;
 pub(crate) mod links;
@@ -318,12 +319,11 @@ pub(crate) fn publish_transcript(
     mut from: Key,
     check_duplicates: bool,
     check_path: bool,
-    left: &lines::Left,
     projected: &mut lines::ProjectedEntries,
 ) -> Result<Key> {
     let duplicates = if check_duplicates || from.is_start() {
-        let marks = duplicates::compute(tx, pk)?;
-        duplicates::apply(tx, &marks)?;
+        let (marks, moved) = mark_repeats(tx, pk)?;
+        from = moved.into_iter().fold(from, Ord::min);
         marks
     } else {
         Vec::new()
@@ -348,11 +348,6 @@ pub(crate) fn publish_transcript(
              WHERE t.result_message_id = ?1 AND t.session_pk = ?2
              ORDER BY m.session_order, m.id LIMIT 1",
         )?;
-        let mut event = tx.prepare_cached(
-            "SELECT session_order, id
-             FROM event WHERE after_message_id = ?1 AND session_pk = ?2
-             ORDER BY session_order, id LIMIT 1",
-        )?;
         let marked = duplicates
             .iter()
             .map(|(pk, _)| (*pk, true))
@@ -368,14 +363,6 @@ pub(crate) fn publish_transcript(
                 if repeat && let (Some(order), Some(id)) = (parent_order, parent) {
                     from = from.min(Key::message(&order, &id));
                 }
-                // A hidden or revealed anchor changes where its events go.
-                if repeat
-                    && let Some((order, id)) = event
-                        .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
-                        .optional()?
-                {
-                    from = from.min(Key::event(&order, &id));
-                }
                 // A call's fold reads whether its result is on the active path.
                 if let Some((order, id)) = call
                     .query_row(params![id, pk], |r| <(Vec<u8>, String)>::try_from(r))
@@ -386,16 +373,29 @@ pub(crate) fn publish_transcript(
             }
         }
     }
-    lines::publish(tx, pk, &from, left, projected)?;
+    lines::publish(tx, pk, &from, projected)?;
     Ok(from.min(fold_from))
 }
 
 /// Computes the marks a session's transcript and folds read
 /// (`duplicate_of`, `on_active_path`) from its composed rows alone.
 fn publish_marks(tx: &Connection, pk: i64) -> Result<()> {
-    duplicates::apply(tx, &duplicates::compute(tx, pk)?)?;
+    mark_repeats(tx, pk)?;
     active_path::publish(tx, pk)?;
     Ok(())
+}
+
+/// Marks the session's repeated messages, and places the events that name
+/// a message now hidden or shown. Returns the marks that changed and the
+/// old and new keys of the events that moved.
+fn mark_repeats(tx: &Connection, pk: i64) -> Result<(Vec<duplicates::Change>, Vec<Key>)> {
+    let marks = duplicates::compute(tx, pk)?;
+    duplicates::apply(tx, &marks)?;
+    let mut moved = Vec::new();
+    for (message, _) in &marks {
+        event_order::place_following(tx, *message, &mut moved)?;
+    }
+    Ok((marks, moved))
 }
 
 /// Marks every session pending from the start for the convergence tests.

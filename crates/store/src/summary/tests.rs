@@ -1117,8 +1117,7 @@ mod revealed_lines;
 /// The summary worker's cost of an append follows the append: one message
 /// appended to a session of 10,000 is folded from the state the previous
 /// run kept, reading only the new row, and gives what folding every row
-/// from the start gives; its transcript lines are written from the message
-/// before it.
+/// from the start gives; only its own transcript lines are written.
 #[test]
 fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     let mut w = WriterArchive::new();
@@ -1151,10 +1150,10 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
     assert_eq!(appended.read, 1);
     let whole = run.session(pk, &super::Key::start()).unwrap();
     assert_eq!(whole.read, 10_001);
-    // Layout visits the previous unit and the append. It takes the new
-    // entries from composition and writes only the two new lines.
+    // Layout visits only the append. It takes the new entries from
+    // composition and writes only the two new lines.
     let after = super::lines::counted::now();
-    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
+    assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [1, 0, 2]);
     // An older fold mark must not widen the next transcript change.
     for n in 1..=3 {
         let before = super::lines::counted::now();
@@ -1163,7 +1162,7 @@ fn appending_one_message_to_a_long_session_reads_the_appended_row() {
             prose("s", 10_000 + n, 500_000 + i64::from(n), "a new prompt"),
         );
         let after = super::lines::counted::now();
-        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [2, 0, 2]);
+        assert_eq!([1, 2, 3].map(|i| after[i] - before[i]), [1, 0, 2]);
     }
     pause.release();
     assert_eq!(appended.output.counts, whole.output.counts);

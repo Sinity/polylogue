@@ -62,6 +62,7 @@ mod route;
 pub use route::{FieldGroup, FinishState, Route};
 mod alternate;
 mod session;
+pub mod session_order;
 pub mod settings;
 pub mod statement;
 mod usage;

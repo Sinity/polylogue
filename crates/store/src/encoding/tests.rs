@@ -418,26 +418,6 @@ fn boundary_suppliedness_and_unassociated_usage_survive_row_codecs() {
 
 mod dictionary;
 
-proptest::proptest! {
-    /// Comparing two session orders compares (order time, the input's
-    /// digest, sequence, record position), with an unknown time first.
-    #[test]
-    fn session_order_bytes_sort_as_their_fields(
-        a in (proptest::option::of(proptest::num::i64::ANY), "[a-c]{0,3}", proptest::num::i64::ANY, -2i64..3),
-        b in (proptest::option::of(proptest::num::i64::ANY), "[a-c]{0,3}", proptest::num::i64::ANY, -2i64..3),
-    ) {
-        let bytes = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {
-            message_order_key(*time, input, *seq, *position)
-        };
-        let digest = |input: &str| blake3::hash(input.as_bytes()).as_bytes()[..16].to_vec();
-        let fields = |(time, input, seq, position): &(Option<i64>, String, i64, i64)| {
-            (*time, digest(input), *seq, *position)
-        };
-        proptest::prop_assert_eq!(bytes(&a).cmp(&bytes(&b)), fields(&a).cmp(&fields(&b)));
-        proptest::prop_assert_eq!(bytes(&a).len(), ORDER_LENGTH);
-    }
-}
-
 /// Two copies of one hook invocation, saved with slightly different bytes,
 /// are one event: they share its session and `event_id`. Another
 /// invocation, or the same ID in another session, is another event.
