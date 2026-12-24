@@ -26,7 +26,7 @@ pub(super) async fn answer(
     arguments: crate::protocol::complete::Arguments,
     deadline_ms: Option<i64>,
     cancelled: &CancellationToken,
-    relaunched: bool,
+    is_installed_program: impl FnOnce() -> bool,
 ) -> Result<CompleteResult, McpError> {
     let deadline = deadline_ms.map_or(command_surface::Deadline::Default, |deadline| {
         command_surface::Deadline::Milliseconds(
@@ -65,7 +65,7 @@ pub(super) async fn answer(
         })?;
     let completions = crate::protocol::into_value(answer).map_err(|failure| {
         let mismatch = failure.is(polylogue_model::Code::DaemonProtocolMismatch);
-        if mismatch && relaunched {
+        if mismatch && is_installed_program() {
             let refusal = super::daemon_not_installed(&failure);
             return McpError::new(rmcp::model::ErrorCode(-32000), refusal.message, None);
         }
