@@ -1,4 +1,5 @@
-//! `share(CONDITION)` over rows whose condition is true, false and unknown.
+//! `sample`, and `share(CONDITION)` over rows whose condition is true, false
+//! and unknown.
 use super::*;
 use polylogue_model::MessageId;
 
@@ -28,6 +29,34 @@ fn ten_sessions() -> WriterArchive {
         f.write_session(one, vec![prompt(&id, &message, at)]);
     }
     f
+}
+
+#[test]
+fn a_sample_is_the_same_again_and_a_larger_one_holds_it() {
+    let f = ten_sessions();
+    let pool = f.reads().unwrap();
+    let r = pool.reader().unwrap();
+    let ids = |text: &str| -> std::collections::BTreeSet<String> {
+        group_rows(&r, text)
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let four = ids("sessions where kind:* | sample 4 seed 7");
+    assert_eq!(four.len(), 4);
+    assert_eq!(four, ids("sessions where kind:* | sample 4 seed 7"));
+    assert!(four.is_subset(&ids("sessions where kind:* | sample 6 seed 7")));
+    assert_ne!(
+        ids("sessions where kind:* | sample 4 seed 8"),
+        four,
+        "another seed draws other rows"
+    );
+    let kinds = group_rows(
+        &r,
+        "sessions where kind:* | sample 2 seed 7 within kind | group by kind | count",
+    );
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.iter().all(|row| row["count"] == 2));
 }
 
 #[test]

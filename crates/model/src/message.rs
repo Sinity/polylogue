@@ -48,6 +48,24 @@ pub fn is_harness_message(role: Role, prompt_kind: Option<PromptKind>) -> bool {
     role == Role::System || prompt_kind.is_some_and(PromptKind::is_harness)
 }
 
+/// Whether another agent's message to a subagent comes from a peer (a
+/// sibling, or an agent the subagent started) rather than from the agent
+/// that gives it its orders. `text` is the message's first text, which
+/// Claude Code opens by saying who sent it; `parties` names the author and
+/// the recipient where the source does, as paths in Codex's agent tree.
+pub fn from_peer(text: &str, parties: Option<&serde_json::Value>) -> bool {
+    let named = |field: &str| parties?.get(field)?.as_str();
+    if let (Some(author), Some(recipient)) = (named("author"), named("recipient")) {
+        return recipient
+            .rsplit_once('/')
+            .is_some_and(|(parent, _)| parent != author);
+    }
+    match text.strip_prefix("<teammate-message") {
+        Some(rest) => !rest.trim_start().starts_with("teammate_id=\"team-lead\""),
+        None => text.starts_with("Another Claude session sent a message"),
+    }
+}
+
 stored_names! {
     /// Who wrote a message's text, from its role and prompt kind.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

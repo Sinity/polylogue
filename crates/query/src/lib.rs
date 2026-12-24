@@ -14,6 +14,7 @@ pub mod parse;
 pub mod plan;
 pub mod predicate;
 mod reads;
+mod sample;
 pub mod search;
 pub mod selection;
 pub mod time;

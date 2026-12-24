@@ -60,6 +60,8 @@ record!(CheckOutcome {
     observation: String,
     implies: String
 });
+// The question an analysis answers and what would count as an answer.
+record!(Study {question:String,answer_shape:Option<String>});
 record!(Claim {text:String,check:Option<Check>,outcomes:Option<Vec<CheckOutcome>>});
 record!(Decision {text:String,alternatives:Option<Vec<String>>,constraints:Option<Vec<String>>,reverse_if:Option<String>});
 record!(ForecastCheck { query: Reference });
@@ -541,6 +543,7 @@ pub enum Value {
     RubricRun(Box<RubricRun>),
     /// The field type is supplied by the linked rubric revision.
     RubricValue(Box<RubricValue>),
+    Study(Box<Study>),
     Method(Box<Method>),
     SavedQuery(Box<SavedQuery>),
     Signal(Box<shared_signals::Rule>),
@@ -744,6 +747,18 @@ pub fn decode(
                 Value::RubricRun(Box::new(rubric_run))
             }
             ValueShape::RubricValue => Value::RubricValue(Box::new(parse(required()?)?)),
+            ValueShape::Study => {
+                let study: Study = parse(required()?)?;
+                if study.question.trim().is_empty() {
+                    return Err("a study needs its question".into());
+                }
+                if !key.is_some_and(valid_page_name) {
+                    return Err(
+                        "a study is named in lowercase words joined by `-`, grouped by `/`".into(),
+                    );
+                }
+                Value::Study(Box::new(study))
+            }
             ValueShape::Method => {
                 let method: Method = parse(required()?)?;
                 let mut names = BTreeSet::new();

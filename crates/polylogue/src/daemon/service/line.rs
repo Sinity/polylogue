@@ -459,6 +459,7 @@ fn named(text: &str) -> Option<Reference> {
                     | Reference::File { .. }
                     | Reference::Page(_)
                     | Reference::Role(_)
+                    | Reference::Study(_)
                     | Reference::Alternate { .. }
                     | Reference::ToolCall(..)
                     | Reference::Attachment { .. }

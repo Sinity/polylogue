@@ -96,6 +96,11 @@ pub fn examples() -> Vec<(K, Option<&'static str>, Option<Json>)> {
                 serde_json::json!({"position":{"item":"message:codex:item","at":"generation:2:3:4:5"}}),
             ),
         ),
+        (
+            K::Study,
+            Some("morrow/tides"),
+            Some(serde_json::json!({"question":"What moves the tide gauge?"})),
+        ),
         (K::Withdrawal, None, None),
         (K::Hidden, None, Some(Json::String("duplicate".into()))),
         (
