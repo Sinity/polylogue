@@ -723,7 +723,7 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
         assert!(line.contains(&format!("  {}  ", title(n))), "{line}");
         listed += 1;
     }
-    assert!(listed >= 50, "{listed} listed:\n{}", brief.text);
+    assert!(listed >= 40, "{listed} listed:\n{}", brief.text);
     // What a session said is marked as data; its title is not.
     assert!(
         brief

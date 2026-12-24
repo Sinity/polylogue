@@ -263,13 +263,13 @@ macro_rules! fields {
             Asked(crate::asked::Asked),
         }
         #[derive(Clone, Copy)]
-        enum Position { $($id,)* }
+        enum DeclaredOrder { $($id,)* }
         impl FieldId {
             pub const ALL: &'static [FieldId] = &[$(FieldId::$id,)*];
             /// This field's one declaration.
             pub fn declaration(self) -> &'static Field {
                 match self {
-                    $(FieldId::$id => &FIELDS[Position::$id as usize],)*
+                    $(FieldId::$id => &FIELDS[DeclaredOrder::$id as usize],)*
                     FieldId::Asked(asked) => asked.declaration(),
                 }
             }

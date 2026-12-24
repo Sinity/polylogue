@@ -17,7 +17,7 @@ fn statement(text: &str) -> Result<NewAnnotation, String> {
     Ok(statement)
 }
 
-type Read = (usize, Result<NewAnnotation, String>);
+pub(super) type Read = (usize, Result<NewAnnotation, String>);
 
 fn read(input: &str) -> Vec<Read> {
     input

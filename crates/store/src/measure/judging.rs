@@ -300,6 +300,11 @@ row! {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<Cell>();
+}
+
 impl Judge {
     fn read(reader: &Reader<'_>, author: polylogue_model::Author) -> Result<Self> {
         let mut decisions = BTreeMap::<String, BTreeMap<Reference, BTreeSet<String>>>::new();

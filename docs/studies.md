@@ -53,11 +53,12 @@ The outline takes the reading formats and destinations of any read ([reading.md]
 
 A field is a question asked of rows, such as “How did this order end?”, with the answers it takes. A value is one author's answer for one row. A field works in every query beside the built-in ones.
 
-```console
-$ polylogue field order/end 'How did the order end? Read to its last message.' --type enum --values report,stopped,none --on orders
-$ polylogue 'orders where repo:morrow since:7d' sheet --fields order/end
-$ polylogue fill '{"target":"message:codex:01a20000-0005:msg_01a20000a11","field":"order/end","value":"report"}'
-$ polylogue 'orders where order/end:known | group by order/end | agg count(), sum(cost)'
+```bash
+polylogue field order/end 'How did the order end? Read to its last message.' --type enum --values report,stopped,none --on orders
+polylogue 'orders where repo:morrow since:7d' sheet --fields order/end
+polylogue message:codex:01a20000-0005:msg_01a20000a11 set order/end=report --why 'the last message is the report'
+polylogue fill '{"target":"message:codex:01a20000-0005:msg_01a20000a11","field":"order/end","value":"report"}'
+polylogue 'orders where order/end:known | group by order/end | agg count(), sum(cost)'
 ```
 
 - **The name** is `GROUP/NAME`. The slash keeps it apart from every built-in field and from `relation.field`.

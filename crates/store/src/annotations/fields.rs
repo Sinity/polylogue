@@ -325,8 +325,9 @@ impl Counting {
         wording: Option<&str>,
     ) -> Result<(CellState, Sql)> {
         let (counting, value_type) = self.of(conn, name)?;
-        let value: FieldValue = serde_json::from_str(value.unwrap_or("null"))
-            .map_err(|_| StoreError::stored_data("a value annotation holds no answer"))?;
+        let value: FieldValue = serde_json::from_str(value.unwrap_or("null")).map_err(|error| {
+            StoreError::stored_data(format!("a value annotation holds no answer: {error}"))
+        })?;
         let counts = wording.is_some_and(|wording| counting.contains(wording));
         Ok(match value {
             _ if !counts => (CellState::Earlier, Sql::Null),

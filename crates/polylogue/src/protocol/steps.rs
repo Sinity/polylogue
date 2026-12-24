@@ -173,36 +173,36 @@ pub struct TagStep {
     pub name: String,
 }
 
-/// `field NAME [INSTRUCTION]`: define a field that rows can be asked, or word it anew.
+/// `field NAME [INSTRUCTION]`: define a question for rows, or word it anew.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FieldStep {
     /// The field: GROUP/NAME
     #[schemars(extend("argument_form" = "positional"))]
     pub name: String,
-    /// What the person or agent answering is told
+    /// What to answer, and how
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("argument_form" = "positional"))]
     pub instruction: Option<String>,
-    /// What an answer is: bool, integer, number, enum, set, text, time, money or ref
+    /// bool, integer, number, enum, set, text, time, money or ref
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub value_type: Option<String>,
-    /// The answers an enum or a set chooses from
+    /// The answers of an enum or set
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<String>,
-    /// The least number it takes
+    /// The least number
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum: Option<String>,
-    /// The greatest number it takes
+    /// The greatest number
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum: Option<String>,
-    /// The units whose rows it is asked of, such as sessions, orders or tool_calls
+    /// The units it is asked of, such as orders
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<String>,
-    /// Every answer has to link what it rests on
+    /// Refuse an answer without evidence
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub needs_evidence: bool,
-    /// On new words for a field: same if earlier answers still count, changed if they do not
+    /// With new words: same keeps the earlier answers, changed does not
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meaning: Option<String>,
 }
@@ -211,10 +211,10 @@ pub struct FieldStep {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetStep {
-    /// The answer: GROUP/NAME=VALUE, or GROUP/NAME alone with cannot_say
+    /// GROUP/NAME=VALUE, or GROUP/NAME with cannot_say
     #[schemars(extend("argument_form" = "positional"))]
     pub answer: String,
-    /// Why there is no answer, instead of one
+    /// Why there is no answer
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cannot_say: Option<String>,
     /// Why this answer
@@ -225,19 +225,19 @@ pub struct SetStep {
     pub evidence: Vec<String>,
 }
 
-/// `sheet`: the rows you have not answered yet, with the instruction and what to read.
+/// `sheet`: the rows you have not answered yet, with what to answer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SheetStep {
     /// The fields to answer
     pub fields: Vec<String>,
-    /// One of several disjoint parts, as K/N
+    /// Part K of N disjoint ones, as K/N
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<String>,
     /// Rows to hand out (default 20)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<std::num::NonZeroUsize>,
-    /// The view the rows are shown in, as for read
+    /// As for read
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<polylogue_model::read::View>,
     /// Show what others answered
@@ -245,11 +245,11 @@ pub struct SheetStep {
     pub with_answers: bool,
 }
 
-/// `fill ANSWERS`: return many answers at once; good ones are kept and bad ones named.
+/// `fill ANSWERS`: give many answers; good ones are kept, bad ones named.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FillStep {
-    /// Answers as JSON lines, - for standard input, or a list. Each has target, field and value, or cannot_say with the reason; optional why and evidence.
+    /// JSON lines, - for standard input, or a list: target, field, value or cannot_say; optional why, evidence.
     #[schemars(extend("argument_form" = "positional"))]
     pub answers: Answers,
 }
@@ -259,6 +259,7 @@ pub struct FillStep {
 #[serde(untagged)]
 pub enum Answers {
     Lines(String),
+    One(serde_json::Map<String, serde_json::Value>),
     Each(Vec<serde_json::Value>),
 }
 

@@ -121,7 +121,6 @@ verbs! {
         "polylogue message:codex:019d0f2a set order/end --cannot-say 'still running'",
     ];
     Sheet(SheetStep) => "sheet", Read, &[
-        "polylogue 'orders where repo:morrow since:7d' sheet --fields order/end",
         "polylogue 'orders where repo:morrow since:7d' sheet --fields order/end --part 2/5",
     ];
     Fill(FillStep) => "fill", Write, &[

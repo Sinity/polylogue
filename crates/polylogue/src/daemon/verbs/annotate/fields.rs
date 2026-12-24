@@ -144,10 +144,7 @@ fn statement(
 }
 
 /// The answers with their line numbers, each read or refused by itself.
-fn answers(
-    step: &FillStep,
-    call: &Call<'_>,
-) -> Result<Vec<(usize, Result<NewAnnotation, String>)>, Failure> {
+fn answers(step: &FillStep, call: &Call<'_>) -> Result<Vec<super::lines::Read>, Failure> {
     let reader = call.reader()?;
     let read = |line: serde_json::Result<AnswerLine>| {
         line.map_err(|error| error.to_string())
@@ -160,6 +157,7 @@ fn answers(
             .filter(|(_, line)| !line.trim().is_empty())
             .map(|(index, line)| (index + 1, read(serde_json::from_str(line))))
             .collect(),
+        Answers::One(answer) => vec![(1, read(serde_json::from_value(answer.clone().into())))],
         Answers::Each(answers) => answers
             .iter()
             .enumerate()
@@ -208,7 +206,9 @@ fn definition(step: &FieldStep, current: Option<&Definition>) -> Result<Value, F
             .map(|text| {
                 serde_json::from_str::<serde_json::Number>(text)
                     .map(Value::Number)
-                    .map_err(|_| Failure::bad_value(format!("{text:?} is not a number")))
+                    .map_err(|error| {
+                        Failure::bad_value(format!("{text:?} is not a number: {error}"))
+                    })
             })
             .transpose()
     };

@@ -51,16 +51,13 @@ impl<'a> Compiler<'a> {
     ) -> Result<(String, ColKind), QueryError> {
         query_language::depth::deeper(|| {
             self.note_field(field);
-            expression::expression(
-                self.text,
-                scope.unit,
-                scope.a.clone(),
-                field,
-                self.opts.clock.now.as_millisecond(),
-                &self.bindings.asked,
-                at,
-                &mut self.aliases,
-            )
+            expression::Expressions {
+                text: self.text,
+                now: self.opts.clock.now.as_millisecond(),
+                asked: &self.bindings.asked,
+                aliases: &mut self.aliases,
+            }
+            .expr(field, scope, at)
         })
     }
 

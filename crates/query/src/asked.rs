@@ -189,7 +189,11 @@ pub fn declared_in(
         .map(|(name, shape)| {
             serde_json::from_str(shape)
                 .map(|shape| (name.clone(), shape))
-                .map_err(|_| crate::QueryError::invalid("stored query declares no valid field"))
+                .map_err(|error| {
+                    crate::QueryError::invalid(format!(
+                        "stored query declares no valid field: {error}"
+                    ))
+                })
         })
         .collect()
 }

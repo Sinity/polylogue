@@ -241,15 +241,16 @@ impl Field {
                     FieldType::Money => text.strip_prefix('$').unwrap_or(text),
                     _ => text,
                 };
-                Json::Number(serde_json::from_str(text).map_err(|_| misfit())?)
+                Json::Number(serde_json::from_str(text).ok().ok_or_else(misfit)?)
             }
             (FieldType::Time, Some(text)) => {
-                let time: jiff::Timestamp = text.parse().map_err(|_| misfit())?;
+                let time: jiff::Timestamp = text.parse().ok().ok_or_else(misfit)?;
                 Json::String(time.to_string())
             }
             (FieldType::Ref, Some(text)) => Json::String(
                 crate::Reference::parse(text)
-                    .map_err(|_| misfit())?
+                    .ok()
+                    .ok_or_else(misfit)?
                     .to_string(),
             ),
             (FieldType::Set, _) => {
