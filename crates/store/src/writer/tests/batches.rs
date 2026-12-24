@@ -895,23 +895,44 @@ fn summarized(w: &TestArchive, session: &str) -> bool {
     }
 }
 
-/// The session a refused summary write leaves due has no other cause to be
-/// asked for.
+/// The problems status names for the summary worker.
+fn summary_problems() -> Vec<String> {
+    crate::activity::threads(Duration::MAX)
+        .iter()
+        .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name))
+        .collect()
+}
+
+/// Status says why until a pass succeeds, and the next change of any
+/// session has the refused one summarized too.
 #[test]
-fn a_refused_summary_write_is_made_again_without_new_input() {
+fn a_refused_summary_write_shows_and_is_made_with_the_next_commit() {
     let w = test_archive();
     w.writer.index_filled();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let pending = group(&w, &["refused"]);
-    let before = facts().log.units_refused;
+    let refused = group(&w, &["refused"]);
+    let next = group(&w, &["next"]);
     fault::arm("summary.before_apply", "", Action::Refuse, 0, 1);
-    for answer in w.writer.store_group(pending).unwrap() {
+    for answer in w.writer.store_group(refused).unwrap() {
         answer.unwrap();
     }
-    let completed = summarized(&w, "refused");
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while summary_problems().is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = summary_problems();
     fault::clear();
-    assert_eq!(facts().log.units_refused - before, 1);
-    assert!(completed, "the refused summaries are still due");
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("injected refusal")),
+        "{shown:?}"
+    );
+    for answer in w.writer.store_group(next).unwrap() {
+        answer.unwrap();
+    }
+    assert!(summarized(&w, "refused") && summarized(&w, "next"));
+    // Answered once the pass before it has ended.
+    w.writer.summarize().unwrap();
+    assert_eq!(summary_problems(), Vec::<String>::new());
 }
 
 /// Summaries join the open batch, and one that rolls back takes them along.

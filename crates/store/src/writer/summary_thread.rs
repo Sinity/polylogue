@@ -7,6 +7,7 @@
 //! Both use the same commit and fold and publish through the index writer.
 
 use super::*;
+use crate::activity::follow;
 use crate::summary::{ask::SummaryRequest, owners::SessionOwners};
 use std::sync::mpsc::{Sender, channel};
 
@@ -261,10 +262,24 @@ impl BackgroundFailures {
     }
 }
 
-/// How long the worker waits to look again: until background changes have
-/// settled, twice as long after each pass in a row that failed.
-fn pause_after(failures: u32) -> std::time::Duration {
-    crate::summary::QUIET_FOR * (1 << failures.min(5))
+/// Has status name the failure of the latest pass until one succeeds. The
+/// sessions it left stay due for the next commit's pass or the next start.
+fn show(state: &mut follow::Worker, error: Option<&StoreError>) {
+    let next = match (error.map(polylogue_model::Failure::of), &*state) {
+        (None, _) => follow::Worker::Running,
+        (Some(error), follow::Worker::Failing { error: shown, .. }) if *shown == error => return,
+        (Some(error), _) => {
+            crate::log!(error, "summaries: a pass failed: {error}");
+            follow::Worker::Failing {
+                error,
+                since: jiff::Timestamp::now().into(),
+            }
+        }
+    };
+    if next != *state {
+        *state = next;
+        crate::activity::worker(state.clone());
+    }
 }
 
 impl Worker {
@@ -274,11 +289,11 @@ impl Worker {
         large_requests: &Receiver<Vec<SummaryRequest>>,
     ) {
         let mut waiting_left = false;
-        let mut failures = 0;
+        let mut state = follow::Worker::Running;
         let mut cache_warm = false;
         loop {
-            let next = if waiting_left || failures > 0 {
-                match requests.recv_timeout(pause_after(failures)) {
+            let next = if waiting_left {
+                match requests.recv_timeout(crate::summary::QUIET_FOR) {
                     Ok(first) => Ok(first),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(SummaryWaiter::Nobody),
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(()),
@@ -330,19 +345,9 @@ impl Worker {
                             })
                             .unwrap_or(false))
             });
-            // The sessions a failed pass left stay due, and nothing else may
-            // ever ask for them again.
-            failures = match &result {
-                Err(_) if self.stopping.is_cancelled() => 0,
-                Err(error) => {
-                    crate::log!(
-                        warning,
-                        "summaries: a pass failed and is tried again: {error}"
-                    );
-                    failures + 1
-                }
-                Ok(_) => 0,
-            };
+            if !self.stopping.is_cancelled() {
+                show(&mut state, result.as_ref().err());
+            }
             cache_warm = self.conn.is_some();
             for waiting in waiting {
                 match waiting {
