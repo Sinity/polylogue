@@ -133,3 +133,105 @@ fn regrowth_after_truncation_within_the_stored_bytes_keeps_the_chain() {
         assert_eq!(chains(), 1, "{} lines keep the chain", prefix.len());
     }
 }
+
+/// Lines added to a long file compare the end of what is stored, not all of
+/// it each time. All of it is compared again once the file has grown by a
+/// sixteenth, and once more when a walk finds it at rest.
+#[test]
+fn appends_to_a_long_file_compare_it_whole_only_as_it_grows() {
+    let w = ClaudeHome::new();
+    let (mut engine, _lock) = w.engine(64 << 20);
+    let line = |n: usize, bytes: usize| user(&format!("u{n}"), "long", &"x".repeat(bytes));
+    let mut compared = |bytes: &str| {
+        w.append("long.jsonl", bytes);
+        let report = engine.run_until_idle().unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.bytes_stored, bytes.len() as u64);
+        report.file_capture.prefix_bytes
+    };
+    let first = line(0, 5 << 20);
+    assert_eq!(compared(&first), 0, "nothing is stored before the first");
+    let small = line(1, 100);
+    assert_eq!(compared(&small), 4096, "the end alone");
+    assert_eq!(compared(&line(2, 100)), 4096);
+    let stored = fs::metadata(w.file("long.jsonl")).unwrap().len();
+    assert_eq!(
+        compared(&line(3, 400 << 10)),
+        stored,
+        "more than a sixteenth was added since the first comparison"
+    );
+    assert_eq!(compared(&line(4, 100)), 4096);
+
+    let length = fs::metadata(w.file("long.jsonl")).unwrap().len();
+    let at_rest = engine.run_until_idle().unwrap();
+    assert_eq!(at_rest.file_capture.prefix_bytes, length, "all, at rest");
+    assert_eq!(at_rest.bytes_stored, 0);
+    let again = engine.run_until_idle().unwrap();
+    assert_eq!(again.file_capture.prefix_bytes, 0, "and only once");
+}
+
+/// A long file changed in its middle and then appended to is taken for an
+/// append at first. The comparison at rest finds the change, also when the
+/// engine stopped in between, and the file is stored as rewritten. The
+/// bytes stored before stay in the archive.
+#[test]
+fn a_long_file_changed_in_its_middle_is_found_at_rest() {
+    use std::io::Read as _;
+    use std::sync::Arc;
+    for restarts in [false, true] {
+        let w = ClaudeHome::new();
+        let config = w.config(64 << 20);
+        let path = w.file("middle.jsonl");
+        let mut running = Some(w.engine(64 << 20));
+        let run = |running: &mut Option<(Engine, _)>| {
+            let (engine, _lock) = running.get_or_insert_with(|| w.engine(64 << 20));
+            let report = engine.run_until_idle().unwrap();
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            let reads = ReadPool::open(&engine.archive).unwrap();
+            let known = reads
+                .reader()
+                .unwrap()
+                .known_input_at(&config.machine, path.as_os_str().as_encoded_bytes())
+                .unwrap()
+                .unwrap();
+            (report, known)
+        };
+        let long = user("u1", "middle", &"x".repeat(5 << 20));
+        let before = user("u0", "middle", "the first line") + &long;
+        w.append("middle.jsonl", &before);
+        let (_, old) = run(&mut running);
+
+        let last = assistant("a0", "middle", "the last line");
+        let changed = user("u0", "middle", "the first lime") + &long + &last;
+        fs::write(&path, &changed).unwrap();
+        let (report, appended) = run(&mut running);
+        assert_eq!(report.bytes_stored, last.len() as u64);
+        assert_eq!(appended.chain, old.chain, "taken for an append");
+
+        if restarts {
+            running = None;
+        }
+        let (at_rest, new) = run(&mut running);
+        assert_eq!(at_rest.bytes_stored, changed.len() as u64);
+        assert_ne!(new.chain, old.chain, "stored as rewritten");
+        assert_eq!(w.texts("middle").first().unwrap(), "the first lime");
+
+        let engine = &running.as_ref().unwrap().0;
+        let reads = ReadPool::open(&engine.archive).unwrap();
+        for (known, length, bytes) in [
+            (&old, before.len() as u64, &before),
+            (&new, new.stored, &changed),
+        ] {
+            let mut actual = Vec::new();
+            reads
+                .reader()
+                .unwrap()
+                .stored_chain(&known.input_id, known.chain.unwrap(), length)
+                .unwrap()
+                .reader(Arc::new(engine.archive.blobs().unwrap()))
+                .read_to_end(&mut actual)
+                .unwrap();
+            assert!(actual == bytes.as_bytes(), "chain {:?}", known.chain);
+        }
+    }
+}

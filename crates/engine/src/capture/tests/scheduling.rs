@@ -7,7 +7,10 @@ fn admit(capture: &mut Capture, path: &Path, origin: &str, ahead: bool, report: 
         path: path.to_owned(),
         origin: polylogue_sources::origin::by_name(origin).unwrap(),
     };
-    if let Some(work) = capture.compare_file(&found, facts, ahead, report).unwrap() {
+    if let Some(work) = capture
+        .compare_file(&found, facts, ahead, false, report)
+        .unwrap()
+    {
         capture.queue(work, ahead, report);
     }
 }

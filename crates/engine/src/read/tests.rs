@@ -283,7 +283,7 @@ fn new_empty_file_has_body_and_eof_without_progress() {
     let found = crate::collect::FoundFile { path, origin };
     let file = engine
         .capture
-        .compare_file(&found, facts, true, &mut crate::Report::default())
+        .compare_file(&found, facts, true, false, &mut crate::Report::default())
         .unwrap()
         .expect("a file never read is captured");
     let input = file.input.clone();
