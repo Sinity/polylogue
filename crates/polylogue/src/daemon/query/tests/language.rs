@@ -34,7 +34,7 @@ use polylogue_store::fixture::writer::{WriterArchive, event, link, result_block}
 use query_language::time::{Clock, DaySetting};
 use serde_json::{Value, json};
 
-pub(super) use super::{Failure, QueryRequest, ask, fixture_context, q, run, run_q};
+pub(super) use super::{QueryRequest, ask, fixture_context, q, run, run_q};
 
 /// `now` (ms) in `zone`, whose logical day starts `start_minutes` after
 /// midnight.
