@@ -3797,8 +3797,7 @@ fn a_dry_run_refuses_an_allow_as_the_answer_does() {
         None,
         false,
     )
-    .err()
-    .expect("only the operator or the starter allows")
+    .expect_err("only the operator or the starter allows")
     .error;
     let dry = |authorship| {
         crate::test_answers::ok(

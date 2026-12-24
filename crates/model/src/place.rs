@@ -354,7 +354,7 @@ pub fn states_place(directory: &str) -> bool {
             .strip_prefix(*root)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
-    if directory == "/" || !directory.starts_with('/') || NOT_PLACES.iter().any(|r| under(&r)) {
+    if directory == "/" || !directory.starts_with('/') || NOT_PLACES.iter().any(under) {
         return false;
     }
     let mut parts = directory.split('/').peekable();
