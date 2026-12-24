@@ -422,8 +422,6 @@ macro_rules! polylogue_unit_declarations {
                     time: "{r}.at",
                     newest_first: false,
                     session_order: false,
-                    since: Some("{r}.at >= {v}"),
-                    until: Some("{r}.at < {v}"),
                     session_pk: "{r}.session_pk",
                     session_scope: None,
                     parents: &[],
