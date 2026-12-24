@@ -561,6 +561,43 @@ fn pasted_ids_are_found_in_prose() {
     assert!(pasted_sessions("no ids here: http://x").is_empty());
 }
 
+/// A harness hands its own notices and other agents' messages to the prompt
+/// hook. No daemon runs here, so a request for a brief would be reported;
+/// what counts is who is taken to have composed each.
+#[test]
+fn a_composed_message_is_not_a_prompt_naming_sessions() {
+    let id = "claude-code:7f3e9a1c-0000-4000-8000-000000000001";
+    for (prompt, by) in [
+        (
+            format!("<task-notification>\n<task-id>b7f3e9a1c</task-id>\n{id}"),
+            Some(ComposedBy::Harness),
+        ),
+        (
+            format!("<cross-session-message from=\"uds:/x\">\n{id}"),
+            Some(ComposedBy::Agent),
+        ),
+        (
+            format!("<agent-message from=\"a7f3e9a1c\"> {id}"),
+            Some(ComposedBy::Agent),
+        ),
+        (
+            format!("Message from agent:{id} (delivery:d1, annotation:a1):\nlook"),
+            Some(ComposedBy::Agent),
+        ),
+        (
+            format!("Message from operator (delivery:d1, annotation:a1):\ntake over {id}"),
+            None,
+        ),
+        (format!("take over {id}"), None),
+        (
+            format!("why did this say <task-notification> about {id}?"),
+            None,
+        ),
+    ] {
+        assert_eq!(composed_by(&prompt), by, "{prompt}");
+    }
+}
+
 #[test]
 fn hook_install_merges_and_is_idempotent() {
     let other = json!({

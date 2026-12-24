@@ -25,15 +25,26 @@ pub(crate) fn message_header(author: &str, delivery: &str, family: &str) -> Stri
     format!("Message from {author} (delivery:{delivery}, {family}):")
 }
 
-fn header(text: &str) -> Option<&str> {
+/// The author and the delivery a message's first line names.
+fn author_and_delivery(text: &str) -> Option<(&str, &str)> {
     let line = text
         .lines()
         .next()?
         .strip_prefix("Message from ")?
         .strip_suffix("):")?;
-    let (_, rest) = line.split_once(" (delivery:")?;
+    let (author, rest) = line.split_once(" (delivery:")?;
     let (id, _) = rest.split_once(", ")?;
-    Some(id)
+    Some((author, id))
+}
+
+/// Who sent the message Polylogue handed over as `text`; `None` when the
+/// text does not open with a message's header.
+pub(super) fn author(text: &str) -> Option<&str> {
+    author_and_delivery(text).map(|(author, _)| author)
+}
+
+fn header(text: &str) -> Option<&str> {
+    author_and_delivery(text).map(|(_, delivery)| delivery)
 }
 
 /// The texts of a message's content: a string, or its text blocks.

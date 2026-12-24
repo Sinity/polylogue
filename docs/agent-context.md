@@ -114,7 +114,8 @@ The hook asks for the brief through `internal hook` with the payload's source, d
 
 A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that contains session references gets the brief of those sessions injected. A reference is an origin-prefixed ID, a bare UUID (a session of each origin whose IDs are UUIDs) or a supported provider conversation URL. A unique prefix of an ID names its session, as in any reference ([references.md](references.md)).
 
-- **Exact or nothing.** Plain words never trigger a lookup. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover. An ambiguous prefix injects its candidates.
+- **Only what a person typed.** Harnesses hand their own notices and other agents' messages to the same hook. The IDs in those are the envelope's (the sender, a background task, its output file), so a message that opens as one gets no session brief, and a harness notice gets no context at all. A message the operator sends with `send` counts as typed.
+- **Exact or nothing.** Plain words never trigger a lookup. A bare run of hexadecimal digits that names no session, or several, injects nothing: it is as often a commit. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover. An ambiguous prefix after an origin (`codex:019d`) injects its candidates.
 - **Lineage.** A resumed or continued session is taken over through its newest successor, and the brief says so.
 - **Prompt times.** The prompts section opens with `Times are in ZONE.`, naming the logical-day zone. Each prompt carries its stored message time with the offset at that instant, or `unknown time`, in session order even when the clock moves backward.
 
@@ -129,7 +130,7 @@ A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that 
 
 A part with nothing recorded says so. Other tool calls are left out.
 
-**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (last activity, title, reference, harness, directory, live state) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted. This also bounds prompts that harnesses write themselves, without detecting them.
+**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (last activity, title, reference, harness, directory, live state) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted.
 
 ### The brief of a search
 
