@@ -225,8 +225,7 @@ Providers change their formats without notice. Drift is found by field accountin
 - **Last seen is a place in the inputs.** An unexpected field keeps where the last record that held it ends in the chain; the capture and its time are looked up from the stored inputs when the report is read. The same inputs give the same rows and the same answer whenever, and in whatever order, the index was built. Of a declared field only the chain that last held it is known.
 - **The counts follow the parse.** A chain's counts are of the records its parse holds: when the parse starts again from the chain's first byte, its counts start again with it. While any chain of an origin's parser version is unread to its stored end, unreadable in part or failed, the report shows no field of it as having stopped appearing.
 - **Read drift with `dev schema unread [ORIGIN]`.** Its report gives the fields holding unread values, and as drift the new paths, type changes, unknown record kinds and tables, and fields that stopped appearing, per origin and parser version, newest first. It also reports how much of each origin's chains the parses cover.
-- **One built-in notice rule**, `format-drift`, is passive: it reaches the session-start brief of agents working in Polylogue's own repository ([operations.md](operations.md#notices)).
-- **Acting on a drift notice:** compare the example input with an older one, write a golden for the new format, declare the field, and raise the parser version.
+- **Acting on drift:** compare the example input with an older one, write a golden for the new format, declare the field, and raise the parser version.
 
 ### Schema tools
 

@@ -356,3 +356,52 @@ fn parser_versions_and_origins_are_reported_apart() {
     assert_eq!(names(&report), [named("v2", "/new")]);
     assert_eq!(report.coverage.len(), 1);
 }
+
+/// A parse worker leaves out messages and events the chain already states
+/// (`writer/compare.rs`), never the fields: a reread that differs only in
+/// them replaces them, and the event keeps its row.
+#[test]
+fn a_reread_that_differs_only_in_fields_replaces_them() {
+    let w = WriterArchive::new();
+    let mut first = records("a", 0, 1);
+    first.fields = vec![field("/gone", JsonType::String, 1)];
+    let event = || {
+        let mut event = crate::fixture::writer::event("claude-code:s", "synthetic", 1000, None);
+        event.range = Some((0, 1));
+        event
+    };
+    commit_step(&w, first.clone(), false, |step| {
+        step.output.push_event(event());
+    });
+    let events = || w.rows("SELECT * FROM event_parse");
+    let stored = events();
+    assert_eq!(stored.len(), 1);
+
+    let mut batch = step("a", "claude-code", "/p/a", Output::default(), 0, 1);
+    let mut part = batch.parse.remove(0);
+    part.output.push_event(event());
+    part.parse_version = "v2".into();
+    part.counts.unexpected_fields = vec![field("/new", JsonType::Number, 1)];
+    part.counts.held_fields = vec![held(&["", "/x"], 0b11)];
+    let checkpoint = with_reader(&w, |reader| {
+        reader
+            .parse_checkpoint(&batch.input, 1, batch.length, "v2")
+            .unwrap()
+    });
+    let (replacement, committed) =
+        crate::writer::Replacement::of(&w.writer.sender(), batch.input, 1, batch.length).unwrap();
+    let mut replacement = replacement.continuing(checkpoint);
+    replacement.push(part).unwrap();
+    replacement.end().unwrap();
+    committed.recv().unwrap().unwrap();
+
+    assert_eq!(events(), stored);
+    assert_eq!(
+        w.rows("SELECT path, json_type, count FROM unexpected_field"),
+        [serde_json::json!({"path": "/new", "json_type": "number", "count": 1})]
+    );
+    assert_eq!(
+        w.rows("SELECT hex(held) AS held FROM held_field"),
+        [serde_json::json!({"held": "03"})]
+    );
+}

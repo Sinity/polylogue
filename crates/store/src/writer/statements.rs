@@ -355,12 +355,17 @@ impl ReplacedChain {
         changes: &ChangeSummary,
         input_pk: i64,
         chain: i64,
+        compared: Option<Restated>,
         touched: &mut ChangedNames,
     ) -> Result<()> {
         // Each reset inventories the rows it replaces, including statements
         // and text written since an earlier reset in this unit. The final
         // ownership comparison still starts from the first reset.
-        let rows = Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
+        let rows = match compared {
+            Some(rows) => rows,
+            None => Restated::of(tx, input_pk, chain)?,
+        };
+        Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
         match touched.replaced.entry((input_pk, chain)) {
             Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
             Entry::Vacant(entry) => {
@@ -383,13 +388,37 @@ impl ReplacedChain {
         let mut before = self.owners;
         let after = Owners::read(tx, input_pk, chain)?;
         // Compare the completed parse, never the transient headers between parts.
-        for (id, rank) in after.sessions {
-            if before.sessions.remove(&id) != Some(rank) {
+        for (id, (rank, facts)) in after.sessions {
+            let prior = before.sessions.remove(&id);
+            if prior.as_ref().map(|(rank, _)| rank) != Some(&rank) {
                 touched.compose_whole(tx, &id)?;
+            }
+            if prior.is_none_or(|(_, prior)| prior != facts) {
+                touched.sessions.insert(id);
             }
         }
         for id in before.sessions.keys() {
             touched.compose_whole(tx, id)?;
+            touched.sessions.insert(id.clone());
+        }
+        for (statement, facts) in &after.links {
+            match before.links.remove(statement) {
+                Some(prior) if prior == *facts => {}
+                Some(_) => {
+                    touched.links.insert(statement.clone());
+                }
+                None => touch_link(tx, input_pk, chain, statement, touched)?,
+            }
+        }
+        for statement in before.links.keys() {
+            touch_link(tx, input_pk, chain, statement, touched)?;
+        }
+        for (session, call, ..) in before.outcomes.symmetric_difference(&after.outcomes) {
+            touched.calls.insert((session.clone(), call.clone()));
+        }
+        for prefix in before.prefixes.symmetric_difference(&after.prefixes) {
+            touched.sessions.insert(prefix.parent.clone());
+            touched.sessions.insert(prefix.child.clone());
         }
         for (recording, alias) in before.aliases.symmetric_difference(&after.aliases) {
             // A withdrawn recording is no longer among the alias's current owners.
@@ -402,16 +431,60 @@ impl ReplacedChain {
     }
 }
 
-/// A row can keep its exact statement while its route or owner changes.
-/// Only these facts outside the row enter those choices.
-#[derive(Debug, Default)]
-struct Owners {
-    sessions: BTreeMap<String, (SessionKind, Option<Timestamp>)>,
-    aliases: BTreeSet<(String, String)>,
-    copies: BTreeSet<(String, String, String)>,
+/// `statement` begins or ceases to be stated by the chain. Its origin is
+/// decided again unless another chain states it too.
+fn touch_link(
+    tx: &Connection,
+    input_pk: i64,
+    chain: i64,
+    statement: &[u8],
+    touched: &mut ChangedNames,
+) -> Result<()> {
+    if !tx.exists(
+        "SELECT EXISTS(SELECT 1 FROM link_parse
+         WHERE statement=?1 AND (input_pk,chain) IS NOT (?2,?3))",
+        params![statement, input_pk, chain],
+    )? {
+        touched.origin_links.insert(statement.to_vec());
+    }
+    touched.links.insert(statement.to_vec());
+    Ok(())
 }
 
-pub(super) fn rank(session: &Session) -> (SessionKind, Option<Timestamp>) {
+/// What a chain states besides its messages and events. A replacement
+/// writes all of it again and compares it once the new parse is complete,
+/// so facts stated again as they were cause no composition.
+#[derive(Debug, Default)]
+struct Owners {
+    /// Each session's rank and its facts as stored.
+    sessions: BTreeMap<String, (Rank, StatedFacts)>,
+    aliases: BTreeSet<(String, String)>,
+    copies: BTreeSet<(String, String, String)>,
+    links: BTreeMap<Vec<u8>, (String, Vec<u8>, Option<i64>)>,
+    /// Session, call, turn, position and body of each background outcome.
+    outcomes: BTreeSet<(String, String, String, i64, String)>,
+    prefixes: BTreeSet<Prefix>,
+}
+
+type Rank = (SessionKind, Option<Timestamp>);
+/// A session's facts as JSON, and the commit that stated them.
+type StatedFacts = (String, Option<i64>);
+
+/// A copied prefix without the parser version that read it, which every new
+/// version changes.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Prefix {
+    parent: String,
+    child: String,
+    mode: String,
+    source: (String, i64),
+    expected: Option<i64>,
+    committed: Option<i64>,
+    /// The hash of its members in order.
+    members: [u8; 32],
+}
+
+pub(super) fn rank(session: &Session) -> Rank {
     let start = if session.id.origin().as_str() == "chatgpt" {
         super::parses::intrinsic_start(session)
     } else {
@@ -424,17 +497,38 @@ impl Owners {
     fn read(tx: &Connection, input: i64, chain: i64) -> Result<Self> {
         let mut owners = Self::default();
         let mut headers = tx.prepare_cached(
-            "SELECT session_json FROM session_parse WHERE input_pk=?1 AND chain=?2",
+            "SELECT session_json, commit_number FROM session_parse WHERE input_pk=?1 AND chain=?2",
         )?;
         let mut rows = headers.query(params![input, chain])?;
         while let Some(row) = rows.next()? {
-            let session: Session = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let facts: StatedFacts = (row.get(0)?, row.get(1)?);
+            let session: Session = serde_json::from_str(&facts.0)?;
             let id = session.id.to_string();
             for alias in &session.aliases {
                 owners.aliases.insert((id.clone(), alias.to_string()));
             }
-            owners.sessions.insert(id, rank(&session));
+            owners.sessions.insert(id, (rank(&session), facts));
         }
+        for link in tx
+            .prepare_cached(
+                "SELECT statement,route,hash,commit_number FROM link_parse
+                 WHERE input_pk=?1 AND chain=?2",
+            )?
+            .query_map(params![input, chain], |row| <(_, _, _, _)>::try_from(row))?
+        {
+            let (statement, route, hash, committed) = link?;
+            owners.links.insert(statement, (route, hash, committed));
+        }
+        owners.outcomes = tx
+            .prepare_cached(
+                "SELECT session_id,call_id,turn_id,position,body FROM background_outcome
+                 WHERE input_pk=?1 AND chain=?2",
+            )?
+            .query_map(params![input, chain], |row| {
+                <(_, _, _, _, _)>::try_from(row)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        owners.prefixes = prefixes(tx, input, chain)?;
         // chatgpt_owner reads the relation, independent of occurrence
         // position or multiplicity. A sole statement has no competing owner.
         let mut members = tx.prepare_cached(
@@ -452,16 +546,67 @@ impl Owners {
     }
 }
 
+fn prefixes(tx: &Connection, input: i64, chain: i64) -> Result<BTreeSet<Prefix>> {
+    let mut stated = BTreeSet::new();
+    let mut prefixes = tx.prepare_cached(
+        "SELECT pk,parent_id,child_id,mode,source_input,source_chain,expected_members,commit_number
+         FROM shared_prefix WHERE input_pk=?1 AND chain=?2",
+    )?;
+    let mut members = tx.prepare_cached(
+        "SELECT message_id,position,record_position,agreeing_blocks FROM shared_prefix_message
+         WHERE prefix_pk=?1 ORDER BY message_id,position,record_position",
+    )?;
+    let mut rows = prefixes.query(params![input, chain])?;
+    while let Some(row) = rows.next()? {
+        let mut hash = blake3::Hasher::new();
+        let mut members = members.query([row.get::<_, i64>(0)?])?;
+        while let Some(member) = members.next()? {
+            for column in 0..4 {
+                let value = member
+                    .get_ref(column)?
+                    .as_bytes_or_null()
+                    .map_err(|error| crate::StoreError::stored(column, error.to_string()))?;
+                hash.update(&[u8::from(value.is_some())]);
+                let value = value.unwrap_or_default();
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value);
+            }
+        }
+        stated.insert(Prefix {
+            parent: row.get(1)?,
+            child: row.get(2)?,
+            mode: row.get(3)?,
+            source: (row.get(4)?, row.get(5)?),
+            expected: row.get(6)?,
+            committed: row.get(7)?,
+            members: *hash.finalize().as_bytes(),
+        });
+    }
+    Ok(stated)
+}
+
 /// An old key starts absent from the incoming parse. Its first occurrence
 /// sets the flag, even for unchanged bytes. Later parts merge against that
 /// occurrence. Only keys still absent after the last part are withdrawn.
 #[derive(Debug, Default)]
-pub(super) struct Restated {
+pub(crate) struct Restated {
     pub messages: HashMap<(String, String), bool>,
     pub events: HashMap<String, bool>,
 }
 
 impl Restated {
+    /// The messages and events the chain states, none of them stated again
+    /// yet.
+    pub(super) fn of(conn: &Connection, input_pk: i64, chain: i64) -> Result<Self> {
+        let mut stated = Self::default();
+        for declared in TABLES {
+            if matches!(declared.kind, StatementKind::Message | StatementKind::Event) {
+                stated.remember(conn, Scope::ReplacedChain(input_pk, chain), declared)?;
+            }
+        }
+        Ok(stated)
+    }
+
     /// Use the same source and session columns as the other chain reads.
     /// Stream keys directly into the inventory, without reading row bodies.
     fn remember(&mut self, tx: &Connection, scope: Scope, declared: &ChainTable) -> Result<()> {
@@ -500,21 +645,26 @@ impl Scope {
     }
 
     /// Mark existing statements before they change. A replacement's writes
-    /// name their new keys in the ordinary append path. Its old keys are
-    /// needed here even if nothing in the new parse mentions them.
+    /// name their new keys in the ordinary append path; its old messages and
+    /// events are kept apart ([`Restated::of`]).
     pub(super) fn affect(
         self,
         tx: &Connection,
         changes: &ChangeSummary,
         touched: &mut ChangedNames,
-    ) -> Result<Restated> {
+    ) -> Result<()> {
         let (input_pk, chain) = self.key();
-        let mut prior = Restated::default();
         for declared in TABLES {
-            if matches!(declared.kind, StatementKind::Message | StatementKind::Event)
-                && chain.is_some()
+            // A replacement compares these once its parse is complete.
+            if chain.is_some()
+                && matches!(
+                    declared.kind,
+                    StatementKind::Message
+                        | StatementKind::Event
+                        | StatementKind::Link
+                        | StatementKind::CallOutcome
+                )
             {
-                prior.remember(tx, self, declared)?;
                 continue;
             }
             // Recency can change the choice among every chain of one input.
@@ -572,18 +722,9 @@ impl Scope {
                 StatementKind::Link => {
                     for (statement, _) in items()? {
                         if let Value::Blob(statement) = statement {
-                            // A link that a chain still states stays, and
-                            // with it the origin it decides: recency chooses
-                            // among its statements and withdraws none.
-                            let stays = matches!(self, Scope::Input(_))
-                                || tx.exists(
-                                    "SELECT EXISTS(SELECT 1 FROM link_parse
-                                     WHERE statement=?1 AND (input_pk,chain) IS NOT (?2,?3))",
-                                    params![statement, input_pk, chain],
-                                )?;
-                            if !stays {
-                                touched.origin_links.insert(statement.clone());
-                            }
+                            // The link stays, and with it the origin it
+                            // decides: recency chooses among its statements
+                            // and withdraws none.
                             touched.links.insert(statement);
                         }
                     }
@@ -607,8 +748,10 @@ impl Scope {
                     for (child, parent) in items()? {
                         let child = text(child).expect("a child is a session ID");
                         changes.link_child(tx, &child)?;
-                        touched.sessions.insert(child);
-                        touched.sessions.extend(text(parent));
+                        if chain.is_none() {
+                            touched.sessions.insert(child);
+                            touched.sessions.extend(text(parent));
+                        }
                     }
                 }
                 StatementKind::RepositoryLookup => {
@@ -621,7 +764,7 @@ impl Scope {
                 PartOf | ReadAsStated | Computed => {}
             }
         }
-        Ok(prior)
+        Ok(())
     }
 }
 

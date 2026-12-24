@@ -1684,7 +1684,7 @@ fn conversation_catalog() -> std::sync::Arc<references::Catalog> {
             Catalog::new(
                 Product::Polylogue,
                 vec![
-                    ProductCatalog::new(Product::Polylogue, vec![Kind::new("session", &[])])
+                    ProductCatalog::new(Product::Polylogue, vec![Kind::new("session")])
                         .with_patterns(patterns),
                 ],
             )

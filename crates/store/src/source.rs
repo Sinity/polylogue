@@ -248,12 +248,15 @@ pub(crate) struct ParseCommit {
 
 /// The commit and location that captured a chain's prefix through `through`:
 /// the input's latest observation committed with or before its last byte.
-/// An append at an unchanged location records none of its own.
+/// An append at an unchanged location records none of its own. `before` is
+/// the answer for an earlier part of the chain, which stands while the
+/// commit is the same.
 pub(crate) fn parse_commit(
     conn: &Connection,
     input: &str,
     chain: i64,
     through: u64,
+    before: Option<ParseCommit>,
 ) -> Result<ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
         .ok_or_else(|| StoreError::internal("a parse has no committed source prefix"))?;
@@ -261,6 +264,9 @@ pub(crate) fn parse_commit(
         sequence,
         "source commit position exceeds SQLite's integer range",
     )?;
+    if let Some(before) = before.filter(|before| before.sequence == sequence) {
+        return Ok(before);
+    }
     let observation = conn
         .query_row(
             "SELECT o.id,o.seen_at FROM inputs.observation o WHERE o.input=?1 AND o.commit_number<=?2

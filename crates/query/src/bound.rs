@@ -70,6 +70,9 @@ pub enum TransformBinding {
     None,
     /// `| where` over a relation.
     Where(Box<RelationCondition>),
+    /// `| agg`: the condition of each `share`, in the aggregates' order,
+    /// over the rows the aggregates read.
+    Shares(Vec<Option<RelationCondition>>),
     /// The query a combination, join or diff reads, or the query over the
     /// related unit of `| UNIT where …`.
     Query(Result<Box<QueryBinding>, QueryError>),
@@ -384,8 +387,38 @@ impl QueryBinding {
                 | TransformKind::Offset { .. }
                 | TransformKind::Distinct
                 | TransformKind::Group { .. }
-                | TransformKind::Aggregate { .. }
                 | TransformKind::AsOf { .. } => TransformBinding::None,
+                TransformKind::Aggregate { aggregates } => {
+                    // Grouped rows are read as they were before the grouping.
+                    let grouped = index > 0
+                        && matches!(
+                            query.transforms[index - 1].kind,
+                            TransformKind::Group { .. }
+                        );
+                    let rows = RelationScope {
+                        unit,
+                        fields: scope
+                            .and_then(|scope| scope.transforms.get(index - usize::from(grouped)))
+                            .map(|transform| &transform.before),
+                        typing,
+                    };
+                    TransformBinding::Shares(
+                        aggregates
+                            .iter()
+                            .enumerate()
+                            .map(|(at, aggregate)| match &aggregate.function {
+                                AggregateFunction::Share(condition) => Some(relation_condition(
+                                    condition,
+                                    &rows,
+                                    share_path(transform_path(index), at),
+                                    None,
+                                    binder,
+                                )),
+                                _ => None,
+                            })
+                            .collect(),
+                    )
+                }
                 _ => {
                     let binding =
                         TransformBinding::UnitRows(unit_rows(unit, &patterns, transform, binder));
@@ -411,6 +444,15 @@ impl QueryBinding {
             stages,
         })
     }
+}
+
+/// Where the condition of the aggregate at `index` is in the syntax tree.
+pub(crate) fn share_path(transform: NodePath, index: usize) -> NodePath {
+    transform
+        .field("aggregates")
+        .index(index)
+        .field("function")
+        .field("share")
 }
 
 pub(crate) fn transform_path(index: usize) -> NodePath {
