@@ -274,12 +274,21 @@ pub(super) fn wait_status(
 /// ([`polylogue_testkit::daemon::caught_up`]): the status once the daemon
 /// has caught up, after the change numbered `after` when one is given.
 fn caught_up_status(env: &crate::Fixture, after: Option<u64>) -> serde_json::Value {
-    let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, after)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(
-        status["caught_up"], true,
-        "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
-    );
+    let until = Instant::now() + READY_DEADLINE;
+    let mut since = after;
+    let status = loop {
+        let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, since)
+            .unwrap_or_else(|error| panic!("{error}"));
+        // The wait also ends over lines written after it began.
+        if status["caught_up"] == true {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
+        );
+        since = status["changes"].as_u64();
+    };
     let changes = status["changes"].as_u64().unwrap();
     assert!(
         after.is_none_or(|after| changes > after),

@@ -262,31 +262,26 @@ pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Re
     })
 }
 
-/// The inputs with a chain to parse under the parser `versions`, or with a
-/// role a later import declared for bytes already parsed, newest activity
-/// first. `None` while the table leaves chains out ([`unfollowed`]).
-///
-/// The totals say which kinds of chains lag, by the model's rule; one read of
-/// the table then finds theirs, and none is made when no kind lags.
-pub(crate) fn pending_inputs(
+/// The rows of `stored_chain` alike with one of the totals that `?1` names.
+const ALIKE: &str = "(c.format, c.reads, c.refused, c.finished, c.parsed, c.parser_version,
+         c.failure, c.grew, c.waits) IN (
+         SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4,
+             value ->> 5, value ->> 6, value ->> 7, value ->> 8 FROM json_each(?1))";
+
+/// The keys of the totals whose chains `contracts` puts in a state that
+/// `wanted` accepts, for [`ALIKE`]; `None` when there are none.
+fn alike(
     conn: &Connection,
-    versions: &[(String, String)],
-) -> Result<Option<Vec<String>>> {
-    if unfollowed(conn)?.is_none() {
-        return Ok(None);
-    }
-    let mut lagging = Vec::new();
+    contracts: &[ParserContract],
+    wanted: impl Fn(FileState) -> bool,
+) -> Result<Option<String>> {
+    let mut keys = Vec::new();
     for total in conn.all(&ChainTotal::ALL, [])? {
-        let contract =
-            versions
-                .iter()
-                .find(|(name, _)| *name == total.format)
-                .map(|(origin, version)| ParserContract::Expected {
-                    origin: origin.clone(),
-                    version: version.clone(),
-                });
-        if total.state(contract.as_ref())?.missing().is_some() {
-            lagging.push(serde_json::json!([
+        let contract = contracts
+            .iter()
+            .find(|contract| contract.origin() == total.format);
+        if wanted(total.state(contract)?) {
+            keys.push(serde_json::json!([
                 total.format,
                 i64::from(total.reads),
                 i64::from(total.refused),
@@ -299,29 +294,79 @@ pub(crate) fn pending_inputs(
             ]));
         }
     }
-    let chains = if lagging.is_empty() {
-        ""
+    Ok(if keys.is_empty() {
+        None
     } else {
-        "SELECT input FROM main.stored_chain
-         WHERE (format, reads, refused, finished, parsed, parser_version, failure, grew, waits) IN (
-             SELECT value ->> 0, value ->> 1, value ->> 2, value ->> 3, value ->> 4,
-                 value ->> 5, value ->> 6, value ->> 7, value ->> 8 FROM json_each(?1))
-         UNION "
+        Some(serde_json::to_string(&keys)?)
+    })
+}
+
+/// The inputs with a chain to parse under the parser `versions`, or with a
+/// role a later import declared for bytes already parsed, newest activity
+/// first. `None` while the table leaves chains out ([`unfollowed`]).
+pub(crate) fn pending_inputs(
+    conn: &Connection,
+    versions: &[(String, String)],
+) -> Result<Option<Vec<String>>> {
+    if unfollowed(conn)?.is_none() {
+        return Ok(None);
+    }
+    let contracts: Vec<ParserContract> = versions
+        .iter()
+        .map(|(origin, version)| ParserContract::Expected {
+            origin: origin.clone(),
+            version: version.clone(),
+        })
+        .collect();
+    let lagging = alike(conn, &contracts, |state| state.missing().is_some())?;
+    let chains = if lagging.is_some() {
+        format!("SELECT c.input FROM main.stored_chain c WHERE {ALIKE} UNION")
+    } else {
+        String::new()
     };
     let inputs = conn.values(
         &format!(
             "SELECT p.input FROM ({chains}
                  SELECT m.input FROM main.import_member m
-                 WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL AND ?1 IS NOT NULL
+                 WHERE m.sidecar IS NOT NULL AND m.body_hash IS NOT NULL
                    AND NOT EXISTS (SELECT 1 FROM main.import_asset_sidecar s
                        WHERE s.input = m.input AND s.revision = m.revision
                          AND s.sidecar = m.sidecar AND s.version = ?2)) p
              LEFT JOIN main.catch_up_order w ON w.input = p.input
              ORDER BY w.observed_at DESC, p.input DESC"
         ),
-        rusqlite::params![serde_json::to_string(&lagging)?, crate::assets::RULES],
+        rusqlite::params![lagging, crate::assets::RULES],
     )?;
     Ok(Some(inputs))
+}
+
+/// Whether everything inputs.db commits through `through` is parsed: no
+/// chain still to parse has a byte that was committed by then. A chain read
+/// again by an updated reader holds nothing back, since what the earlier
+/// reader found of it is there.
+pub(crate) fn parsed_through(
+    conn: &Connection,
+    contracts: &[ParserContract],
+    through: u64,
+) -> Result<bool> {
+    let Some(behind) = alike(conn, contracts, |state| {
+        matches!(state, FileState::NotRead | FileState::NewLines)
+    })?
+    else {
+        return Ok(true);
+    };
+    let through = crate::to_i64(through, "inputs commit exceeds SQLite's integer range")?;
+    let waiting: bool = conn.scalar(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM main.stored_chain c
+                 WHERE c.seen_to < c.stored AND {ALIKE}
+                   AND EXISTS (SELECT 1 FROM inputs.extent e
+                       WHERE e.input = c.input AND e.chain = c.chain
+                         AND e.chain_offset + e.length > c.seen_to AND e.commit_number <= ?2))"
+        ),
+        rusqlite::params![behind, through],
+    )?;
+    Ok(!waiting)
 }
 
 /// The rows this module declares statements for, for the every-statement test.

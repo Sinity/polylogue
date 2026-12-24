@@ -44,6 +44,10 @@ fn rates_further_apart_than_a_fifth_give_a_range() {
     let done = |at: u64| at as f64 * 10. - at.saturating_sub(200) as f64;
     let measured = rate(300, 10, 300, |at| Count::done(done(at)));
     assert_eq!(left(measured, 2_895.), Some([300, 300]));
+    // More than twofold apart a range would say too little.
+    let done = |at: u64| at as f64 * 10. - at.saturating_sub(200) as f64 * 6.;
+    let measured = rate(300, 10, 300, |at| Count::done(done(at)));
+    assert_eq!(left(measured, 6_000.), None);
 }
 
 #[test]

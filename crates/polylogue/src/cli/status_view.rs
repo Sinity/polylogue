@@ -76,7 +76,7 @@ pub(crate) fn render(status: &Answer, view: &View<'_>) -> String {
         ("RUNNING", running(status, view)),
         ("NOTICES", notices(status, view)),
         ("RULES", rules(status, view)),
-        ("PENDING", pending(status, view)),
+        ("PENDING", pending(status)),
         (
             "CONTEXT",
             status
@@ -241,16 +241,12 @@ fn header(status: &Answer, view: &View<'_>) -> Vec<String> {
     vec![headline, view.dim(&parts.join(" · "))]
 }
 
-/// Each running stage, and those that ended in the last minute: its name and
-/// why it runs, a bar with its count, rate and time left, how far back
-/// newest-first work has reached, and the stages inside it.
+/// Each piece of work in hand, and those that ended in the last minute: its
+/// name and why it runs, a bar with its count, rate and time left, how far
+/// back newest-first work has reached, what replies lack until it ends, and
+/// the stages inside it.
 fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines = Vec::new();
-    // Status's estimate first: the whole, then each kind of work pending.
-    if let Some(left) = &status.time_left {
-        lines.push(view.bold(&clean(&left.words)));
-        lines.extend(left.kinds.iter().map(|kind| clean(&kind.words)));
-    }
     for stage in &status.work {
         if !lines.is_empty() {
             lines.push(String::new());
@@ -286,16 +282,13 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
         {
             lines.push(view.dim(&format!("last: {}", clean(subject))));
         }
-        lines.extend(children(stage, view));
-    }
-    if status.work.is_empty() {
-        // Missing work with no stage record yet still says what is missing.
         lines.extend(
-            status
+            stage
                 .missing
                 .iter()
                 .map(|m| view.dim(&clean(&m.sentence()))),
         );
+        lines.extend(children(stage, view));
     }
     lines
 }
@@ -328,8 +321,13 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
     let unit = stage.unit?;
     let mut parts = vec![match stage.total {
         Some(total) => format!(
-            "{} of {}",
+            "{} of {}{}",
             amount_number(stage.done, unit),
+            match (stage.estimated, stage.at_least) {
+                (true, _) => "about ",
+                (_, true) => "more than ",
+                _ => "",
+            },
             amount(total, unit)
         ),
         None => format!("{} so far", amount(stage.done, unit)),
@@ -353,16 +351,7 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
             Some(left) => view.bold(&time_left(left)),
             None if stage.total.is_none() => "total not known yet".into(),
             None if stage.rate_seconds.is_none_or(|seconds| seconds < 60.) => {
-                let started = stage
-                    .started
-                    .map_or(0, |at| view.now_ms.saturating_sub(at.unix_ms()));
-                format!(
-                    "no estimate yet (started {} ago)",
-                    duration(
-                        u64::try_from(started).unwrap_or_default(),
-                        polylogue_render::DurationUnit::Minute
-                    )
-                )
+                "no estimate yet".into()
             }
             None => "rate varying, no estimate".into(),
         });
@@ -451,13 +440,8 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         } else {
             format!("{} sessions", count_words(store.sessions))
         };
-        let so_far = if !status.missing.is_empty() {
-            " so far"
-        } else {
-            ""
-        };
         lines.push(format!(
-            "{sessions}{so_far} · {} messages · {} tool calls · {} documents",
+            "{sessions} · {} messages · {} tool calls · {} documents",
             count_words(store.messages),
             count_words(store.tool_calls),
             count_words(store.documents)
@@ -479,26 +463,8 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
                 view.time(latest.unix_ms())
             ));
         }
-        if store.summaries_pending > 0 {
-            lines.push(format!(
-                "titles and counts pending for {} sessions",
-                count_words(store.summaries_pending)
-            ));
-        }
-        if store.search_pending > 0 {
-            let bound = if store.search_pending_is_minimum {
-                "more than "
-            } else {
-                ""
-            };
-            lines.push(format!(
-                "search filling · {bound}{} entries pending",
-                count_words(store.search_pending)
-            ));
-        } else if status.caught_up {
+        if status.caught_up {
             lines.push("search ready".into());
-        } else {
-            lines.push("search has caught up with text available so far".into());
         }
         let log = &store.index_log;
         if log.largest_log_bytes > 0 {
@@ -783,13 +749,17 @@ fn wrap(first: &str, more: &str, parts: &[String], columns: usize) -> Vec<String
     lines
 }
 
-/// The parser version of each origin with a reader.
+/// With `--details`: each origin's parser by the number of its last part,
+/// the origin's own reader; the JSON reply has every part.
 fn readers(status: &Answer) -> Vec<String> {
     status
         .version
         .parsers
         .iter()
-        .map(|(origin, version)| format!("{} {}", clean(origin), clean(version)))
+        .map(|(origin, version)| {
+            let own = version.rsplit(['=', ',']).next().unwrap_or_default();
+            format!("{} {}", clean(origin), clean(own))
+        })
         .collect()
 }
 
@@ -971,7 +941,8 @@ fn rules(status: &Answer, view: &View<'_>) -> Vec<String> {
     lines
 }
 
-fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
+/// The writes waiting to be made; those that failed are problems.
+fn pending(status: &Answer) -> Vec<String> {
     let pending = &status.pending_writes;
     let mut parts = Vec::new();
     if pending.delivery_outcomes > 0 {
@@ -986,29 +957,11 @@ fn pending(status: &Answer, view: &View<'_>) -> Vec<String> {
             count_words(pending.live_event_lines)
         ));
     }
-    let mut lines = Vec::new();
-    if !parts.is_empty() {
-        lines.push(format!("{} awaiting a write", parts.join(" · ")));
+    if parts.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("{} awaiting a write", parts.join(" · "))]
     }
-    for (failures, scope) in [
-        (pending.delivery_write_failures, "delivery writes"),
-        (pending.mailbox_failures, "mailbox operations"),
-        (pending.host_reattachment_failures, "host reattachments"),
-    ] {
-        if failures > 0 {
-            lines.push(view.error(&format!(
-                "{} failed {scope} since daemon start",
-                count_words(failures)
-            )));
-        }
-    }
-    if let Some(reason) = &pending.codex_unreachable {
-        lines.push(view.error(&format!("Codex's app-server does not answer: {reason}")));
-    }
-    if let Some(error) = &pending.last_error {
-        lines.push(view.error(error));
-    }
-    lines
 }
 
 /// The sources the daemon watches, from each machine's last full walk: a
@@ -1364,7 +1317,8 @@ fn counters(status: &Answer) -> Vec<String> {
     lines
 }
 
-/// The newest warnings and errors from the log; every record with `--log`
+/// The newest warnings and errors from the log, and when long work started
+/// and ended; every record with `--log`
 /// or `--details`. The stages' own lines are in `NOW`. Without `--log` the
 /// newest [`RECENT`] are shown, with a pointer to the rest.
 fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
@@ -1384,7 +1338,7 @@ fn recent(status: &Answer, view: &View<'_>) -> Vec<String> {
             let text = match record.priority {
                 Priority::Error => view.error(&record.text),
                 Priority::Warning => view.warning(&record.text),
-                Priority::Info => clean(&record.text),
+                Priority::Notice | Priority::Info => clean(&record.text),
             };
             format!("{}  {text}", view.dim(&view.time(record.at.unix_ms())))
         })

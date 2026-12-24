@@ -167,10 +167,10 @@ pkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("test $(" + systemctl + " show --value --property=NRestarts polylogue-main.service) -gt " + str(restarts), timeout=120)
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service", timeout=120)
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
-        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue status --wait 60s")
+        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue --json status --wait 60s | grep -qE '\"caught_up\": ?true'")
         machine.succeed(systemctl + " daemon-reexec")
         machine.wait_until_succeeds(systemctl + " is-active polylogue-main.service polylogue-second.service", timeout=120)
-        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue status --wait 60s")
+        machine.succeed(${builtins.toJSON withXdg} + " ${home}/.nix-profile/bin/polylogue --json status --wait 60s | grep -qE '\"caught_up\": ?true'")
         pid = int(machine.succeed(systemctl + " show --value --property=MainPID polylogue-main.service"))
     finally:
         machine.succeed(systemctl + " stop polylogue-main.service polylogue-second.service")

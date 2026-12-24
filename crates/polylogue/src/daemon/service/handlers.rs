@@ -1173,7 +1173,10 @@ fn again_stage(
         {
             ("stopped", 0)
         }
-        Err(failure) => return Err(failure),
+        Err(failure) => {
+            polylogue_store::log!(error, "{name} failed: {}", failure.error.message);
+            return Err(failure);
+        }
     };
     Ok(Answer::ok(AgainReply {
         stage: name,

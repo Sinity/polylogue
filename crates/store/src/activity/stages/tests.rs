@@ -4,7 +4,9 @@ use super::*;
 fn units_keep_their_status_words() {
     assert_eq!(
         Unit::ALL.map(Unit::word),
-        ["files", "bytes", "sessions", "texts", "records", "indexes"]
+        [
+            "files", "bytes", "sessions", "texts", "messages", "records", "indexes"
+        ]
     );
 }
 

@@ -22,7 +22,8 @@ pub use polylogue_model::missing::stages as names;
 pub const STALLED_AFTER: f64 = 600.;
 /// How long a finished top-level stage stays in `status.work`.
 const SHOWN_AFTER_END: Duration = Duration::from_secs(60);
-/// How often a running top-level stage logs its progress to the journal.
+/// How often a running top-level stage logs its progress to the journal. One
+/// that runs this long is long work, whose start and end `status` keeps.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
 polylogue_model::stored_names! {
@@ -34,13 +35,14 @@ polylogue_model::stored_names! {
         Bytes => "bytes",
         Sessions => "sessions",
         Texts => "texts",
+        Messages => "messages",
         Records => "records",
         Indexes => "indexes",
     }
 }
 
 /// A stage as status reports it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Stage {
     pub name: String,
@@ -51,7 +53,15 @@ pub struct Stage {
     pub done: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
-    /// None for a stage still to come.
+    /// `total` is computed from stored bytes and the messages per byte of
+    /// the files already read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
+    /// The count left stopped at its bound: `total` is at least this much.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+    /// None for a stage still to come, and for work left with no stage
+    /// running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +83,9 @@ pub struct Stage {
     /// Seconds left, soonest and latest; equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_seconds: Option<[u64; 2]>,
+    /// What replies lack until it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<polylogue_model::missing::Missing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Stage>,
 }
@@ -283,6 +296,10 @@ impl Cell {
         super::progressed();
         state.pace.record(now, Count::done(done as f64));
         if self.top && now.saturating_duration_since(state.logged_at) >= LOG_EVERY {
+            if state.logged_at == state.started_at {
+                let ago = seconds_words(now.duration_since(state.started_at).as_secs_f64());
+                crate::log!(notice, "{}: started {ago} ago", state.name);
+            }
             state.logged_at = now;
             let rate = state.rate(now).map(|rate| rate.per_second);
             crate::log!(progress, "{}", progress_words(state, rate));
@@ -300,7 +317,8 @@ impl Cell {
         let elapsed = now.saturating_duration_since(state.started_at);
         let seconds = elapsed.as_secs_f64();
         let counted = state.unit.filter(|_| state.done > 0);
-        let log_completion = !self.recurring || (self.top && elapsed >= LOG_EVERY);
+        let long = self.top && elapsed >= LOG_EVERY;
+        let log_completion = long || !self.recurring;
         if !log_completion && !crate::log::performance_enabled() {
             return;
         }
@@ -317,7 +335,9 @@ impl Cell {
             }
         }
         drop(state);
-        if log_completion {
+        if long {
+            crate::log!(notice, "{line}");
+        } else if log_completion {
             crate::log!(info, "{line}");
         } else {
             crate::log::write_performance(format_args!("{line}"));
@@ -338,10 +358,7 @@ impl Cell {
             last_progress: Some(state.last_progress.0),
             subject: state.subject.clone(),
             reached: state.reached.filter(|_| state.newest_first),
-            per_second: None,
-            rate_seconds: None,
-            left_seconds: None,
-            children: Vec::new(),
+            ..Stage::default()
         };
         if state.ended.is_none() {
             let rate = state.rate(until);
@@ -356,29 +373,11 @@ impl Cell {
         let plan = state.plan.clone();
         drop(state);
         stage.children = children.iter().map(|child| child.report(now)).collect();
-        stage.children.extend(plan.into_iter().map(Stage::to_come));
-        stage
-    }
-}
-
-impl Stage {
-    fn to_come(name: String) -> Self {
-        Self {
+        stage.children.extend(plan.into_iter().map(|name| Stage {
             name,
-            reason: None,
-            unit: None,
-            done: 0,
-            total: None,
-            started: None,
-            ended: None,
-            last_progress: None,
-            subject: None,
-            reached: None,
-            per_second: None,
-            rate_seconds: None,
-            left_seconds: None,
-            children: Vec::new(),
-        }
+            ..Stage::default()
+        }));
+        stage
     }
 }
 

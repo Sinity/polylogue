@@ -271,8 +271,6 @@ fn status_counts_rows_and_sums_the_session_count_summaries() {
         assert_eq!(status.sessions, rows("session"));
         assert_eq!(status.documents, rows("document"));
         assert_eq!(status.tool_calls, rows("tool_call"));
-        assert_eq!(status.inputs, rows("inputs.input"));
-        assert_eq!(status.revisions, rows("inputs.revision"));
         (status.sessions, status.messages, rows("message"))
     };
     assert_eq!(counted(&w), (2, 5, 5));
