@@ -6,31 +6,20 @@ use super::*;
 impl Reader<'_> {
     /// Every working directory a session names, its last one and the
     /// earlier ones it lists, and every directory its calls ran in or
-    /// changed files in. A list that does not decode is left out.
+    /// changed files in.
     pub fn session_working_directories(
         &self,
     ) -> Result<std::collections::BTreeSet<std::path::PathBuf>> {
         let conn = self.conn()?;
-        let mut statement = conn
-            .prepare_cached("SELECT DISTINCT cwd, cwd_json FROM session WHERE cwd IS NOT NULL")?;
-        let mut rows = statement.query([])?;
-        let mut directories = std::collections::BTreeSet::new();
-        while let Some(row) = rows.next()? {
-            let cwd: Option<String> = row.get(0)?;
-            let listed: Option<String> = row.get(1)?;
-            directories.extend(cwd.map(std::path::PathBuf::from));
-            if let Some(list) = listed
-                .as_deref()
-                .and_then(|list| serde_json::from_str::<Vec<String>>(list).ok())
-            {
-                directories.extend(list.into_iter().map(std::path::PathBuf::from));
-            }
-        }
-        let mut worked =
-            conn.prepare_cached("SELECT DISTINCT directory FROM session_place WHERE calls > 0")?;
-        for directory in worked.query_map([], |row| row.get::<_, String>(0))? {
-            directories.insert(directory?.into());
-        }
+        // The directory table is ordered by directory and holds nothing else;
+        // the sessions' own rows are spread over the whole index.
+        let mut statement = conn.prepare_cached(
+            "SELECT cwd FROM session_directory
+             UNION SELECT directory FROM session_place WHERE calls > 0",
+        )?;
+        let directories = statement
+            .query_map([], |row| Ok(row.get::<_, String>(0)?.into()))?
+            .collect::<rusqlite::Result<_>>()?;
         Ok(directories)
     }
 }
