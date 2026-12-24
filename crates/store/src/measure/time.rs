@@ -254,20 +254,50 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
         .enumerate()
         .map(|(i, m)| (m.id.as_str(), i))
         .collect();
-    let mut statement=conn.prepare_cached(&format!("SELECT t.tool,
+    let mut statement = conn.prepare_cached(&tools_sql(""))?;
+    let mut tools = Vec::new();
+    let mut found = statement.query([pk])?;
+    while let Some(r) = found.next()? {
+        let (message, tool) = tool_row(r)?;
+        tools.push(Tool {
+            message_index: *positions
+                .get(message.as_str())
+                .ok_or(rusqlite::Error::InvalidQuery)?,
+            ..tool
+        });
+    }
+    Ok((messages, tools))
+}
+
+/// The calls of session `?1` that count, in session order, or in the order
+/// `latest` gives.
+fn tools_sql(latest: &str) -> String {
+    let order = if latest.is_empty() {
+        "ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool"
+    } else {
+        latest
+    };
+    format!(
+        "SELECT t.tool,
         coalesce(t.at,m.at),CASE WHEN {shown_result} THEN coalesce(t.result_at,rm.at) END,t.result_message_id IS NOT NULL,t.outcome='error',m.id,
         t.action,t.command,t.command_norm
         FROM message m CROSS JOIN block b ON b.message_pk=m.pk CROSS JOIN tool_call t ON t.call_block_pk=b.pk
         LEFT JOIN message rm ON rm.id=t.result_message_id LEFT JOIN block rb ON rb.message_pk=rm.pk AND rb.position=t.result_position
-        WHERE {own} AND {}
-        ORDER BY m.session_order,m.id,b.position,t.call_id,t.command_norm,t.tool",session_sql::counts_as_action("t"),shown_result=session_sql::own_messages("rm",None)))?;
-    let mut tools = Vec::new();
-    let mut found = statement.query([pk])?;
-    while let Some(r) = found.next()? {
-        tools.push(Tool {
-            message_index: *positions
-                .get(r.get::<_, String>(5)?.as_str())
-                .ok_or(rusqlite::Error::InvalidQuery)?,
+        WHERE {own} AND {counts}
+        {order}",
+        own = session_sql::own_messages("m", Some("=?1")),
+        counts = session_sql::counts_as_action("t"),
+        shown_result = session_sql::own_messages("rm", None),
+    )
+}
+
+/// A call of [`tools_sql`] with its message's ID, not yet given the
+/// message's place.
+fn tool_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Tool)> {
+    Ok((
+        r.get(5)?,
+        Tool {
+            message_index: 0,
             key: tool_time_key(
                 r.get::<_, Option<String>>(6)?.as_deref(),
                 r.get::<_, Option<String>>(0)?.as_deref(),
@@ -278,9 +308,8 @@ fn read_rows(conn: &Connection, pk: i64) -> Result<(Vec<Message>, Vec<Tool>)> {
             end: r.get(2)?,
             paired: r.get(3)?,
             failed: r.get(4)?,
-        });
-    }
-    Ok((messages, tools))
+        },
+    ))
 }
 
 /// A single session's recorded intervals, clipped at each requested pair
@@ -893,11 +922,25 @@ pub struct CommandTime {
 }
 
 /// [`CommandTime`] per key over the given sessions' own calls, longest
-/// total first. Sessions not in the archive add nothing.
-pub fn command_times(reader: &Reader<'_>, sessions: &[String]) -> Result<Vec<CommandTime>> {
+/// total first: every call, or the `latest` ones, taken session by session
+/// in the order given and from each session's end. Sessions not in the
+/// archive add nothing.
+pub fn command_times(
+    reader: &Reader<'_>,
+    sessions: &[String],
+    latest: Option<usize>,
+) -> Result<Vec<CommandTime>> {
     let conn = reader.conn()?;
     let mut keys = BTreeMap::<String, CommandTime>::new();
+    let mut calls = conn.prepare_cached(&tools_sql(
+        "ORDER BY m.session_order DESC,m.id DESC,b.position DESC LIMIT ?2",
+    ))?;
+    // SQLite reads a negative limit as none.
+    let mut left = latest.map_or(-1, |calls| calls as i64);
     for session in sessions {
+        if left == 0 {
+            break;
+        }
         let Some(pk) = conn
             .prepare_cached("SELECT pk FROM session WHERE id=?1")?
             .query_row([session], |r| r.get::<_, i64>(0))
@@ -905,7 +948,10 @@ pub fn command_times(reader: &Reader<'_>, sessions: &[String]) -> Result<Vec<Com
         else {
             continue;
         };
-        for tool in read_rows(conn, pk)?.1 {
+        let mut found = calls.query(params![pk, left])?;
+        while let Some(row) = found.next()? {
+            let (_, tool) = tool_row(row)?;
+            left -= i64::from(left > 0);
             let entry = keys.entry(tool.key.clone()).or_insert_with(|| CommandTime {
                 key: tool.key.clone(),
                 timed: 0,

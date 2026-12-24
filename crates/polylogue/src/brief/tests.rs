@@ -584,7 +584,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     // calls never answered are not finished runs.
     let durations = section_text(
         &p.text,
-        "Recorded command durations in those sessions (call to its result):",
+        "Recorded command durations in those sessions' latest calls, 2000 at most (call to its result):",
     );
     assert!(
         durations.contains("- cargo fmt: no timed run; 2 without a result\n"),
