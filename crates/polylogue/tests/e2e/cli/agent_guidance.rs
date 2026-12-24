@@ -47,11 +47,7 @@ fn gemini_hooks_install_and_uninstall_through_the_public_command() {
 fn help_runs_offline_and_the_daemon_serves_the_full_manual() {
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("archive");
-    let fixture = crate::Fixture::new(
-        &archive,
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(dir.path());
     let plain = cli(&fixture, &["help"]);
     assert!(plain.status.success(), "{plain:?}");
     let text = String::from_utf8(plain.stdout).unwrap();
@@ -111,12 +107,7 @@ fn gemini_start_and_prompt_events_request_context_through_respond() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("archive");
         std::fs::create_dir(&archive).unwrap();
-        let socket = crate::process::Fixture::new(
-            &archive,
-            &dir.path().join("home"),
-            &dir.path().join("config"),
-        )
-        .socket();
+        let socket = crate::Fixture::under(dir.path()).socket();
         std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
         let listener = UnixListener::bind(socket).unwrap();
         let server = std::thread::spawn(move || {

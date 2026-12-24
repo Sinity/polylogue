@@ -678,6 +678,8 @@ fn changed_page_restarts_the_read_without_its_expired_step_cursor() {
     };
     write(json!({"verb":"note","as":"page","text":"Triage"}));
     write(json!({"verb":"note","as":"heading","text":"Review the evidence. ".repeat(120)}));
+    // A heading is not cut, so what continues is the slot after it.
+    write(json!({"verb":"note","as":"heading","text":"Second section"}));
     rt().block_on(async {
         let url = polylogue_render::html::reference_url("page:triage").unwrap();
         assert_eq!(url, "/rows?selection=page%3Atriage&steps=read");

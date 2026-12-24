@@ -70,6 +70,14 @@ fn visit(
                 TransformKind::Extension { arguments, .. } => {
                     extension(arguments, typing, at.field("arguments"), normalize)?
                 }
+                TransformKind::Aggregate { aggregates } => {
+                    for (index, aggregate) in aggregates.iter_mut().enumerate() {
+                        if let AggregateFunction::Share(c) = &mut aggregate.function {
+                            let path = crate::bound::share_path(at.clone(), index);
+                            condition(c, typing, path, normalize)?;
+                        }
+                    }
+                }
                 _ => {}
             }
         }

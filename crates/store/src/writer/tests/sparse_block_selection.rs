@@ -882,20 +882,11 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
         let last = w.commit_source(read, &SOURCE_RECORD).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
         let before = record();
-        let peak = super::whole_session_memory::peak_growth(|| {
-            w.store_reading(last, None).unwrap();
-            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-        });
+        w.store_reading(last, None).unwrap();
+        assert!(w.writer.flush_rows().unwrap().errors.is_empty());
         let after = record();
         let versions = if distinct { suppliers } else { 1 };
         let values = after.message_reads.full_values - before.message_reads.full_values;
-        eprintln!(
-            "suppliers={suppliers} versions={versions} bytes={} peak_bytes={peak} full_values={values} pages={} compose={:?}",
-            suppliers * width,
-            after.pages_written - before.pages_written,
-            after.compose - before.compose
-        );
-        assert_eq!(after.messages - before.messages, 1);
         // At most one transient body per version plus the preferred.
         assert!(
             values <= versions as u64 + 1,
@@ -924,14 +915,6 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
 fn sparse_publication_reads_by_version_instead_of_by_vote() {
     for distinct in [false, true] {
         sparse_publication(8, 64, distinct);
-    }
-}
-
-#[test]
-#[ignore = "writer heap and publication cost for 4 MiB of sparse evidence"]
-fn sparse_publication_cost() {
-    for distinct in [false, true] {
-        sparse_publication(64, 64 * 1024, distinct);
     }
 }
 

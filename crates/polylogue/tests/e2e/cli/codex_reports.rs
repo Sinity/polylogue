@@ -8,13 +8,12 @@ fn codex_counts_usage_and_keeps_recorded_text() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let sessions = home.join(".codex/sessions/2026/10/23");
     std::fs::create_dir_all(&sessions).unwrap();
     let source = sessions.join(format!("rollout-synthetic-{THREAD}.jsonl"));
     let original = polylogue_testkit::codex::observations(THREAD);
     std::fs::write(&source, &original).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     assert_eq!(status["store"]["sessions"], 1);
@@ -131,7 +130,6 @@ fn codex_counts_usage_and_keeps_recorded_text() {
 fn a_price_override_file_prices_the_daemons_costs() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
     let config = dir.path().join("config");
     let sessions = home.join(".codex/sessions/2026/10/23");
     std::fs::create_dir_all(&sessions).unwrap();
@@ -146,7 +144,7 @@ fn a_price_override_file_prices_the_daemons_costs() {
         "[models.\"gpt-6.1-sol\"]\neffective = \"2026-10-01\"\ninput = 1\noutput = 2\n",
     )
     .unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     assert_eq!(status["store"]["sessions"], 1);
@@ -185,17 +183,14 @@ fn a_price_override_file_prices_the_daemons_costs() {
 #[test]
 fn status_shows_the_price_catalog_and_a_refused_override_file() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
     let config = dir.path().join("config");
-    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(config.join("polylogue")).unwrap();
     std::fs::write(
         config.join("polylogue/prices.toml"),
         "[models.\"gpt-6.1-sol\"]\ninput = 1\noutput = 2\nsurcharge = 3\n",
     )
     .unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = wait_caught_up(&env);
     let prices = &status["prices"];

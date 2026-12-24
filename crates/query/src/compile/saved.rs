@@ -2,9 +2,9 @@
 use super::*;
 pub fn saved_definition<'o>(
     name: &str,
-    opts: &'o impl Definitions,
+    definitions: &'o Definitions,
 ) -> Result<&'o SavedQuery, QueryError> {
-    match opts.saved_queries().get(name).map(Vec::as_slice) {
+    match definitions.get(name).map(Vec::as_slice) {
         Some([one]) if one.conflicts.is_empty() => {
             one.executable_text()?;
             Ok(one)
@@ -29,7 +29,7 @@ pub fn saved_definition<'o>(
                 .collect(),
         }),
         _ => {
-            let known: Vec<&str> = opts.saved_queries().keys().map(String::as_str).collect();
+            let known: Vec<&str> = definitions.keys().map(String::as_str).collect();
             Err(QueryError::NotFound {
                 message: format!(
                     "no saved query named {name:?}{}",
@@ -156,6 +156,9 @@ impl Parameters {
                     }
                     TransformKind::Aggregate { aggregates } => {
                         for aggregate in aggregates {
+                            if let AggregateFunction::Share(c) = &mut aggregate.function {
+                                self.cond(c, used, position)?;
+                            }
                             for expression in &mut aggregate.arguments {
                                 self.expression(expression, used, position)?;
                             }

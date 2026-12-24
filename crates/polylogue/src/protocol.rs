@@ -510,6 +510,31 @@ pub fn notes<T>(answer: &Answer<T>) -> impl Iterator<Item = &String> {
     )
 }
 
+/// The request as a client that prints its readings sends it: a page read
+/// that names no format names the one printed, so the daemon cuts a large
+/// item along the text a person reads and not in its JSON encoding.
+pub fn printing(
+    request: &command_surface::RunnableRequest,
+    format: polylogue_render::Format,
+) -> command_surface::RunnableRequest {
+    let mut request = request.clone();
+    let steps = request
+        .arguments
+        .get_mut("steps")
+        .and_then(serde_json::Value::as_array_mut);
+    for step in steps.into_iter().flatten() {
+        if let Some(step) = step.as_object_mut()
+            && step.get("verb").is_some_and(|verb| verb == "read")
+            && ["format", "delivery", "follow"]
+                .iter()
+                .all(|key| step.get(*key).is_none_or(serde_json::Value::is_null))
+        {
+            step.insert("format".into(), format.name().into());
+        }
+    }
+    request
+}
+
 /// An executable next step. Even a generated UUID can identify a retry.
 /// A line with no operands would select the local start screen.
 pub fn person_line(request: &command_surface::RunnableRequest) -> String {

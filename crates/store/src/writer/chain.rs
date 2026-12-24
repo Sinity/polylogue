@@ -16,6 +16,10 @@ pub struct Replacement {
     /// its parts back.
     facts: PartFacts,
     sidecar: Option<crate::assets::ParsedSidecar>,
+    /// Finds the parts whose messages and events the chain states already.
+    comparison: Option<super::compare::Comparison>,
+    /// What the comparison found the chain to state, once all parts are in.
+    compared: Option<super::statements::Restated>,
 }
 
 /// What the parts of a replacement say of it as a whole.
@@ -64,6 +68,8 @@ impl Replacement {
             checkpoint: None,
             facts: PartFacts::default(),
             sidecar: None,
+            comparison: None,
+            compared: None,
         })
     }
 
@@ -153,7 +159,23 @@ impl Replacement {
         let writer = self.target.as_ref().map(|target| &target.writer);
         // Replacement callbacks publish from disk. Only the packed value
         // survives, so skip the queue's in-memory block measurements.
-        let step = step.prepare_with_budget(|hash| self.snapshot.available(writer, hash), 0)?;
+        let mut step = step.prepare_with_budget(|hash| self.snapshot.available(writer, hash), 0)?;
+        let input_events = step.input_events();
+        // An export's delivery names the rows of its item.
+        if first
+            && step.delivery.is_none()
+            && let Some((target, checkpoint)) = self.target.as_ref().zip(self.checkpoint.as_ref())
+        {
+            self.comparison = super::compare::Comparison::of(
+                &target.writer,
+                &target.input,
+                target.chain,
+                checkpoint,
+            )?;
+        }
+        if let Some(comparison) = &mut self.comparison {
+            comparison.part(&mut step)?;
+        }
         let file = self
             .file
             .as_mut()
@@ -174,12 +196,15 @@ impl Replacement {
         facts.local_parts |= step.delivery.is_none();
         facts.rows = facts.rows.saturating_add(super::part_weight(&step));
         facts.at_end = step.at_end;
-        facts.input_events.add(step.input_events());
+        facts.input_events.add(input_events);
         facts.parts += 1;
         Ok(())
     }
     pub fn finish(&mut self) -> Result<()> {
         self.snapshot = Default::default();
+        if let Some(comparison) = self.comparison.take() {
+            self.compared = Some(comparison.finish());
+        }
         if let Some(file) = self.file.take() {
             drop(file.into_inner().map_err(|error| error.into_error())?);
         }
@@ -196,7 +221,10 @@ impl Replacement {
 
     /// Consume exactly the frames written, including the last callback.
     /// A missing whole frame must fail just like a short read within one.
-    fn read_parts(&self, mut visit: impl FnMut(&PreparedPart) -> Result<bool>) -> Result<bool> {
+    pub(super) fn read_parts(
+        &self,
+        mut visit: impl FnMut(&PreparedPart) -> Result<bool>,
+    ) -> Result<bool> {
         let mut input = BufReader::new(std::fs::File::open(&self.path)?);
         for ordinal in 0..self.facts.parts {
             if !visit(&read_append(&mut input, ordinal)?)? {
@@ -370,8 +398,9 @@ impl IndexWriterThread {
         input: InputKey,
         chain: i64,
         length: u64,
-        replacement: Replacement,
+        mut replacement: Replacement,
     ) -> Result<u64> {
+        let mut compared = replacement.compared.take();
         if let Some(checkpoint) = &replacement.checkpoint {
             checkpoint.check_state(&self.index)?;
             checkpoint.check(
@@ -445,6 +474,7 @@ impl IndexWriterThread {
                     capture_read: None,
                     release: Default::default(),
                 };
+                let mut committed = None;
                 replacement.read_parts(|step| {
                     let mode = if step.delivery.is_some() {
                         rows::AppendMode::Step
@@ -453,8 +483,13 @@ impl IndexWriterThread {
                     } else {
                         rows::AppendMode::ReplacementPart
                     };
-                    let source_commit =
-                        crate::source::parse_commit(archive, &input.id, chain, step.parsed_upto)?;
+                    let source_commit = crate::source::parse_commit(
+                        archive,
+                        &input.id,
+                        chain,
+                        step.parsed_upto,
+                        committed.take(),
+                    )?;
                     rows::write_append(
                         tx,
                         &batch,
@@ -465,9 +500,11 @@ impl IndexWriterThread {
                             inputs: archive,
                             mode,
                             changes,
+                            compared: compared.take(),
                         },
                         touched,
                     )?;
+                    committed = Some(source_commit);
                     Ok(true)
                 })?;
                 Ok(())
@@ -490,6 +527,8 @@ impl Replacement {
         } = self.target.take().ok_or_else(|| {
             StoreError::internal("a replacement made without its chain cannot end")
         })?;
+        // The comparison's connection closes here, not on the writer's thread.
+        self.finish()?;
         writer.send_chain(input, chain, length, self, reply)
     }
 }

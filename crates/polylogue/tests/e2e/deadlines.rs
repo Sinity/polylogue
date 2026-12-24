@@ -301,11 +301,7 @@ fn a_typed_import_keeps_its_write_reply_beyond_the_aggregate_read_default() {
 #[test]
 fn a_read_deadline_does_not_cancel_a_real_typed_import() {
     let directory = tempfile::tempdir().unwrap();
-    let fixture = crate::Fixture::new(
-        &directory.path().join("archive"),
-        &directory.path().join("home"),
-        &directory.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(directory.path());
     let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&fixture);
     let path = directory.path().join("conversations.json");
     std::fs::write(

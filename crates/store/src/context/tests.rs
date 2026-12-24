@@ -345,33 +345,18 @@ fn last_answer_skips_blank_model_text_and_reads_back_only_that_far() {
     }
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let conn = reader.conn().unwrap();
-    let steps = |session: &str| {
-        let counted = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let count = std::sync::Arc::clone(&counted);
-        conn.progress_handler(
-            10,
-            Some(move || {
-                count.fetch_add(10, std::sync::atomic::Ordering::Relaxed);
-                false
-            }),
-        )
-        .unwrap();
-        let answer = reader
-            .last_answer_of(
-                reader
-                    .session_pk(&SessionId::parse(session).unwrap())
-                    .unwrap()
-                    .unwrap()
-                    .0,
-            )
-            .unwrap()
-            .map(|answer| answer.text);
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        (answer, counted.load(std::sync::atomic::Ordering::Relaxed))
+    let answer = |session: &str| {
+        let id = SessionId::parse(session).unwrap();
+        crate::fixture::steps(reader.conn().unwrap(), |_| {
+            let pk = reader.session_pk(&id).unwrap().unwrap();
+            reader
+                .last_answer_of(pk.0)
+                .unwrap()
+                .map(|answer| answer.text)
+        })
     };
-    let (short, short_steps) = steps("claude-code:short");
-    let (long, long_steps) = steps("claude-code:long");
+    let (short, short_steps) = answer("claude-code:short");
+    let (long, long_steps) = answer("claude-code:long");
     assert_eq!(short.as_deref(), Some("the answer"));
     assert_eq!(long.as_deref(), Some("the answer"));
     assert!(
