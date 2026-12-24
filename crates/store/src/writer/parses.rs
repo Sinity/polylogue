@@ -139,10 +139,7 @@ impl ChangedNames {
 
 /// The chain a step's rows belong to and what they are written with.
 pub(crate) struct Chain<'a> {
-    pub input_pk: i64,
-    pub input: &'a str,
-    pub route: Route,
-    pub chain: i64,
+    pub source: ChainSource<'a>,
     /// The record commit the rows were read at, kept with each row.
     pub committed: Option<i64>,
     /// The transaction's change summary: relations named by copied-prefix
@@ -151,6 +148,21 @@ pub(crate) struct Chain<'a> {
     /// The chain gains or loses its parse with this step, which decides
     /// which content-named messages of the input's older chains are held.
     pub holds_changed: bool,
+}
+
+/// The chain a statement belongs to, and the route it came by.
+pub(crate) struct ChainSource<'a> {
+    pub input_pk: i64,
+    pub input: &'a str,
+    pub route: Route,
+    pub chain: i64,
+}
+
+impl<'a> std::ops::Deref for Chain<'a> {
+    type Target = ChainSource<'a>;
+    fn deref(&self) -> &ChainSource<'a> {
+        &self.source
+    }
 }
 
 /// The coordinates of a link as its chain states them: its natural key.
@@ -213,11 +225,14 @@ pub(super) fn position(value: u64) -> Result<i64> {
 /// and event statements stay where they are: the steps that follow compare
 /// what they state with them, and those not stated again are withdrawn
 /// when the transaction's rows are finished ([`finish_replacement`]).
+/// `compared` is what the chain states, when a worker has read it already
+/// ([`super::compare`]).
 pub(crate) fn start_replacement(
     tx: &Connection,
     changes: &crate::change_summary::ChangeSummary,
     input_pk: i64,
     chain: i64,
+    compared: Option<super::statements::Restated>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     // A chain that has stated nothing has no parse to replace: what its
@@ -227,7 +242,7 @@ pub(crate) fn start_replacement(
     {
         return Ok(());
     }
-    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, touched)?;
+    super::statements::ReplacedChain::start(tx, changes, input_pk, chain, compared, touched)?;
     for declared in super::statements::TABLES
         .iter()
         .filter(|declared| declared.replaced_whole)
@@ -364,6 +379,9 @@ fn write_background_outcomes(
     if named.peek().is_none() {
         return Ok(());
     }
+    let replacing = touched
+        .replaced
+        .contains_key(&(chain.input_pk, chain.chain));
     let mut last: i64 = tx.scalar(
         "SELECT coalesce(max(position),-1) FROM background_outcome WHERE input_pk=?1 AND chain=?2",
         params![chain.input_pk, chain.chain],
@@ -387,7 +405,9 @@ fn write_background_outcomes(
             serde_json::to_string(update)?,
             update.turn_id.as_deref().unwrap_or("")
         ])?;
-        touched.calls.insert((session, call_id.to_owned()));
+        if !replacing {
+            touched.calls.insert((session, call_id.to_owned()));
+        }
     }
     Ok(())
 }
@@ -401,6 +421,9 @@ fn write_copies(
     touched: &mut ChangedNames,
 ) -> Result<()> {
     use polylogue_model::{CopyMode, CopyObservation};
+    let replacing = touched
+        .replaced
+        .contains_key(&(chain.input_pk, chain.chain));
     let mut runs = HashMap::new();
     for observation in &step.rows.copies {
         let (run, expected) = match observation {
@@ -434,8 +457,10 @@ fn write_copies(
                     chain.input_pk, chain.chain, parent, child, run.mode.as_str(), input, number,
                     version, expected, chain.committed
                 ], |row| row.get(0))?;
-                touched.sessions.insert(parent);
-                touched.sessions.insert(child);
+                if !replacing {
+                    touched.sessions.insert(parent);
+                    touched.sessions.insert(child);
+                }
                 runs.insert(run, key);
                 key
             }
@@ -466,9 +491,7 @@ fn write_copies(
         // can settle a contest. Replacement compares membership at its end.
         if run.mode == CopyMode::Listed
             && message.origin().as_str() == "chatgpt"
-            && !touched
-                .replaced
-                .contains_key(&(chain.input_pk, chain.chain))
+            && !replacing
             && !touched.messages.contains_key(&id)
             && tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM message_parse
@@ -567,7 +590,9 @@ fn write_sessions(
                 touched.compose_whole(tx, &id)?;
             }
         }
-        touched.sessions.insert(id);
+        if !replacing {
+            touched.sessions.insert(id);
+        }
     }
     Ok(())
 }
@@ -751,6 +776,10 @@ fn write_links(
     step: &PreparedPart,
     touched: &mut ChangedNames,
 ) -> Result<()> {
+    // A replacement compares its links when it ends ([`finish_replacement`]).
+    let replacing = touched
+        .replaced
+        .contains_key(&(chain.input_pk, chain.chain));
     for link in &step.rows.links {
         let statement = link_statement(link)?;
         let stored: Option<Vec<u8>> = tx.scalar_optional(
@@ -760,7 +789,8 @@ fn write_links(
         let mut merged = link.clone();
         // Only the first statement of a link anywhere can change an origin:
         // another input stating the same link already decided it.
-        if stored.is_none()
+        if !replacing
+            && stored.is_none()
             && !tx.exists(
                 "SELECT EXISTS(SELECT 1 FROM link_parse WHERE statement=?1)",
                 [&statement],
@@ -791,7 +821,9 @@ fn write_links(
             serde_json::to_vec(&merged)?,
             chain.committed,
         ])?;
-        touched.links.insert(statement);
+        if !replacing {
+            touched.links.insert(statement);
+        }
     }
     Ok(())
 }
