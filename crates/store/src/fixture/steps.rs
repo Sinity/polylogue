@@ -201,7 +201,9 @@ impl crate::archive::writer::ArchiveSender {
                 }
                 Change::First | Change::Rewritten | Change::Appended { .. } | Change::Unchanged => {
                     let body = body(0)?;
-                    (Op::Replace { over: head, body }, batch.observation)
+                    let first = head.is_none() || batch.change == Change::First;
+                    let over = head;
+                    (Op::Replace { over, first, body }, batch.observation)
                 }
             };
             if let Op::Append { to, body } = &op {

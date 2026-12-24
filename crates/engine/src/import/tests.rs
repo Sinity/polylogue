@@ -921,8 +921,22 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
             })
             .collect::<Vec<_>>()
     };
+    let classified = || ImportReport {
+        members: inputs
+            .iter()
+            .map(|(path, _)| ImportClassification {
+                path: path.into(),
+                container_member: None,
+                origin: Some(origin.name.into()),
+                class: "parsed".into(),
+                reason: None,
+                accepted: None,
+            })
+            .collect(),
+        ..ImportReport::default()
+    };
     let (mut reference, _lock) = engine(&serial, 64);
-    let mut report = ImportReport::default();
+    let mut report = classified();
     for item in group(&reference) {
         reference
             .file_import()
@@ -940,7 +954,7 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         if repeat {
             items.reverse();
         }
-        let mut report = ImportReport::default();
+        let mut report = classified();
         receiver
             .file_import()
             .store_import_groups(items, &mut report)

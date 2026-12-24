@@ -26,6 +26,8 @@ pub(crate) enum Named {
     /// By its place: the input's newest revision is what the file held when
     /// it was last seen.
     Location {
+        /// It was seen here before, and not seen gone since.
+        seen: bool,
         /// A file only Polylogue appends to, grown since it was seen: the
         /// end of its stored bytes is compared, not all of them.
         tail: bool,
@@ -440,7 +442,13 @@ impl FileWork {
     fn op(&self, appended: bool, body: PreparedBody) -> Op {
         match self.head {
             Some(to) if appended => Op::Append { to, body },
-            over => Op::Replace { over, body },
+            over => {
+                let first = match self.file.named {
+                    Named::Location { seen, .. } => !seen,
+                    Named::Provider(_) => over.is_none(),
+                };
+                Op::Replace { over, first, body }
+            }
         }
     }
 

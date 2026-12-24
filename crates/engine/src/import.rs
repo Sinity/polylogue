@@ -78,7 +78,6 @@ pub struct FileImport {
 /// Scheduling hint for one bounded commit. The inputs commit itself is
 /// discoverable even if the caller disappears before sending this hint.
 pub struct ReceivedFiles {
-    pub(crate) through: u64,
     pub(crate) inputs: Vec<String>,
 }
 
@@ -534,6 +533,7 @@ impl FileImport {
             member.container_name(),
             run.import_id.clone(),
             member.not_expanded,
+            origin,
             options,
         );
         let mut step =
@@ -564,10 +564,7 @@ impl FileImport {
         self.archive.stop().check()?;
         check()?;
         let stored = self.store_import_groups(queued, report)?;
-        let mut group = ReceivedFiles {
-            through: report.position.inputs,
-            inputs: Vec::new(),
-        };
+        let mut group = ReceivedFiles { inputs: Vec::new() };
         let any = !stored.is_empty();
         for (file, stored) in stored {
             if file.has_parse() {
@@ -704,13 +701,11 @@ impl FileImport {
     ) -> Store {
         let mut seen =
             crate::capture::observation(&self.machine, &self.host, &self.clock, path, None);
-        seen.import = member.map(|member| ImportMember {
-            format: Some(origin.name.into()),
-            ..member
-        });
+        seen.import = member;
         let input = crate::parse::input_key(bytes.hash().to_string(), origin, true);
         let op = Op::Replace {
             over: None,
+            first: true,
             body: bytes.into(),
         };
         Store::new(input, op, Some(seen))
@@ -744,6 +739,7 @@ fn import_member(
     container_name: Option<String>,
     import_id: String,
     not_expanded: Option<String>,
+    origin: &OriginSpec,
     options: &ImportOptions,
 ) -> ImportMember {
     ImportMember {
@@ -763,7 +759,7 @@ fn import_member(
         } else {
             member_name(at.strip_prefix(path).unwrap_or(at).as_os_str())
         },
-        format: None,
+        format: Some(origin.name.into()),
     }
 }
 

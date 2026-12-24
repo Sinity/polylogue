@@ -90,6 +90,10 @@ impl WriterSender {
         drop(snapshot);
         let position = self.archive.committed_position();
         let (position, stored) = if replay {
+            // What a parse decoded is stored before its rows, as with any parse.
+            for item in &group {
+                self.archive.store_blobs(item.files().to_vec())?;
+            }
             let conn = open_archive_reads(&self.index.location)?;
             let stored = group.iter().map(|item| replayed(&conn, item.batch()));
             (position, stored.collect())

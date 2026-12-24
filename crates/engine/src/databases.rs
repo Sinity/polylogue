@@ -321,7 +321,11 @@ impl<'a> InputWriter<'a> {
                 point: head,
             },
             Some(to) => Op::Append { to, body },
-            None => Op::Replace { over: None, body },
+            None => Op::Replace {
+                over: None,
+                first: true,
+                body,
+            },
         };
         let step = Store::new(self.source.input.clone(), op, self.seen.take());
         self.acknowledgment = Some(self.writer.enqueue_originals(vec![vec![step]], false)?);

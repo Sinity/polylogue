@@ -428,7 +428,7 @@ fn store_item(
             let found = Found::Stored(RevisionKind::Imported, known);
             (known, Some(found))
         }
-        Op::Replace { over, body } => {
+        Op::Replace { over, first, body } => {
             // It was compared before this transaction, in which an earlier
             // unit may have made that chain longer.
             let same = match same {
@@ -440,9 +440,10 @@ fn store_item(
                 RevisionKind::Imported
             } else {
                 newest_is(latest, *over)?;
-                match latest {
-                    None => RevisionKind::First,
-                    Some(_) => RevisionKind::Rewritten,
+                if *first {
+                    RevisionKind::First
+                } else {
+                    RevisionKind::Rewritten
                 }
             };
             let point = RevisionPoint {
@@ -464,7 +465,12 @@ fn store_item(
             if !stored {
                 return Err(StoreError::invalid("observed revision point is not stored"));
             }
-            (*point, Some(Found::Back(*point)))
+            let found = if imported {
+                Found::Stored(RevisionKind::Imported, *point)
+            } else {
+                Found::Back(*point)
+            };
+            (*point, Some(found))
         }
         Op::Prefix { over, length } => {
             newest_is(latest, Some(*over))?;
@@ -728,6 +734,7 @@ impl WriterThread {
         let Op::Replace {
             over: Some(_),
             body,
+            ..
         } = &item.op
         else {
             return Ok(None);

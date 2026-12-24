@@ -336,6 +336,7 @@ impl Engine {
     }
 
     /// Commits what the serving index's writer holds and counts it.
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn flush(&mut self, report: &mut Report) -> Result<(), EngineError> {
         self.catch_up.commit(report)?;
         if self.new_index.is_none() && self.catch_up.quiet() && self.catch_up.walked() {

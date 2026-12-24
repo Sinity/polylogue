@@ -97,9 +97,11 @@ pub enum Op {
         body: PreparedBody,
     },
     /// Everything the input holds. An import is named by its bytes, so one
-    /// stored before is only seen again, whatever `over` says.
+    /// stored before is only seen again, whatever `over` says. `first` says
+    /// that the location was not there when last looked at, or never seen.
     Replace {
         over: Option<RevisionPoint>,
+        first: bool,
         body: PreparedBody,
     },
     /// Found holding exactly the stored revision `point`, the newest or an

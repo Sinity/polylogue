@@ -973,7 +973,7 @@ fn facts(archive: &Archive) -> Vec<String> {
     let mut facts = Vec::new();
     for table in ["input", "chain", "revision", "extent", "observation"] {
         let mut rows = db
-            .prepare(&format!("SELECT * FROM inputs.{table} ORDER BY 1, 2, 3"))
+            .prepare(&format!("SELECT * FROM inputs.{table} "))
             .unwrap();
         let columns = rows.column_count();
         let mut rows = rows.query([]).unwrap();
@@ -983,6 +983,7 @@ fn facts(archive: &Archive) -> Vec<String> {
             facts.push(format!("{table} {values:?}"));
         }
     }
+    facts.sort();
     facts
 }
 
@@ -1146,6 +1147,9 @@ fn bytes_that_do_not_begin_at_the_end_of_the_stored_chain_are_refused() {
             );
             assert_eq!(facts(&w.archive), before, "{name}");
         }
+        // Without the damage, the bytes read back as captured.
+        db.execute("DELETE FROM revision WHERE number > ?1", [newest.number])
+            .unwrap();
         assert_eq!(held(&w.archive, older), b"abc", "{name}");
         assert_eq!(held(&w.archive, newest), b"abcdef", "{name}");
     }

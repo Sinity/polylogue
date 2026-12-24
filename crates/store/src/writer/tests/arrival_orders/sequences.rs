@@ -899,13 +899,11 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
             .unwrap();
         crate::fixture::steps::PreparedBatch::new(back, vec![file])
     };
-    let results = build
-        .w
-        .writer
-        .archive()
-        .commit_batches(vec![saved_back(0), saved_back(2)])
-        .unwrap()
-        .outcome;
+    // The second save was compared with the first, which returned to chain 1.
+    let archive = build.w.writer.archive();
+    let units = [saved_back(0), saved_back(2).with_expected_head(4, 1, 100)]
+        .map(|save| archive.steps(vec![save]).unwrap());
+    let results = archive.commit_groups(units.into()).unwrap().outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     super::super::recompute::settled(&build.w);
     assert_eq!(differences(&reference, &build.w), "");

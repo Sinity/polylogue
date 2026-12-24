@@ -22,7 +22,7 @@ impl Engine {
             options,
             || Ok(()),
             |group| {
-                let through = group.through;
+                let through = self.writer.archive().committed_position().inputs;
                 self.received_files(group);
                 // Dispatch work while the package reader is still producing.
                 // A single tick can run before the index follows this commit.

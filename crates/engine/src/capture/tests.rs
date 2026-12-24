@@ -318,6 +318,7 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
             origin,
         };
         let named = Named::Location {
+            seen: true,
             tail: false,
             document: false,
         };
@@ -401,6 +402,7 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
         origin,
     };
     let named = Named::Location {
+        seen: true,
         tail: false,
         document: false,
     };
@@ -564,6 +566,40 @@ fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     let known = &engine.capture.locations[&path];
     assert_ne!(known.chain, chain, "a rewrite starts a new chain");
     assert_eq!(known.stored, std::fs::metadata(&path).unwrap().len());
+}
+
+/// A location's bytes are its first when it was never seen, or when it was
+/// last seen gone; other bytes found in their place are a rewrite.
+#[test]
+fn a_file_made_anew_after_it_was_gone_is_a_first_revision() {
+    let home = polylogue_testkit::ClaudeHome::new();
+    let path = home.file("one.jsonl");
+    let (mut engine, _lock) = engine_of(&home);
+    for (text, goes) in [("one", false), ("another", true), ("a third", false)] {
+        std::fs::remove_file(&path).ok();
+        let user = polylogue_testkit::claude_user("u1", "one", text);
+        home.append("one.jsonl", &user);
+        engine.capture.walk();
+        assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        if goes {
+            std::fs::remove_file(&path).unwrap();
+            engine.capture.walk();
+            assert!(engine.run_until_idle().unwrap().errors.is_empty());
+        }
+    }
+    let kinds = |table: &str, order: &str| {
+        let sql = format!("SELECT kind FROM inputs.{table} ORDER BY {order}");
+        let reader = engine.reads.reader().unwrap();
+        let rows = reader.query(&sql, &[]).unwrap();
+        rows.iter()
+            .map(|row| row["kind"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kinds("revision", "number"), ["first", "rewritten", "first"]);
+    assert_eq!(
+        kinds("observation", "commit_number, id"),
+        ["first", "rewritten", "deleted", "first"]
+    );
 }
 
 /// Another capture can store a newer revision between a look and its commit.

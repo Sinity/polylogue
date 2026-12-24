@@ -395,6 +395,8 @@ fn restart_after_kill_at_storage_points() {
             "segment.after_append",
             "segment.after_sync",
             "summary.before_apply",
+            "summary.computed",
+            "summary.requested_computed",
             "write.archive_commit",
             "write.archive_sync",
             "write.batch_commit",

@@ -134,7 +134,11 @@ impl Engine {
             },
             match head {
                 Some(to) => Op::Append { to, body },
-                None => Op::Replace { over: None, body },
+                None => Op::Replace {
+                    over: None,
+                    first: true,
+                    body,
+                },
             },
             Some(
                 self.config

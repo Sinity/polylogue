@@ -294,7 +294,7 @@ fn a_conflicting_new_parsed_origin_is_refused_without_changing_stored_rows() {
         import_id: "competing".into(),
         authorship: None,
         member: "conversations.json".into(),
-        format: None,
+        format: Some("chatgpt".into()),
     };
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let step = e

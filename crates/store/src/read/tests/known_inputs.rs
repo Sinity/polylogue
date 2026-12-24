@@ -449,7 +449,7 @@ fn watched_rollout_aliases_follow_rewrites_with_only_recorded_file_facts() {
     fixture.store_step(rollout(
         "rollout",
         Change::Appended { from: 6 },
-        None,
+        observed("m", live, 7, None),
         b"!",
         7,
     ));

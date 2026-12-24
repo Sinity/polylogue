@@ -244,6 +244,7 @@ impl<'a> Collector<'a> {
         };
         let op = Op::Replace {
             over: None,
+            first: true,
             body: prepared.into(),
         };
         let seen = self.capture.config.observation(path, facts);

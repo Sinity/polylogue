@@ -995,6 +995,7 @@ impl Capture {
         let known = &self.locations[&file.path];
         let origin = known.origin;
         let named = Named::Location {
+            seen: known.facts.is_some(),
             tail: grown
                 && origin.owned_append_only
                 && file.path.starts_with(self.config.spool_dir(origin.name)),

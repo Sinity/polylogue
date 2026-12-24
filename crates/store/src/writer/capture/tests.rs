@@ -420,6 +420,20 @@ fn a_stored_replay_commits_nothing_to_the_archive() {
     assert_eq!(answer.bytes_written, 0);
     assert_eq!(writer.archive().committed_position().inputs, durable);
 
+    // What a parse decoded from stored bytes is kept as a blob of its own.
+    let decoded = archive
+        .prepare_bytes(b"synthetic decoded replay asset".as_slice())
+        .unwrap();
+    let hash = decoded.hash();
+    writer
+        .store_group(vec![PreparedBatch::new(original.clone(), vec![decoded])])
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    let reads = super::super::open_archive_reads(&archive).unwrap();
+    let bytes = crate::blobs::read(&reads, &archive.blobs().unwrap(), &hash).unwrap();
+    assert_eq!(bytes, b"synthetic decoded replay asset");
     // The armed fault still waits for the next original.
     assert!(crate::fault::recorded("capture.between_put_and_commit").is_empty());
     crate::fault::clear();

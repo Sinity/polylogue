@@ -469,7 +469,7 @@ fn sidecar_receipts_in_either_order_share_bytes_but_not_interpretations() {
                         version: 1,
                         import_id: namespace.clone(),
                         member: member.into(),
-                        format: None,
+                        format: Some(KEPT.into()),
                         authorship: None,
                         not_expanded: None,
                     }),
