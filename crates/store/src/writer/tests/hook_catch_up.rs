@@ -556,6 +556,13 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
 }
 
 fn details_missing(w: &TestArchive, leaving_out: Option<&str>) -> Option<u64> {
+    details(w, leaving_out).and_then(|item| item.count)
+}
+
+fn details(
+    w: &TestArchive,
+    leaving_out: Option<&str>,
+) -> Option<polylogue_model::missing::Missing> {
     use polylogue_model::missing::MissingKind;
     let reads = ReadPool::open(&w.archive).unwrap();
     let read = reads.reader().unwrap();
@@ -564,7 +571,24 @@ fn details_missing(w: &TestArchive, leaving_out: Option<&str>) -> Option<u64> {
         .unwrap()
         .into_iter()
         .find(|item| item.kind == MissingKind::SessionDetails)
-        .and_then(|item| item.count)
+}
+
+/// docs/interfaces.md, Exit codes: a session that never had figures leaves a
+/// gap in a reply; one that had them and got a line does not.
+#[test]
+fn figures_due_only_for_new_lines_leave_no_gap() {
+    let w = test_archive();
+    let pause = w.writer.pause_summary_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    age_marks(&w);
+    assert!(details(&w, None).unwrap().leaves_gap());
+    assert_eq!(summaries(&w, true), 1);
+    assert_eq!(details(&w, None), None);
+    background(&w, hooks("later-hook", [0]));
+    age_marks(&w);
+    assert!(!details(&w, None).unwrap().leaves_gap());
+    pause.release();
 }
 
 /// Make every pending mark's session last change long ago.

@@ -590,14 +590,19 @@ pub fn into_value<T>(answer: Answer<T>) -> Result<T, Failure> {
     }
 }
 
-/// A read the daemon has not caught up for keeps its value and says what is
-/// missing.
+/// A read's answer: degraded when it may lack something
+/// ([`Missing::leaves_gap`]), else complete as of its read position, with
+/// the new lines not read yet in its notes.
+///
+/// [`Missing::leaves_gap`]: polylogue_model::missing::Missing::leaves_gap
 pub fn read<T>(value: T, missing: &[polylogue_model::missing::Missing]) -> Answer<T> {
-    if missing.is_empty() {
-        Answer::ok(value)
-    } else {
-        Answer::degraded(value, polylogue_model::missing::sentences(missing))
+    let said = polylogue_model::missing::sentences(missing);
+    if polylogue_model::missing::gaps(missing) {
+        return Answer::degraded(value, said);
     }
+    let mut answer = Answer::ok(value);
+    answer.envelope.notes = said;
+    answer
 }
 
 #[cfg(test)]

@@ -441,6 +441,16 @@ pub(crate) struct Pass<'a> {
     work_kib: u64,
 }
 
+/// Whether the session `pk` was never computed under one of the stamps `?1`,
+/// as SQL; a pending session that was has only new lines to take in.
+pub(crate) fn behind(pk: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
+             SELECT 1 FROM main.summary_state d
+             WHERE d.session_pk = {pk} AND d.name = v.key AND d.version = v.value))"
+    )
+}
+
 /// Marks every session not computed under every current stamp pending when
 /// the owner's summary versions have moved, in the transaction that records
 /// the new versions.
@@ -465,9 +475,7 @@ pub(crate) fn mark_moved_versions(index: &mut Connection, current: &Versions) ->
         // A session is behind when one of its stamps is not the current
         // one; a session already computed under every current stamp stays
         // as it is.
-        let behind = "EXISTS(SELECT 1 FROM json_each(?1) v WHERE NOT EXISTS(
-             SELECT 1 FROM summary_state d
-             WHERE d.session_pk = s.pk AND d.name = v.key AND d.version = v.value))";
+        let behind = behind("s.pk");
         let stamps = serde_json::to_string(current)?;
         let queued = tx.execute(
             &format!(

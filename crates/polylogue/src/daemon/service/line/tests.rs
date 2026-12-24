@@ -1145,6 +1145,35 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
     assert_eq!(count(&d, "annotations"), 0);
 }
 
+/// docs/interfaces.md, Exit codes: a session with figures that gets a line is
+/// complete as of the read position, and a note says what is due.
+#[test]
+fn figures_due_for_a_new_line_leave_the_listing_ok_with_a_note() {
+    use std::io::Write as _;
+    let d = test_daemon::start("a session being written");
+    d.wait_for(|_| true);
+    let pause = d.daemon.writer().pause_summary_for_test();
+    let grown = polylogue_testkit::claude_user("u-later", "s1", "a later line");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .unwrap()
+        .write_all(grown.as_bytes())
+        .unwrap();
+    // The thread takes a session only once it has been quiet, as a reply does.
+    pause.wait().unwrap();
+    let listed = line(&d, "grown", json!({"selection":"sessions"}));
+    let notes: Vec<_> = crate::protocol::notes(&listed).cloned().collect();
+    crate::test_answers::ok(listed);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("titles and message counts")),
+        "{notes:?}"
+    );
+    pause.release();
+}
+
 #[test]
 fn ordered_read_stream_preserves_degraded_read_outcome() {
     use polylogue_store::fault::{self, Action};

@@ -371,7 +371,7 @@ pub(in crate::daemon) fn accept_selection(
     let current = history
         .map(|daemon| daemon.missing(reader))
         .transpose()?
-        .is_none_or(|missing| missing.is_empty());
+        .is_none_or(|missing| !polylogue_model::missing::gaps(&missing));
     binding
         .replay
         .context

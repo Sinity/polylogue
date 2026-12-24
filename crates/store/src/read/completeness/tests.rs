@@ -575,3 +575,53 @@ fn a_position_is_held_once_its_bytes_are_parsed() {
     parsed(&fixture, "growing", chain, 15, parsed_to(15));
     assert!(holds("v1", &second));
 }
+
+/// A group being recomputed stands empty until its step commits, and a reply
+/// says so from the moment the recompute is queued.
+#[test]
+fn a_table_group_being_recomputed_is_missing_until_it_is_refilled() {
+    for (group, kind) in [
+        ("places", MissingKind::Places),
+        ("live", MissingKind::LiveStates),
+        ("summary", MissingKind::SessionDetails),
+        ("search", MissingKind::SearchText),
+    ] {
+        let fixture = WriterArchive::new();
+        let pool = fixture.reads().unwrap();
+        let missing = || pool.reader().unwrap().missing(&[], None).unwrap();
+        fixture
+            .writer
+            .again(crate::writer::Again::Group(group.into()))
+            .unwrap();
+        assert_eq!(missing(), [Missing::new(kind)]);
+        while fixture.writer.recompute_step(1).unwrap().is_some() {}
+        assert!(missing().is_empty(), "{group}");
+    }
+}
+
+/// Texts queued by a refill leave a gap; those of lines that came later do not.
+#[test]
+fn texts_queued_after_a_refill_are_new_lines() {
+    use crate::search::files::{mark_refill, refilling};
+    let index = Connection::open_in_memory().unwrap();
+    index
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+             CREATE TABLE output_pending(text_id INTEGER PRIMARY KEY);
+             CREATE TABLE prose_pending(owner INTEGER PRIMARY KEY);
+             INSERT INTO prose_pending VALUES (2), (4);",
+        )
+        .unwrap();
+    assert!(!refilling(&index).unwrap());
+    mark_refill(&index).unwrap();
+    index
+        .execute_batch(
+            "INSERT INTO prose_pending VALUES (6); INSERT INTO output_pending VALUES (1);",
+        )
+        .unwrap();
+    assert!(refilling(&index).unwrap());
+    index
+        .execute_batch("DELETE FROM prose_pending WHERE owner <= 4")
+        .unwrap();
+    assert!(!refilling(&index).unwrap());
+}

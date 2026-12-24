@@ -141,6 +141,25 @@ fn a_query_over_an_index_that_is_behind_is_degraded_even_with_rows_or_none() {
     }
 }
 
+/// A session being written is read as far as the reply's position says.
+#[test]
+fn new_lines_not_read_yet_are_a_note_and_change_no_exit_code() {
+    let growing = [Missing::files(MissingKind::NewLinesNotRead, "codex", 1)];
+    for (found, code) in [
+        (query(1, &[], &[]), 0),
+        (measure(), 0),
+        (query(0, &[], &[]), 1),
+        (query(1, &["semantic vectors unavailable"], &[]), 5),
+    ] {
+        let answer = query_outcome(found, &growing);
+        assert_eq!(answer.exit_code(), code);
+        let notes: Vec<_> = crate::protocol::notes(&answer).cloned().collect();
+        assert_eq!(notes.last(), Some(&growing[0].sentence()));
+    }
+    let filling = [Missing::new(MissingKind::IndexBuilding)];
+    assert_eq!(query_outcome(query(0, &[], &[]), &filling).exit_code(), 5);
+}
+
 #[test]
 fn an_import_with_restored_user_state_is_ok_without_notes() {
     let report = polylogue_engine::ImportReport {
