@@ -461,7 +461,10 @@ impl<'a, W: Write> Encoder<'a, W> {
             }
             ItemKind::Other { type_name, data } => {
                 self.line(type_name)?;
-                self.literal(&serde_json::to_string_pretty(data)?, "json")?;
+                match crate::note::text(type_name, data) {
+                    Some(note) => self.literal(&note, "text")?,
+                    None => self.literal(&serde_json::to_string_pretty(data)?, "json")?,
+                }
             }
             ItemKind::Indicator {
                 indicator,
