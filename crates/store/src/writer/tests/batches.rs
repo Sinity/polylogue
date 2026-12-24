@@ -957,3 +957,61 @@ fn summaries_in_a_lost_batch_are_made_again_without_new_input() {
     assert!(completed, "the summaries of the lost batch are still due");
     assert_eq!(read(&w).len(), 1);
 }
+
+/// A batch can hold a session's summaries and rows that make them due again.
+/// A pass leaves out a session whose summaries are not committed yet, so the
+/// one its commit asks for must come after they are.
+#[test]
+fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    let blocker = group(&w, &["blocker"]);
+    let more = batch(
+        "more",
+        Route::Live,
+        0,
+        vec![row(
+            0,
+            text_message("more", "first", Role::User, "more", None),
+        )],
+        &["first"],
+    );
+    let bytes = w.archive.prepare_bytes([b'm'; 100].as_slice()).unwrap();
+    let more: Vec<_> = w
+        .commit_readings([(more, bytes)])
+        .unwrap()
+        .into_iter()
+        .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+        .collect();
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+
+    // While the writer is held, the session's summaries and its next rows
+    // queue up for one batch.
+    fault::arm("write.input", "blocker", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let blocked = w.writer.enqueue_group(blocker, Waits::Reader).unwrap();
+    fault::wait_held();
+    let written = w.writer.enqueue_group(more, Waits::Reader).unwrap();
+    summary.release();
+    std::thread::sleep(Duration::from_millis(200));
+    // The blocker's batch passes; the next one is held once it committed.
+    fault::arm("write.batch_answered", "", Action::Hold, 1, 1);
+    fault::release_held();
+    blocked.recv().unwrap();
+    fault::wait_held();
+    // Long enough for a pass asked for too early to come and go.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(release);
+    for answer in written.recv().unwrap() {
+        answer.unwrap();
+    }
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the session's new rows are not summarized");
+}

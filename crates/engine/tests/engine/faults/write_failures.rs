@@ -415,6 +415,7 @@ fn restart_after_kill_at_write_points() {
         &[
             "write.archive_commit",
             "write.archive_sync",
+            "write.batch_answered",
             "write.batch_commit",
             "write.catch_up_rows",
             "write.coverage",
