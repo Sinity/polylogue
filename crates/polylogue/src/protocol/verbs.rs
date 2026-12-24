@@ -161,6 +161,7 @@ impl Step {
     /// Whether the step says itself what it is about, and takes no rows.
     pub(crate) fn names_its_rows(&self) -> bool {
         matches!(self, Self::ImportLines(_) | Self::Fill(_) | Self::Field(_))
+            || matches!(self, Self::Save(save) if save.table.is_some())
     }
 
     /// Whether the step's own text sends a message.

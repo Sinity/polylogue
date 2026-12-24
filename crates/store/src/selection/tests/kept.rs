@@ -446,6 +446,7 @@ fn a_saved_result_is_stored_as_a_header_and_one_row_per_reply_row() {
             .user(crate::fixture::authored::operator_request(
                 "uneven".into(),
                 polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+                    origin: None,
                     name: None,
                     query: "sessions".into(),
                     denominator: None,

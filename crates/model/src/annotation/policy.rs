@@ -209,6 +209,14 @@ pub fn validate_links<'a>(
     let expected = match kind.spec().about {
         About::Anything if about.is_empty() => Some("one or more references"),
         About::One if about.len() != 1 => Some("exactly one reference"),
+        About::Population
+            if !matches!(
+                about.as_slice(),
+                [Reference::Query { .. } | Reference::Result { row: None, .. }]
+            ) =>
+        {
+            Some("the rows it covers: one saved result or query")
+        }
         About::OptionalOne if about.len() > 1 => Some("at most one reference"),
         About::Span if !matches!(about.as_slice(), [Reference::Span { .. }]) => {
             Some("exactly one span")

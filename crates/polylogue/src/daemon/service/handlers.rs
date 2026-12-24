@@ -729,6 +729,7 @@ pub(crate) fn save_selection(
     let reader = call.reader()?;
     let selected_scope = reader.scope_token();
     let mut save = polylogue_model::user::Save {
+        origin: None,
         name: step.name,
         query,
         denominator: step.denominator,
@@ -767,11 +768,15 @@ pub(crate) fn save_selection(
         serde_json::json!({ "now": kept["now"], "position":kept["read_position"] }).to_string();
     save.rows_json = kept.to_string();
     save.read_position = read_position;
-    Ok(super::answers::submit_step_result(
-        call,
-        UserWrite::Save(Box::new(save)),
-        Some(selected_scope),
-    ))
+    Ok(submit_save(save, selected_scope, call))
+}
+
+pub(crate) fn submit_save(
+    save: polylogue_model::user::Save,
+    scope: polylogue_store::ReadScopeToken,
+    call: &Call<'_>,
+) -> Answer<Committed<WriteResult>> {
+    super::answers::submit_step_result(call, UserWrite::Save(Box::new(save)), Some(scope))
 }
 
 /// A setting request with a value writes; without one it reads.

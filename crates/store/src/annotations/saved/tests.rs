@@ -259,6 +259,7 @@ fn saved_query_record_keeps_history_kept_watch_and_dependent_identities() {
     crate::authored_records::insert_saved_result(
         &conn,
         &polylogue_model::authored::SavedResult {
+            origin: None,
             id: "kept-original".into(),
             name: Some("focus".into()),
             query: "sessions".into(),

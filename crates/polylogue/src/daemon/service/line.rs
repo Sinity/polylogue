@@ -1023,7 +1023,9 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         && !binds_result
         && (compare
             || steps.len() > 1
-            || steps.iter().any(|step| step.access() > ToolAccess::Read));
+            || steps
+                .iter()
+                .any(|step| step.access() > ToolAccess::Read || matches!(step, Step::Sheet(_))));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
     let keeps_rows = steps
