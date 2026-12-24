@@ -940,6 +940,20 @@ pub fn descendants(s: &str) -> String {
     )
 }
 
+/// Every session that shows one of the texts in the JSON array `texts`,
+/// itself or in a session below it, as pairs `(text_id, pk)`:
+/// [`descendants`] read from below.
+pub fn sessions_showing(texts: &str) -> String {
+    format!(
+        "WITH RECURSIVE up(text_id, pk) AS (\
+         SELECT hb.text_id, hb.session_pk FROM json_each({texts}) ht \
+         CROSS JOIN block hb ON hb.text_id = ht.value \
+         UNION SELECT up.text_id, lp.pk FROM up CROSS JOIN session lc ON lc.pk = up.pk \
+         CROSS JOIN session_link l ON l.child_id = lc.id CROSS JOIN session lp ON lp.id = l.parent_id \
+         WHERE l.kind IN ({STRUCTURAL_KINDS})) SELECT text_id, pk FROM up"
+    )
+}
+
 /// The known logical root's ID, or the session's ID when its ancestry is unresolved.
 pub fn logical_root_id(s: &str) -> String {
     format!(

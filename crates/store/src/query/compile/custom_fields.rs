@@ -215,14 +215,39 @@ impl Compiler<'_> {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
                 let sessions = format!("n{}", self.next_number());
+                let distinct = format!("SELECT DISTINCT {}.pk AS pk FROM {selected}", a.s);
+                // A page takes a session only while its score is above every
+                // text left out, so its best text is among those given.
+                let showing = fields::sessions_showing("{texts}");
+                let prefix = ranking::SimilarPrefix {
+                    cte: Some((
+                        self.ctes.len(),
+                        format!(
+                            "{sessions} AS MATERIALIZED (SELECT DISTINCT held.pk AS p, held.s AS s \
+                             FROM (SELECT up.pk AS pk, max(pl_similarity(xt.hash)) AS s \
+                             FROM ({showing}) up JOIN text xt ON xt.id = up.text_id GROUP BY up.pk) held \
+                             CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh})",
+                            a.s
+                        ),
+                    )),
+                    selected_texts: format!(
+                        "SELECT DISTINCT held.text_id FROM ({showing}) held \
+                         CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh}",
+                        a.s
+                    ),
+                    // One session shows the texts of all its messages.
+                    selected: format!(
+                        "SELECT 1 FROM ({distinct}) xs CROSS JOIN message sm WHERE sm.session_pk IN ({})",
+                        fields::descendants("xs")
+                    ),
+                    holds: format!("{}.pk IN (SELECT p FROM {sessions})", a.s),
+                };
                 self.ctes.push(format!(
-                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s \
-                     FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
+                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s FROM ({distinct}) xs)",
                     best(&format!(
                         "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
                         fields::descendants("xs")
                     )),
-                    a.s
                 ));
                 (
                     "-near_s.s".to_owned(),
@@ -230,7 +255,7 @@ impl Compiler<'_> {
                         "LEFT JOIN {sessions} near_s ON near_s.p = {}.pk",
                         a.s
                     )),
-                    None,
+                    Some(prefix),
                 )
             }
             Unit::Messages => {
