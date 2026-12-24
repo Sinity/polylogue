@@ -251,22 +251,13 @@ pub struct SheetStep {
     pub with_answers: bool,
 }
 
-/// `fill ANSWERS`: give many answers; good ones are kept, bad ones named.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// `fill LINES`: give many answers; good ones are kept, bad ones named.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FillStep {
-    /// JSON lines, - for standard input, or a list: target, field, value or cannot_say; optional why, evidence.
+    /// Answers as JSON lines, or - for standard input: target, field, value or cannot_say; optional why, evidence
     #[schemars(extend("argument_form" = "positional"))]
-    pub answers: Answers,
-}
-
-/// The answers of a `fill`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum Answers {
-    Lines(String),
-    One(serde_json::Map<String, serde_json::Value>),
-    Each(Vec<serde_json::Value>),
+    pub lines: String,
 }
 
 /// `edit [TEXT]`: write a new revision of each annotation.

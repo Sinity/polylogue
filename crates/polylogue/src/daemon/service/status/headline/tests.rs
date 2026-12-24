@@ -202,3 +202,27 @@ fn stalled_capture_leads_the_headline() {
         status.headline.words
     );
 }
+
+/// A tool reports its quota only while it works: a reading of yesterday is
+/// not the use of today.
+#[test]
+fn an_old_quota_reading_says_its_age_in_the_line() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let mut status = status_of(&daemon);
+    let now = 1_798_100_000_000;
+    let window = |tool: &str, ago_ms: i64| {
+        serde_json::from_value(serde_json::json!({
+            "tool": tool, "limit": "seven_day", "window_minutes": 10_080, "state": "measured",
+            "used_percent": 40.0, "measured_at": polylogue_model::Timestamp::from_unix_ms(now - ago_ms),
+        }))
+        .unwrap()
+    };
+    status.quota = vec![
+        window("codex", 59 * 60_000),
+        window("claude-code", 27 * 3_600_000),
+    ];
+    assert_eq!(
+        super::line(&status, "up to date".into(), now),
+        "up to date · codex 7d 40% · claude-code 7d 40% (1d 3h ago)"
+    );
+}

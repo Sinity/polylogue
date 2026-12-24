@@ -916,6 +916,18 @@ pub(crate) fn output(
                                 client,
                             )
                             .map(drop),
+                            // The rows to answer are what was asked for, not a report of a write.
+                            sheet @ StepAnswer::Sheet(_) => text_output(
+                                &crate::print::step_reply(
+                                    sheet,
+                                    &report.verb,
+                                    super::style(client.output),
+                                    command_surface::Via::Cli,
+                                ),
+                                to,
+                                client,
+                            )
+                            .map(drop),
                             StepAnswer::Brief(brief) => text_output(
                                 &crate::print::brief(brief, super::style(client.output)),
                                 to,

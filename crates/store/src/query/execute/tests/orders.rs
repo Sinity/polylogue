@@ -45,6 +45,12 @@ fn each_instruction_to_a_subagent_is_one_order_and_they_add_up_to_its_cost() {
             answered(helper, "test:a", 2_000, 1),
             // A sibling's news is no instruction.
             told(helper, "test:peer", 3_000, peer),
+            told(
+                helper,
+                "test:news",
+                3_500,
+                "<agent-message from=\"a1\">\nMine too.",
+            ),
             answered(helper, "test:b", 4_000, 2),
             told(helper, "test:second", 5_000, coordinator),
             answered(helper, "test:c", 6_000, 4),

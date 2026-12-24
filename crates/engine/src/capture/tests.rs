@@ -72,7 +72,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         let mut report = Report::default();
         let Some(file) = engine
             .capture
-            .compare_file(&found, facts, false, &mut report)
+            .compare_file(&found, facts, false, false, &mut report)
             .unwrap()
         else {
             panic!("the predecessor's observation should capture a side file");
@@ -378,7 +378,7 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     engine.capture.changed.insert(home.file("now.jsonl"));
     engine.capture.look(&mut report, &mut phases).unwrap();
     assert_eq!(engine.capture.found.len(), 41);
-    assert_eq!(engine.capture.found[0].0.path, home.file("now.jsonl"));
+    assert_eq!(engine.capture.found[0].file.path, home.file("now.jsonl"));
     assert!(engine.capture.walked.is_some(), "the walk goes on");
     assert!(engine.capture.changed.is_empty());
 }
@@ -449,8 +449,9 @@ fn large_session(home: &polylogue_testkit::ClaudeHome, name: &str, bytes: usize)
     std::fs::write(home.file(name), body).unwrap();
 }
 
-/// An append behind a long stored prefix is long work, so short captures go
-/// beside it, and it is stored once the whole prefix matched.
+/// An append behind a long stored prefix that is compared whole is long
+/// work, so short captures go beside it, and it is stored once the whole
+/// prefix matched.
 #[test]
 fn an_append_behind_a_long_prefix_is_long_work() {
     let home = polylogue_testkit::ClaudeHome::new();
@@ -468,9 +469,11 @@ fn an_append_behind_a_long_prefix_is_long_work() {
     };
     let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
     let mut report = Report::default();
+    // As after a restart: nothing says how far the file was compared.
+    engine.capture.locations.get_mut(&path).unwrap().compared = None;
     let queued = engine
         .capture
-        .compare_file(&found, facts, false, &mut report)
+        .compare_file(&found, facts, false, false, &mut report)
         .unwrap();
     assert!(
         queued.is_some_and(|capture| capture.one_long_part()),
@@ -483,7 +486,7 @@ fn an_append_behind_a_long_prefix_is_long_work() {
 }
 
 /// A same-size change inside a long prefix, coalesced with an append, is
-/// found by the worker's whole comparison and stored as a rewrite.
+/// stored as a rewrite by the whole comparison a restarted engine makes.
 #[test]
 fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     use std::io::{Seek as _, Write as _};
@@ -493,6 +496,7 @@ fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let chain = engine.capture.locations[&path].chain;
+    engine.capture.locations.get_mut(&path).unwrap().compared = None;
     {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();

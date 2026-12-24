@@ -529,7 +529,7 @@ fn help_without_a_topic_answers_without_the_daemon() {
         verbs,
         [
             "look      read   pick   brief   sheet",
-            "annotate  note TEXT   import-lines LINES   tag NAME   field NAME [INSTRUCTION]   set ANSWER   fill ANSWERS   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
+            "annotate  note TEXT   import-lines LINES   tag NAME   field NAME [INSTRUCTION]   set ANSWER   fill LINES   edit [TEXT]   withdraw   judge VERDICT   save [NAME]",
             "act       send TEXT   answer VALUE   interrupt   resume",
         ]
     );

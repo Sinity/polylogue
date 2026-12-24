@@ -244,6 +244,11 @@ impl RowIdentity {
 pub const PRICES_VERSION: &str = "prices";
 
 impl Reader<'_> {
+    /// The ID of the saved result that `name`, an ID or a name, means now.
+    pub fn saved_result_id(&self, name: &str) -> crate::Result<String> {
+        prepare::saved_result_id(self.conn()?, name)
+    }
+
     /// Bind a query at its declared grain using this Reader's immutable definitions.
     /// Execution options and the captured clock stay outside the query's identity.
     pub fn prepare_query_plan(&self, text: &str, options: &Options) -> Result<Plan, StoreError> {

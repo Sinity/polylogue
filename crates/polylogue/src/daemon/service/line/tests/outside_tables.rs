@@ -29,11 +29,16 @@ fn a_table_from_outside_is_joined_selected_and_traced_to_its_program() {
     let read = result(line(
         &d,
         "read",
-        json!({"selection":"sessions","steps":[{"verb":"save"}],"all":true}),
+        json!({"selection":"sessions","steps":[{"verb":"save","name":"both-sessions"}],"all":true}),
     ));
     let table = "{\"target\":\"session:claude-code:s1\",\"score\":7,\"why\":\"short\"}\n\
                  {\"target\":\"session:claude-code:s2\",\"score\":3,\"why\":null}\n";
-    let kept = result(keep(&d, "keep", table, json!({"input":[read]})));
+    let kept = result(keep(
+        &d,
+        "keep",
+        table,
+        json!({"input":["result:both-sessions"]}),
+    ));
 
     let joined = ok(line(
         &d,

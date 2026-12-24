@@ -19,6 +19,13 @@ use std::io;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
+/// Who sent the message Polylogue handed over as `text`; `None` when the
+/// text does not open with a message's header.
+pub(super) fn author(text: &str) -> Option<&str> {
+    let (author, _) = message_header_parts(text.lines().next()?)?;
+    Some(author)
+}
+
 /// The delivery named by the header a message opens with.
 fn header(text: &str) -> Option<&str> {
     let (_, delivery) = message_header_parts(text.lines().next()?)?;

@@ -700,6 +700,15 @@ fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
 }
 
 #[test]
+fn fill_takes_its_answers_from_standard_input_or_as_lines() {
+    let mut line = parsed(&["fill", "-"]);
+    let answers = "{\"target\":\"@1\"}\n{\"target\":\"@2\"}";
+    crate::cli::run_line::read_stdin(&mut line, &mut answers.as_bytes()).unwrap();
+    assert_eq!(line.written[0].step["lines"], answers);
+    assert_eq!(parsed(&["fill", answers]).written[0].step["lines"], answers);
+}
+
+#[test]
 fn annotation_lines_take_targets_from_standard_input() {
     let input = parsed(&["import-lines", "-"]);
     assert!(input.request.arguments.selection.is_none());
