@@ -10,7 +10,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
     let object = sample_object("sessions where title:guarded");
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
-    let pause = crate::fault::pause("write.user_queued", &object.id.to_string());
+    let pause = crate::fault::pause("write.user_queued", object.id.to_string());
     let queued = sender.clone();
     let supplied = object.clone();
     let task = std::thread::spawn(move || queued.archive().query_object(supplied, Some(parent)));

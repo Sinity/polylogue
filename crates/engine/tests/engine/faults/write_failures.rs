@@ -263,10 +263,12 @@ fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
     export
 }
 
-/// Runs the scenario: a pass, then the import.
+/// Runs the scenario: a pass, then the import and what it left to read, as
+/// an import answers after a while whether or not it was read.
 fn run_kill_scenario(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
     engine.run_until_idle().unwrap();
     engine.import(&[export.to_path_buf()]).unwrap();
+    engine.run_until_idle().unwrap();
 }
 
 /// What a reader sees of the scenario's sessions.

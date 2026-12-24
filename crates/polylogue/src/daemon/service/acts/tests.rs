@@ -1998,7 +1998,7 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
         .id(id)
         .by_operator();
         let stop = send.caller.stop.clone();
-        let pause = polylogue_store::fault::pause("write.user_owned", &format!("{id}-1-0"));
+        let pause = polylogue_store::fault::pause("write.user_owned", format!("{id}-1-0"));
         std::thread::scope(|scope| {
             let send = send.clone();
             let daemon = &d.daemon;
