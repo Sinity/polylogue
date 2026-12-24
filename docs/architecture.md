@@ -178,7 +178,7 @@ holds three directories, the run state, the tool-database comparison cache and t
 | `archive/` | everything that cannot be recomputed: `archive.json` (the archive's identity, mode and the format of each file), `inputs.db`, `authored.db`, `queries.db`, `vectors.db`, and `segments/` | nothing: it is the source |
 | `index/` | `index.db` and the generation it selects, containing the catalog, content and search files; `vectors/`, the compact search form of the stored vectors | the archive |
 | `scratch/` | work files: prepared encodings before they are stored (`staging/`), an export's scan while it is parsed | nothing needed; emptied at open |
-| `run-state.json` | what the daemon saw of the files in its runs: the last count of stored files by state, which replies show as from the previous run until this run has counted, and each machine's last completed walk of its watched folders | the next count and walk; neither is a function of the archive, so neither is in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
+| `run-state.json` | each machine's last completed walk of its watched folders, as the daemon's runs saw it | the next walk; it is not a function of the archive, so it is not in the index. A missing or damaged file reads as empty, and a backup of `archive/` does not hold it |
 | `tool-database-comparison.db` | for each tool-database input, what its newest stored dump states (the header, and each row's key and hash), stamped with the stored revision it was built from ([capture](capture.md#tool-databases)) | the archive, one replay of each database's stored dump at that database's next read. Deleting it is always safe, while the daemon runs too; it is run state, not archive content, and a backup or copy of `archive/` does not hold it |
 | `lock` | the daemon's pid, under an exclusive file lock | — |
 
@@ -666,7 +666,7 @@ open path does only that work:
 | `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
-| `capture_facts` | inputs' activity order, side files and the sessions they belong to, import members | `base` |
+| `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to, import members | `parse` |
 
 What a change costs:
 
@@ -694,7 +694,7 @@ leaves the original evidence in place.
 During an explicit reread the visible rows keep the old parser's version
 until their replacement commits. A parser change can change which
 conversation owns a shared node even when the statements compare equal.
-Every group but `base` and `capture_facts` depends on `parse`, so a changed
+Every group but `base` depends on `parse`, so a changed
 `parse` group would leave only rows computed again from inputs.db, at the
 price of dropping most of the index: SQLite frees a dropped table's pages one
 by one, minutes for an index of a few GB. A new index file costs nothing and

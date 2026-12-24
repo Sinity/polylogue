@@ -795,7 +795,10 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
         index = split.end;
         last_start = start;
         for word in &split.argument_words {
-            if !word.literal && word.positional && args[word.index] == "-" {
+            if !word.literal
+                && args[word.index] == "-"
+                && (word.positional || word.field == "table")
+            {
                 stdin_twice |= parsed.stdin.is_some();
                 parsed.stdin = Some(Stdin::Field {
                     step: parsed.written.len(),
@@ -824,15 +827,8 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
     let steps = parsed.request.arguments.steps.as_slice();
     if parsed.first == FirstWord::Verb
         && let Some(step) = steps.first()
-        && !matches!(
-            step,
-            Step::Read(_)
-                | Step::Resume(_)
-                | Step::Brief(_)
-                | Step::ImportLines(_)
-                | Step::Fill(_)
-                | Step::Field(_)
-        )
+        && !matches!(step, Step::Read(_) | Step::Resume(_) | Step::Brief(_))
+        && !step.names_its_rows()
     {
         let verb = step.verb();
         let mut corrected = args.to_vec();

@@ -73,7 +73,7 @@ fn expected(origin: &str, version: &str) -> ParserContract {
 /// Each origin's files by state, for counts above zero.
 fn files(reader: &Reader<'_>, contracts: &[ParserContract]) -> BTreeMap<(String, FileState), u64> {
     let counts = reader.file_counts(contracts).unwrap();
-    assert!(!counts.from_previous_run);
+    assert!(!counts.counting);
     counts
         .counts
         .into_iter()
@@ -107,24 +107,17 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         before.index > before.inputs,
         "derivation advances only the index domain"
     );
-    // Before any count and with none stored, nothing is known missing.
-    assert!(file_items(&pinned.missing_during_catch_up(&contracts).unwrap()).is_empty());
-    let measured = pinned.missing(&contracts).unwrap();
+    let measured = pinned.missing(&contracts, None).unwrap();
     assert!(measured.is_empty(), "{measured:?}");
-    assert_eq!(
-        pinned.missing_during_catch_up(&contracts).unwrap(),
-        measured
-    );
 
     // Real new source bytes have no new parsed checkpoint. The old reader still
     // sees its own snapshot as complete; a fresh reader must see the lag.
     let appended = append_unparsed(&stored, "input-current", "/p/current");
-    assert!(pinned.missing(&contracts).unwrap().is_empty());
+    assert!(pinned.missing(&contracts, None).unwrap().is_empty());
     drop(pinned);
     let fresh = pool.reader().unwrap();
-    assert!(file_items(&fresh.missing_during_catch_up(&contracts).unwrap()).is_empty());
     assert_eq!(
-        file_items(&fresh.missing(&contracts).unwrap()),
+        file_items(&fresh.missing(&contracts, None).unwrap()),
         [Missing::files(
             MissingKind::NewLinesNotRead,
             "claude-code",
@@ -132,8 +125,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
         )]
     );
 
-    // Replacing the parse writes no source bytes. A new reader must stop
-    // using the counts for the previous parser state once the parse commits.
+    // Replacing the parse writes no source bytes and still changes the count.
     let capture = fresh.read_position().unwrap().inputs;
     drop(fresh);
     let mut replacement = step(
@@ -152,7 +144,7 @@ fn derived_writes_count_checkpoints_across_counter_domains() {
     assert!(stored.writer.flush().unwrap().errors.is_empty());
     let fresh = pool.reader().unwrap();
     assert_eq!(fresh.read_position().unwrap().inputs, capture);
-    assert!(file_items(&fresh.missing(&contracts).unwrap()).is_empty());
+    assert!(file_items(&fresh.missing(&contracts, None).unwrap()).is_empty());
 }
 
 #[test]
@@ -165,10 +157,10 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     let pool = fixture.reads().unwrap();
     let v1 = [expected("synthetic", "v1")];
     let reader = pool.reader().unwrap();
-    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&v1, None).unwrap()).is_empty());
     assert_eq!(files(&reader, &v1), one("synthetic", FileState::Growing));
     // An origin this version does not know is a status count, never missing work.
-    assert!(file_items(&reader.missing(&[]).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&[], None).unwrap()).is_empty());
     assert_eq!(
         files(&reader, &[]),
         one("synthetic", FileState::UnknownOrigin)
@@ -176,13 +168,13 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
     let kept = [ParserContract::Kept {
         origin: "synthetic".into(),
     }];
-    assert!(file_items(&reader.missing(&kept).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&kept, None).unwrap()).is_empty());
     assert_eq!(files(&reader, &kept), one("synthetic", FileState::Side));
     drop(reader);
     // An eleventh byte the parser has not seen.
     stored_bytes(&fixture, "waiting", 10, 1);
     assert_eq!(
-        file_items(&pool.reader().unwrap().missing(&v1).unwrap()),
+        file_items(&pool.reader().unwrap().missing(&v1, None).unwrap()),
         [Missing::files(MissingKind::NewLinesNotRead, "synthetic", 1)]
     );
     // A failure at the stored length waits for new bytes or a new parser:
@@ -199,7 +191,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
         ),
     );
     let reader = pool.reader().unwrap();
-    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&v1, None).unwrap()).is_empty());
     assert_eq!(files(&reader, &v1), one("synthetic", FileState::Refused));
     drop(reader);
     parsed(
@@ -213,7 +205,7 @@ fn waiting_length_and_explicit_kept_contracts_have_distinct_meanings() {
         ),
     );
     let reader = pool.reader().unwrap();
-    assert!(file_items(&reader.missing(&v1).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&v1, None).unwrap()).is_empty());
     assert_eq!(files(&reader, &v1), one("synthetic", FileState::Failed));
 }
 
@@ -246,17 +238,13 @@ fn status_names_failed_and_refused_parses_and_not_lag() {
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    assert!(file_items(&reader.missing(&contracts).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&contracts, None).unwrap()).is_empty());
     assert_eq!(
         files(&reader, &contracts),
         BTreeMap::from([
             (("synthetic".to_owned(), FileState::Refused), 1),
             (("synthetic".to_owned(), FileState::Failed), 1),
         ])
-    );
-    assert_eq!(
-        reader.status(&contracts).unwrap().parse_states,
-        BTreeMap::from([("failed".to_owned(), 1), ("refused".to_owned(), 1)])
     );
 }
 
@@ -271,13 +259,13 @@ fn bytes_only_declaration_needs_no_parser_or_parsed_coverage() {
     import(&stored, b"raw provider bytes", "unparsed-provider");
     // Bytes kept with no parser are counted and leave the index complete.
     let reader = pool.reader().unwrap();
-    assert!(file_items(&reader.missing(&contracts).unwrap()).is_empty());
+    assert!(file_items(&reader.missing(&contracts, None).unwrap()).is_empty());
     assert_eq!(
         files(&reader, &contracts),
         one("unparsed-provider", FileState::NoReader)
     );
     assert!(matches!(
-        reader.missing(&[expected("unparsed-provider", "")]),
+        reader.missing(&[expected("unparsed-provider", "")], None),
         Err(crate::StoreError::Internal(_))
     ));
 }
@@ -479,30 +467,10 @@ fn caught_up_equals_a_full_walk() {
     assert!(answers.len() > contract_sets.len() * 2, "{answers:?}");
 }
 
+/// A reply asks what is missing each time, so that costs the same however
+/// many files the archive holds, also right after a change.
 #[test]
-fn a_second_read_at_one_position_does_not_judge_the_chains_again() {
-    let steps = |sessions: usize| {
-        let mut stored = WriterArchive::new();
-        for n in 0..sessions {
-            let session = format!("s{n}");
-            stored.write(&session, prose(&session, 1, 1, "a prompt"));
-        }
-        let pool = ReadPool::open(&stored.archive).unwrap();
-        let reader = pool.reader().unwrap();
-        let contracts = [expected("claude-code", "synthetic=1")];
-        assert!(reader.missing(&contracts).unwrap().is_empty());
-        let (missing, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
-            reader.missing(&contracts).unwrap()
-        });
-        assert!(missing.is_empty());
-        steps
-    };
-    let (small, large) = (steps(2), steps(40));
-    assert!(large <= small + 20, "{small} steps and {large} steps");
-}
-
-#[test]
-fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
+fn counting_costs_the_same_at_both_archive_sizes() {
     let measure = |sessions: usize| {
         let mut stored = WriterArchive::new();
         for n in 0..sessions {
@@ -511,11 +479,6 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
         }
         let pool = ReadPool::open(&stored.archive).unwrap();
         let contracts = [expected("claude-code", "synthetic=1")];
-        let reader = pool.reader().unwrap();
-        let expected = reader.chain_counts_at_position(&contracts).unwrap();
-        assert_eq!(expected.chains.values().sum::<u64>(), sessions as u64);
-        drop(reader);
-
         stored.store_step(SourceStep {
             input: "captured",
             format: "claude-code",
@@ -524,170 +487,45 @@ fn refreshing_changed_inputs_has_bounded_work_at_both_archive_sizes() {
             bytes: b"a\n",
             length: 2,
         });
-        let head = stored.head("input-s0").unwrap();
-        for version in ["synthetic=2", "synthetic=3"] {
-            let mut patch = step("input-s0", "claude-code", "/p/s0", Default::default(), 0, 1);
-            patch.change = crate::Change::Reparse { chain: head.chain };
-            patch.observation = None;
-            patch.parse[0].parse_version = version.into();
-            stored.writer.send(patch).unwrap();
-            assert!(stored.writer.flush().unwrap().errors.is_empty());
-        }
         let reader = pool.reader().unwrap();
-        let (updated, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
-            reader.chain_counts_at_position(&contracts).unwrap()
-        });
-        assert_eq!(*updated, reader.chain_counts(&contracts).unwrap());
-        assert_eq!(
-            updated.pending["claude-code"][&MissingKind::FilesReadAgain],
-            1
-        );
-        assert_eq!(
-            updated.pending["claude-code"][&MissingKind::FilesNotRead],
-            1
-        );
+        let (counted, steps) =
+            crate::fixture::steps(reader.conn().unwrap(), |_| files(&reader, &contracts));
+        assert_eq!(counted, walked(&reader, &contracts));
+        assert_eq!(counted[&("claude-code".into(), FileState::NotRead)], 1);
         steps
     };
-    let smaller = measure(12);
-    let larger = measure(180);
-    assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
+    let (small, large) = (measure(4), measure(60));
+    assert!(large <= small + 20, "{small} steps and {large} steps");
 }
 
+/// While the group that holds the chains is filled again in place, the
+/// counts leave files out and every reply says so.
 #[test]
-fn parse_changes_cover_the_visible_commit_and_exclude_a_failed_one() {
+fn counts_say_that_they_are_being_made_while_their_tables_are_refilled() {
     let mut stored = WriterArchive::new();
-    for name in ["first", "second"] {
+    for name in ["first", "second", "third"] {
         stored.write(name, prose(name, 1, 1, "a prompt"));
     }
-    let pool = ReadPool::open(&stored.archive).unwrap();
     let contracts = [expected("claude-code", "synthetic=1")];
+    let pool = ReadPool::open(&stored.archive).unwrap();
+    let missing = || pool.reader().unwrap().missing(&contracts, None).unwrap();
+    assert!(missing().is_empty(), "{:?}", missing());
+    stored
+        .writer
+        .again(crate::writer::Again::Group("capture_facts".into()))
+        .unwrap();
+    assert_eq!(missing(), [Missing::new(MissingKind::FilesBeingCounted)]);
+    assert!(
+        pool.reader()
+            .unwrap()
+            .file_counts(&contracts)
+            .unwrap()
+            .counting
+    );
+    while stored.writer.recompute_step(1).unwrap().is_some() {}
+    assert!(missing().is_empty(), "{:?}", missing());
     let reader = pool.reader().unwrap();
-    files(&reader, &contracts);
-    let before = reader.parsing_position().unwrap().commit;
-    let next = before + 1;
-    let unit = ParsedInputs {
-        scope: reader.scope_token(),
-        before,
-        through: next,
-        inputs: vec!["input-first".into()],
-    };
-    let db = crate::archive::open_write(&stored.archive.index_db(), crate::archive::cache::SETUP)
-        .unwrap();
-    let change = std::slice::from_ref(&unit);
-    let cache = &reader.index_files().unwrap().counts;
-    let base = Arc::clone(&cache.state.locked().latest.as_ref().unwrap().key);
-    assert!(
-        cache
-            .commit_parsing(change, || Err(StoreError::Stopped))
-            .is_err()
-    );
-    assert!(
-        cache
-            .parse_changes
-            .locked()
-            .affected(&base, before, next)
-            .is_none()
-    );
-
-    let tx = db.unchecked_transaction().unwrap();
-    crate::meta_set(&tx, "parsing_position", next).unwrap();
-    cache
-        .commit_parsing(change, || {
-            tx.commit()?;
-            // The new position is already readable. A count racing this
-            // handoff must wait for the affected inputs before choosing a scan.
-            assert_eq!(pool.reader()?.parsing_position()?.commit, next);
-            assert!(matches!(
-                cache.parse_changes.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(
-        cache
-            .parse_changes
-            .locked()
-            .affected(&base, before, next)
-            .unwrap(),
-        ["input-first"]
-    );
-}
-
-#[test]
-fn a_parse_during_the_first_count_refreshes_only_the_changed_input() {
-    let measure = |inputs: usize| {
-        let stored = WriterArchive::new();
-        let mut first_chain = None;
-        for n in 0..inputs {
-            let chain = stored_bytes(&stored, &format!("cold-{n}"), 0, 2);
-            first_chain.get_or_insert(chain);
-        }
-        let pool = stored.reads().unwrap();
-        let contracts = [expected("synthetic", "v1")];
-        let pinned = pool.reader().unwrap();
-        let mut patch = step("cold-0", "synthetic", "/p/cold-0", Default::default(), 0, 1);
-        patch.change = crate::Change::Reparse {
-            chain: first_chain.unwrap(),
-        };
-        patch.observation = None;
-        let mut part = parsed_to(2);
-        part.parse_version = "v1".into();
-        patch.parse = vec![part];
-
-        let (started, begin) = std::sync::mpsc::channel();
-        let (committed, done) = std::sync::mpsc::channel();
-        let sender = stored.writer.sender();
-        let writer = std::thread::spawn(move || {
-            begin.recv().unwrap();
-            sender.send(patch).unwrap();
-            assert!(sender.flush_rows().unwrap().errors.is_empty());
-            committed.send(()).unwrap();
-        });
-        let index = Arc::clone(pinned.index_files().unwrap());
-        let mut paused = false;
-        let conn = pinned.conn().unwrap();
-        conn.progress_handler(
-            1,
-            Some(move || {
-                // Synchronize at a real SQLite read after the cold count
-                // registers, before its pinned answer can be published.
-                let measuring = !index.counts.state.locked().measuring.is_empty();
-                if !paused && measuring {
-                    paused = true;
-                    started.send(()).unwrap();
-                    done.recv().unwrap();
-                }
-                false
-            }),
-        )
-        .unwrap();
-        let old = files(&pinned, &contracts);
-        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-        writer.join().unwrap();
-        assert_eq!(
-            old,
-            BTreeMap::from([(("synthetic".into(), FileState::NotRead), inputs as u64)])
-        );
-        assert_eq!(old, walked(&pinned, &contracts));
-
-        let fresh = pool.reader().unwrap();
-        let (updated, steps) =
-            crate::fixture::steps(fresh.conn().unwrap(), |_| files(&fresh, &contracts));
-        assert_eq!(
-            updated,
-            BTreeMap::from([
-                (("synthetic".into(), FileState::Read), 1),
-                (("synthetic".into(), FileState::NotRead), inputs as u64 - 1),
-            ])
-        );
-        assert_eq!(updated, walked(&fresh, &contracts));
-        assert_eq!(files(&pinned, &contracts), old);
-        steps
-    };
-    let smaller = measure(12);
-    let larger = measure(180);
-    assert!(larger <= 2 * smaller, "{smaller} steps and {larger} steps");
+    assert_eq!(files(&reader, &contracts), walked(&reader, &contracts));
 }
 
 #[test]
@@ -705,71 +543,9 @@ fn an_empty_chain_is_done_without_a_parse_state() {
     let contracts = [expected("synthetic", "v1")];
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
-    assert!(reader.missing(&contracts).unwrap().is_empty());
+    assert!(reader.missing(&contracts, None).unwrap().is_empty());
     assert_eq!(
-        reader.status(&contracts).unwrap().parse_states,
-        BTreeMap::from([("done".to_owned(), 1)])
+        files(&reader, &contracts),
+        one("synthetic", FileState::Read)
     );
-}
-
-/// A read that may not count meets a count of its own position in progress:
-/// it waits for that count within its optional-work time and answers from
-/// it, and past that time answers from the stored counts without waiting
-/// for the count to end.
-#[test]
-fn a_running_count_of_the_same_position_is_waited_for_within_optional_work() {
-    let stored = WriterArchive::new();
-    stored_bytes(&stored, "cold-0", 0, 2);
-    let pool = stored.reads().unwrap();
-    let contracts = [expected("synthetic", "v1")];
-    let (started, measuring) = std::sync::mpsc::channel();
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let (pool, contracts) = (&pool, &contracts);
-    std::thread::scope(|threads| {
-        let counter = threads.spawn(move || {
-            let reader = pool.reader().unwrap();
-            let index = Arc::clone(reader.index_files().unwrap());
-            let conn = reader.conn().unwrap();
-            let mut paused = false;
-            conn.progress_handler(
-                1,
-                Some(move || {
-                    if !paused && !index.counts.state.locked().measuring.is_empty() {
-                        paused = true;
-                        started.send(()).unwrap();
-                        released.recv().unwrap();
-                    }
-                    false
-                }),
-            )
-            .unwrap();
-            let counted = file_items(&reader.missing(contracts).unwrap());
-            conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-            counted
-        });
-        measuring.recv().unwrap();
-
-        // Past its optional work the read answers from the stored counts
-        // (none here) while the count still runs.
-        let soon = std::time::Instant::now() + std::time::Duration::from_millis(50);
-        let limit = limit::ReadLimit::new(std::time::Duration::from_secs(60), Default::default())
-            .with_optional_until(soon);
-        let reader = pool.checkout(ConnectionClass::Ordinary, &limit).unwrap();
-        assert!(file_items(&reader.missing_during_catch_up(contracts).unwrap()).is_empty());
-        assert!(std::time::Instant::now() < soon + std::time::Duration::from_secs(5));
-        drop(reader);
-
-        // Within its optional work it answers from the running count.
-        let limit = limit::ReadLimit::new(std::time::Duration::from_secs(60), Default::default())
-            .with_optional_until(std::time::Instant::now() + std::time::Duration::from_secs(60));
-        let waiter = threads.spawn(move || {
-            let reader = pool.checkout(ConnectionClass::Ordinary, &limit).unwrap();
-            file_items(&reader.missing_during_catch_up(contracts).unwrap())
-        });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        release.send(()).unwrap();
-        let counted = counter.join().unwrap();
-        assert!(!counted.is_empty(), "the stored bytes are not read yet");
-        assert_eq!(waiter.join().unwrap(), counted);
-    });
 }

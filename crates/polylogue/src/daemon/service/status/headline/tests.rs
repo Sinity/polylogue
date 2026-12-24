@@ -137,7 +137,7 @@ fn before_an_estimate_the_rebuild_counts_files_or_messages() {
         of(&status, [], 0).words,
         "rebuilding the index: 1 of 31,408 files parsed · not enough yet to say how long"
     );
-    status.files.as_mut().unwrap().from_previous_run = true;
+    status.files.as_mut().unwrap().counting = true;
     assert_eq!(
         of(&status, [], 0).words,
         "rebuilding the index: 2 messages so far · not enough yet to say how long"

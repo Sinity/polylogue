@@ -869,3 +869,90 @@ fn the_writer_goes_on_after_the_hold() {
     assert!(crate::writer::record().largest_log_bytes > LIMIT);
     reader.execute_batch("COMMIT").unwrap();
 }
+
+/// Whether `session`'s summaries are applied by what the writer does from
+/// here on by itself.
+fn summarized(w: &TestArchive, session: &str) -> bool {
+    let commits = w.writer.sender().completion_commits();
+    let index = crate::archive::open_read(&w.archive.paths.index_db()).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let due: bool = index
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM summary_pending p
+                               JOIN session s ON s.pk = p.session_pk WHERE s.native_id = ?1)",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if !due {
+            return true;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if commits.recv_timeout(left).is_err() {
+            return false;
+        }
+    }
+}
+
+/// A batch can hold a session's summaries and rows that make them due again.
+/// A pass leaves out a session whose summaries are not committed yet, so the
+/// one its commit asks for must come after they are.
+#[test]
+fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    // It has no session, so no summary of its own keeps the worker busy.
+    let document = super::documents::document("blocker", "no session", 1);
+    let blocker = super::documents::doc_batch("blocker", document);
+    let more = batch(
+        "more",
+        Route::Live,
+        0,
+        vec![row(
+            0,
+            text_message("more", "first", Role::User, "more", None),
+        )],
+        &["first"],
+    );
+    let stored = |reading: Batch, bytes: [u8; 100]| -> Vec<_> {
+        let bytes = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+        w.commit_readings([(reading, bytes)])
+            .unwrap()
+            .into_iter()
+            .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+            .collect()
+    };
+    let (blocker, more) = (stored(blocker, [b'b'; 100]), stored(more, [b'm'; 100]));
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+
+    // While the writer is held, the session's summaries and its next rows
+    // queue up for one batch.
+    fault::arm("write.input", "blocker", Action::Hold, 0, 1);
+    let release = fault::ReleaseOnDrop;
+    let blocked = w.writer.enqueue_group(blocker, Waits::Reader).unwrap();
+    fault::wait_held();
+    let written = w.writer.enqueue_group(more, Waits::Reader).unwrap();
+    summary.release();
+    std::thread::sleep(Duration::from_millis(200));
+    // The blocker's batch passes; the next one is held once it committed.
+    fault::arm("write.batch_answered", "", Action::Hold, 1, 1);
+    fault::release_held();
+    blocked.recv().unwrap();
+    fault::wait_held();
+    // Long enough for a pass asked for too early to come and go.
+    std::thread::sleep(Duration::from_millis(200));
+    drop(release);
+    for answer in written.recv().unwrap() {
+        answer.unwrap();
+    }
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the session's new rows are not summarized");
+}

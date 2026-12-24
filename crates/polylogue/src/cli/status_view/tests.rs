@@ -152,7 +152,7 @@ fn files(counts: &[(&str, FileState, u64)]) -> FileCounts {
                 bytes: 0,
             })
             .collect(),
-        from_previous_run: false,
+        counting: false,
     }
 }
 
@@ -225,13 +225,7 @@ fn plain(status: &Answer, problems: &[&str]) -> String {
         .iter()
         .map(|problem| (*problem).to_owned())
         .collect();
-    reasons.extend(
-        status
-            .missing
-            .iter()
-            .filter(|m| !m.is_note())
-            .map(Missing::sentence),
-    );
+    reasons.extend(status.missing.iter().map(Missing::sentence));
     render(status, &reasons, &view(TextStyle::Plain))
 }
 
@@ -555,7 +549,6 @@ fn a_reply_without_figures_and_stages_to_come() {
     to_come.estimate_from = Some(EstimateFrom::EarlierRuns);
     opening.children = vec![done, to_come];
     status.work = vec![opening];
-    status.missing = vec![Missing::new(MissingKind::CountFromPreviousRun)];
     assert_eq!(
         plain(&status, &["figures not read yet since the daemon started"]),
         "\
@@ -566,7 +559,6 @@ NOW        opening
            ✓ opening the index    in 2s
            · starting the writer  about 1 min, judging by earlier runs
            whole: about 1 min left
-           the file counts are from before the restart; this run's count is still being made
 "
     );
 }

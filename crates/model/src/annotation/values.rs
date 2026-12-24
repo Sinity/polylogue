@@ -62,6 +62,8 @@ record!(CheckOutcome {
 });
 // The question an analysis answers and what would count as an answer.
 record!(Study {question:String,answer_shape:Option<String>});
+// One time that work was done over a population, and the fields it answers.
+record!(Run {text:String,fields:Vec<String>});
 record!(Claim {text:String,check:Option<Check>,outcomes:Option<Vec<CheckOutcome>>});
 record!(Decision {text:String,alternatives:Option<Vec<String>>,constraints:Option<Vec<String>>,reverse_if:Option<String>});
 record!(ForecastCheck { query: Reference });
@@ -455,6 +457,7 @@ pub enum Value {
     /// Whether it fits is decided by the field revision it links.
     FieldValue(Box<FieldValue>),
     Study(Box<Study>),
+    Run(Box<Run>),
     Method(Box<Method>),
     SavedQuery(Box<SavedQuery>),
     Signal(Box<shared_signals::Rule>),
@@ -672,6 +675,20 @@ pub fn decode(
                     );
                 }
                 Value::Study(Box::new(study))
+            }
+            ValueShape::Run => {
+                let run: Run = parse(required()?)?;
+                if run.text.trim().is_empty() {
+                    return Err("a run says what was done".into());
+                }
+                let mut names = BTreeSet::new();
+                for name in &run.fields {
+                    field_name(Some(name))?;
+                    if !names.insert(name) {
+                        return Err(format!("a run names the field {name} twice"));
+                    }
+                }
+                Value::Run(Box::new(run))
             }
             ValueShape::Method => {
                 let method: Method = parse(required()?)?;

@@ -485,9 +485,7 @@ fn write_read_stream(
                     ));
                 };
                 options.validate().map_err(invalid)?;
-                if !snapshot.incomplete.is_empty()
-                    || polylogue_model::missing::degrades(&snapshot.missing)
-                {
+                if !snapshot.incomplete.is_empty() || !snapshot.missing.is_empty() {
                     code = 5;
                 }
                 sink = Some(if directory {

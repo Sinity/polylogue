@@ -1,0 +1,272 @@
+//! The archive's revision chains as the index keeps them for counting
+//! (`stored_chain`, and `chain_total` over it): the archive's side of a
+//! chain, taken in as the index follows inputs.db. The parse's side and the
+//! totals are kept by the triggers beside the tables
+//! (`schema/index/capture_facts.sql`), in the transaction that changed them.
+
+use crate::Result;
+use crate::helpers::ConnExt as _;
+use crate::read::{FileCount, FileCounts, FileState, ParserContract};
+use crate::row::{Rows as _, Statement, row};
+use polylogue_model::chain::{ChainFacts, ChainState, ChainStatusName, status};
+use polylogue_model::{ChainFailure, ChainFailureKind};
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+
+row! {
+    /// The chains alike in everything that decides how they are shown.
+    pub(crate) struct ChainTotal {
+        pub format: String,
+        pub reads: bool,
+        pub refused: bool,
+        pub finished: bool,
+        pub parsed: bool,
+        pub parser_version: String,
+        pub failure: String,
+        pub grew: bool,
+        pub waits: bool,
+        pub chains: u64,
+        pub stored: u64,
+        pub unread: u64,
+    }
+    statements {
+        pub(crate) const ALL = "SELECT format, reads, refused, finished, parsed, parser_version,
+            failure, grew, waits, chains, stored, unread FROM main.chain_total";
+    }
+}
+
+impl ChainTotal {
+    /// What happened to these chains' files under `contract`, their
+    /// origin's. The model's rule is asked about one chain that stands for
+    /// all of them: it needs which lengths differ, not by how much.
+    pub(crate) fn state(&self, contract: Option<&ParserContract>) -> Result<FileState> {
+        let side = |origin: &str| {
+            if polylogue_model::missing::is_side_file_origin(origin) {
+                FileState::Side
+            } else {
+                FileState::NoReader
+            }
+        };
+        let version = match contract {
+            None => return Ok(FileState::UnknownOrigin),
+            Some(ParserContract::Kept { .. }) => return Ok(FileState::Side),
+            Some(ParserContract::RawOnly { origin }) => return Ok(side(origin)),
+            Some(ParserContract::Expected { version, .. }) => version,
+        };
+        let seen_to = u64::from(self.waits);
+        let facts = ChainFacts {
+            stored: seen_to + u64::from(self.grew),
+            parser: self.reads.then(|| version.clone()),
+            finished: self.finished,
+            not_expanded: self.refused.then(String::new),
+        };
+        let parsed_version = self.parser_version.clone();
+        let chain: ChainState<()> = if !self.parsed {
+            ChainState::Unparsed
+        } else if self.failure.is_empty() {
+            ChainState::Parsed {
+                version: parsed_version,
+                parsed_to: 0,
+                seen_to,
+                resume: None,
+                counts: Default::default(),
+            }
+        } else {
+            let kind = ChainFailureKind::from_name(&self.failure).ok_or_else(|| {
+                crate::StoreError::stored_data(format!(
+                    "an unknown failure kind {:?}",
+                    self.failure
+                ))
+            })?;
+            ChainState::Failed {
+                version: parsed_version,
+                parsed_to: 0,
+                seen_to,
+                failure: ChainFailure {
+                    kind,
+                    detail: String::new(),
+                },
+                counts: Default::default(),
+            }
+        };
+        Ok(match status(&chain, &facts).name() {
+            ChainStatusName::Parsing => match chain.version() {
+                None => FileState::NotRead,
+                Some(read) if read != version => FileState::ReadAgain,
+                Some(_) => FileState::NewLines,
+            },
+            ChainStatusName::NoParser => side(&self.format),
+            ChainStatusName::Done => FileState::Read,
+            ChainStatusName::Waiting => FileState::Growing,
+            ChainStatusName::Refused => FileState::Refused,
+            ChainStatusName::Failed => FileState::Failed,
+        })
+    }
+
+    /// The bytes counted for these chains in `state`: of chains that grew,
+    /// the part not read yet.
+    pub(crate) fn bytes(&self, state: FileState) -> u64 {
+        if state == FileState::NewLines {
+            self.unread
+        } else {
+            self.stored
+        }
+    }
+}
+
+/// Whether the origin reads an input, as SQL over `reading`, a row
+/// of `inputs.input_reading`. The input's first path is sought only for an
+/// origin that reads some paths and keeps the rest.
+const READS: &str = "CASE WHEN pl_reads(reading.format, NULL) THEN 1
+     ELSE pl_reads(reading.format, coalesce(reading.path_bytes,
+         (SELECT o.path_bytes FROM inputs.observation o WHERE o.input = reading.id ORDER BY o.id LIMIT 1))) END";
+
+/// The rows of `stored_chain` for every chain that inputs.db commits after
+/// `?1` through `?2` changed: chains added or made longer, and those of an
+/// input the commits observed or imported again, which can change how all of
+/// its chains are read.
+///
+/// A revision made longer by a later commit keeps the commit that added it,
+/// so the bytes added are found by their extents; an empty chain has no
+/// extent and is found by its revision.
+fn chains_of_commits() -> String {
+    format!(
+        "WITH changed AS MATERIALIZED (
+             SELECT input, chain, max(stored) AS stored,
+                 max(max(imported)) OVER (PARTITION BY input) AS imported
+             FROM (
+                 SELECT input, chain, length AS stored, kind = 'imported' AS imported
+                 FROM inputs.revision WHERE commit_number > ?1 AND commit_number <= ?2
+                 UNION ALL
+                 SELECT input, chain, chain_offset + length, 0
+                 FROM inputs.extent WHERE commit_number > ?1 AND commit_number <= ?2
+                 UNION ALL
+                 SELECT known.input, known.chain, known.stored, 0 FROM (
+                     SELECT input FROM inputs.observation WHERE commit_number > ?1 AND commit_number <= ?2
+                     UNION
+                     SELECT input FROM inputs.revision
+                     WHERE commit_number > ?1 AND commit_number <= ?2 AND kind = 'imported') again
+                 CROSS JOIN main.stored_chain known ON known.input = again.input)
+             GROUP BY input, chain)
+         SELECT c.input, c.chain, reading.format, {READS} AS reads,
+             reading.not_expanded IS NOT NULL AS refused,
+             c.imported OR EXISTS (SELECT 1 FROM main.stored_chain other
+                 WHERE other.input = c.input AND other.finished = 1) AS finished,
+             max(c.stored, coalesce(p.parsed_length + p.waiting, 0)) AS stored,
+             p.chain IS NOT NULL AS parsed, coalesce({version}, '') AS parser_version,
+             coalesce(p.failure_kind, '') AS failure, coalesce(p.parsed_length, 0) AS parsed_to,
+             coalesce(p.parsed_length + p.waiting, 0) AS seen_to
+         FROM changed c CROSS JOIN inputs.input_reading reading ON reading.id = c.input
+         LEFT JOIN main.input_key k ON k.id = c.input
+         LEFT JOIN main.parse_state p ON p.input_pk = k.pk AND p.chain = c.chain",
+        version = crate::parse_state::checkpoint_version!(),
+    )
+}
+
+/// Takes in what inputs.db commits after `after` through `through` say of the
+/// archive's chains. The ranges of an archive may be taken in in any order:
+/// a chain only grows, an imported input stays one, and how an input is read
+/// is looked up in the whole archive each time.
+pub(crate) fn take_in(tx: &Connection, after: i64, through: i64) -> Result<()> {
+    tx.prepare_cached(&format!(
+        "INSERT INTO stored_chain(input, chain, format, reads, refused, finished, stored,
+             parsed, parser_version, failure, parsed_to, seen_to)
+         SELECT * FROM ({}) WHERE true
+         ON CONFLICT(input, chain) DO UPDATE SET format = excluded.format, reads = excluded.reads,
+             refused = excluded.refused, finished = excluded.finished,
+             stored = max(stored, excluded.stored)
+         WHERE (excluded.format, excluded.reads, excluded.refused, excluded.finished)
+                 <> (format, reads, refused, finished)
+             OR excluded.stored > stored",
+        chains_of_commits()
+    ))?
+    .execute([after, through])?;
+    Ok(())
+}
+
+/// How many archive commits a count reads itself when the index has not
+/// taken them in yet; with more waiting it says it is still counting.
+const UNFOLLOWED_COMMITS: u64 = 1_000;
+
+/// The commits whose chains a count over `conn` adds to the totals: those
+/// after the index's position. `None` while the totals leave more out than
+/// that: the index is taking in the archive's commits from the newest, or
+/// refilling the group these tables belong to.
+fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    let refilling = conn.scalar::<bool>(
+        "SELECT EXISTS (SELECT 1 FROM main.meta, json_each(main.meta.value) queued
+             WHERE main.meta.key = ?1 AND queued.value = 'capture_facts')",
+        [crate::schema::groups::RECOMPUTE_QUEUE],
+    )?;
+    if refilling || crate::writer::taking_in(conn)?.is_some() {
+        return Ok(None);
+    }
+    let after = crate::index::file::index_position(conn)?.inputs;
+    let last = conn.scalar::<u64>(
+        "SELECT coalesce((SELECT CAST(value AS INTEGER) FROM inputs.meta WHERE key = 'capture_commit'), 0)",
+        [],
+    )?;
+    Ok((last.saturating_sub(after) <= UNFOLLOWED_COMMITS).then_some((after, last)))
+}
+
+/// Every stored file's state by origin, judged against `contracts`, in
+/// `conn`'s snapshot: the totals, with the chains of the last commits the
+/// index has not taken in yet in place of what the totals hold of them.
+pub(crate) fn file_counts(conn: &Connection, contracts: &[ParserContract]) -> Result<FileCounts> {
+    let mut counts = BTreeMap::<(String, FileState), (u64, u64)>::new();
+    let mut count = |totals: Vec<ChainTotal>, add: fn(u64, u64) -> u64| -> Result<()> {
+        for total in totals {
+            let contract = contracts
+                .iter()
+                .find(|contract| contract.origin() == total.format);
+            let state = total.state(contract)?;
+            let bytes = total.bytes(state);
+            let sum = counts.entry((total.format, state)).or_default();
+            *sum = (add(sum.0, total.chains), add(sum.1, bytes));
+        }
+        Ok(())
+    };
+    count(conn.all(&ChainTotal::ALL, [])?, u64::saturating_add)?;
+    let unfollowed = unfollowed(conn)?;
+    if let Some((after, through)) = unfollowed
+        && after < through
+    {
+        let as_totals = |chains: &str| {
+            Statement::<ChainTotal>::built(format!(
+                "SELECT format, reads, refused, finished, parsed, parser_version, failure,
+                    seen_to < stored AS grew, parsed_to < seen_to AS waits, 1 AS chains, stored,
+                    stored - parsed_to AS unread FROM ({chains})"
+            ))
+        };
+        let now = chains_of_commits();
+        let before = format!(
+            "SELECT c.* FROM ({now}) t CROSS JOIN main.stored_chain c
+             ON c.input = t.input AND c.chain = t.chain"
+        );
+        let range = [after as i64, through as i64];
+        count(conn.all(&as_totals(&now), range)?, u64::saturating_add)?;
+        count(conn.all(&as_totals(&before), range)?, u64::saturating_sub)?;
+    }
+    Ok(FileCounts {
+        counts: counts
+            .into_iter()
+            .filter(|(_, (count, _))| *count > 0)
+            .map(|((origin, state), (count, bytes))| FileCount {
+                origin,
+                state,
+                count,
+                bytes,
+            })
+            .collect(),
+        counting: unfollowed.is_none(),
+    })
+}
+
+/// The rows this module declares statements for, for the every-statement test.
+#[cfg(test)]
+pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<ChainTotal>();
+}
+
+#[cfg(test)]
+mod tests;

@@ -200,8 +200,8 @@ pub(crate) fn insert_saved_result(
     let source = &decoded.source;
     conn.execute(
         "INSERT INTO authored.saved_result(id,name,query,ran_at,read_position,unit,shape,columns_json,
-             match_columns_json,output_json,row_identity,coverage_json,row_count,commit_number)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+             match_columns_json,output_json,row_identity,coverage_json,row_count,commit_number,origin_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
         params![
             value.id,
             value.name,
@@ -219,7 +219,8 @@ pub(crate) fn insert_saved_result(
             source.row_identity,
             decoded.coverage,
             crate::to_i64(decoded.rows.len(), "saved result row count is out of range")?,
-            counter
+            counter,
+            value.origin.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     let mut insert = conn.prepare_cached(

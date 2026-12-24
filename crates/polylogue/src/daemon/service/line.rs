@@ -1023,7 +1023,9 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         && !binds_result
         && (compare
             || steps.len() > 1
-            || steps.iter().any(|step| step.access() > ToolAccess::Read));
+            || steps
+                .iter()
+                .any(|step| step.access() > ToolAccess::Read || matches!(step, Step::Sheet(_))));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
     let keeps_rows = steps
@@ -1424,7 +1426,7 @@ fn rows_page<'daemon>(
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
-    let current = !polylogue_model::missing::degrades(&missing);
+    let current = missing.is_empty();
     crate::daemon::query::with_ranking(
         &reader,
         &d.warm,

@@ -191,21 +191,25 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
         }]
     );
     let contracts = [
-        ParserContract::Kept {
+        ParserContract::Expected {
             origin: "export-file".into(),
+            version: "v".into(),
         },
         ParserContract::Expected {
             origin: "codex-rollout".into(),
             version: "v".into(),
         },
     ];
+    let counted = |reader: &Reader<'_>| -> Vec<(String, FileState, u64)> {
+        let counts = reader.file_counts(&contracts).unwrap().counts;
+        counts
+            .into_iter()
+            .map(|count| (count.origin, count.state, count.count))
+            .collect()
+    };
     assert_eq!(
-        pinned
-            .chain_counts(&contracts)
-            .unwrap()
-            .chains
-            .get(&("export-file".into(), ChainStatusName::Refused)),
-        Some(&1)
+        counted(&pinned),
+        [("export-file".into(), FileState::Refused, 1)]
     );
     observe(b"/read", "codex-rollout", 100, None, Change::Unchanged, b"");
     observe(
@@ -229,12 +233,8 @@ fn a_recognized_import_replaces_the_opaque_reading_in_every_status_view() {
         Some(std::path::Path::new("/read"))
     );
     assert_eq!(
-        reader
-            .chain_counts(&contracts)
-            .unwrap()
-            .chains
-            .get(&("codex-rollout".into(), ChainStatusName::Parsing)),
-        Some(&1)
+        counted(&reader),
+        [("codex-rollout".into(), FileState::NotRead, 1)]
     );
     assert_eq!(pinned.imported_input(&input).unwrap(), Some(before));
 }
@@ -347,7 +347,7 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let counts = reader
-        .chain_counts(&[
+        .file_counts(&[
             ParserContract::Expected {
                 origin: "codex-rollout".into(),
                 version: "v".into(),
@@ -359,17 +359,17 @@ fn pending_chains_preserve_revision_import_and_parser_choices() {
         .unwrap();
     let total = |origin: &str| {
         counts
-            .chains
+            .counts
             .iter()
-            .filter(|((format, _), _)| format == origin)
-            .map(|(_, count)| *count)
+            .filter(|count| count.origin == origin)
+            .map(|count| count.count)
             .sum::<u64>()
     };
     assert_eq!(total("codex-rollout"), 5);
     assert_eq!(total("export-file"), 1);
     assert_eq!(total("fallback"), 1);
     assert_eq!(total("native"), 2);
-    assert_eq!(counts.chains.values().sum::<u64>(), 9);
+    assert_eq!(counts.counts.iter().map(|c| c.count).sum::<u64>(), 9);
     let versions = versions(&["codex-rollout", "native", "fallback", "export-file"]);
     let format = ("codex-rollout", Some("/home/op/format"));
     let native = ("native", Some("/home/op/b"));

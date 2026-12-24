@@ -231,7 +231,7 @@ fn unread_files_are_estimated_in_messages() {
                 bytes: pending_bytes,
             },
         ],
-        from_previous_run: false,
+        counting: false,
     };
     let start = Instant::now();
     let mut samples = Samples::default();
@@ -304,7 +304,7 @@ fn hook_files_make_progress_without_messages() {
                 ),
                 count(hook_spool::ORIGIN, FileState::NewLines, 100, 1_000_000),
             ],
-            from_previous_run: false,
+            counting: false,
         };
         let measured = measure(Some(&files), Some(100), 0, None, None, &[], Some(&samples));
         samples.record(start + Duration::from_secs(at), measured);

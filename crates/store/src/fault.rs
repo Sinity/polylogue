@@ -71,6 +71,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.unit_rows",
     "write.input",
     "write.archive_sync",
+    "write.batch_answered",
     "write.batch_commit",
     "write.catch_up_rows",
     "write.fill_step",

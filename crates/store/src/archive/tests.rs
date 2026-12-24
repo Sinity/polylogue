@@ -453,7 +453,7 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 1);
+    assert_eq!(reader.status().unwrap().messages, 1);
     let position = reader.latest_chain("resume-input").unwrap().unwrap();
     assert_eq!(position.state.parsed_to(), 2);
     drop(reader);

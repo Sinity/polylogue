@@ -1138,17 +1138,16 @@ fn a_damaged_zip_inside_a_container_is_kept_as_its_bytes() {
     assert_eq!(failure.path.as_ref(), Some(&said.path));
     drop(read);
     // Status counts it with the inputs refused, with the reader's reason.
-    let status = engine
+    let files = engine
         .reads
         .reader()
         .unwrap()
-        .status(&crate::parser_contracts())
+        .file_counts(&crate::parser_contracts())
         .unwrap();
     assert_eq!(
-        status.parse_states.get("refused"),
-        Some(&1),
-        "{:?}",
-        status.parse_states
+        files.total(polylogue_store::read::FileState::Refused),
+        1,
+        "{files:?}"
     );
 }
 
