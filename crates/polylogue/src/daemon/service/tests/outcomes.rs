@@ -2,14 +2,16 @@
 //! nothing is empty (exit 1); an incomplete query and a read over an index
 //! that has not caught up are degraded (exit 5) and say why in their notes.
 use super::*;
-use crate::daemon::query::{Outcome, QueryAnswer};
+use crate::daemon::query::QueryAnswer;
+use crate::protocol::query::{Answer, Measure};
 use crate::test_answers;
 use polylogue_model::missing::{Missing, MissingKind};
 
-fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
+fn query(rows: usize, incomplete: &[&str], notes: &[&str]) -> QueryAnswer {
+    let listed = |texts: &[&str]| texts.iter().map(|text| (*text).to_owned()).collect();
     QueryAnswer {
         logical_sessions: Vec::new(),
-        value: crate::protocol::query::Answer::Rows(Box::new(crate::protocol::query::Rows {
+        value: Answer::Rows(Box::new(crate::protocol::query::Rows {
             read_position: crate::protocol::query::Position {
                 index_instance: "synthetic".into(),
                 index: 1,
@@ -22,32 +24,51 @@ fn query(outcome: Outcome, notes: &[&str]) -> QueryAnswer {
             unit: "sessions".into(),
             shape: polylogue_query::Shape::Rows,
             columns: vec![],
-            rows: vec![],
+            rows: vec![Default::default(); rows],
             hits: Default::default(),
             references: None,
             short_references: None,
-            count: Some(0),
+            count: Some(rows as u64),
             count_exact: None,
             offset: 0,
             previous: None,
             next: None,
             ranked: false,
-            notes: vec![],
-            incomplete: vec![],
-            resolved: crate::protocol::query::ResolvedQuery {
-                registration: None,
-                context: synthetic_context().run_context(),
-                times: vec![],
-                run: None,
-                query: None,
-            },
+            notes: listed(notes),
+            incomplete: listed(incomplete),
+            resolved: resolved(),
             definitions: vec![],
             unknown: Default::default(),
             why: None,
             emptied_by: Vec::new(),
         })),
-        outcome,
-        notes: notes.iter().map(|note| (*note).to_owned()).collect(),
+        measure_notes: Vec::new(),
+    }
+}
+
+fn measure() -> QueryAnswer {
+    let Answer::Rows(rows) = query(0, &[], &[]).value else {
+        unreachable!()
+    };
+    QueryAnswer {
+        logical_sessions: Vec::new(),
+        value: Answer::Measure(Measure {
+            measure: "time".into(),
+            data: serde_json::json!({}),
+            read_position: rows.read_position,
+            resolved: resolved(),
+        }),
+        measure_notes: Vec::new(),
+    }
+}
+
+fn resolved() -> crate::protocol::query::ResolvedQuery {
+    crate::protocol::query::ResolvedQuery {
+        registration: None,
+        context: synthetic_context().run_context(),
+        times: vec![],
+        run: None,
+        query: None,
     }
 }
 
@@ -78,7 +99,7 @@ fn pending() -> Vec<Missing> {
 
 #[test]
 fn a_query_that_matched_nothing_is_empty_with_exit_one() {
-    let answer = query_outcome(query(Outcome::Empty, &[]), &current());
+    let answer = query_outcome(query(0, &[], &[]), &current());
     assert_eq!(answer.exit_code(), 1);
     assert_eq!(answer.http_status(), Some(200));
     test_answers::empty(answer);
@@ -86,38 +107,37 @@ fn a_query_that_matched_nothing_is_empty_with_exit_one() {
 
 #[test]
 fn a_query_with_rows_or_a_measure_over_a_current_index_is_ok() {
-    for outcome in [Outcome::Rows, Outcome::Measure] {
-        let answer = query_outcome(query(outcome, &[]), &current());
-        assert_eq!(answer.exit_code(), 0, "{outcome:?}");
+    for found in [query(1, &[], &[]), measure()] {
+        let answer = query_outcome(found, &current());
+        assert_eq!(answer.exit_code(), 0);
         assert!(
             crate::protocol::notes(&answer)
                 .collect::<Vec<_>>()
-                .is_empty(),
-            "{outcome:?}"
+                .is_empty()
         );
         test_answers::ok(answer);
     }
 }
 
 #[test]
-fn an_incomplete_query_is_degraded_and_names_the_missing_part() {
+fn an_incomplete_query_is_degraded_and_names_the_missing_part_first() {
     let answer = query_outcome(
-        query(Outcome::Incomplete, &["semantic vectors unavailable"]),
+        query(0, &["semantic vectors unavailable"], &["count deferred"]),
         &current(),
     );
     assert_eq!(answer.exit_code(), 5);
     assert_eq!(answer.http_status(), Some(200));
     let (_, notes) = test_answers::degraded(answer);
-    assert_eq!(notes, ["semantic vectors unavailable"]);
+    assert_eq!(notes, ["semantic vectors unavailable", "count deferred"]);
 }
 
 #[test]
 fn a_query_over_an_index_that_is_behind_is_degraded_even_with_rows_or_none() {
-    for outcome in [Outcome::Rows, Outcome::Empty, Outcome::Measure] {
-        let answer = query_outcome(query(outcome, &[]), &pending());
-        assert_eq!(answer.exit_code(), 5, "{outcome:?}");
+    for found in [query(1, &[], &[]), query(0, &[], &[]), measure()] {
+        let answer = query_outcome(found, &pending());
+        assert_eq!(answer.exit_code(), 5);
         let (_, notes) = test_answers::degraded(answer);
-        assert_eq!(notes, [pending()[0].sentence()], "{outcome:?}");
+        assert_eq!(notes, [pending()[0].sentence()]);
     }
 }
 
@@ -150,7 +170,7 @@ fn answer_reports_pending_search_text_and_unread_files_with_counts_and_origins()
         Missing::files(MissingKind::FilesNotRead, "claude-code", 12),
         Missing::counted(MissingKind::SearchText, 40, false),
     ];
-    let answer = query_outcome(query(Outcome::Rows, &[]), &missing);
+    let answer = query_outcome(query(1, &[], &[]), &missing);
     assert_eq!(answer.exit_code(), 5);
     let (value, notes) = test_answers::degraded(answer);
     assert_eq!(
@@ -176,6 +196,6 @@ fn answer_reports_pending_search_text_and_unread_files_with_counts_and_origins()
 #[test]
 fn a_count_from_the_previous_run_leaves_a_query_ok_or_empty() {
     let missing = vec![Missing::new(MissingKind::CountFromPreviousRun)];
-    test_answers::ok(query_outcome(query(Outcome::Rows, &[]), &missing));
-    test_answers::empty(query_outcome(query(Outcome::Empty, &[]), &missing));
+    test_answers::ok(query_outcome(query(1, &[], &[]), &missing));
+    test_answers::empty(query_outcome(query(0, &[], &[]), &missing));
 }

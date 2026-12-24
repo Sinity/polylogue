@@ -57,25 +57,29 @@ pub(super) fn same_operation(
 /// recovers, instead of moving newly scored rows before the cursor.
 pub(super) fn pin_ranking(
     context: &mut CursorContext,
-    similarity: Option<std::sync::Arc<Similarity>>,
-) -> Result<Option<std::sync::Arc<Similarity>>, Failure> {
+    similarity: &mut Option<std::sync::Arc<Similarity>>,
+) -> Result<(), Failure> {
     let Some(similarity) = similarity else {
-        return Ok(None);
+        return Ok(());
     };
     // Later pages rank the vectors the first page ranked, however many
     // the fill has stored since.
     match context.versions.get("vectors_through") {
-        Some(pin) => similarity
-            .pinned(pin)
-            .map(|pinned| Some(std::sync::Arc::new(pinned)))
-            .ok_or_else(|| Failure::stale_cursor("the cursor names no vectors of this ranking")),
+        Some(pin) => {
+            *similarity = similarity
+                .pinned(pin)
+                .map(std::sync::Arc::new)
+                .ok_or_else(|| {
+                    Failure::stale_cursor("the cursor names no vectors of this ranking")
+                })?;
+        }
         None => {
             context
                 .versions
                 .insert("vectors_through".into(), similarity.pin());
-            Ok(Some(similarity))
         }
     }
+    Ok(())
 }
 
 fn invalid(message: &str) -> Failure {
@@ -233,7 +237,7 @@ pub(super) fn context(
 }
 
 /// A listing seals its binding and concrete definitions in addition to the
-/// shared positions, clock, seed and time witnesses of the preparation.
+/// positions, clock, seed and times the preparation read.
 pub(super) fn listing_context(
     mut context: CursorContext,
     options: &Options,

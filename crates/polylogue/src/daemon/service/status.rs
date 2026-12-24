@@ -65,8 +65,14 @@ struct Snapshot {
 impl Snapshot {
     /// Each part is read in a read of its own (the reader restarts between
     /// them), so no read is held for longer than one part takes. Each part
-    /// shows at least the `commits_read` commits.
-    fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
+    /// shows at least the `commits_read` commits. With `earlier` file counts
+    /// the stored files are not counted: those stand in.
+    fn read(
+        d: &Daemon,
+        reader: &polylogue_store::Reader<'_>,
+        commits_read: u64,
+        earlier: Option<polylogue_store::read::FileCounts>,
+    ) -> Self {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::parser_contracts();
@@ -80,15 +86,26 @@ impl Snapshot {
         };
         let scope = reader.scope_token();
         // Measures the counts once; the file counts reuse it.
-        let (missing, summaries_due) = match reader.missing_and_summaries_due(&contracts) {
+        let missing = if earlier.is_some() {
+            reader.missing_and_summaries_due_before_counting(&contracts)
+        } else {
+            reader.missing_and_summaries_due(&contracts)
+        };
+        let (missing, summaries_due) = match missing {
             Ok(now) => (Ok(now.missing), now.summaries_due),
             Err(error) => (Err(error), Vec::new()),
         };
-        let files = reader.file_counts(&contracts).map_err(text);
+        let counting = earlier.is_none();
+        let files = earlier.map_or_else(|| reader.file_counts(&contracts).map_err(text), Ok);
         restart();
         let missing_context = crate::hook::missing_context(reader).ok();
         restart();
-        let store = reader.status(&contracts).map_err(text);
+        let store = if counting {
+            reader.status(&contracts)
+        } else {
+            reader.status_before_counting()
+        }
+        .map_err(text);
         restart();
         let notices = crate::notices::recent(reader, now).map_err(text);
         let running = reader.running_candidates(now).map_err(text);
@@ -158,6 +175,14 @@ impl Snapshot {
             missing,
         }
     }
+
+    /// Whether its files were counted, not taken from the run before.
+    fn counted(&self) -> bool {
+        !self
+            .files
+            .as_ref()
+            .is_ok_and(|files| files.from_previous_run)
+    }
 }
 
 /// The latest [`Snapshot`], or since when there is none.
@@ -215,6 +240,35 @@ impl Default for StatusSnapshot {
 }
 
 impl StatusSnapshot {
+    /// After a start, publishes the figures with the file counts the last run
+    /// stored, marked as such. Counting every stored file reads its rows from
+    /// a cold cache, for minutes on a large archive, and status would have no
+    /// figures until then. Does nothing once a snapshot is read, or when no
+    /// counts are stored.
+    pub(crate) fn show_before_counting(
+        &self,
+        d: &Daemon,
+        reader: &polylogue_store::Reader<'_>,
+        commits_read: u64,
+    ) {
+        if !matches!(
+            self.latest(),
+            LatestSnapshot::NotRead(crate::protocol::status::NotReadSince::Start)
+        ) {
+            return;
+        }
+        let Some(earlier) = reader
+            .stored_file_counts()
+            .ok()
+            .filter(|files| files.from_previous_run)
+        else {
+            return;
+        };
+        let snapshot = Snapshot::read(d, reader, commits_read, Some(earlier));
+        *self.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
+        d.status.changed();
+    }
+
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
     /// the swap. The file counts go to the run state beside the index when they
@@ -228,7 +282,7 @@ impl StatusSnapshot {
         commits_read: u64,
     ) {
         let started = std::time::Instant::now();
-        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
+        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read, None));
         let previous = match &*self.latest.locked() {
             LatestSnapshot::Read(previous) => previous.files.clone().ok(),
             LatestSnapshot::NotRead(_) => None,
@@ -292,15 +346,15 @@ impl StatusSnapshot {
     /// an updated reader, an index being filled, or sessions put together
     /// again. Assumed until a snapshot says otherwise. A live file's new
     /// lines are not this. The snapshot can be up to [`REFRESH_GAP`] and a
-    /// read old: this is for display and for planning; a decision that acts on
+    /// read old, and is assumed while the files are not counted: this is for display and for planning; a decision that acts on
     /// it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
         match self.latest() {
-            LatestSnapshot::Read(snapshot) => snapshot
+            LatestSnapshot::Read(snapshot) if snapshot.counted() => snapshot
                 .missing
                 .as_ref()
                 .map_or(true, |missing| shows_catch_up(missing)),
-            LatestSnapshot::NotRead(_) => true,
+            LatestSnapshot::Read(_) | LatestSnapshot::NotRead(_) => true,
         }
     }
 
@@ -318,11 +372,11 @@ impl StatusSnapshot {
         d.status.changed();
     }
 
-    /// Whether a snapshot has been read since the daemon started or the
-    /// index was last replaced.
+    /// Whether a snapshot with this run's file counts has been read since the
+    /// daemon started or the index was last replaced.
     #[cfg(test)]
     pub(crate) fn is_read(&self) -> bool {
-        matches!(self.latest(), LatestSnapshot::Read(_))
+        matches!(self.latest(), LatestSnapshot::Read(snapshot) if snapshot.counted())
     }
 
     fn latest(&self) -> LatestSnapshot {
@@ -667,6 +721,7 @@ fn compose(
     if let Some(snapshot) = snapshot {
         fill_from_snapshot(d, &mut status, snapshot, details, now, &mut problems);
         let settled = !status.loop_status.busy
+            && status.loop_status.capture_stalled.is_none()
             && snapshot.missing.is_ok()
             && status.store.is_some()
             && status
@@ -680,6 +735,10 @@ fn compose(
             && now.saturating_sub(snapshot.read_at.unix_ms()) <= CAUGHT_UP_WITHIN_MS;
     }
     status.missing = missing;
+    // First, so the headline says it whatever else is wrong.
+    if let Some(stall) = &status.loop_status.capture_stalled {
+        problems.insert(0, headline::capture_stalled(stall, now));
+    }
     finish(status, whole_log, details, problems)
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+mod split;
 use command_surface::{OperationDeclarations, OperationSpec, RunnableRequest, ToolFamily};
 use polylogue_model::{
     Block, Message, MessageId, Role, SessionId, TimeQuality, Usage,
@@ -114,27 +115,26 @@ fn encode(doc: &ReadDocument, format: Format) -> String {
     .unwrap();
     String::from_utf8(out).unwrap()
 }
+/// The HTML of a session's page around its items.
+fn html_page(view: View, items: &str) -> String {
+    format!(
+        concat!(
+            "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
+            "<p class=\"meta\"><code>session:test:session</code> · {}</p><dl></dl></header>",
+            "{}</article>"
+        ),
+        view, items
+    )
+}
+/// The items of `doc` in each format a person reads, under the header that
+/// `header()` gives.
 fn assert_prose(doc: &ReadDocument, terminal: &str, markdown: &str, html: &str) {
+    let view = doc.header.view;
+    let head = format!("session:test:session\nsession:test:session · {view}\n\n");
     for (format, expected) in [
-        (
-            Format::Terminal,
-            format!("session:test:session\nsession:test:session · transcript\n\n{terminal}"),
-        ),
-        (
-            Format::Markdown,
-            format!("# session:test:session\nsession:test:session · transcript\n\n{markdown}"),
-        ),
-        (
-            Format::Html,
-            format!(
-                concat!(
-                    "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                    "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                    "{}</article>"
-                ),
-                html
-            ),
-        ),
+        (Format::Terminal, format!("{head}{terminal}")),
+        (Format::Markdown, format!("# {head}{markdown}")),
+        (Format::Html, html_page(view, html)),
     ] {
         assert_eq!(encode(doc, format), expected, "{format:?}");
     }
@@ -379,28 +379,16 @@ fn specialized_views_need_prepared_layout_facts() {
         &LayoutFacts::default(),
     ));
     changes.header.view = View::Changes;
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            "session:test:session\nsession:test:session · changes\n\n\n--:-- model\nmessage:test:session:message\n",
+    assert_prose(
+        &changes,
+        "\n--:-- model\nmessage:test:session:message\n",
+        "\n## --:-- model\nmessage:test:session:message\n",
+        concat!(
+            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"message:test:session:message\">",
+            "<h2><time>--:--</time> <span class=\"value-state\" data-state=\"known\">model</span></h2>",
+            "<code>message:test:session:message</code></section>"
         ),
-        (
-            Format::Markdown,
-            "# session:test:session\nsession:test:session · changes\n\n\n## --:-- model\nmessage:test:session:message\n",
-        ),
-        (
-            Format::Html,
-            concat!(
-                "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                "<p class=\"meta\"><code>session:test:session</code> · changes</p><dl></dl></header>",
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"message:test:session:message\">",
-                "<h2><time>--:--</time> <span class=\"value-state\" data-state=\"known\">model</span></h2>",
-                "<code>message:test:session:message</code></section></article>"
-            ),
-        ),
-    ] {
-        assert_eq!(encode(&changes, format), expected, "{format:?}");
-    }
+    );
     for view in [View::Raw, View::Live] {
         assert!(matches!(
             layout_record(
@@ -568,39 +556,24 @@ fn standalone_html_uses_shared_tokens_and_no_scripts() {
     let (_, body) = text.split_once("</style></head><body>").unwrap();
     assert_eq!(
         body,
-        concat!(
-            "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-            "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
-            "<div class=\"archived-text\"><p>hello</p>\n</div></section></article></body></html>"
-        )
+        html_page(
+            View::Transcript,
+            concat!(
+                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
+                "<div class=\"archived-text\"><p>hello</p>\n</div></section>"
+            )
+        ) + "</body></html>"
     );
 }
 #[test]
 fn footer_is_outside_prose_content_but_present_in_json() {
     let mut doc = document(vec![text("content")]);
     doc.footer.next = Some(ready(json!({"target":"next-sealed"})));
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            "session:test:session\nsession:test:session · transcript\n\ncontent\n\n",
-        ),
-        (
-            Format::Markdown,
-            "# session:test:session\nsession:test:session · transcript\n\ncontent\n\n",
-        ),
-        (
-            Format::Html,
-            concat!(
-                "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
-                "<div class=\"archived-text\"><p>content</p>\n</div></section></article>"
-            ),
-        ),
-    ] {
-        assert_eq!(encode(&doc, format), expected, "{format:?}");
-    }
+    let item = concat!(
+        "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
+        "<div class=\"archived-text\"><p>content</p>\n</div></section>"
+    );
+    assert_prose(&doc, "content\n\n", "content\n\n", item);
     assert_eq!(
         serde_json::from_str::<ReadDocument>(&encode(&doc, Format::Json)).unwrap(),
         doc
@@ -609,14 +582,11 @@ fn footer_is_outside_prose_content_but_present_in_json() {
         html::document(&doc, Some(read_commands()), maud::html! {})
             .unwrap()
             .into_string(),
-        concat!(
-            "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-            "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
-            "<div class=\"archived-text\"><p>content</p>\n</div></section>",
-            // Paging links belong to the page around the document
-            // (`web::read`), once above it and once below.
-            "<footer class=\"read-footer\"></footer></article>"
+        // Paging links belong to the page around the document
+        // (`web::read`), once above it and once below.
+        html_page(
+            View::Transcript,
+            &format!("{item}<footer class=\"read-footer\"></footer>")
         )
     );
 }
@@ -1236,30 +1206,19 @@ fn every_encoder_exposes_controls_without_losing_json_source_values() {
         r"\u{2066}\u{2067}\u{2068}\u{2069}"
     );
     let doc = document(vec![text(source)]);
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            format!("session:test:session\nsession:test:session · transcript\n\n{escaped}\n\n"),
-        ),
-        (
-            Format::Markdown,
-            format!("# session:test:session\nsession:test:session · transcript\n\n{escaped}\n\n"),
-        ),
-        (
-            Format::Html,
-            format!(
-                concat!(
-                    "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                    "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                    "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
-                    "<div class=\"archived-text\"><p>{}</p>\n</div></section></article>"
-                ),
-                escaped
+    let prose = format!("{escaped}\n\n");
+    assert_prose(
+        &doc,
+        &prose,
+        &prose,
+        &format!(
+            concat!(
+                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"block:test:session:message#3\">",
+                "<div class=\"archived-text\"><p>{}</p>\n</div></section>"
             ),
+            escaped
         ),
-    ] {
-        assert_eq!(encode(&doc, format), expected, "{format:?}");
-    }
+    );
     assert_eq!(
         serde_json::from_str::<ReadDocument>(&encode(&doc, Format::Json)).unwrap(),
         doc
@@ -2616,86 +2575,6 @@ fn resumed_item_digest_rejects_late_layout_changes() {
 }
 
 #[test]
-fn prose_encoders_show_a_fragment_as_the_text_it_holds() {
-    let original = r#"{"source":{"ref":"block:test:session:message#3","inherited":false},"kind":{"kind":"text","text":"λ"}}"#;
-    let fragment = |text: &str, character: u64| {
-        document(vec![ReadItem {
-            source: Source::record("run:018f0000-0000-7000-8000-000000000001"),
-            kind: ItemKind::Fragment {
-                text: text.into(),
-                position: ItemPlace {
-                    selection: selection(),
-                    item: 0,
-                    character,
-                    item_hash: polylogue_model::BlobHash::of(original.as_bytes()),
-                },
-                until: 140,
-                total: 300,
-            },
-        }])
-    };
-    // A piece that starts inside a string value, with escapes in it.
-    let inside = fragment(r#"ne one\nline \"two\"","outcome":"ok"}}"#, 89);
-    let heading = "Part of an item too large for one page: characters 89..140 of its 300; the json format gives it exactly";
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            format!(
-                "session:test:session\nsession:test:session · transcript\n\n{heading}\nne one\nline \"two\"\nok\n"
-            ),
-        ),
-        (
-            Format::Markdown,
-            format!(
-                "# session:test:session\nsession:test:session · transcript\n\n{heading}\n```text\nne one\nline \"two\"\nok\n```\n\n"
-            ),
-        ),
-        (
-            Format::Html,
-            format!(
-                "{}{}{}<p class=\"fragment-position\">{heading}</p><pre class=\"archived-text\">ne one\nline &quot;two&quot;\nok</pre></section></article>",
-                "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
-            ),
-        ),
-    ] {
-        assert_eq!(encode(&inside, format), expected, "{format:?}");
-    }
-    // A piece that starts between values keeps only the values, keys left out.
-    let between = fragment(r#","text":"λ","more":[1,true,null]"#, 89);
-    assert!(
-        encode(&between, Format::Terminal).ends_with("exactly\nλ\n"),
-        "{}",
-        encode(&between, Format::Terminal)
-    );
-}
-
-#[test]
-fn fragment_text_takes_the_reading_compact_json_allows() {
-    use crate::encode::fragment_text;
-    // Starts inside the string `"...is true"`: read from outside a string it
-    // lexes as words and punctuation, but a string cannot follow `true`.
-    assert_eq!(fragment_text(r#"true","a":"real"}"#, false), "true\nreal");
-    assert_eq!(fragment_text(r#"use","a":"null"}"#, false), "use\nnull");
-    // Starts between values: the outside reading is the only one.
-    assert_eq!(fragment_text(r#","a":"x","b":[1,true,null]}"#, false), "x");
-    // A UTF-16 pair decodes to its character; a lone half is shown as U+FFFD.
-    assert_eq!(
-        fragment_text(r#"{"text":"a \uD83D\uDE00 b"}"#, true),
-        "a \u{1F600} b"
-    );
-    assert_eq!(
-        fragment_text(r#"{"text":"a \uD83D b \uDE00"}"#, true),
-        "a \u{FFFD} b \u{FFFD}"
-    );
-    // An escape the fragment cuts is left out.
-    assert_eq!(fragment_text(r#"{"text":"a \u00"#, true), "a ");
-    // Text that is no part of compact JSON is shown as it is.
-    assert_eq!(fragment_text("plain prose", true), "plain prose");
-}
-
-#[test]
 fn authored_selection_keeps_the_stored_request_and_coverage() {
     use polylogue_model::{
         Author, Reference, Timestamp,
@@ -3762,43 +3641,25 @@ fn session_card_and_page_errors_use_plain_text() {
             }),
         },
     }]);
-    for (format, expected) in [
-        (
-            Format::Terminal,
-            concat!(
-                "session:test:session\nsession:test:session · transcript\n\n",
-                "session:test:session · title unknown\n",
-                "main · started 1970-01-01 00:00 +00:00 (captured, minute)\n",
-                "working directories: not recorded\n",
-                "branch: not recorded · model provider: not recorded · tool version: not recorded\n"
-            ),
+    let card = concat!(
+        "session:test:session · title unknown\n",
+        "main · started 1970-01-01 00:00 +00:00 (captured, minute)\n",
+        "working directories: not recorded\n",
+        "branch: not recorded · model provider: not recorded · tool version: not recorded\n"
+    );
+    assert_prose(
+        &doc,
+        card,
+        card,
+        concat!(
+            "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"session:test:session\">",
+            "<section class=\"read-card\"><h3>session:test:session · title unknown</h3>",
+            "<p>main · started 1970-01-01 00:00 +00:00 (captured, minute)</p>",
+            "<p>working directories: not recorded</p>",
+            "<p>branch: not recorded · model provider: not recorded · tool version: not recorded</p>",
+            "</section></section>"
         ),
-        (
-            Format::Markdown,
-            concat!(
-                "# session:test:session\nsession:test:session · transcript\n\n",
-                "session:test:session · title unknown\n",
-                "main · started 1970-01-01 00:00 +00:00 (captured, minute)\n",
-                "working directories: not recorded\n",
-                "branch: not recorded · model provider: not recorded · tool version: not recorded\n"
-            ),
-        ),
-        (
-            Format::Html,
-            concat!(
-                "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"session:test:session\">",
-                "<section class=\"read-card\"><h3>session:test:session · title unknown</h3>",
-                "<p>main · started 1970-01-01 00:00 +00:00 (captured, minute)</p>",
-                "<p>working directories: not recorded</p>",
-                "<p>branch: not recorded · model provider: not recorded · tool version: not recorded</p>",
-                "</section></section></article>"
-            ),
-        ),
-    ] {
-        assert_eq!(encode(&doc, format), expected, "{format:?}");
-    }
+    );
     for (error, expected) in [
         (
             crate::pager::PageError::ItemChanged,
@@ -3885,46 +3746,23 @@ fn run_card_renders_zero_pending_and_unrecorded_counts_truthfully() {
                 }),
             },
         }]);
-        for (format, expected) in [
-            (
-                Format::Terminal,
-                format!(
-                    concat!(
-                        "session:test:session\nsession:test:session · transcript\n\nRun\n",
-                        "Query: not applicable (object read)\nRead position: synthetic:3:7:2:1\nAuthor: operator\n",
-                        "{}\n{}\n"
-                    ),
-                    wanted_count, wanted_outcome
+        let card = format!(
+            "Run\nQuery: not applicable (object read)\nRead position: synthetic:3:7:2:1\nAuthor: operator\n{wanted_count}\n{wanted_outcome}\n"
+        );
+        assert_prose(
+            &doc,
+            &card,
+            &card,
+            &format!(
+                concat!(
+                    "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
+                    "<section class=\"read-card\"><p>Run</p><p>Query: not applicable (object read)</p>",
+                    "<p>Read position: synthetic:3:7:2:1</p><p>Author: operator</p><p>{}</p><p>{}</p>",
+                    "</section></section>"
                 ),
+                wanted_count, wanted_outcome
             ),
-            (
-                Format::Markdown,
-                format!(
-                    concat!(
-                        "# session:test:session\nsession:test:session · transcript\n\nRun\n",
-                        "Query: not applicable (object read)\nRead position: synthetic:3:7:2:1\nAuthor: operator\n",
-                        "{}\n{}\n"
-                    ),
-                    wanted_count, wanted_outcome
-                ),
-            ),
-            (
-                Format::Html,
-                format!(
-                    concat!(
-                        "<article class=\"read-document\"><header class=\"read-header\"><h1>session:test:session</h1>",
-                        "<p class=\"meta\"><code>session:test:session</code> · transcript</p><dl></dl></header>",
-                        "<section class=\"read-item\" data-row=\"\" tabindex=\"-1\" data-reference=\"run:018f0000-0000-7000-8000-000000000001\">",
-                        "<section class=\"read-card\"><p>Run</p><p>Query: not applicable (object read)</p>",
-                        "<p>Read position: synthetic:3:7:2:1</p><p>Author: operator</p><p>{}</p><p>{}</p>",
-                        "</section></section></article>"
-                    ),
-                    wanted_count, wanted_outcome
-                ),
-            ),
-        ] {
-            assert_eq!(encode(&doc, format), expected, "{format:?}");
-        }
+        );
     }
 }
 
@@ -4080,6 +3918,31 @@ fn microcompaction_line_counts_the_removed_tool_results_when_named() {
         text(json!({"tokens_saved":null,"removed_calls":[]})),
         "tool results removed from context"
     );
+}
+/// A boundary without a list of removed messages says so; an empty list is
+/// the harness's statement that it removed none.
+#[test]
+fn a_compaction_line_tells_an_unrecorded_removal_from_none() {
+    let text = |data| {
+        let event: polylogue_model::Event =
+            serde_json::from_value(json!({"kind":"compaction","data":data})).unwrap();
+        layout::event_indicator(&event).unwrap().1
+    };
+    for (data, expected) in [
+        (json!({}), "removed messages not recorded"),
+        (json!({"evicted":null}), "removed messages not recorded"),
+        (json!({"evicted":[]}), "no messages removed"),
+        (json!({"evicted":["test:m1"]}), "1 message removed"),
+        (
+            json!({"evicted":["test:m1", "test:m2"]}),
+            "2 messages removed",
+        ),
+    ] {
+        assert_eq!(
+            text(data),
+            format!("compacted (tokens not recorded) · {expected}")
+        );
+    }
 }
 /// A Codex message between agents whose body the harness encrypted says so
 /// where the body would be, and carries no ciphertext into the reading.

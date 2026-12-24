@@ -1,10 +1,8 @@
 use super::{InputTotals, Reader};
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use crate::fixture::writer::{WriterArchive, step};
 use crate::staging::StoredInput;
 use crate::{Change, ConnExt as _, ReadPool, Result, StoreError};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn store(archive: &WriterArchive, input: &str, from: u64, bytes: &[u8]) -> StoredInput {
     let mut batch = step(
@@ -109,7 +107,7 @@ fn population(archive: &WriterArchive, inputs: usize) -> Vec<StoredInput> {
         .collect()
 }
 
-fn counted(reader: &Reader<'_>) -> (InputTotals, usize) {
+fn counted(reader: &Reader<'_>) -> (InputTotals, u64) {
     let (totals, work) = measured(reader, || reader.input_totals());
     (totals, work.vm)
 }
@@ -168,7 +166,7 @@ fn parsing_stored_hooks_does_not_recount_the_other_stored_inputs() {
 fn stored_input_totals_are_read_again_after_an_index_replacement() {
     let archive = WriterArchive::new();
     let inputs = 1_200;
-    population(&archive, inputs);
+    population(&archive, inputs as usize);
     let pool = archive.reads().unwrap();
     let old = pool.reader().unwrap();
     let (expected, cold) = counted(&old);
@@ -199,7 +197,7 @@ fn full_totals(reader: &Reader<'_>) -> Result<InputTotals> {
 
 #[derive(Clone, Copy, Debug)]
 struct ReadWork {
-    vm: usize,
+    vm: u64,
     pages: u64,
 }
 
@@ -207,25 +205,10 @@ fn measured(
     reader: &Reader<'_>,
     read: impl FnOnce() -> Result<InputTotals>,
 ) -> (InputTotals, ReadWork) {
-    let conn = reader.conn().unwrap();
     reader.take_page_reads().unwrap();
-    let steps = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&steps);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let result = read();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    let work = ReadWork {
-        vm: steps.load(Ordering::Relaxed),
-        pages: reader.take_page_reads().unwrap(),
-    };
-    (result.unwrap(), work)
+    let (totals, vm) = crate::fixture::steps(reader.conn().unwrap(), |_| read().unwrap());
+    let pages = reader.take_page_reads().unwrap();
+    (totals, ReadWork { vm, pages })
 }
 
 /// A different pool gives the full-SQL oracle its own cold connection. The
@@ -234,8 +217,6 @@ fn measured(
 fn checked_delta(
     archive: &WriterArchive,
     reader: &Reader<'_>,
-    history: usize,
-    phase: &str,
     expected: InputTotals,
 ) -> (ReadWork, ReadWork) {
     let (actual, delta) = measured(reader, || reader.input_totals());
@@ -244,21 +225,6 @@ fn checked_delta(
     let (full, scan) = measured(&oracle, || full_totals(&oracle));
     assert_eq!(actual, expected);
     assert_eq!(full, expected);
-    println!(
-        "input_total_work {}",
-        serde_json::json!({
-            "history_inputs": history,
-            "phase": phase,
-            "delta_vm": delta.vm,
-            "delta_pages": delta.pages,
-            "full_sql_vm": scan.vm,
-            "full_sql_pages": scan.pages,
-            "inputs": actual.inputs,
-            "revisions": actual.revisions,
-            "stored_bytes": actual.stored_bytes,
-            "exact_full_sql_match": actual == full,
-        })
-    );
     (delta, scan)
 }
 
@@ -319,7 +285,7 @@ fn stored_input_total_deltas_touch_only_new_rows() {
             revisions: initial.revisions + 3,
             stored_bytes: initial.stored_bytes + (body.len() + appended.len() + fresh.len()) as u64,
         };
-        let capture_work = checked_delta(&archive, &new, inputs, "captures", expected);
+        let capture_work = checked_delta(&archive, &new, expected);
         let captured = new.read_position().unwrap();
         assert!(captured.inputs > before.inputs + 1);
 
@@ -336,7 +302,7 @@ fn stored_input_total_deltas_touch_only_new_rows() {
             stored_bytes: expected.stored_bytes + independent.len() as u64,
             ..expected
         };
-        let blob_work = checked_delta(&archive, &loose, inputs, "independent_blob", expected);
+        let blob_work = checked_delta(&archive, &loose, expected);
         assert_eq!(loose.read_position().unwrap().inputs, captured.inputs + 1);
 
         // A repeated put stores no new bytes. Reading the old snapshot after

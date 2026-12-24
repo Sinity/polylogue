@@ -550,7 +550,7 @@ fn named_context_budget_and_identity_survive_the_socket() {
         words.extend(["brief", "--cwd", "/synthetic"]);
         let words = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
         let parsed = crate::cli::line::parse(&words, true).unwrap();
-        let actual = crate::cli::run_line::request(&parsed).unwrap();
+        let actual = parsed.sent().unwrap();
         // Hook source is accepted over the typed protocol, not exposed as a CLI option.
         selected.arguments["steps"][0]
             .as_object_mut()

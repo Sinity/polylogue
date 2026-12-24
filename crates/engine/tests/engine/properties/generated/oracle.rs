@@ -10,10 +10,10 @@ use polylogue_testkit::activity::{ActivityPart, ToolResult};
 use polylogue_testkit::{Activity, ClaudeHome, Transcript, View, delete_index};
 
 use super::generate::{activity, delivered_activity, delivered_files};
-use super::schedule::{
+use super::{archive_inventory, check_rebuild_archive, search_index};
+use polylogue_testkit::schedule::{
     Schedule, ScheduleStep, WHOLE_FILES, deliver, deliver_beside, path_of, store_pass,
 };
-use super::{archive_inventory, check_rebuild_archive, search_index};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use std::fs;

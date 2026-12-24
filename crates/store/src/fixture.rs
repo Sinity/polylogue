@@ -3,16 +3,41 @@
 //! temporary archive: tests hand it parsed records and read back what the
 //! writer and the derive step made of them.
 
+pub mod arrivals;
 pub mod authored;
+pub mod changes;
 pub mod notices;
 pub mod old_deliveries;
 pub mod options;
 pub mod query_archives;
-pub mod steps;
+
 pub mod writer;
 
 use crate::Result;
 use crate::archive::{Archive, open_write};
+use rusqlite::Connection;
+use std::borrow::Borrow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Runs `work` and counts the SQLite virtual machine steps `conn` takes for
+/// it, to bound how work grows with stored rows. Unlike time, steps do not
+/// depend on the machine or its load. A reader's
+/// [`sqlite_steps`](crate::read::limit::ReadLimit::sqlite_steps) counts in
+/// thousands, too coarse for a lookup.
+pub fn steps<C: Borrow<Connection>, T>(mut conn: C, work: impl FnOnce(&mut C) -> T) -> (T, u64) {
+    let steps = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&steps);
+    let count = move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    conn.borrow().progress_handler(1, Some(count)).unwrap();
+    let value = work(&mut conn);
+    let conn: &Connection = conn.borrow();
+    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    (value, steps.load(Ordering::Relaxed))
+}
 
 /// The parser version the writer fixtures parse `claude-code` chains under,
 /// as the parse contract status and completeness judge them by.

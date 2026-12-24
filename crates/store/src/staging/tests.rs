@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use crate::{Archive, Batch, Change, InputKey, Observation, Writer};
 
 #[test]

@@ -7,7 +7,6 @@
 
 mod generate;
 mod oracle;
-mod schedule;
 
 use polylogue_model::{SessionId, bundle::Record};
 use polylogue_store::{Archive, Reader};

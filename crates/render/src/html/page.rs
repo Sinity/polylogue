@@ -2,7 +2,7 @@
 //! Markdown with raw HTML disabled, like every text the archive holds.
 use super::*;
 use crate::encode::page::{
-    absent_line, cell_text, citation_lines, preview_omission, query_action, query_label,
+    absent_line, cell_text, citation_lines, preview_omission, query_action, query_label, slot_text,
     source_line,
 };
 
@@ -22,13 +22,14 @@ pub(super) fn slot(
                 },
                 SlotContent::Text { annotation, annotation_kind, author, text, citations, review, accepted } => {
                     @if let Some(state)=review {p class="review" {(state.label())}}
+                    @let shown = slot_text(text, *review, accepted.as_deref());
                     @if *review==Some(polylogue_model::read::PageReview::Rejected) {
-                        details {summary {"Show " (annotation)} (markdown(text))}
+                        @if let Some(text) = &shown { details {summary {"Show " (annotation)} (markdown(text))} }
                     } @else {
                     @if let Some(prior)=accepted {
                         p {"Accepted text · " (prior.annotation)}
-                        pre class="archived-text" {(crate::encode::page::tracked_change(&prior.text,text))}
-                    } @else {div class="archived-text" { (markdown(text)) }}
+                        @if let Some(text) = &shown { pre class="archived-text" { (text) } }
+                    } @else if let Some(text) = &shown { div class="archived-text" { (markdown(text)) } }
                     p class="source" { "— " (annotation_kind) " by " (author) " · " code { (annotation) } }
                     @if !citations.is_empty() {
                         aside class="citations" { @for line in citation_lines(citations) { p { (line) } } }
@@ -36,7 +37,7 @@ pub(super) fn slot(
                     }
                 },
                 SlotContent::Excerpt { text, author, session, time, state } => {
-                    blockquote { pre class="archived-text" { (text) } }
+                    @if !text.is_empty() { blockquote { pre class="archived-text" { (text) } } }
                     p class="source" { (source_line(author, session.as_deref(), time, &item.source.reference, *state, zone)) }
                 },
                 SlotContent::Card { card: shown } => {

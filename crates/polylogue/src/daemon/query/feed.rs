@@ -113,8 +113,6 @@ pub(crate) fn prepare_with(
             )
         };
         let text = format!("feed where {condition}{after} | sort by seq, kind, ref");
-        // This fixed internal query has neither saved sources nor kept
-        // results, so compilation need not load either archive-wide catalog.
         let opts = Options {
             clock: clock.clone(),
             origins: Vec::new(),
@@ -124,15 +122,12 @@ pub(crate) fn prepare_with(
             self_session: None,
             here: None,
             seen_marks_of: None,
-            saved: Default::default(),
             fields: Vec::new(),
-            saved_results: Default::default(),
             conversation_session: None,
         };
         let program = polylogue_store::query::compile(&text, &opts)?;
         reader.visit_query_values(
             &program,
-            None,
             |change| -> Result<std::ops::ControlFlow<()>, Failure> {
                 // The stored reference may contain private values. Report the
                 // failure class without quoting a malformed field.

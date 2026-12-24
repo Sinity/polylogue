@@ -91,7 +91,7 @@ fn stopping_stored_byte_replay_rolls_back_the_index() {
                     }
                 }
                 "staged" | "existing_asset" | "new_asset" => sender
-                    .store_group(vec![crate::fixture::steps::PreparedBatch::new(b, files)])
+                    .store_group(vec![crate::fixture::changes::PreparedBatch::new(b, files)])
                     .unwrap()
                     .into_iter()
                     .all(|result| matches!(result, Err(StoreError::Stopped))),
@@ -285,8 +285,8 @@ fn a_diagnosed_member_does_not_keep_other_replays_running_during_stop() {
             let clean = if staged {
                 let results = sender
                     .store_group(vec![
-                        crate::fixture::steps::PreparedBatch::new(normal, Vec::new()),
-                        crate::fixture::steps::PreparedBatch::new(diagnosis, Vec::new()),
+                        crate::fixture::changes::PreparedBatch::new(normal, Vec::new()),
+                        crate::fixture::changes::PreparedBatch::new(diagnosis, Vec::new()),
                     ])
                     .unwrap();
                 matches!(results.first(), Some(Err(StoreError::Stopped)))

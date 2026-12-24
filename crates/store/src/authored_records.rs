@@ -10,14 +10,14 @@ pub(crate) mod test_db;
 mod tests;
 #[cfg(test)]
 pub(crate) use records::declared_rows;
-pub(crate) use records::delivery_from;
 pub(crate) use records::{
     capture, delivery_events, insert_delivery, insert_delivery_event, insert_saved_result,
 };
+pub(crate) use records::{delivery_from, known_delivery};
 
 use crate::OptionExt as _;
 use crate::{Result, StoreError};
-use polylogue_model::authored::PreparedRequest;
+use polylogue_model::authored::{AuthoredEffect, DeliveryChange, PreparedRequest};
 use polylogue_model::user::{UserOutcome, UserRequest, UserWrite};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -201,12 +201,30 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
     }
     // A change stored when each repeated its record's history can hold other
     // requests' events. The request owns the delivery body and what it added.
-    if let Some(expected) = crate::user_writes::prepare_delivery(&prepared.request) {
+    let expected = crate::user_writes::literal_deliveries(&prepared.request);
+    if !expected.is_empty() {
         let mut effect = prepared.effect.clone();
         for change in &mut effect.deliveries {
             change.delivery.events.clear();
         }
-        if effect != expected.effect || prepared.outcome != expected.outcome {
+        let message = std::mem::take(&mut effect.annotations);
+        let own_message = match (&prepared.request.write, message.as_slice()) {
+            (UserWrite::Send { .. }, [message]) => message.id == prepared.request.id,
+            (UserWrite::Send { .. }, _) => false,
+            (_, message) => message.is_empty(),
+        };
+        if !own_message
+            || effect
+                != (AuthoredEffect {
+                    deliveries: expected,
+                    ..AuthoredEffect::default()
+                })
+            || prepared.outcome
+                != (UserOutcome {
+                    id: prepared.request.id.clone(),
+                    repeat: false,
+                })
+        {
             return Err(StoreError::internal(
                 "delivery effect differs from its committed request",
             ));
@@ -263,30 +281,26 @@ pub fn validate(prepared: &PreparedRequest) -> Result<()> {
     Ok(())
 }
 
-/// A literal delivery's ID is new: it is checked before the request applies.
-pub(crate) fn require_new_delivery(conn: &Connection, id: &str) -> Result<()> {
-    if conn
-        .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
-        .exists([id])?
-    {
-        return Err(StoreError::Conflict(id.into()));
+/// Inserts deliveries whose IDs this request makes: a known one is a conflict.
+pub(crate) fn insert_new_deliveries(
+    conn: &Connection,
+    changes: &[DeliveryChange],
+    counter: i64,
+) -> Result<()> {
+    for change in changes {
+        let id = &change.delivery.id;
+        if conn
+            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id=?1")?
+            .exists([id])?
+        {
+            return Err(StoreError::Conflict(id.clone()));
+        }
+        insert_delivery(conn, &change.delivery, counter, false)?;
+        for event in &change.added_events {
+            insert_delivery_event(conn, id, event, counter)?;
+        }
     }
     Ok(())
-}
-
-/// Applies a prepared request's recorded effect as it is; no selection or
-/// domain precondition runs again. A repeat of a stored request changes nothing.
-pub(crate) fn apply(tx: &Connection, prepared: &PreparedRequest, counter: i64) -> Result<()> {
-    if let Some(known) = known_request(tx, &prepared.request)? {
-        return if known == *prepared {
-            Ok(())
-        } else {
-            Err(StoreError::Conflict(prepared.request.id.clone()))
-        };
-    }
-    validate(prepared)?;
-    records::apply(tx, &prepared.effect, counter, false)?;
-    insert_request(tx, prepared, counter)
 }
 
 /// Restores a request a bundle carried. Its records keep their author and
@@ -311,7 +325,7 @@ pub(crate) fn restore(
         return Ok(outcome);
     }
     validate(prepared)?;
-    records::apply(tx, &prepared.effect, counter, true)?;
+    records::restore(tx, &prepared.effect, counter)?;
     if let Some(receipts) = &prepared.effect.line_receipts {
         let mut native = prepared.clone();
         native.effect.line_receipts = None;

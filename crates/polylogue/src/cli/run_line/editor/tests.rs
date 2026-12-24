@@ -1,5 +1,19 @@
 use super::*;
 
+fn edit_line(operation: &str, arguments: Value, id: &str) -> Request<Rows> {
+    let sent = RunnableRequest::new(operation, arguments, id);
+    Request {
+        operation: sent.operation,
+        arguments: serde_json::from_value(sent.arguments).unwrap(),
+        request_id: sent.request_id,
+        deadline: sent.deadline,
+        budget_tokens: sent.budget_tokens,
+        cursor: sent.cursor,
+        fresh: sent.fresh,
+        format: sent.format,
+    }
+}
+
 #[test]
 fn retry_only_changed_refusals_and_never_rewrite_a_success() {
     let mut notes = vec![note("annotation:a@a", "one"), note("annotation:b@b", "two")];
@@ -43,7 +57,7 @@ fn editor_writes_only_changed_notes_through_the_socket() {
         panic!("{reply:?}")
     };
     let target = format!("annotation:{}", written.id.unwrap());
-    let request = RunnableRequest::new(
+    let request = edit_line(
         "rows",
         json!({"selection":target,"steps":[{"verb":"edit"}]}),
         "editor-test",
@@ -96,7 +110,7 @@ fn editor_reopens_with_refusals_and_writes_nothing_unchanged() {
             panic!("missing note")
         };
         let target = format!("annotation:{}", written.id.unwrap());
-        let request = RunnableRequest::new(
+        let request = edit_line(
             "rows",
             json!({"selection":target,"steps":[{"verb":"edit"}]}),
             "stale",
@@ -152,7 +166,7 @@ fn edit_opens_editor_and_reopens_only_the_refused_page_note() {
         };
         apply(json!({"verb":"note","text":"Plan","as":"page"}));
         apply(json!({"verb":"note","text":"draft","section":"Steps"}));
-        let req = RunnableRequest::new(
+        let req = edit_line(
             "rows",
             json!({"selection":"page:plan","steps":[{"verb":"edit"}]}),
             "edit-plan",
@@ -212,7 +226,7 @@ fn editor_reopens_a_refused_move_without_reinserting_the_new_note() {
     for text in ["First", "Second", "Third"] {
         apply(json!({"verb":"note","text":text,"section":"Steps"}));
     }
-    let req = RunnableRequest::new(
+    let req = edit_line(
         "rows",
         json!({"selection":"page:plan","steps":[{"verb":"edit"}]}),
         "move-plan",

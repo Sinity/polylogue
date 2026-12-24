@@ -1,6 +1,6 @@
 //! What one parse step writes in `index.db`: its rows into its chain's
 //! reading ([`super::parses`]), the parse position they cover and the
-//! step's counts and field shapes, all in the transaction that commits them.
+//! step's counts and unexpected fields, all in the transaction that commits them.
 //! The session rows of what the transaction's parses state are computed
 //! when it ends ([`Pending::finish`]).
 
@@ -24,13 +24,16 @@ pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
-    pub source_commit: &'a crate::wire_shapes::ParseCommit,
+    pub source_commit: &'a crate::source::ParseCommit,
     /// inputs.db, on a connection outside the index transaction: inside
     /// the writer's open batch nothing reads the attached archive files,
     /// whose state the transaction would then keep for its whole length.
     pub inputs: &'a Connection,
     pub mode: AppendMode,
     pub changes: &'a ChangeSummary,
+    /// What the replaced chain states, if a worker has compared the
+    /// replacement with it ([`super::compare`]).
+    pub compared: Option<super::statements::Restated>,
 }
 
 /// The refusals [`write_append`] would meet for `parts` of `chain`, read
@@ -75,10 +78,9 @@ pub(crate) fn write_append(
 ) -> Result<ChainState> {
     let chain = w.chain;
     validate_range(b, p)?;
-    let Some(accepted) = crate::wire_shapes::check_part(tx, &b.input.id, chain, b.length, p)?
-    else {
+    if !crate::export_cursor::accept(tx, &b.input.id, chain, b.length, p)? {
         return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    };
+    }
     let known: Option<(i64, bool, bool)> = tx
         .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
@@ -121,7 +123,7 @@ pub(crate) fn write_append(
     // A new input has no parse rows to retract. A known input can have
     // rows to retract even when its chain has no saved parse position.
     if p.reset && known.is_some() {
-        parses::start_replacement(tx, w.changes, input_pk, chain, touched)?;
+        parses::start_replacement(tx, w.changes, input_pk, chain, w.compared, touched)?;
         if previous.version().is_some_and(|prior| {
             prior != p.parse_version
                 && (b.input.format == "chatgpt"
@@ -138,10 +140,12 @@ pub(crate) fn write_append(
     parses::write(
         tx,
         &parses::Chain {
-            input_pk,
-            input: &b.input.id,
-            route: b.input.route,
-            chain,
+            source: parses::ChainSource {
+                input_pk,
+                input: &b.input.id,
+                route: b.input.route,
+                chain,
+            },
             committed,
             changes: w.changes,
             holds_changed: matches!(previous, ChainState::Parsed { .. })
@@ -151,23 +155,8 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    crate::wire_shapes::apply_accepted(
-        tx,
-        crate::wire_shapes::Source {
-            input_pk,
-            input: &b.input.id,
-            format: &b.input.format,
-            chain,
-            length: b.length,
-            commit_sequence: source_commit.sequence,
-            commit_id: source_commit.id.as_deref(),
-            observation: source_commit.observation.as_deref(),
-            observed_at_ms: source_commit.observed_at_ms,
-        },
-        p,
-        accepted,
-        first_replacement,
-    )?;
+    crate::export_cursor::write(tx, input_pk, chain, b.length, p)?;
+    crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     // A replacement can change names without moving the parser cursor.
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision, touched.counter)?;

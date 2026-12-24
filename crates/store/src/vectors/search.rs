@@ -490,6 +490,12 @@ pub struct Similarity {
     through: i64,
 }
 
+impl std::fmt::Debug for Similarity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Similarity").finish_non_exhaustive()
+    }
+}
+
 /// Every record's compact score and number, ordered best first up to
 /// `sorted`, and the distinct texts of that ordered part with their best
 /// chunk's score.
@@ -901,8 +907,16 @@ impl Reader<'_> {
     }
 
     /// Runs `f` with `pl_similarity(text_hash)` answering from
-    /// `similarity`, on this thread, where the reader's queries run.
-    pub fn with_similarity<T>(&self, similarity: Arc<Similarity>, f: impl FnOnce() -> T) -> T {
-        crate::sql_functions::with_similarity(similarity, f)
+    /// `similarity`, on this thread, where the reader's queries run; a
+    /// query that ranks by none has none.
+    pub fn with_similarity<T>(
+        &self,
+        similarity: Option<Arc<Similarity>>,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        match similarity {
+            Some(similarity) => crate::sql_functions::with_similarity(similarity, f),
+            None => f(),
+        }
     }
 }

@@ -11,6 +11,7 @@ mod facets;
 mod fields;
 mod measures;
 mod saved;
+mod triage;
 
 use polylogue_model::Timestamp;
 use polylogue_model::authorship::{Authorship, Channel};
@@ -45,9 +46,7 @@ pub fn options() -> Options {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
         fields: vec![],
-        saved_results: Default::default(),
         conversation_session: None,
     }
 }

@@ -18,7 +18,7 @@ fn sightings(w: &TestArchive, times: &[i64]) {
                 b.change = crate::Change::Unchanged;
                 vec![]
             };
-            crate::fixture::steps::PreparedBatch::new(b, bodies)
+            crate::fixture::changes::PreparedBatch::new(b, bodies)
         })
         .collect();
     w.writer

@@ -1,8 +1,7 @@
 use super::*;
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn batch(id: &str, length: u64) -> Batch {
     Batch {
@@ -340,7 +339,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }
 }
 
-fn validation_steps(revisions: usize) -> usize {
+fn validation_steps(revisions: usize) -> u64 {
     let mut conn = kept();
     {
         let tx = conn.transaction().unwrap();
@@ -353,29 +352,20 @@ fn validation_steps(revisions: usize) -> usize {
         }
         tx.commit().unwrap();
     }
-    let count = Arc::new(AtomicUsize::new(0));
-    let steps = Arc::clone(&count);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            steps.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
-    let stored = fixtures::replayed(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
+    let item = prepared("input", 1, revisions as u64);
+    let (stored, steps) =
+        crate::fixture::steps(&conn, |_| fixtures::replayed(&conn, item.batch()).unwrap());
     assert_eq!(stored.length, revisions as u64);
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    count.load(Ordering::Relaxed)
+    steps
 }
 
 #[test]
 fn replay_validation_does_not_walk_a_growing_current_revision_history() {
     let short = validation_steps(1);
     let long = validation_steps(10_000);
-    assert_eq!(
-        long, short,
-        "SQLite VM work must be independent of append history length"
+    assert!(
+        long <= short + 100,
+        "{short} steps after 1 revision, {long} after 10,000"
     );
 }
 

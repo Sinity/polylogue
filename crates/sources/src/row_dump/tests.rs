@@ -1,8 +1,10 @@
 use super::*;
 use crate::parse::{Output, run};
+use crate::records::tests::unexpected;
+use polylogue_model::JsonType;
 
 #[test]
-fn row_dump_wire_shapes_hold_no_scalar_values() {
+fn unexpected_row_dump_fields_hold_no_scalar_values() {
     let bytes = b"{\"db\":\"tool.db\",\"at_ms\":1,\"schema\":{\"empty_table\":\"CREATE TABLE distinctive_sql_secret(x TEXT)\",\"facts\":\"CREATE TABLE facts(x)\"}}\n{\"t\":\"facts\",\"k\":1,\"r\":{\"body\":\"distinctive_row_secret\",\"n\":7},\"at_ms\":1,\"encoding\":\"sqlite\"}\n{\"t\":\"facts\",\"k\":1,\"gone\":true}\n";
     let step = run(&RowDump, &mut NoState::default(), bytes, 0).unwrap();
     assert_eq!(step.consumed, bytes.len() as u64);
@@ -10,14 +12,11 @@ fn row_dump_wire_shapes_hold_no_scalar_values() {
     assert_eq!(step.counts.records, 3);
     assert_eq!(step.counts.used["schema"], 1);
     assert_eq!(step.counts.counted(), 3);
-    let row = &step.counts.wire_shapes[&serde_json::to_string(&("row", "facts", "/body")).unwrap()];
-    assert_eq!(row.types["string"], 1);
-    assert_eq!(row.unused_count, 1);
-    assert_eq!(row.table.as_deref(), Some("facts"));
-    let empty =
-        &step.counts.wire_shapes[&serde_json::to_string(&("schema", "empty_table", "")).unwrap()];
-    assert_eq!(empty.unknown_table_count, 1);
-    let encoded = serde_json::to_string(&step.counts.wire_shapes).unwrap();
+    let row = unexpected(&step.counts, ("row", Some("facts"), "/body"));
+    assert_eq!((row[0].json_type, row[0].count), (JsonType::String, 1));
+    assert_eq!(row[0].unused, 1);
+    assert!(unexpected(&step.counts, ("schema", Some("empty_table"), ""))[0].unknown_table);
+    let encoded = serde_json::to_string(&step.counts).unwrap();
     assert!(!encoded.contains("distinctive_sql_secret"));
     assert!(!encoded.contains("distinctive_row_secret"));
 }
@@ -34,10 +33,12 @@ fn streamed_append_waits_for_a_complete_row_and_counts_it_once() {
     let b = run(&RowDump, &mut state, &tail, a.consumed).unwrap();
     assert_eq!(b.consumed, tail.len() as u64);
     assert_eq!(b.counts.records, 1);
+    let number = unexpected(&b.counts, ("row", Some("facts"), "/n"));
     assert_eq!(
-        b.counts.wire_shapes[&serde_json::to_string(&("row", "facts", "/n")).unwrap()].types["number"],
-        1
+        (number[0].json_type, number[0].count),
+        (JsonType::Number, 1)
     );
+    assert_eq!(number[0].last_end, Some(14 + tail.len() as u64 - 1));
 }
 
 #[test]
@@ -67,9 +68,11 @@ fn malformed_row_records_are_counted_with_fixed_reasons() {
         .collect();
     assert_eq!(malformed.len(), 1);
     assert_eq!(*malformed[0].1, 1);
-    let shape = &step.counts.wire_shapes
-        [&serde_json::to_string(&("table_metadata", "facts", "/future/leaf")).unwrap()];
-    assert_eq!(shape.unused_count, 1);
+    let future = unexpected(
+        &step.counts,
+        ("table_metadata", Some("facts"), "/future/leaf"),
+    );
+    assert_eq!(future[0].unused, 1);
 }
 
 #[test]
@@ -80,33 +83,25 @@ fn row_wrapper_and_column_metadata_are_counted_once() {
     let step = run(&RowDump, &mut NoState::default(), bytes, 0).unwrap();
     assert_eq!(step.counts.records, 2);
     assert_eq!(step.counts.counted(), 2);
-    let observed = |kind: &str, table: &str, path: &str| {
-        &step.counts.wire_shapes[&serde_json::to_string(&(kind, table, path)).unwrap()]
-    };
-    assert_eq!(observed("row", "facts", "/body").unused_count, 1);
+    let observed =
+        |kind: &str, table: &str, path: &str| unexpected(&step.counts, (kind, Some(table), path));
+    assert_eq!(observed("row", "facts", "/body")[0].unused, 1);
     let header = observed("row_wrapper", "facts", "/future/leaf");
-    assert_eq!(header.types["boolean"], 1);
-    assert_eq!(header.unused_count, 1);
-    assert_eq!(observed("row_wrapper", "facts", "/k").unused_count, 0);
-    assert_eq!(observed("row_wrapper", "facts", "").unknown_table_count, 0);
-    assert_eq!(observed("row", "facts", "").unknown_table_count, 1);
     assert_eq!(
-        observed("table_metadata", "empty_table", "/columns/[]/name").expected,
-        vec!["null".to_string(), "string".to_string()]
+        (header[0].json_type, header[0].unused),
+        (JsonType::Boolean, 1)
     );
+    assert!(observed("row_wrapper", "facts", "/k").is_empty());
+    assert!(observed("row_wrapper", "facts", "").is_empty());
+    assert!(observed("row", "facts", "")[0].unknown_table);
+    assert!(observed("table_metadata", "empty_table", "/columns/[]/name").is_empty());
     assert_eq!(
-        observed("table_metadata", "empty_table", "/columns/[]/future/leaf").unused_count,
+        observed("table_metadata", "empty_table", "/columns/[]/future/leaf")[0].unused,
         1
     );
-    assert_eq!(
-        step.counts
-            .wire_shapes
-            .values()
-            .map(|shape| shape.unused_count)
-            .sum::<u64>(),
-        3
-    );
-    let encoded = serde_json::to_string(&step.counts.wire_shapes).unwrap();
+    let fields = &step.counts.unexpected_fields;
+    assert_eq!(fields.iter().map(|field| field.unused).sum::<u64>(), 3);
+    let encoded = serde_json::to_string(fields).unwrap();
     for scalar in [
         "distinctive_column_name",
         "distinctive_type_name",
@@ -129,12 +124,18 @@ fn the_envelopes_the_store_writes_are_declared() {
     assert_eq!(step.counts.counted(), 3);
     let unused: Vec<_> = step
         .counts
-        .wire_shapes
+        .unexpected_fields
         .iter()
-        .filter(|(_, shape)| shape.unused_count > 0)
-        .map(|(key, shape)| (key.as_str(), shape.unused_count))
+        .filter(|field| field.unused > 0)
+        .map(|field| {
+            (
+                field.record_kind.as_str(),
+                field.table.as_deref(),
+                field.path.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(unused, [(r#"["row","facts","/x"]"#, 1)]);
+    assert_eq!(unused, [("row", Some("facts"), "/x")]);
     assert_eq!(
         step.counts.unread_fields,
         [("row.x".to_owned(), 1)].into_iter().collect()

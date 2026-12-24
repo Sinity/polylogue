@@ -18,7 +18,7 @@ use crate::parse::{MessageRow, Output, Parse, Parser};
 use crate::{Record, Records};
 
 pub const ORIGIN: &str = "pi";
-pub const PART: ParserPart = ParserPart::new(ORIGIN, 1);
+pub const PART: ParserPart = ParserPart::new(ORIGIN, 2);
 
 fn header_id(value: &Json) -> Option<SessionId> {
     if value.str("type") != Some("session")

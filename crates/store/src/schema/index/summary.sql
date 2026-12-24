@@ -29,11 +29,11 @@ CREATE TABLE summary_resume (
 -- One session whose session summaries are pending, marked in the transaction
 -- that made them so; `from_order` is the earliest row key the changes reached;
 -- `observed_at` is the activity time of the newest chain that marked it, so
--- the summary worker drains newest first (layout/ENGINE-LOOP.md);
+-- the summary worker drains newest first;
 -- `waiting_since` is set while a chain stating the session is still being
 -- parsed toward the end of its stored bytes, so the worker leaves the session
 -- until that parse reaches the end or for at most a few seconds
--- (layout/WRITE-PATH.md 2.4, settled sessions first).
+-- (settled sessions first).
 CREATE TABLE summary_pending (
   session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
   observed_at       INTEGER,                 -- max over the marking chains' catch_up_order.observed_at
@@ -87,6 +87,16 @@ CREATE TABLE session_timing (
   ends_with         TEXT NOT NULL,
   ends_with_message TEXT,
   last_stop_reason  TEXT
+) STRICT;
+
+-- What one session's own rows say for `ends_open` and `triage_score`
+-- (summary/triage.rs).
+CREATE TABLE session_triage (
+  session_pk        INTEGER PRIMARY KEY REFERENCES session(pk) ON DELETE CASCADE,
+  unanswered_prompt INTEGER NOT NULL CHECK (unanswered_prompt IN (0, 1)),
+  unfinished_tool_call INTEGER NOT NULL CHECK (unfinished_tool_call IN (0, 1)),
+  unrecovered_failures INTEGER NOT NULL,
+  failure_streak    INTEGER NOT NULL
 ) STRICT;
 
 -- The moments one session was active: its clustered intervals, sorted and

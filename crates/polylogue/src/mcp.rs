@@ -251,6 +251,17 @@ fn tool_call_id(meta: &serde_json::Map<String, Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a relaunched server says when the installed program is refused as
+/// well: the daemon is not the installed build.
+fn daemon_not_installed(mismatch: &command_surface::Failure) -> command_surface::Failure {
+    let mismatch = serde_json::to_value(mismatch).expect("failure serializes");
+    let daemon = mismatch["reason"]["fields"]["daemon"]
+        .as_str()
+        .unwrap_or("not recorded")
+        .to_owned();
+    crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled { daemon })
+}
+
 /// Runs one operation as the typed request the call names. A tool call
 /// brings the policy `answer_call` decoded; completion builds its arguments
 /// from the typed struct and its policy is computed with its budget.
@@ -265,6 +276,12 @@ async fn run(
 ) -> Result<Reply, String> {
     let command = crate::commands::command(&request.operation)
         .ok_or_else(|| bad_request(&format!("unknown operation {}", request.operation)))?;
+    let request = match request.format {
+        command_surface::Format::Json => request,
+        // The Markdown a model reads is no working copy, so its pages are cut
+        // as the terminal's are, slots included.
+        _ => crate::protocol::printing(&request, polylogue_render::Format::Terminal),
+    };
     let mut caller = crate::client::this_process();
     if tool_call_id.is_some() {
         caller.tool_call_id = tool_call_id;
@@ -450,15 +467,7 @@ impl ServerHandler for Server {
         });
         let answer = match &mismatch {
             Some(failure) if self.relaunched => {
-                let failure = serde_json::to_value(failure).expect("failure serializes");
-                let daemon = failure["reason"]["fields"]["daemon"]
-                    .as_str()
-                    .unwrap_or("not recorded")
-                    .to_owned();
-                let failure =
-                    crate::protocol::refusal(&polylogue_model::Reason::DaemonNotInstalled {
-                        daemon,
-                    });
+                let failure = daemon_not_installed(failure);
                 Ok((error_text(&failure), Answer::error(failure)))
             }
             _ => answer,

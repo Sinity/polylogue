@@ -162,16 +162,14 @@ fn the_archive_side_continues_across_an_index_rebuild() {
             self_session: None,
             here: None,
             seen_marks_of: None,
-            saved: Default::default(),
             fields: Vec::new(),
-            saved_results: Default::default(),
             conversation_session: None,
         };
         let program = polylogue_store::query::compile(text, &opts).unwrap();
         reader.validate_selection(&program).unwrap();
         let mut refs = Vec::new();
         reader
-            .visit_query_values(&program, None, |change| -> Result<_, Failure> {
+            .visit_query_values(&program, |change| -> Result<_, Failure> {
                 refs.push(change["ref"].as_str().unwrap().to_owned());
                 Ok(std::ops::ControlFlow::Continue(()))
             })

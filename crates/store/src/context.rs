@@ -309,7 +309,10 @@ impl Reader<'_> {
         let pull_requests = references("pull_request_link")?;
         let issues = references("issue_link")?;
         let unanswered_prompt = conn.query_row(
-            &format!("SELECT {}", crate::session_sql::unanswered_prompt("?1")),
+            &format!(
+                "SELECT {} FROM session s WHERE s.pk = ?1",
+                crate::session_sql::unanswered_prompt("s")
+            ),
             [pk],
             |r| r.get(0),
         )?;
@@ -495,8 +498,8 @@ impl Reader<'_> {
                         json_extract(s.live_facts, '$.todo'),
                         json_extract(s.live_facts, '$.hook_waiting_on.value'), {}, {}
                    FROM session s WHERE s.id = ?1",
-                crate::session_sql::unanswered_prompt("s.pk"),
-                crate::session_sql::unfinished_tool_call("s.pk"),
+                crate::session_sql::unanswered_prompt("s"),
+                crate::session_sql::unfinished_tool_call("s"),
             ))?
             .query_row([session], |r| {
                 <(bool, Option<String>, Option<String>, bool, bool)>::try_from(r)

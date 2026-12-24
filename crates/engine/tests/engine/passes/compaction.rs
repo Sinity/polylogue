@@ -73,9 +73,7 @@ fn matched(home: &ClaudeHome, text: &str) -> u64 {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
         fields: vec!["id".into()],
-        saved_results: Default::default(),
         conversation_session: None,
     };
     let program =
@@ -215,5 +213,62 @@ fn unknown_compaction_replays_keep_sessions_in_any_order() {
             assert_eq!(reader.query("SELECT count(*) AS n FROM message_parse s WHERE s.message_id='claude-code:shared-native'",&[]).unwrap()[0]["n"],2);
             assert_eq!(matched(&home, "uniquecarrierword"), 1);
         }
+    }
+}
+
+/// Neither harness lists what a compaction removed. What Claude Code says it
+/// kept, and the history Codex restates, do not make such a list.
+#[test]
+fn missing_pre_compaction_state_stays_unknown() {
+    let home = ClaudeHome::new();
+    let boundary = |uuid: &str, metadata| {
+        serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":uuid,
+            "sessionId":"s","timestamp":"2026-03-01T10:00:01Z","compactMetadata":metadata})
+    };
+    home.append(
+        "s.jsonl",
+        &format!(
+            "{}{}\n{}\n{}",
+            user("first", "s", "first"),
+            boundary("bare", serde_json::json!({"trigger":"auto"})),
+            boundary(
+                "kept",
+                serde_json::json!({"preservedMessages":{"uuids":["first"],"anchorUuid":"kept"}})
+            ),
+            // A boundary waits for the record after it, which may be its summary.
+            user("next", "s", "next"),
+        ),
+    );
+    let dir = home.home.join(".codex/sessions/2026/11/21");
+    fs::create_dir_all(&dir).unwrap();
+    let records = [
+        serde_json::json!({"type":"session_meta","payload":{"id":"c","timestamp":"2026-11-21T10:00:00Z"}}),
+        serde_json::json!({"type":"compacted","payload":{"message":"Known context.",
+            "replacement_history":[{"type":"message","id":"held","role":"assistant"}]}}),
+    ]
+    .map(|record| format!("{record}\n"));
+    fs::write(
+        dir.join("rollout-2026-11-21T10-00-00-c.jsonl"),
+        records.concat(),
+    )
+    .unwrap();
+    let (mut engine, _lock) = home.engine(64 << 20);
+    let pass = engine.run_until_idle().unwrap();
+    assert!(pass.errors.is_empty(), "{pass:?}");
+    for (session, boundaries) in [("claude-code:s", 2), ("codex:c", 1)] {
+        let session = SessionId::parse(session).unwrap();
+        let index = home
+            .read(|reader| reader.item_index(&session))
+            .expect("the session has entries");
+        let found: Vec<_> = index
+            .entries
+            .iter()
+            .filter_map(|entry| entry.compaction.as_ref())
+            .collect();
+        assert_eq!(found.len(), boundaries, "{session}");
+        assert!(
+            found.iter().all(|boundary| boundary.evicted.is_none()),
+            "{found:?}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Grammar and execution shape, without opening or querying a store.
 
-use crate::query::{Options, QueryError, ast};
+use crate::query::{Options, QueryError, ast, compile::Bindings};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
@@ -15,9 +15,13 @@ pub struct Explanation {
 }
 
 /// Uses the same validation and compilation as execution.
-pub fn query(expression: &str, options: &Options) -> Result<Explanation, QueryError> {
+pub fn query(
+    expression: &str,
+    bindings: &Bindings,
+    options: &Options,
+) -> Result<Explanation, QueryError> {
     query_language::depth::deeper(|| {
-        let plan = polylogue_query::compile(expression, options)?;
+        let plan = polylogue_query::plan::prepare(expression, bindings)?;
         let parsed = plan.bound_query().query().clone();
         let bound = plan.bound(options)?;
         let program = crate::query::lower_bound(&plan, Some(&bound), options)?;
@@ -25,6 +29,7 @@ pub fn query(expression: &str, options: &Options) -> Result<Explanation, QueryEr
             &plan,
             Some(&bound),
             options,
+            &plan.bindings().saved_results,
             crate::query::compile::Methods::Unavailable,
         )?;
         let order = bound.selection.map(|selection| selection.order);

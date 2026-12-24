@@ -53,12 +53,9 @@ fn read(d: &Daemon, target: &str, hide: bool) -> ReadPage {
     .map(str::to_owned)
     .collect::<Vec<_>>();
     let parsed = crate::cli::line::parse(&words, false).unwrap();
-    assert_eq!(
-        parsed.selection,
-        Some(crate::cli::line::SelectionWord::Text(target.to_owned()))
-    );
+    assert_eq!(parsed.request.arguments.selection.as_deref(), Some(target));
     let steps = parsed
-        .steps
+        .written
         .into_iter()
         .map(|step| step.step)
         .collect::<Vec<_>>();
@@ -221,7 +218,7 @@ fn historical_call(
     ];
     let parsed = crate::cli::line::parse(&words, false).unwrap();
     let steps = parsed
-        .steps
+        .written
         .into_iter()
         .map(|step| step.step)
         .collect::<Vec<_>>();
@@ -846,7 +843,7 @@ fn historical_context_pages_bind_the_message_and_cutoff_through_append_and_reope
             assert_eq!(error.code.as_deref(), Some("invalid_query"));
             assert_eq!(
                 error.message,
-                "the read cursor belongs to another reading: the reading options differ"
+                "the read cursor belongs to another reading: its options or format differ; repeat those of its first page, or read again without the cursor"
             );
         }
         crate::test_answers::step(Call::new("rows", json!({"selection":"annotation:context-note","steps":[{"verb":"edit","text":"a later context note"}]})).at(now).answer(&d.daemon));

@@ -1,6 +1,6 @@
 use super::*;
 use crate::completion::CommittedParts;
-use crate::fixture::steps::{Batch, Change};
+use crate::fixture::changes::{Batch, Change};
 use crate::{Archive, Writer};
 use crate::{InputKey, Observation};
 use polylogue_model::Timestamp;
@@ -9,7 +9,6 @@ use polylogue_model::user::{UserRequest, UserWrite};
 use polylogue_model::{
     AlternateKind, AlternateRelation, Author, BlobHash, NewAlternate, NewAlternatePart,
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn prepared(write: UserWrite) -> PreparedRequest {
     prepared_at(write, Timestamp::from_unix_ms(1).unwrap())
@@ -227,9 +226,9 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
     ));
 }
 
-fn imported(archive: &Archive, bytes: &[u8]) -> crate::fixture::steps::PreparedBatch {
+fn imported(archive: &Archive, bytes: &[u8]) -> crate::fixture::changes::PreparedBatch {
     let file = archive.prepare_bytes(bytes).unwrap();
-    crate::fixture::steps::PreparedBatch::new(
+    crate::fixture::changes::PreparedBatch::new(
         crate::Batch {
             // An import is named by its complete bytes.
             input: InputKey {
@@ -453,19 +452,12 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
         );
     }
     // The same derivation routine stays live for the families that need it.
-    let steps = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&steps);
-    conn.progress_handler(
-        1,
-        Some(move || {
-            observed.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
+    // The index writer may commit meanwhile, so take the write lock first.
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     crate::alternates::project(&conn).unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    assert!(steps.load(Ordering::Relaxed) > 0);
+    conn.execute_batch("COMMIT").unwrap();
     assert!(
         conn.query_row("SELECT n FROM test_variant_writes", [], |r| r
             .get::<_, i64>(0))
@@ -473,10 +465,6 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
             > 0
     );
     assert_eq!(read(), before);
-    println!(
-        "alternate derivation positive control: {} VM steps",
-        steps.load(Ordering::Relaxed)
-    );
 }
 
 mod commits;

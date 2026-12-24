@@ -4,6 +4,7 @@
 //! recomputed groups with the same groups filled by the ordinary writer
 //! from the same inputs.
 use super::*;
+use crate::fixture::arrivals::{recomputed, reopen_with_changed_rule, settled};
 
 fn hook(w: &TestArchive, input: &str, kind: &str, at: i64) {
     let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
@@ -103,13 +104,6 @@ fn filled() -> TestArchive {
     }
     settled(&w);
     w
-}
-
-pub(super) fn settled(w: &TestArchive) {
-    let report = w.writer.flush().unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    w.writer.summarize().unwrap();
-    w.writer.finish_search().unwrap();
 }
 
 /// The tables `group` declares.
@@ -243,36 +237,6 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
         }
     }
     out
-}
-
-fn reopen_with_changed_rule(w: TestArchive, group: &str) -> TestArchive {
-    w.reopen_after(|index| {
-        let conn = rusqlite::Connection::open(index).unwrap();
-        conn.execute(
-            "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
-             WHERE key = 'group_versions'",
-            [group],
-        )
-        .unwrap();
-    })
-}
-
-/// Opens the archive again with `group`'s stored rule moved, as a build
-/// whose rule for the group changed opens it, and runs the recompute the
-/// open queued to its end, one row per step.
-pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
-    let w = reopen_with_changed_rule(w, group);
-    let mut groups = Vec::new();
-    let mut steps = 0;
-    while let Some(progress) = w.writer.recompute_step(1).unwrap() {
-        if groups.last() != Some(&progress.group) {
-            groups.push(progress.group);
-        }
-        steps += 1;
-        assert!(steps < 1_000, "the recompute does not end");
-    }
-    settled(&w);
-    (w, groups)
 }
 
 /// Two conversations stating one message, which a live capture of the

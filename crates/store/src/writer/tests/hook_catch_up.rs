@@ -2,7 +2,7 @@
 //! continue to arrive. Transcript reads see the committed rows immediately.
 //! Live changes and explicit summary requests can bypass the quiet window.
 use super::*;
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use polylogue_model::read::{EntryKey, IndexEntry};
 
 fn opening(w: &TestArchive, messages: u64) {

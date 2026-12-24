@@ -3,7 +3,7 @@
 //! go to the archive. Bind prepared rows to the actual committed chains here.
 
 use super::*;
-use crate::fixture::steps::{Batch, Change, PreparedBatch};
+use crate::fixture::changes::{Batch, Change, PreparedBatch};
 
 // A package or one consistent database read is one capture group. A pool
 // flush may contain several independent file samples.

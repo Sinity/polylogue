@@ -395,7 +395,7 @@ fn a_parent_edge_supplied_then_withdrawn_before_restart_leaves_a_fresh_builds_an
     store(&fresh, input_b(40));
     store(&fresh, export_of_b("t"));
     store(&fresh, withdrawn(input_c()));
-    let found = super::arrival_orders::differences(&fresh, &w);
+    let found = crate::fixture::arrivals::differences(&fresh, &w);
     assert!(found.is_empty(), "{found}");
     assert_eq!(observed(&w), observed(&fresh));
     assert_ne!(

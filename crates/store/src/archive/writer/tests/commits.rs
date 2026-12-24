@@ -1,7 +1,7 @@
 //! The archive writer's commits: positions, read-back after a position, the
 //! request ID rule, and user writes beside the index writer.
 use super::*;
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use crate::read::RevisionPoint;
 use crate::source::ArchiveSchema;
 use crate::staging::{Op, Store};

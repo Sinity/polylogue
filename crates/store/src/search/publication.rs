@@ -73,17 +73,6 @@ pub(crate) fn position(conn: &Connection) -> Result<Option<SearchPosition>> {
     }))
 }
 
-/// Only full-text statements consult these independently committed files.
-/// Each names every file by the schema it is attached under.
-pub(crate) fn reads_postings(sql: &str) -> bool {
-    sql.contains(&format!("{}.", schema(0))) || sql.contains(super::PROSE_CALL)
-}
-
-/// Whether a compiled relation can consume corpus-wide relevance scores.
-pub(crate) fn ranks_postings(sql: &str) -> bool {
-    sql.contains(&format!("{}(", super::rank::NAME)) || sql.contains(super::PROSE_RANK)
-}
-
 /// The snapshot lock keeps the shard commits out of snapshot
 /// capture. Tokenization and checkpoints stay outside it.
 pub(crate) fn commit(tx: Transaction<'_>, paths: &HomePaths) -> Result<()> {

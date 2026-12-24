@@ -286,7 +286,7 @@ fn commit_import_prefix(
 #[test]
 fn reimport_replaces_the_parse_written_by_an_older_parser() {
     use polylogue_model::{Output, Session, SessionId, SessionKind};
-    use polylogue_store::fixture::steps::{Batch, Change, PreparedBatch};
+    use polylogue_store::fixture::changes::{Batch, Change, PreparedBatch};
     use polylogue_store::writer::ParsePart;
     use polylogue_testkit::{ClaudeHome, claude_user};
 

@@ -387,10 +387,12 @@ impl CatchUp {
         }
     }
 
-    /// Reads the walk's next pages while the workers could take more.
+    /// Reads the walk's next page when the workers could take more. A walk
+    /// that finds little pending is as long as the archive is large, so
+    /// each page is a step of its own and capture goes on in between.
     fn read_walk(&mut self, workers: usize, phases: &mut Phases) -> Result<(), EngineError> {
         let page = (workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER);
-        while self.ready.len() < page {
+        if self.ready.len() < page {
             let Walk::Reading {
                 through,
                 after,
@@ -405,6 +407,7 @@ impl CatchUp {
             }
             polylogue_store::activity::progressed();
             phases.enter("parsing stored files");
+            polylogue_store::fault::check("catch_up.walk_page", "")?;
             let reader = self.reads.reader()?;
             let page = reader.pending_chains(parser_versions(), after.as_ref(), *through, page)?;
             if let Some(reached) = page
@@ -451,6 +454,10 @@ impl CatchUp {
             }
             *read = page.next.is_none();
             *after = page.next;
+            if !*read {
+                // One pending wake covers every page. A closed loop needs none.
+                self.wake.try_send(()).ok();
+            }
         }
         Ok(())
     }

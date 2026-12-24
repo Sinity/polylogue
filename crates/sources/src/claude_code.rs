@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 7);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 9);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -665,6 +665,10 @@ impl ClaudeCode {
         let Some(session) = self.session(parser_state, v, record_session, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
+        for text in v.get("attachment").into_iter().flat_map(hook_context) {
+            out.links
+                .extend(crate::session_references::injected(&session, text));
+        }
         let at = v.get("timestamp").and_then(time::rfc3339);
         let mut invalid = None;
         if let Some(failed) = v.get("attachment").and_then(|a| a.get("failedMcpServers")) {
@@ -694,6 +698,23 @@ impl ClaudeCode {
                 None => invalid = Some("failedMcpServers is not an array"),
             }
         }
+        if let Some((prompt, prompt_kind)) = queued_prompt(v) {
+            let blocks = blocks::blocks(v, prompt, &mut out.blobs);
+            let mut attrs = message_attrs(v, &Json::Null, &blocks);
+            if let Some(prompt) = parser_state.prompt(session.native().as_str(), v) {
+                attrs.insert("prompt_id".into(), Json::String(prompt));
+            }
+            let written = AttachedMessage {
+                role: Role::User,
+                prompt_kind,
+                blocks,
+                attrs,
+            };
+            return match self.attached(parser_state, record, v, session, written, out) {
+                Ok(()) => invalid.map_or(outcome, RecordOutcome::unreadable),
+                Err(unreadable) => unreadable,
+            };
+        }
         let mut blocks = Vec::new();
         if let Some(rendered) = v.get("rendered") {
             match rendered.as_array() {
@@ -712,32 +733,64 @@ impl ClaudeCode {
             }
         }
         if !blocks.is_empty() {
-            let (id, id_kind) = match v.text("uuid") {
-                Some(uuid) => (message_id(uuid), IdKind::Native),
-                None => (
-                    crate::content_ids::named(&session, Role::System, &blocks, record.offset),
-                    IdKind::Content,
-                ),
+            let written = AttachedMessage {
+                role: Role::System,
+                prompt_kind: Some(PromptKind::InjectedContext),
+                blocks,
+                attrs: Default::default(),
             };
-            let Some(id) = id else {
-                return RecordOutcome::unreadable("message ID is empty");
-            };
-            out.messages.push(MessageRow::new(
-                record.range(),
-                id_kind,
-                Message {
-                    parent: written_parent(v),
-                    prompt_kind: Some(PromptKind::InjectedContext),
-                    blocks,
-                    ..Message::new(id.clone(), session, Role::System, at)
-                },
-            ));
-            parser_state.last = Some(id);
+            if let Err(unreadable) = self.attached(parser_state, record, v, session, written, out) {
+                return unreadable;
+            }
         }
         match invalid {
             Some(reason) => RecordOutcome::unreadable(reason),
             None => outcome,
         }
+    }
+
+    /// Adds the message an attachment record holds.
+    fn attached(
+        &self,
+        parser_state: &mut ParserState,
+        record: Record<'_>,
+        v: &Json,
+        session: SessionId,
+        written: AttachedMessage,
+        out: &mut Output,
+    ) -> Result<(), RecordOutcome> {
+        let AttachedMessage {
+            role,
+            prompt_kind,
+            blocks,
+            attrs,
+        } = written;
+        let (id, id_kind) = match v.text("uuid") {
+            Some(uuid) => (message_id(uuid), IdKind::Native),
+            None => (
+                crate::content_ids::named(&session, role, &blocks, record.offset),
+                IdKind::Content,
+            ),
+        };
+        let id = id.ok_or_else(|| RecordOutcome::unreadable("message ID is empty"))?;
+        out.messages.push(MessageRow::new(
+            record.range(),
+            id_kind,
+            Message {
+                parent: written_parent(v),
+                prompt_kind,
+                blocks,
+                attrs,
+                ..Message::new(
+                    id.clone(),
+                    session,
+                    role,
+                    v.get("timestamp").and_then(time::rfc3339),
+                )
+            },
+        ));
+        parser_state.last = Some(id);
+        Ok(())
     }
 
     fn hook_summary(
@@ -1151,6 +1204,18 @@ fn link_at(
     });
 }
 
+/// The texts of an attachment that holds a hook's context.
+fn hook_context(attachment: &Json) -> Vec<&str> {
+    if attachment.str("type") != Some("hook_additional_context") {
+        return Vec::new();
+    }
+    match attachment.get("content") {
+        Some(Json::Array(texts)) => texts.iter().filter_map(Json::as_str).collect(),
+        Some(Json::String(text)) => vec![text],
+        _ => Vec::new(),
+    }
+}
+
 /// The record's parent as the source names it.
 fn written_parent(v: &Json) -> Option<MessageId> {
     v.text("parentUuid").and_then(message_id)
@@ -1562,7 +1627,7 @@ impl Parser for ClaudeCode {
             || hook
                 .as_ref()
                 .is_some_and(|summary| !summary.blocks.is_empty())
-            || ty == "attachment" && renders_context(v);
+            || ty == "attachment" && (renders_context(v) || queued_prompt(v).is_some());
         if !message_record {
             alias_row(record, v, out);
         }
@@ -1927,6 +1992,40 @@ fn renders_context(v: &Json) -> bool {
                 .iter()
                 .any(|p| p.str("content").is_some_and(|t| !t.is_empty()))
         })
+}
+
+/// The message an attachment record holds.
+struct AttachedMessage {
+    role: Role,
+    prompt_kind: Option<PromptKind>,
+    blocks: Vec<Block>,
+    attrs: serde_json::Map<String, Json>,
+}
+
+/// The prompt a person or another agent sent while a turn was running, which
+/// Claude Code attaches to the turn, and its kind by the writer the record
+/// names; `None` for the kind where it names none. The harness's own notices
+/// arrive the same way and are not prompts. What the harness wrapped the
+/// prompt in for the model stays in the record's event.
+fn queued_prompt(v: &Json) -> Option<(&Json, Option<PromptKind>)> {
+    let attachment = v
+        .get("attachment")
+        .filter(|a| a.str("type") == Some("queued_command"))?;
+    let prompt = attachment.get("prompt").filter(|prompt| match prompt {
+        Json::String(text) => !text.is_empty(),
+        Json::Array(parts) => !parts.is_empty(),
+        _ => false,
+    })?;
+    let kind = blocks::prompt_kind(attachment, prompt);
+    let written = matches!(kind, PromptKind::Prose | PromptKind::Command);
+    match attachment.get("origin").and_then(|o| o.str("kind")) {
+        Some("human" | "peer" | "coordinator") => Some((prompt, Some(kind))),
+        Some(_) => None,
+        None if attachment.str("commandMode") != Some("prompt") => None,
+        None if written => Some((prompt, None)),
+        None if kind == PromptKind::Model => Some((prompt, Some(kind))),
+        None => None,
+    }
 }
 
 /// The alias row of a record that is not a message: a child naming it as its

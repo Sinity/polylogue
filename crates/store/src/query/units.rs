@@ -34,12 +34,9 @@ pub struct UnitSpec {
     /// Rows at the same time keep session order: the ordering input, the
     /// record's offset in it, then the message ID.
     pub session_order: bool,
-    /// The default order's terms when it is not the unit's time: the unit
-    /// has no time of its own, so a key its rows hold for good orders it.
-    pub order: Option<&'static [&'static str]>,
-    /// `since:` and `until:`: a condition on `{v}`, the resolved instant.
-    pub since: Option<&'static str>,
-    pub until: Option<&'static str>,
+    /// The default order is the identity alone: the unit has no time of its
+    /// own, so a key its rows hold for good orders it.
+    pub order_by_identity: bool,
     /// The expression naming the row's session key (`session.pk`).
     pub session_pk: &'static str,
     /// For a unit not in one session: its rows related to the sessions
@@ -498,13 +495,31 @@ macro_rules! unit_specs {
             UnitSpec {
                 identity: IDENTITY,
                 columns: &[$(($column, $expression, ColKind::$kind),)*],
-                order: if $by_identity { Some(IDENTITY) } else { None },
+                order_by_identity: $by_identity,
                 search: search!($words $(($($search)*))?),
                 relations: &[$(rel($prefix, Unit::$target, $via),)*],
                 $($member: $value,)*
             }
         },)*];
     };
+}
+
+/// Whether `unit`'s rows are read from the query archive (queries.db). No
+/// other unit, field or relation names that archive.
+pub(crate) fn in_query_archive(unit: Unit) -> bool {
+    matches!(unit, Unit::Queries | Unit::Runs)
+}
+
+/// Whether NULL is a value of this part of a row's identity. The writer
+/// keeps one link for each reason, branch point and spawning call, none
+/// included. Any other part is always known: without it two rows could be
+/// taken for one.
+pub(crate) fn none_identifies(unit: Unit, part: usize) -> bool {
+    unit == Unit::SessionLinks
+        && matches!(
+            spec(unit).identity[part],
+            "{r}.reason" | "{r}.branch_point" | "{r}.spawning_call"
+        )
 }
 
 pub fn spec(unit: Unit) -> &'static UnitSpec {
@@ -691,6 +706,7 @@ pub fn turns() -> String {
            (SELECT min(lx.at) FROM message lx WHERE lx.session_pk=g.session_pk AND lx.role='assistant' AND lx.written_by='model' AND lx.at>=g.last_prompt_at)-g.last_prompt_at AS latency,
            (g.answer IS NULL AND g.turn=max(g.turn) OVER (PARTITION BY g.session_pk)) AS abandoned,
            sum({input_tokens}) AS input_tokens,sum({output_tokens}) AS output_tokens,
+           sum({reasoning_tokens}) AS reasoning_tokens,
            sum({cost}) AS cost_nusd,sum({unpriced}) AS unpriced_responses,NOT max({unknown_cost}) AS cost_complete
          FROM bounds g JOIN message m ON m.session_pk=g.session_pk AND m.duplicate_of IS NULL
            AND (m.session_order,m.id)>=(CASE WHEN g.first_turn THEN X'' ELSE g.first_order END,CASE WHEN g.first_turn THEN '' ELSE g.first_id END)
@@ -700,6 +716,7 @@ pub fn turns() -> String {
         unpriced = crate::session_sql::response_unpriced(),
         input_tokens = crate::session_sql::response_value("m.input_tokens"),
         output_tokens = crate::session_sql::response_value("m.output_tokens"),
+        reasoning_tokens = crate::session_sql::response_value("m.reasoning_tokens"),
         cost = crate::session_sql::response_value(crate::cost::COST),
         unknown_cost = crate::session_sql::response_cost_unknown(),
     )
@@ -755,12 +772,7 @@ fn reference_kind(reference: &str) -> String {
 
 /// When a page last changed: the newest write of its record or of a slot
 /// placed on it.
-macro_rules! page_last_change {
-    () => {
-        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)"
-    };
-}
-pub(crate) const PAGE_LAST_CHANGE: &str = page_last_change!();
+pub(crate) const PAGE_LAST_CHANGE: &str = "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)";
 
 pub(crate) fn slot_page(a: &Aliases) -> String {
     page_name(&a.expand(

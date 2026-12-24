@@ -73,6 +73,7 @@ impl Target {
                 prepared.request.write,
                 polylogue_model::user::UserWrite::Deliver(_)
                     | polylogue_model::user::UserWrite::Delivered(_)
+                    | polylogue_model::user::UserWrite::Send { .. }
             )
         {
             return false;

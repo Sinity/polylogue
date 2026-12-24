@@ -533,6 +533,7 @@ fn create_empty(
         .rand_bytes(GENERATION_NAME_LENGTH)
         .permissions(fs::metadata(&parent)?.permissions())
         .tempdir_in(&parent)?;
+    super::no_cow(generation.path());
     let candidate = generation.path().join("index.db");
     {
         let index = open_setup(&candidate)?;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use crate::writer::{InFlight, InputKey};
 use crate::{Archive, Batch, Change, ContainerDirectory, ImportMember, Observation, Writer};
 use polylogue_model::BlobHash;

@@ -215,7 +215,7 @@ fn export_file(w: &ClaudeHome, sessions: &[&str]) -> std::path::PathBuf {
     records.sort_by(|a, b| (a.commit(), a.reference()).cmp(&(b.commit(), b.reference())));
     let manifest = Manifest::from_snapshot(
         ReadSnapshot {
-            selection: polylogue_model::bundle::SelectionProof::Query {
+            selection: polylogue_model::bundle::BundleSelection::Query {
                 query: polylogue_model::BlobHash([0; 32]),
             },
             execution: None,

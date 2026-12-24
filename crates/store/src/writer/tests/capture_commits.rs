@@ -1,7 +1,7 @@
 //! Original commits share a sync only with work already queued.
 use super::*;
 use crate::fault::{self, Action};
-use crate::fixture::steps::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 

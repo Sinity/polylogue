@@ -1235,6 +1235,12 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
                 text.push_str(" · ");
                 text.push_str(&trigger);
             }
+            text.push_str(&match boundary.evicted.as_deref() {
+                None => " · removed messages not recorded".to_owned(),
+                Some([]) => " · no messages removed".to_owned(),
+                Some([_]) => " · 1 message removed".to_owned(),
+                Some(removed) => format!(" · {} messages removed", removed.len()),
+            });
             Some((IndicatorKind::Compacted, text))
         }
         "microcompaction" => {

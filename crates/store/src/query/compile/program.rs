@@ -18,7 +18,7 @@ struct SelectionSql<'s> {
     why: Vec<(String, String, Vec<String>, Option<bool>)>,
     matched: Option<MatchRel>,
     measure: Option<Measure>,
-    explicit_order: Option<Vec<String>>,
+    explicit_order: Option<Vec<OrderTerm>>,
     purpose: RowPurpose,
     /// A `| measure` stage reads this selection: its population keeps the
     /// sessions a default would hide.
@@ -68,9 +68,10 @@ impl<'a> Compiler<'a> {
         self.apply_transform_spans(selection, stages, &mut parts)?;
         let count_relation = self.finish_conditions(selection, &mut parts)?;
         let recursive = parts.matched.as_ref().is_some_and(|m| m.recursive);
-        let ctes = match super::search::with(&self.ctes) {
-            with if recursive => with.replacen("WITH ", "WITH RECURSIVE ", 1),
-            with => with,
+        let ctes = if recursive {
+            super::search::with_recursive(&self.ctes)
+        } else {
+            super::search::with(&self.ctes)
         };
         let mut relation = self.selection_rows(selection, &mut parts, &ctes, count_relation)?;
         if self.explains {
@@ -257,7 +258,13 @@ impl<'a> Compiler<'a> {
                         unit: parts.scope.unit,
                         a: parts.scope.a.clone(),
                     };
+                    let spec = units::spec(scope.unit);
                     let mut order = vec![];
+                    // A sort by the unit's own order key goes on in the
+                    // unit's order, forwards or backwards, which is the
+                    // order its index holds; any other sort is tied by
+                    // identity.
+                    let mut unit_order = None;
                     for key in keys {
                         let (sql, kind) = self.sql_expression_with(
                             &key.expression,
@@ -265,43 +272,23 @@ impl<'a> Compiler<'a> {
                             &mut |compiler, name, at| compiler.expr(name, &scope, at),
                         )?;
                         scalar(kind, &key.expression.column(), stage.span.start)?;
-                        order.push(format!("({sql}) IS NULL"));
-                        order.push(format!(
-                            "({sql}){}",
-                            if key.descending { " DESC" } else { "" }
-                        ));
+                        let by_time = keys.len() == 1
+                            && !spec.order_by_identity
+                            && sql == scope.a.expand(spec.time);
+                        // A logical session's `last_active` is shown, and so
+                        // sorted, as the activity of the whole logical session.
+                        let sql = if by_time { self.row_time(&scope) } else { sql };
+                        unit_order = by_time.then_some(key.descending);
+                        let value = OrderTerm::value(format!("({sql})"), key.descending);
+                        order.extend(OrderTerm::missing_last(value));
                     }
-                    let spec = units::spec(scope.unit);
-                    // A sort by the unit's own order key goes on in the
-                    // unit's order, forwards or backwards, which is the
-                    // order its index holds; any other sort is tied by
-                    // identity.
-                    let unit_order = match keys.as_slice() {
-                        [key]
-                            if spec.order.is_none()
-                                && order[1].trim_end_matches(" DESC")
-                                    == format!("({})", scope.a.expand(spec.time)) =>
-                        {
-                            Some(if key.descending { " DESC" } else { "" })
-                        }
-                        _ => None,
-                    };
-                    // A logical session's `last_active` is shown, and so
-                    // sorted, as the activity of the whole logical session.
-                    if let Some(direction) = unit_order
-                        && self.is_logical(&scope)
-                    {
-                        let time = self.row_time(&scope);
-                        order[0] = format!("({time}) IS NULL");
-                        order[1] = format!("({time}){direction}");
-                    }
-                    if let Some(direction) = unit_order
+                    if let Some(descending) = unit_order
                         && spec.session_order
                     {
-                        order.push(format!("{}.session_order{direction}", scope.a.m));
+                        order.push(OrderTerm::session_order(&scope.a.m, descending));
                     }
                     order.extend(spec.identity.iter().map(|term| {
-                        format!("{}{}", scope.a.expand(term), unit_order.unwrap_or(""))
+                        OrderTerm::value(scope.a.expand(term), unit_order.unwrap_or(false))
                     }));
                     parts.explicit_order = Some(order);
                 }
@@ -516,7 +503,7 @@ impl<'a> Compiler<'a> {
             .clone()
             .unwrap_or_else(|| self.default_order(scope, ranking));
         let row_ctes_start = self.ctes.len();
-        let (pk, cols, mut columns) = self.shown_columns(selection, scope)?;
+        let (pk, cols, mut columns) = self.shown_columns(selection, scope, parts.purpose.answer)?;
         // Only these native identities have a lossless address back to
         // the same unit. A slot opens an annotation and a call opens a block.
         if parts.purpose.answer
@@ -532,18 +519,11 @@ impl<'a> Compiler<'a> {
                     | Unit::Deliveries
             )
         {
-            self.current_fields = Some(cols.iter().map(|col| col.4.clone()).collect());
+            self.current_fields = Some(cols.iter().map(|row| row.field.clone()).collect());
         }
         let keyed = parts.purpose.answer && parts.measure.is_none();
         if ranking.is_some() {
-            columns.push(RelationColumn::new(
-                Column {
-                    name: "rank".into(),
-                    kind: ColKind::Number,
-                    reference: None,
-                },
-                "_rank".into(),
-            ));
+            columns.push(RelationColumn::plain("rank", ColKind::Number, "_rank"));
         }
         let similarity = ranking.and_then(Ranking::similarity);
         let (count_ctes, count_from, count_where) = count_relation
@@ -581,14 +561,9 @@ impl<'a> Compiler<'a> {
         );
         // Only a page can stop early. What reads every row starts from the
         // rows an index names, unless ranked hits already lead to them.
-        let candidates: Vec<_> = if ranking.is_none() {
-            self.candidates
-                .iter()
-                .filter(|candidates| wh.contains(&candidates.testing))
-                .cloned()
-                .collect()
-        } else {
-            vec![]
+        let candidates = match ranking {
+            None => std::mem::take(&mut self.candidates),
+            Some(_) => vec![],
         };
         let whole = |statement: String| {
             candidates.iter().fold(statement, |statement, candidates| {
@@ -596,7 +571,7 @@ impl<'a> Compiler<'a> {
             })
         };
         let (count, members) = (count.map(whole), whole(members));
-        let (hidden, mut keys) = self.selection_order(&order, ranking);
+        let (hidden, mut keys) = self.selection_order(&order);
         // A unit whose rows are computed (an aggregate, a relation over
         // other rows) is computed whole, so its page is not read as two
         // parts, which would compute it twice.
@@ -649,10 +624,10 @@ impl<'a> Compiler<'a> {
                     // row: read by whether a text has a vector, never by
                     // scoring the selection. Their rank is a constant, so
                     // the time index orders them.
-                    let rank = similarity.expression.as_str();
+                    let unranked = self.ranked_order(scope, "NULL", &self.row_time(scope));
                     let mut unscored: Vec<String> =
                         vec!["NULL AS _rank".into(), "NULL AS _near".into()];
-                    unscored.extend(hidden.iter().map(|term| term.replace(rank, "NULL")));
+                    unscored.extend(self.selection_order(&unranked).0);
                     let without = format!("{wh} AND NOT {}", similarity.has_vector);
                     let plain_from = self.from(scope, None);
                     // Without the similarity's CTE, which it does not read: a
@@ -765,7 +740,7 @@ impl<'a> Compiler<'a> {
         .into_iter()
         .chain(
             cols.iter()
-                .map(|(name, expression, _, _, _)| format!("{expression} AS {}", column_sql(name))),
+                .map(|row| format!("{} AS {}", row.sql, column_sql(&row.column.name))),
         )
         .chain(
             units::spec(scope.unit)
@@ -779,18 +754,13 @@ impl<'a> Compiler<'a> {
         .collect()
     }
 
-    fn selection_order(
-        &self,
-        order: &[String],
-        ranking: Option<&Ranking>,
-    ) -> (Vec<String>, Vec<OrderKey>) {
+    fn selection_order(&self, order: &[OrderTerm]) -> (Vec<String>, Vec<OrderKey>) {
         let (hidden, mut keys) = hidden_order(order, "_o");
-        let rank = ranking.map(Ranking::expression);
         let hidden = hidden
             .into_iter()
             .enumerate()
             .filter_map(|(index, column)| {
-                if rank == Some(order_term(&order[index]).0) {
+                if order[index].role == OrderRole::Rank {
                     keys[index].column = "_rank".into();
                     None
                 } else {
@@ -831,13 +801,15 @@ impl<'a> Compiler<'a> {
 
     fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
         let (expression, kind) = self.expr(field, scope, 0)?;
-        Ok((
-            column_name(field),
-            Self::display_value(&expression, kind),
-            kind,
-            Self::field_reference(field, scope),
-            field.to_owned(),
-        ))
+        Ok(RowColumn {
+            column: Column {
+                name: column_name(field),
+                kind,
+                reference: Self::field_reference(field, scope),
+            },
+            sql: Self::display_value(&expression, kind),
+            field: field.to_owned(),
+        })
     }
 
     // A logical root and its physical session have the same address. Keep
@@ -847,9 +819,30 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         columns: &mut [RowColumn],
     ) -> Result<(), QueryError> {
-        if let Some(column) = columns.iter_mut().find(|column| column.0 == "last_active") {
-            *column = self.output_field(scope, "logical_last_active")?;
-            column.0 = "last_active".into();
+        let name = "last_active";
+        if let Some(row) = columns.iter_mut().find(|row| row.column.name == name) {
+            *row = self.output_field(scope, "logical_last_active")?;
+            row.column.name = name.into();
+        }
+        Ok(())
+    }
+
+    /// An answer that shows a cost shows how many responses it leaves out:
+    /// a partly priced cost is a lower bound and reads as one.
+    fn unpriced_beside_costs(
+        &mut self,
+        scope: &RowContext,
+        columns: &mut Vec<RowColumn>,
+    ) -> Result<(), QueryError> {
+        if !matches!(scope.unit, Unit::Sessions | Unit::Turns) {
+            return Ok(());
+        }
+        for (cost, unpriced) in polylogue_model::price::UNPRICED_BESIDE {
+            if columns.iter().any(|c| c.field == cost)
+                && !columns.iter().any(|c| c.column.name == unpriced)
+            {
+                columns.push(self.output_field(scope, unpriced)?);
+            }
         }
         Ok(())
     }
@@ -858,6 +851,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         selection: &Selection,
         scope: &RowContext,
+        answer: bool,
     ) -> Result<(String, Vec<RowColumn>, Vec<RelationColumn>), QueryError> {
         let (pk, mut cols) =
             row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
@@ -866,19 +860,13 @@ impl<'a> Compiler<'a> {
             for field in fields {
                 cols.push(self.output_field(scope, field)?);
             }
+            if answer {
+                self.unpriced_beside_costs(scope, &mut cols)?;
+            }
             self.shown.clear();
         }
-        let declared = |(name, _, kind, reference, field): &RowColumn| {
-            RelationColumn::native(
-                Column {
-                    name: name.clone(),
-                    kind: *kind,
-                    reference: *reference,
-                },
-                scope.unit,
-                field,
-            )
-        };
+        let declared =
+            |row: &RowColumn| RelationColumn::native(row.column.clone(), scope.unit, &row.field);
         let mut columns: Vec<_> = cols.iter().map(declared).collect();
         if self.is_logical(scope) && !matches!(selection.field_selection, FieldSelection::Fields(_))
         {
@@ -911,7 +899,8 @@ impl<'a> Compiler<'a> {
             }
         }
         for row in std::mem::take(&mut self.shown) {
-            if !columns.iter().any(|c| c.name == row.0) && !attached.contains(&row.0.as_str()) {
+            let name = &row.column.name;
+            if !columns.iter().any(|c| c.name == *name) && !attached.contains(&name.as_str()) {
                 columns.push(declared(&row));
                 cols.push(row);
             }
@@ -925,7 +914,7 @@ impl<'a> Compiler<'a> {
             applied,
             ..
         } = parts;
-        let from = base_from(parts.scope.unit, &parts.scope.a);
+        let from = self.base_from(parts.scope.unit, &parts.scope.a);
         let why = parts
             .why
             .iter()
@@ -1064,7 +1053,7 @@ impl<'a> Compiler<'a> {
 
     /// The FROM clause of a unit, joining the ranking its rows read.
     pub(super) fn from(&self, scope: &RowContext, ranking: Option<&Ranking>) -> String {
-        let mut from = base_from(scope.unit, &scope.a);
+        let mut from = self.base_from(scope.unit, &scope.a);
         for join in ranking.map(Ranking::joins).unwrap_or_default() {
             from.push(' ');
             from.push_str(join);
@@ -1139,43 +1128,50 @@ impl<'a> Compiler<'a> {
         &self,
         scope: &RowContext,
         ranking: Option<&Ranking>,
-    ) -> Vec<String> {
+    ) -> Vec<OrderTerm> {
         let a = &scope.a;
         let spec = units::spec(scope.unit);
         let time = ranking
             .and_then(Ranking::hit)
             .map_or_else(|| self.row_time(scope), |source| source.at.clone());
-        if let Some(rank) = ranking.map(|ranking| ranking.expression().to_owned()) {
-            // Equal ranks at equal times still need one order, or a page
-            // continuing after one of them would skip the others.
-            let mut o = vec![
-                format!("{rank} IS NULL"),
-                rank,
-                format!("{time} IS NULL"),
-                format!("{time} DESC"),
-            ];
-            o.extend(
-                spec.identity
-                    .iter()
-                    .map(|term| format!("{} DESC", a.expand(term))),
-            );
-            return o;
+        if let Some(ranking) = ranking {
+            return self.ranked_order(scope, ranking.expression(), &time);
         }
-        if let Some(terms) = spec.order {
-            return terms.iter().map(|term| a.expand(term)).collect();
-        }
-        let desc = if spec.newest_first { " DESC" } else { "" };
-        let mut o = vec![format!("{time} IS NULL"), format!("{time}{desc}")];
-        if spec.session_order {
-            // Rows at the same time keep session order.
-            o.push(format!("{}.session_order", a.m));
-        }
-        o.extend(
+        let by_identity = |descending| {
             spec.identity
                 .iter()
-                .map(|term| format!("{}{desc}", a.expand(term))),
+                .map(move |term| OrderTerm::value(a.expand(term), descending))
+        };
+        if spec.order_by_identity {
+            return by_identity(false).collect();
+        }
+        let mut order = Vec::from(OrderTerm::missing_last(OrderTerm::value(
+            time,
+            spec.newest_first,
+        )));
+        if spec.session_order {
+            // Rows at the same time keep session order.
+            order.push(OrderTerm::session_order(&a.m, false));
+        }
+        order.extend(by_identity(spec.newest_first));
+        order
+    }
+
+    /// The order of ranked rows: `rank`, lower first, then `time`, newest
+    /// first. Equal ranks at equal times still need one order, or a page
+    /// continuing after one of them would skip the others.
+    fn ranked_order(&self, scope: &RowContext, rank: &str, time: &str) -> Vec<OrderTerm> {
+        let rank = OrderTerm::new(rank.to_owned(), false, OrderRole::Rank);
+        let time = OrderTerm::value(time.to_owned(), true);
+        let mut order = Vec::from(OrderTerm::missing_last(rank));
+        order.extend(OrderTerm::missing_last(time));
+        order.extend(
+            units::spec(scope.unit)
+                .identity
+                .iter()
+                .map(|term| OrderTerm::value(scope.a.expand(term), true)),
         );
-        o
+        order
     }
 }
 
@@ -1233,7 +1229,8 @@ pub(crate) fn native_projection(
     columns: &[Column],
     options: &Options,
 ) -> Result<(String, Vec<Param>), QueryError> {
-    let mut compiler = Compiler::new("", options);
+    let bindings = options.bindings();
+    let mut compiler = Compiler::new("", options, &bindings);
     let scope = RowContext::plain(unit);
     let (pk, mut cols) = row_columns(unit, &scope.a, options.clock.now.as_millisecond());
     if options
@@ -1246,7 +1243,7 @@ pub(crate) fn native_projection(
         && cols
             .iter()
             .zip(paths)
-            .any(|(column, path)| column.0 == "last_active" && path == "logical_last_active")
+            .any(|(row, path)| row.column.name == "last_active" && path == "logical_last_active")
     {
         compiler.logical_activity(&scope, &mut cols)?;
     }
@@ -1255,14 +1252,11 @@ pub(crate) fn native_projection(
     }
     if cols.len() != paths.len()
         || columns.len() < cols.len()
-        || cols.iter().zip(paths).zip(columns).any(
-            |(((name, _, kind, reference, path), expected), column)| {
-                path != expected
-                    || column.name != *name
-                    || column.kind != *kind
-                    || column.reference != *reference
-            },
-        )
+        || cols
+            .iter()
+            .zip(paths)
+            .zip(columns)
+            .any(|((row, path), column)| row.field != *path || row.column != *column)
     {
         return Err(QueryError::Unavailable {
             reason: "the accepted native fields have changed".into(),

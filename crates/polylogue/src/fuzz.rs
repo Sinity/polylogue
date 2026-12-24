@@ -45,7 +45,7 @@ fn request(
         return None;
     }
     run_line::read_stdin(&mut parsed, &mut stdin).expect("reading a slice");
-    Some(run_line::request(&parsed).map_err(line::Refusal::failure))
+    Some(parsed.sent().map_err(line::Refusal::failure))
 }
 
 /// Rows compare as the typed line, since printing leaves out defaults.

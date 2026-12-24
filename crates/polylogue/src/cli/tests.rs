@@ -563,7 +563,22 @@ fn help_for_a_command_and_for_views_answers_without_the_daemon() {
         .iter()
         .map(|entry| entry["view"].as_str().unwrap())
         .collect();
-    assert_eq!(names, polylogue_model::read::View::NAMES);
+    assert_eq!(
+        names,
+        [
+            "transcript",
+            "dialogue",
+            "overview",
+            "context",
+            "tree",
+            "changes",
+            "live",
+            "raw",
+            "trace",
+            "compare",
+            "contents"
+        ]
+    );
     let text = help_text(&views, TextStyle::Plain);
     assert!(text.starts_with("transcript  ("), "{text}");
     let unknown =
@@ -597,7 +612,7 @@ fn ready_preserves_uuid_and_all_envelope_options_in_printed_retries() {
         let (words, _) = line::tests::shell_arguments(&command);
         if call.arguments["selection"] == "sessions" {
             let parsed = line::parse(&words, false).unwrap();
-            let sent = run_line::request(&parsed).unwrap();
+            let sent = parsed.sent().unwrap();
             assert_eq!(sent.request_id, id);
             assert_eq!(sent.deadline, call.deadline);
             assert_eq!(sent.budget_tokens, call.budget_tokens);

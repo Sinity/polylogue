@@ -76,9 +76,7 @@ fn grouped_piece(
 
 /// Every row of every table, sorted, with local keys resolved to semantic
 /// identities. The full payload and every reference remain compared.
-/// Wire-shape records are compared by what it says and the chain it cites, not
-/// by the byte ranges it was read in or the revisions it took them at
-/// ([`READ_RANGES`]). A status count no chain has reads as absent.
+/// A status count no chain has reads as absent.
 pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
     // The store's read connection: content groups are read through its
     // functions.
@@ -91,8 +89,7 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
         0
     );
     let tables: Vec<String> = conn
-        // The field shapes are views over each parse's packed row.
-        .prepare("SELECT name FROM sqlite_schema WHERE (type = 'table' OR (type = 'view' AND name LIKE 'field_shape%')) AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()
@@ -107,17 +104,10 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
             .map(str::to_owned)
             .collect();
         let columns = names.iter().map(|name| {
-            if matches!(table.as_str(), "field_shape" | "field_shape_type") && matches!(name.as_str(), "first_position" | "last_position") {
-                // The chain the occurrence record cites, not the read range it took.
-                format!("(SELECT json_extract(r.occurrence,'$.chain') FROM field_shape_occurrence r WHERE r.input_pk=t.input_pk AND r.chain=t.chain AND r.parser_version=t.parser_version AND r.position=t.\"{name}\") AS \"{name}\"")
-            } else if let Some(natural) = natural_key(&table, name) {
+            if let Some(natural) = natural_key(&table, name) {
                 // Row keys are local to an index; what they name is compared
                 // (docs/architecture.md, the record and the index).
                 format!("{natural} AS \"{name}\"")
-            } else if table == "wire_occurrence" && name == "position" {
-                "NULL".to_owned()
-            } else if table == "wire_occurrence" && name == "occurrence" {
-                "json_extract(t.occurrence,'$.chain') AS occurrence".to_owned()
             } else if table == "text" && name == "group_id" {
                 // Which group holds a text's bytes follows the steps that wrote
                 // it (docs/archive.md, evolution); readers see only the text.
@@ -127,8 +117,6 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
                 // compared.
                 "(SELECT pl_group_body(g.body,g.at,g.length) FROM content_group g WHERE g.id=t.content_group) AS content_group"
                     .to_owned()
-            } else if table == "wire_parse" && name == "state" {
-                format!("json_remove(t.state,{}) AS state", READ_RANGES.iter().map(|key| format!("'$.{key}'")).collect::<Vec<_>>().join(","))
             } else { format!("t.\"{name}\"") }
         }).collect::<Vec<_>>().join(",");
         let mut statement = conn
@@ -160,9 +148,6 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
                     if name == "content_group" {
                         value = grouped_piece(row, &names, n)?;
                     }
-                    if table == "parse_state" && name == "resume" {
-                        value = resume_without_read_range(value);
-                    }
                     text.push_str(&format!("{name}={value:?};"));
                 }
                 Ok(text)
@@ -182,10 +167,6 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
             });
         }
         rows.sort();
-        if table == "wire_occurrence" {
-            // One row per chain cited, however many ranges read it.
-            rows.dedup();
-        }
         if table == "parse_status_count" {
             // Readers count only statuses some chain has (read.rs).
             rows.retain(|row| !row.ends_with("n=Integer(0);"));
@@ -253,35 +234,6 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
         _ => return None,
     })
 }
-/// Fields of a parse's wire-shape record that note the ranges it was read
-/// in: the occurrences of its first and latest read ranges (each a range and
-/// the revision it was taken at) and the latest range's bounds and hash,
-/// which let a range read again be recognized. A copied reading carries the
-/// newer chain's read ranges over the shared bytes, retaken for its own
-/// chain's revisions (docs/archive.md, versioned rows), where a parse of the
-/// chain alone reads other ranges and so cites other revisions; what they
-/// recorded is compared in full.
-const READ_RANGES: &[&str] = &["first", "last", "last_start", "last_end", "last_hash"];
-
-/// A parser checkpoint as JSON text, without the position its last read
-/// range started at (the base of the parser context changes it carries),
-/// which is where the chain's parse last stopped and went on, not what it
-/// read.
-fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::Value {
-    let rusqlite::types::Value::Blob(compressed) = &value else {
-        return value;
-    };
-    let mut checkpoint: serde_json::Value =
-        serde_json::from_slice(&zstd::decode_all(&compressed[..]).unwrap()).unwrap();
-    if let Some(context) = checkpoint
-        .pointer_mut("/_polylogue_context")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        context.remove("base");
-    }
-    rusqlite::types::Value::Text(checkpoint.to_string())
-}
-
 /// Rows of `meta` that are the commit number itself or identities each index
 /// is given when it is created.
 const CREATED_WITH_THE_INDEX: &[&str] = &[
@@ -401,9 +353,10 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
             "message_parse",
             "message_route",
             "parse_state",
+            "parser_checkpoint",
             "session_parse",
-            "field_shape",
-            "field_shape_type",
+            "unexpected_field",
+            "held_field",
         ]
         .into_iter()
         .map(|table| (table, all.remove(table).unwrap()))

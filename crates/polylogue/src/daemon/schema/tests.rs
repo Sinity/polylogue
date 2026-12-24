@@ -497,14 +497,14 @@ fn schema_infer_and_unread_use_the_real_daemon_socket() {
     let Some(data) = response.value().cloned() else {
         panic!("{response:?}");
     };
-    let shapes = data["shapes"].as_array().unwrap();
+    let fields = data["fields"].as_array().unwrap();
     assert!(
-        shapes
+        fields
             .iter()
             .any(|s| s["path"] == "/unknown_nested/unused"
                 && s["unused_count"].as_u64().unwrap() > 0)
     );
-    assert!(!shapes.iter().any(|s| s["path"] == "/type"));
+    assert!(!fields.iter().any(|s| s["path"] == "/type"));
     assert!(
         !serde_json::to_string(&data)
             .unwrap()

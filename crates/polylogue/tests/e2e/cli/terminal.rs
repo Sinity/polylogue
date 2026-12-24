@@ -49,11 +49,7 @@ fn safe(text: &str) {
 #[test]
 fn archived_controls_are_data_in_pipes_and_terminals() {
     let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
-    std::fs::create_dir(&home).unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     use polylogue_model::bundle::{self, Record};
     let session = serde_json::from_value(json!({"id":"claude-code:hostile","kind":"main","title":{"text":HOSTILE,"source":"custom"}})).unwrap();
@@ -61,7 +57,7 @@ fn archived_controls_are_data_in_pipes_and_terminals() {
     let manifest = bundle::Manifest {
         format: bundle::FORMAT.into(),
         version: bundle::VERSION,
-        selection: bundle::SelectionProof::Query {
+        selection: bundle::BundleSelection::Query {
             query: polylogue_model::BlobHash([170; 32]),
         },
         execution: None,

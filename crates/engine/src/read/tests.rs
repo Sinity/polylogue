@@ -488,15 +488,11 @@ fn parser_error_keeps_checkpoint_and_eof_across_reopen() {
             assert_eq!(current, commit);
         }
         commit = Some(current);
-        let wire = reader
-            .wire_shapes(polylogue_store::wire_shapes::Scope::current(Some(
-                "claude-code",
-            )))
-            .unwrap();
+        let report = reader.unexpected_fields(Some("claude-code")).unwrap();
         // The parser failure is the chain's parse state (docs/archive.md).
         assert_eq!(
-            wire.coverage[0].status(),
-            polylogue_store::wire_shapes::ParseStatus::Failed
+            report.coverage[0].status(),
+            polylogue_store::unexpected_fields::ParseStatus::Failed
         );
         drop(reader);
         assert_eq!(

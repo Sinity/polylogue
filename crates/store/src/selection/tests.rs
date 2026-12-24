@@ -97,7 +97,7 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
     let mut refs = vec![];
     let mut after = None;
     reader
-        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(&prepared, crate::read::VisitFrom::First, |row| {
             refs.push(row.target.unwrap().to_string());
             after = Some(row.position);
             Ok(ControlFlow::Break(()))
@@ -110,7 +110,6 @@ fn prepared_selection_streams_total_answer_and_stops_at_callback() {
             after
                 .as_ref()
                 .map_or(crate::read::VisitFrom::First, crate::read::VisitFrom::After),
-            None,
             |row| {
                 refs.push(row.target.unwrap().to_string());
                 Ok(ControlFlow::Continue(()))
@@ -129,7 +128,7 @@ pub(super) fn all_rows(
 ) -> Vec<SelectionRow> {
     let mut rows = Vec::new();
     reader
-        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, None, |row| {
+        .visit_selection::<StoreError>(selection, crate::read::VisitFrom::First, |row| {
             rows.push(row);
             Ok(ControlFlow::Continue(()))
         })
@@ -204,11 +203,11 @@ fn a_saved_self_is_each_callers_own_session() {
     let caller = |session: Option<&str>| {
         let mut caller = options();
         caller.self_session = session.map(str::to_owned);
-        caller.saved = bindings.saved.clone();
         caller
     };
+    let named = polylogue_query::plan::prepare("query:mine", &bindings).unwrap();
     let ids = |session: Option<&str>| {
-        let program = crate::query::compile("query:mine", &caller(session))?;
+        let program = crate::query::lower(&named, &caller(session))?;
         Ok::<_, crate::query::QueryError>(
             reader
                 .query_page(&program, None)
@@ -287,7 +286,6 @@ fn selected_reference_survives_and_membership_keeps_offset() {
             .selection_contains(
                 &prepared,
                 &Reference::Message(MessageId::parse("test:two:m").unwrap()),
-                None,
             )
             .unwrap()
     );
@@ -296,7 +294,6 @@ fn selected_reference_survives_and_membership_keeps_offset() {
             .selection_contains(
                 &prepared,
                 &Reference::Message(MessageId::parse("test:three:m").unwrap()),
-                None,
             )
             .unwrap()
     );
@@ -476,7 +473,7 @@ fn model_authored_user_task_does_not_answer_a_turn() {
         let mut rows = vec![];
         let selection = reader.prepare_query_selection("turns", &options).unwrap();
         reader
-            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&selection, crate::read::VisitFrom::First, |row| {
                 rows.push(row.values);
                 Ok(ControlFlow::Continue(()))
             })
@@ -695,7 +692,7 @@ fn direct_reads_keep_opaque_ids_and_ranges_whole() {
         .collect();
     assert_eq!(saved_ids, ["message:test:a"]);
     let object = explicit.query_object().unwrap();
-    polylogue_query::plan::validate_object(&object).unwrap();
+    polylogue_query::plan::CheckedQuery::check(object.clone()).unwrap();
     let event = address(&reader, &format!("event:{event_id}"), &options);
     assert_eq!(
         event.direct_target(),

@@ -23,7 +23,7 @@ fn records() -> (Vec<u8>, [(u64, u64); 2]) {
     (bytes, ranges)
 }
 
-fn stored_batch(w: &TestArchive) -> crate::fixture::steps::PreparedBatch {
+fn stored_batch(w: &TestArchive) -> crate::fixture::changes::PreparedBatch {
     let (bytes, [reasoning, compaction]) = records();
     let mut message = text_message("rs", "s", Role::Assistant, "", None);
     message.blocks = vec![Block::Thinking {
@@ -66,7 +66,7 @@ fn stored_batch(w: &TestArchive) -> crate::fixture::steps::PreparedBatch {
     step.parsed_upto = bytes.len() as u64;
     batch.length = bytes.len() as u64;
     let file = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
-    crate::fixture::steps::PreparedBatch::new(batch, vec![file])
+    crate::fixture::changes::PreparedBatch::new(batch, vec![file])
 }
 
 #[test]

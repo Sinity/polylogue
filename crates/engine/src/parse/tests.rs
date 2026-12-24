@@ -76,7 +76,7 @@ fn missing_parser_state_reads_the_chain_again_from_its_start() {
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         index
-            .execute_batch("UPDATE parse_state SET parser_state=NULL")
+            .execute_batch("UPDATE parse_state SET resumes=0; DELETE FROM parser_checkpoint")
             .unwrap();
     }
     let mut suffix = String::new();
@@ -520,8 +520,6 @@ fn an_append_is_read(chunk: u64, between: bool) {
         self_session: None,
         here: None,
         seen_marks_of: None,
-        saved: Default::default(),
-        saved_results: Default::default(),
         fields: vec!["id".into()],
         conversation_session: None,
     };
@@ -614,7 +612,7 @@ fn lost_parser_state_reads_again_keeping_message_sessions() {
         assert!(engine.run_until_idle().unwrap().errors.is_empty());
         let index = rusqlite::Connection::open(engine.archive.index_db()).unwrap();
         index
-            .execute_batch("UPDATE parse_state SET parser_state=NULL")
+            .execute_batch("UPDATE parse_state SET resumes=0; DELETE FROM parser_checkpoint")
             .unwrap();
     }
     home.append("keyed.jsonl", &keyed_fragment("late", "response-a", "last"));

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn session_rows_keep_source_meaning_and_retained_identity() {
-    let options = opts(&[("work", "sessions where repo:morrow")]);
+    let definitions = named(&[("work", "sessions where repo:morrow")]);
     for query in [
         "sessions | sort by id | limit 1",
         "query:work | limit 1",
@@ -10,7 +10,7 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
         "sessions | fuse (sessions where physical:true)",
     ] {
         assert_eq!(
-            compile(query, &options).unwrap().session_rows,
+            compile_named(query, &definitions).unwrap().session_rows,
             SessionRows::Logical,
             "{query}"
         );
@@ -22,7 +22,7 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
         "sessions where physical:true | fuse (sessions)",
     ] {
         assert_eq!(
-            compile(query, &options).unwrap().session_rows,
+            compile_named(query, &definitions).unwrap().session_rows,
             SessionRows::Physical,
             "{query}"
         );
@@ -34,14 +34,14 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
     ] {
         assert!(
             matches!(
-                compile(query, &options).unwrap().session_rows,
+                compile_named(query, &definitions).unwrap().session_rows,
                 SessionRows::PerRow(_)
             ),
             "{query}"
         );
     }
-    let mut options = options;
-    options.saved_results.insert(
+    let mut definitions = definitions;
+    definitions.saved_results.insert(
         "captured".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -53,7 +53,9 @@ fn session_rows_keep_source_meaning_and_retained_identity() {
         },
     );
     assert_eq!(
-        compile("result:captured", &options).unwrap().session_rows,
+        compile_named("result:captured", &definitions)
+            .unwrap()
+            .session_rows,
         SessionRows::Physical
     );
 }
@@ -80,7 +82,7 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
     }
     let options = Options {
         page_size: Some(1),
-        ..opts(&[])
+        ..opts()
     };
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -143,8 +145,9 @@ fn mixed_session_coordinates_survive_projection_nesting_and_keyset_pages() {
     assert_eq!(reader.query_rows(&grouped).unwrap().len(), 1);
 }
 
-fn ids(fixture: &WriterArchive, options: &Options, text: &str) -> Vec<String> {
-    let program = compile(text, options).unwrap_or_else(|error| panic!("{text}: {error}"));
+fn ids(fixture: &WriterArchive, definitions: &Bindings, text: &str) -> Vec<String> {
+    let program =
+        compile_named(text, definitions).unwrap_or_else(|error| panic!("{text}: {error}"));
     let pool = fixture.reads().unwrap();
     let reader = pool.reader().unwrap();
     let mut ids: Vec<String> = reader
@@ -218,8 +221,8 @@ fn active_unknown_matches() {
         session_of("claude-code:other"),
         vec![answer("claude-code:other", "claude-code:unknown")],
     );
-    let options = opts(&[]);
-    let ids = |text| ids(&fixture, &options, text);
+    let definitions = opts().bindings();
+    let ids = |text| ids(&fixture, &definitions, text);
     // The default keeps the active path and the messages whose path is unknown.
     assert_eq!(ids("messages"), ["claude-code:on", "claude-code:unknown"]);
     assert_eq!(ids("messages where active:true"), ["claude-code:on"]);
@@ -252,12 +255,12 @@ fn saved_query_hidden_condition_cannot_widen() {
         );
     }
     fixture.note("hidden", None, None, "session:claude-code:hidden");
-    let options = opts(&[
+    let definitions = named(&[
         ("morrow", "sessions where repo:morrow"),
         ("hidden-morrow", "sessions where repo:morrow hidden:true"),
         ("over-morrow", "query:morrow"),
     ]);
-    let ids = |text| ids(&fixture, &options, text);
+    let ids = |text| ids(&fixture, &definitions, text);
     // Inline, a top-level condition on `hidden` lifts the default.
     assert_eq!(
         ids("sessions where repo:morrow hidden:true"),

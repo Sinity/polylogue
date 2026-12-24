@@ -304,24 +304,17 @@ What is Polylogue's:
 - **Imports only:** a rule whose query reads only imported exports can fire no earlier than the next import, and writing it says so.
 - **Incomplete:** a rule is `incomplete` while `status` does not say "up to date" for the data it reads.
 - **Outlets:** `status` (count and latest), the next session-start brief whose scope the notice concerns, a desktop notification for interrupting notices, the change feed, and the built-in saved query `notices` (`polylogue notices`). Notices addressed to sessions reach them at their next context-accepting hook event ([session-control.md#notices-to-sessions](session-control.md#notices-to-sessions)).
-- **One deliverer per host.** Standalone, Polylogue's daemon shows its own desktop notifications. In primary mode its evaluator sends its reports (firings, cleared conditions, rule revisions and progress) to Sinex, whose deliverer routes them under the one interrupt budget and quiet hours; Polylogue notifies directly only for `Sinex blocked`.
+- **One deliverer per host.** Standalone, Polylogue's daemon shows its own desktop notifications. In primary mode its evaluator sends its reports (firings, cleared conditions, rule revisions and progress) to Sinex, whose deliverer routes them under the one interrupt budget and quiet hours; Polylogue notifies directly only when it cannot reach Sinex.
 - **Value and action deliveries** run only targets and commands the deployment configured. No rule starts or resumes an agent session ([session-control.md](session-control.md#send)).
 
 **What interrupts.** A notice interrupts only when the operator would want to stop what he is doing for it; everything else is passive (status, briefs, the feed). "Agent waiting on you" is passive unless the operator makes it interrupting.
 
-**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`.
+**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are three; more are designed ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
 
 | Rule | Condition | Fires | Default channel |
 |---|---|---|---|
-| daemon stalled | a unit has work pending and no committed step | `on_new`, `for: 10m` | interrupting |
-| source unreadable | a declared location cannot be read | `on_new`, `for: 1h` | interrupting |
-| capture stalled | a watched input has appended bytes not committed | `on_new`, `for: 10m` | interrupting |
-| Sinex blocked | primary mode: Sinex unreachable or refusing this producer | `on_new`, `for: 10m` | interrupting |
+| capture stalled | a watched file has grown and the archive has not committed it for 10 minutes, checked once a minute beside the capture loop; tool databases, which are copied by rows, are not checked. One notice when it starts and one when it ends, and `status` leads with it; a restart during a stall forgets it, so its end is not told | `on_new` | interrupting |
 | agent waiting on you | a session in live state `waiting` | `on_new`, `for: 5m` | passive |
-| unit halted | a unit entered its halt state | `on_new` | passive |
-| stored bytes mismatch | a read or `status --verify` found a hash mismatch | `on_new` | passive |
-| new parse failures | chains failing that did not fail at the previous parser version | `on_change` (`membership`) | passive |
-| Claude Code cleanup short | Claude Code's transcript cleanup period would delete transcripts before collection | `on_new` | passive |
 | brief lost | a prepared brief ended `not_sent` | `on_new` | passive, and to the session at its next hook |
 
 Sinex's own notices are Sinex's and reach the operator through Sinex's deliverer; Polylogue does not repeat them. A refused archive (exit 78) and a dead process are reported by the service manager's failure notification.

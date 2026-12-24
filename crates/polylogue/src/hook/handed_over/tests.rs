@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::delivery::message_header;
 use serde_json::json;
 
 fn shown<'a>(lines: &str, ids: &'a [String]) -> Vec<&'a str> {

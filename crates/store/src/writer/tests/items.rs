@@ -163,6 +163,37 @@ fn equal_length_context_boundary_changes_refresh_typed_event_items() {
 }
 
 #[test]
+fn an_unrecorded_eviction_and_an_empty_one_stay_apart_when_stored() {
+    for evicted in [None, Some(Vec::new())] {
+        let w = test_archive();
+        let mut input = batch("boundary", Route::Live, 0, vec![], &["s"]);
+        input.parse[0].output.push_event(Event {
+            range: Some((0, 1)),
+            ..Event::new(
+                Some(sid("s")),
+                "compaction",
+                None,
+                serde_json::to_value(polylogue_model::CompactionBoundary {
+                    evicted: evicted.clone(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+        });
+        w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let boundaries: Vec<_> = stored(&w, "s")
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.compaction)
+            .collect();
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].evicted, evicted);
+        assert_matches_rows(&w, "s");
+    }
+}
+
+#[test]
 fn selected_event_changes_keep_their_payload_fields_and_placement() {
     for change in 0..6 {
         let w = test_archive();
@@ -1225,6 +1256,60 @@ fn reply_batches_keep_changed_and_unchanged_parent_branch_points_current() {
     assert_eq!(selected.blocks, root.blocks);
     assert_eq!(selected.at, Timestamp::from_unix_ms(1000));
     assert_matches_rows(&w, "s");
+}
+
+/// A sparse message, one an event already follows and another statement of
+/// its turn are placed from their rows: no message is made from its blocks.
+#[test]
+fn placing_a_message_reads_no_bodies() {
+    use polylogue_model::bundle::ShownBlocks;
+
+    let w = test_archive();
+    let said = |name: &str, text: &str, at| {
+        let mut message = message(name, Role::User, text);
+        message.at = Timestamp::from_unix_ms(at);
+        message
+    };
+    let mut opening = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![row(10, said("first", "first", 10_000))],
+        &["s"],
+    );
+    let mut hook = hook_event(5_000, (20, 21));
+    hook.after = Some(MessageId::parse("claude-code:late").unwrap());
+    opening.parse[0].output.push_event(hook);
+    let mut whole = said("sparse", "kept", 20_000);
+    whole.blocks.push(Block::Text {
+        text: "omitted".into(),
+    });
+    let selection = ShownBlocks {
+        source_version: whole.content_hash().unwrap(),
+        block_count: 2,
+        block_ordinals: vec![0],
+    };
+    whole.blocks.truncate(1);
+    let mut sparse = row(110, whole);
+    sparse.attributes.block_selection = Some(selection);
+    let sparse = batch("messages", Route::Live, 100, vec![sparse], &["s"]);
+    let late = vec![row(10, said("late", "late", 30_000))];
+    let mut late = batch("capture", Route::Capture, 0, late, &["s"]);
+    late.input.format = "browser-capture".into();
+    let exported = vec![row(210, said("exported", "late", 40_000))];
+    let exported = batch("messages", Route::Live, 200, exported, &["s"]);
+
+    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    for (how, arrival) in [("sparse", sparse), ("late", late), ("exported", exported)] {
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(arrival, Some(&SOURCE_RECORD)).unwrap();
+            w.writer.flush().unwrap()
+        });
+        assert!(report.errors.is_empty(), "{how}: {report:?}");
+        assert!(counted[3] > 0, "{how}: its lines were written");
+        assert_eq!(counted[2], 0, "{how}: {counted:?}");
+    }
 }
 
 /// An append reads from the event table only the events it reaches. Events

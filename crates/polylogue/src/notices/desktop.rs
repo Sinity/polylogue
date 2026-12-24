@@ -7,6 +7,9 @@ use signal_delivery::{Deliverer, NotificationRequest, NotificationUpdate};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// How often the rules' worker looks whether capture stands still.
+const STALL_LOOKED_AT_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
 async fn connect(d: &Daemon) -> Option<zbus::Connection> {
     let address = d.config.notification_bus_address.as_deref()?;
     let connection = async { zbus::connection::Builder::address(address)?.build().await }.await;
@@ -76,18 +79,11 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
     // The subscription precedes both startup snapshots. It carries wakeups,
     // not work counters or observation timestamps to rely on.
     let commits = writes.content_and_authored_commits();
-    let wake = commits.wake_handle();
-    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped = Arc::clone(&done);
+    let ended = polylogue_store::cancellation::Cancellation::default();
+    let commits = polylogue_store::completion::CommitWait::new(commits, &ended);
     let (changed, mut changes) = mpsc::channel(1);
     let bridge = tokio::task::spawn_blocking(move || {
-        while !stopped.load(std::sync::atomic::Ordering::Acquire) {
-            let Ok(_) = commits.recv() else {
-                break;
-            };
-            if stopped.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
+        while commits.wait(None) != polylogue_store::completion::Woken::Stopped {
             let forwarded = changed.try_send(());
             if matches!(forwarded, Err(mpsc::error::TrySendError::Closed(()))) {
                 break;
@@ -95,9 +91,7 @@ pub(super) async fn run(d: Arc<Daemon>, stop: CancellationToken) -> Result<(), H
         }
     });
     let result = drive(&d, &stop, &mut changes).await;
-    done.store(true, std::sync::atomic::Ordering::Release);
-    // A full queue already wakes the bridge. A closed one means it exited.
-    wake.try_send(()).ok();
+    ended.cancel();
     let joined = bridge
         .await
         .map_err(|error| HeldNoticeBody::from(format!("signal commit bridge: {error}")));
@@ -168,6 +162,9 @@ async fn drive(
     let mut evaluate = true;
     let mut failure = None;
     let mut worker_ended = false;
+    // A stall makes no commit that would wake the rules.
+    let mut stalled = tokio::time::interval(STALL_LOOKED_AT_EVERY);
+    let mut stall = None;
     loop {
         if stop.is_cancelled() {
             break;
@@ -223,6 +220,13 @@ async fn drive(
             }
             _=wait_until(due, d.config.requests.now().unix_ms())=>{
                 evaluate=true;
+            }
+            _=stalled.tick()=>{
+                let now = d.status.get().capture_stalled.map(|stall| stall.since);
+                if now != stall {
+                    stall = now;
+                    evaluate = true;
+                }
             }
             _=stop.cancelled()=>break,
         }

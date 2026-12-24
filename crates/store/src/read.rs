@@ -545,7 +545,7 @@ pub struct Status {
     pub stored_bytes: u64,
     /// Input chains by how they are shown (`model::chain::ChainStatusName`:
     /// `parsing`, `repeated`, `no_parser`, `done`, `waiting`, `refused`,
-    /// `failed`).
+    /// `failed`). Empty in totals read before the chains were counted.
     pub parse_states: BTreeMap<String, u64>,
     /// The 20 most frequent unread fields.
     pub unused: Vec<(String, u64)>,
@@ -1884,6 +1884,17 @@ impl Reader<'_> {
     pub fn status(&self, contracts: &[ParserContract]) -> Result<Status> {
         limit::ReadLimit::set_stage("status counts");
         let parse_states = self.chain_counts_at_position(contracts)?.by_status();
+        self.totals(parse_states)
+    }
+
+    /// [`Self::status`] without counting the chains by state, which after a
+    /// start reads every stored file's rows.
+    pub fn status_before_counting(&self) -> Result<Status> {
+        limit::ReadLimit::set_stage("status counts");
+        self.totals(BTreeMap::new())
+    }
+
+    fn totals(&self, parse_states: BTreeMap<String, u64>) -> Result<Status> {
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;

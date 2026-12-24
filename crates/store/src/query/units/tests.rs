@@ -45,10 +45,8 @@ fn templates_name_only_known_aliases() {
         for t in [s.key, s.time, s.session_pk]
             .into_iter()
             .chain(s.identity.iter().copied())
-            .chain(s.since)
-            .chain(s.until)
         {
-            let x = a.expand(t).replace("{v}", "0");
+            let x = a.expand(t);
             assert!(!x.contains('{'), "{unit:?}: {t}");
         }
         assert!(!s.from(&a).contains('{'), "{unit:?} from");
@@ -89,5 +87,27 @@ fn identities_never_use_the_row_key() {
             assert!(!term.contains(".pk"), "{unit:?}: {term}");
             assert_ne!(*term, s.key, "{unit:?}");
         }
+    }
+}
+
+/// A stored count is reused across recorded runs unless its rows come from
+/// queries.db, so what reads that file must be a unit declared to.
+#[test]
+fn only_query_archive_units_read_the_query_archive() {
+    let a = Aliases::plain();
+    let reads = |sql: &str| sql.contains("queries.");
+    for unit in Unit::all() {
+        let s = spec(unit);
+        assert_eq!(reads(&s.from(&a)), in_query_archive(unit), "{unit:?}");
+        for (name, e, _) in s.columns {
+            assert!(!reads(&e.render(&a, 0)), "{unit:?}.{name}");
+        }
+        for relation in s.relations {
+            assert!(!in_query_archive(relation.target), "{unit:?}");
+        }
+    }
+    for &id in FieldId::ALL {
+        let sql = rule(id).expr(&a, 0);
+        assert!(!sql.is_some_and(|sql| reads(&sql)), "{id:?}");
     }
 }

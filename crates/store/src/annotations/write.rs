@@ -181,11 +181,8 @@ fn validate_rubric(
             }
             .into());
         };
-        let values::Value::RubricValue(annotation) = value else {
-            return Err(crate::StoreError::internal(
-                "a rubric_value statement decoded to another value kind",
-            ));
-        };
+        let annotation: Box<values::RubricValue> =
+            value.clone().try_into().map_err(StoreError::internal)?;
         let key = statement.key.as_deref().expect("annotation key checked");
         let refused = |part: &str| Reason::NotAllowedByRubric {
             key: key.into(),
@@ -224,14 +221,9 @@ fn validate_rubric(
             if rubric_run.kind != AnnotationKind::RubricRun || &rubric_run.author != author {
                 return Err(Reason::RubricRunNotByAuthor {}.into());
             }
-            let values::Value::RubricRun(rubric_run) = rubric_run
-                .validate()
-                .map_err(crate::StoreError::stored_data)?
-            else {
-                return Err(crate::StoreError::stored_data(
-                    "a rubric_run annotation holds another value kind",
-                ));
-            };
+            let rubric_run = rubric_run
+                .value_as::<values::RubricRun>()
+                .map_err(StoreError::stored_data)?;
             if rubric_run.rubric.as_ref() != Some(&reference) {
                 return Err(Reason::RubricRunForAnotherRubric {}.into());
             }
@@ -456,7 +448,7 @@ enum Stale {
     SkipRow,
 }
 
-/// The caller owns the transaction. Insert each witnessed fact before
+/// The caller owns the transaction. Insert each fact before
 /// resolving the next statement, so skipped ordinals have no presence.
 fn accept(
     conn: &Connection,
