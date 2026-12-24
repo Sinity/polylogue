@@ -6,7 +6,9 @@
 pub(crate) mod pages;
 
 use super::*;
-use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
+use polylogue_model::{
+    CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, Reference, query_objects::RunOutcome,
+};
 use polylogue_query::filter::{
     FieldTest, Filter, SpecialCondition, Test, TimeTest, closed_set_message,
 };
@@ -1187,6 +1189,49 @@ pub(crate) fn event_text(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
         format!("EXISTS(SELECT 1 FROM json_tree({}) event_text_value WHERE event_text_value.type='text' AND instr(pl_key(event_text_value.atom),pl_key({parameter}))>0)",crate::content::sql_for(crate::content::EVENT_DATA_SQL, x.row()))
     }).collect();
     any_of(x, parts)
+}
+
+/// A tool call by its own reference.
+pub(crate) fn tool_call_id(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::ToolCall(session, call)) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a tool call is tool:SESSION#CALL; session: names the session of the call".into(),
+            ));
+        };
+        let chatgpt = session.origin().as_str() == "chatgpt";
+        let (session, call) = (c.text_param(&session.to_string()), c.text_param(&call));
+        clauses.push(format!(
+            "{}.pk IN ({})",
+            x.scope.a.t,
+            crate::session_sql::tool_call_membership(&session, &call, chatgpt)
+        ));
+    }
+    any_of(x, clauses)
+}
+
+/// A block by its own reference.
+pub(crate) fn block_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::Block { message, n }) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a block is block:MESSAGE#N; message: names the message of the block".into(),
+            ));
+        };
+        let message = c.text_param(&message.to_string());
+        clauses.push(format!(
+            "({r}.message_pk=(SELECT id_message.pk FROM message id_message WHERE id_message.id={message}) AND {r}.position={n})",
+            r = x.scope.a.b
+        ));
+    }
+    any_of(x, clauses)
 }
 
 /// All references made by this annotation, excluding what it is about.

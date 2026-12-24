@@ -1,6 +1,7 @@
 //! Indexed tool relationships enrich layout one pair at a time. Stored
 //! records remain unchanged; offsets describe the existing emitted item order.
 use super::Error;
+use polylogue_model::annotation::AnnotationKind;
 use polylogue_model::{Block, MessageId, is_harness_message, read::*};
 use polylogue_store::Reader;
 use std::ops::ControlFlow;
@@ -33,7 +34,12 @@ pub(super) fn annotations(
         // Both visitors select current revisions before loading their bodies.
         if let Some(annotation) = reader.annotation(&revision)? {
             let fact = annotation.fact;
-            if fact.valid_until.is_none_or(|until| until > at) {
+            // Mail to a session is not a mark on it. A session that others
+            // write to holds hundreds of letters, each already in its
+            // transcript where it arrived.
+            let mail = fact.kind == AnnotationKind::Message
+                && matches!(reference, polylogue_model::Reference::Session(_));
+            if !mail && fact.valid_until.is_none_or(|until| until > at) {
                 annotations.push(AnnotationMark {
                     reference: polylogue_model::Reference::Annotation(revision).to_string(),
                     key: fact.key,
