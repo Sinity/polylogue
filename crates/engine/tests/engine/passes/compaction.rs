@@ -228,13 +228,15 @@ fn missing_pre_compaction_state_stays_unknown() {
     home.append(
         "s.jsonl",
         &format!(
-            "{}{}\n{}\n",
+            "{}{}\n{}\n{}",
             user("first", "s", "first"),
             boundary("bare", serde_json::json!({"trigger":"auto"})),
             boundary(
                 "kept",
                 serde_json::json!({"preservedMessages":{"uuids":["first"],"anchorUuid":"kept"}})
             ),
+            // A boundary waits for the record after it, which may be its summary.
+            user("next", "s", "next"),
         ),
     );
     let dir = home.home.join(".codex/sessions/2026/11/21");
