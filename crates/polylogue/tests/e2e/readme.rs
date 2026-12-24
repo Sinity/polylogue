@@ -147,11 +147,7 @@ fn readme_examples_run_against_morrow() {
     assert!(demo.starts_with("# Morrow tour\n"), "{demo}");
     let directory = temp.path().join("morrow");
     assert!(directory.join("transcript.md").is_file());
-    let env = crate::Fixture::new(
-        &directory.join("archive"),
-        &directory.join("home"),
-        &directory.join("config"),
-    );
+    let env = crate::Fixture::under(&directory);
     // The daemon line: the daemon serves the archive the demo built.
     let _daemon: crate::cli::Daemon = super::cli::start_daemon(&env);
     let status = super::cli::wait_status(&env, |status| status["web"]["origin"].is_string());

@@ -165,7 +165,7 @@ impl Compiler<'_> {
         where_sql: &[String],
     ) -> ranking::Similarity {
         let a = &scope.a;
-        let base = base_from(scope.unit, a);
+        let base = self.base_from(scope.unit, a);
         let wh = and_all(where_sql);
         let selected = format!("{base} WHERE {wh}");
         // A message's similarity is its best text's.
@@ -533,7 +533,15 @@ pub(crate) fn live(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
 }
 
 pub(crate) fn waiting(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    live_flag(c, x, "('waiting')")
+    let waiting = live_flag(c, x, "('waiting')")?;
+    // A rule asks this after every commit: only sessions that can wait are
+    // read, not every session's live facts.
+    Ok(if x.value()?.eq_ignore_ascii_case("true") {
+        let can_wait = crate::session_sql::can_wait(c.opts.clock.now.as_millisecond());
+        format!("({}.id IN ({can_wait}) AND {waiting})", x.s())
+    } else {
+        waiting
+    })
 }
 
 pub(crate) fn running(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
@@ -967,7 +975,7 @@ pub(crate) fn tool_call_text(
     // from starting at the named calls, or from sorting every call because
     // it takes them to be few.
     let testing = format!("(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)");
-    if x.cx.requires_match() {
+    if x.cx.answer().is_some() {
         c.candidates.push(Candidates {
             named,
             testing: testing.clone(),

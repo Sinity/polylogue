@@ -820,6 +820,15 @@ impl Reader<'_> {
         self.read_missing(contracts, true, None)
     }
 
+    /// [`Self::missing_and_summaries_due`] without measuring, as
+    /// [`Self::missing_during_catch_up`].
+    pub fn missing_and_summaries_due_before_counting(
+        &self,
+        contracts: &[ParserContract],
+    ) -> Result<MissingNow> {
+        self.read_missing(contracts, false, None)
+    }
+
     /// [`Self::missing`] without measuring: when no counts of this snapshot
     /// is measured yet, the counts stored by the last count (before a
     /// restart too) stand in, with a note saying so.

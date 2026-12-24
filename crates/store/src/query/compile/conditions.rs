@@ -456,6 +456,10 @@ impl<'a> Compiler<'a> {
         };
         let posting_matches = format!("{cte} AS MATERIALIZED ({})", leg.hits("", false, None));
         let mut matching = vec![];
+        self.record_reads(|reads| {
+            reads.postings = true;
+            reads.ranks |= top.is_some();
+        });
         if top.is_some() {
             matching.push(posting_matches);
             matching.extend(hits_relation.matching);
@@ -593,7 +597,7 @@ impl<'a> Compiler<'a> {
         // sort every session; other conditions keep their own access path.
         let from = match &within {
             None => format!("session {n} INDEXED BY session_last_active"),
-            Some(_) => base_from(Unit::Sessions, inner),
+            Some(_) => self.base_from(Unit::Sessions, inner),
         };
         conditions.extend(within);
         format!(
@@ -1048,10 +1052,17 @@ impl<'a> Compiler<'a> {
         kind: ColKind,
         reference: Option<ColumnReference>,
     ) {
-        let n = column_name(name);
-        if !self.shown.iter().any(|(x, _, _, _, _)| *x == n) {
-            let e = Self::display_value(expr, kind);
-            self.shown.push((n, e, kind, reference, name.to_owned()));
+        let column = Column {
+            name: column_name(name),
+            kind,
+            reference,
+        };
+        if !self.shown.iter().any(|row| row.column.name == column.name) {
+            self.shown.push(RowColumn {
+                column,
+                sql: Self::display_value(expr, kind),
+                field: name.to_owned(),
+            });
         }
     }
 
