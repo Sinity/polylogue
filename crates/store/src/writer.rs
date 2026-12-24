@@ -100,7 +100,6 @@ pub use facts::counted;
 pub use facts::{IndexLog, WriterFacts, facts};
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
-pub(crate) use session_rows::messages::key_ranges;
 
 use crate::archive::writer::Position;
 use crate::archive::writer::captured::stored_parse_chain;

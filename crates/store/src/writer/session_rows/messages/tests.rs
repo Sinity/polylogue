@@ -383,32 +383,3 @@ fn equal_message_bytes_with_a_different_response_key_can_unlock_compaction() {
     );
     check(&archive, "Hi", "z");
 }
-
-#[test]
-fn fill_marks_divergent_statements_across_withdrawn_ranges_atomically() {
-    let mut db = Connection::open_in_memory().unwrap();
-    db.execute_batch(
-        "CREATE TABLE message_parse(pk INTEGER PRIMARY KEY, apart INTEGER);
-         CREATE TABLE statement_apart(pk INTEGER PRIMARY KEY, apart INTEGER);
-         INSERT INTO message_parse VALUES (1,NULL),(2,NULL),(65536,NULL),(65537,NULL),(9223372036854775807,NULL);
-         INSERT INTO statement_apart VALUES (1,2),(2,NULL),(65536,1),(65537,2),(9223372036854775807,1);",
-    ).unwrap();
-    let apart = statements_apart(&db, None).unwrap();
-    assert_eq!(apart.len(), 4);
-    let tx = db.transaction().unwrap();
-    mark_apart(&tx, &apart).unwrap();
-    let actual: Vec<Option<i64>> = tx
-        .prepare("SELECT apart FROM message_parse ORDER BY pk")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(actual, [Some(2), None, Some(1), Some(2), Some(1)]);
-    tx.rollback().unwrap();
-    assert_eq!(
-        db.scalar::<i64>("SELECT count(apart) FROM message_parse", [])
-            .unwrap(),
-        0
-    );
-}

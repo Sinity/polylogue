@@ -200,9 +200,8 @@ impl IndexWriterThread {
         }
     }
 
-    /// The transaction after which the index is an ordinary one: it starts
-    /// keeping each statement's `apart`, which the fill left unset, and
-    /// does what a fill nobody reads left to it. Whether a fill ran.
+    /// The transaction after which the index is an ordinary one. It does
+    /// what a fill nobody reads left to it. Whether a fill ran.
     fn finish_fill(
         &mut self,
         workers: Option<&FoldWorkers>,
@@ -211,32 +210,11 @@ impl IndexWriterThread {
         let steps = Steps::new(index, INDEX_WRITER, "index start");
         // Every batch has committed and only this thread writes, so what
         // the workers read holds below.
-        let started = std::time::Instant::now();
-        let apart = steps.step(
-            "apart read",
-            crate::index::file::IndexStart::recorded(index).and_then(|start| {
-                start
-                    .map(|_| session_rows::messages::statements_apart(index, workers))
-                    .transpose()
-            }),
-        )?;
         if let Some(workers) = workers {
             steps.step("read ahead", unread_fill::read_ahead(index, workers))?;
         }
         let tx = steps.step("begin", crate::unit::Unit::begin(index))?;
         let cleared = steps.step("clear start", crate::index::file::clear_start(&tx))?;
-        if let Some(apart) = apart {
-            steps.step(
-                "apart update",
-                session_rows::messages::mark_apart(&tx, &apart),
-            )?;
-            crate::log!(
-                info,
-                "writer: the filled index marks {} statements apart in {:.3} s",
-                apart.len(),
-                started.elapsed().as_secs_f64()
-            );
-        }
         steps.step("unread fill", unread_fill::finish(&tx))?;
         steps.step("commit", tx.commit())?;
         Ok(cleared)

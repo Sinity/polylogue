@@ -167,15 +167,35 @@ pub(crate) fn read_ahead(index: &Connection, workers: &super::parallel::FoldWork
     if missing_indexes(index)?.is_empty() {
         return Ok(());
     }
-    // The statements standing apart were found by reading `message`.
-    for table in ["event", "tool_call"] {
-        let ranges = crate::writer::key_ranges(index, table)?
+    for table in ["message", "event", "tool_call"] {
+        let ranges = key_ranges(index, table)?
             .into_iter()
             .map(|(first, last)| (table, first, last))
             .collect();
         workers.map(index, ranges, read)?;
     }
     Ok(())
+}
+
+/// Primary keys one read of a whole table covers at the end of a
+/// fill: a bounded share of the work for each worker.
+const KEYS: i64 = 65_536;
+
+/// The ranges of [`KEYS`] primary keys that hold rows of `table`. Keys of
+/// withdrawn rows leave gaps, which are sought over.
+fn key_ranges(conn: &Connection, table: &str) -> Result<Vec<(i64, i64)>> {
+    let mut ranges = Vec::new();
+    let mut next =
+        conn.scalar_optional::<i64>(&format!("SELECT pk FROM {table} ORDER BY pk LIMIT 1"), [])?;
+    while let Some(first) = next {
+        let last = first.saturating_add(KEYS - 1);
+        ranges.push((first, last));
+        next = conn.scalar_optional(
+            &format!("SELECT pk FROM {table} WHERE pk>?1 ORDER BY pk LIMIT 1"),
+            [last],
+        )?;
+    }
+    Ok(ranges)
 }
 
 fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
