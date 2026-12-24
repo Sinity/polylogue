@@ -41,10 +41,10 @@ A brief for continuing work lets its recipient recover the goal, the constraints
 
 **Fitting.** One fitter fits every form.
 - Figures (counts, totals) are computed over every candidate before fitting, so they do not depend on the budget.
-- Every entry has forms from its shortest (its line, with a short start of what it quotes) to its whole. Entries are taken on their shortest form, in order, into half the room, so a long first passage cannot crowd out the rest. Then all of them grow, one form at a time, each quoting twice as much as the last; what growth leaves takes further entries. An entry that does not fit is left out whole, the last of its section first.
+- Every entry has forms from its shortest (its line, with a short start of what it quotes) to its whole. Entries are taken on their shortest form, in order, into half the room, so a long first passage cannot crowd out the rest: the first eight of every section, then the first sixteen, and so on, so a long section leaves room for the start of those after it. Then all of them grow, one form at a time, each quoting twice as much as the last; what growth leaves takes further entries. An entry that does not fit is left out whole, the last of its section first.
 - What an entry's longer forms need is read only when the entry grows to show it.
 - The entry map counts whole, shortened and omitted entries of each section and names the line that reads them.
-- A section whose read failed or ran past its deadline renders "not available (reason)", never "none".
+- A section whose read failed or ran past its deadline renders "not available (reason)", never "none". Entries whose longer forms the deadline kept from being read stay on the form they have, and the entry map counts them.
 - **Stable prefixes:** section order is fixed, items within a section are ordered by a stable key, and the skill file comes first, so a later delivery to the same session adds a difference and earlier text keeps its prompt-cache reuse.
 - Large relevant documents are legitimate context; a table of contents is never mandatory.
 - No model calls.

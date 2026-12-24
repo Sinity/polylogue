@@ -159,6 +159,7 @@ impl super::fit::Entry for Record {
             text,
             refs: vec![self.reference.clone()],
             whole,
+            failed: false,
         }))
     }
 }
