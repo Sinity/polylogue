@@ -624,7 +624,7 @@ fn an_append_stored_before_a_crash_adds_nothing_after_the_restart() {
         let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
         let work = engine
             .capture
-            .compare_file(&found, facts, true, &mut Report::default())
+            .compare_file(&found, facts, true, false, &mut Report::default())
             .unwrap()
             .expect("the append is seen");
         // The engine ends at the lost answer, before the loop hears of it.
