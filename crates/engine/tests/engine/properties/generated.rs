@@ -8,10 +8,11 @@
 mod generate;
 mod oracle;
 
-use polylogue_model::{SessionId, bundle::Record};
-use polylogue_store::{Archive, Reader};
+use polylogue_model::SessionId;
+use polylogue_store::Archive;
 use polylogue_testkit::{
-    ClaudeHome, claude_assistant as assistant, claude_user as user, delete_index,
+    ClaudeHome, assert_references_hold, claude_assistant as assistant, claude_user as user,
+    delete_index, every_session, index_differences, search_index,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -85,54 +86,6 @@ fn corpus(shape: &Shape) -> Corpus {
         uuids,
         resumes,
     }
-}
-
-/// Built or kept current, the index names only rows it holds.
-fn assert_references_hold(reader: &Reader<'_>) {
-    assert_eq!(
-        reader
-            .query(
-                "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check",
-                &[]
-            )
-            .unwrap(),
-        Vec::<serde_json::Value>::new()
-    );
-}
-
-/// Everything a reader sees for every session, in session order.
-fn view(w: &ClaudeHome) -> Vec<Vec<Record>> {
-    let pool = w.reads();
-    let reader = pool.reader().unwrap();
-    assert_references_hold(&reader);
-    let ids = reader
-        .query("SELECT id FROM session ORDER BY id", &[])
-        .unwrap();
-    ids.iter()
-        .map(|row| {
-            let id = SessionId::parse(row["id"].as_str().unwrap()).unwrap();
-            polylogue_testkit::session_bundle(&reader, &id).unwrap()
-        })
-        .collect()
-}
-
-/// What the search indexes hold, by content rather than row id: their
-/// entries, and each term's entry and occurrence counts. A first build
-/// writes them after it composes and a live pass through the search queue;
-/// both must give the same index.
-fn search_index(w: &ClaudeHome) -> Vec<(String, Vec<String>)> {
-    let index = polylogue_store::paths::HomePaths::of(&w.root).index_db();
-    [
-        "search prose",
-        "search prose terms",
-        "search output_fts",
-        "search output_fts terms",
-    ]
-    .map(|name| {
-        let rows = polylogue_store::index_rows::rows(&index, name).unwrap();
-        (name.to_owned(), rows)
-    })
-    .into()
 }
 
 struct ArchiveInventory {
@@ -284,12 +237,7 @@ impl InFewPasses {
                 "composition, summaries and search are done"
             );
         }
-        polylogue_store::index_rows::compare(&in_few_passes, &w.index_db(), 5)
-            .unwrap()
-            .differences
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+        index_differences(&in_few_passes, &w.index_db())
     }
 }
 
@@ -356,18 +304,18 @@ proptest! {
         write_whole(&w, &c);
         let (mut e, _lock) = w.engine(64 << 20);
         prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
-        let first = view(&w);
+        let first = every_session(&w);
         let again = e.run_until_idle().unwrap();
         prop_assert_eq!(again.inputs_changed, 0);
         prop_assert_eq!(again.bytes_read, 0);
-        prop_assert_eq!(&view(&w), &first);
+        prop_assert_eq!(&every_session(&w), &first);
         let second = w.home.join(".claude/projects/-proj-copy");
         fs::create_dir_all(&second).unwrap();
         for (name, lines) in &c.files {
             fs::write(second.join(name), lines.concat()).unwrap();
         }
         prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
-        prop_assert_eq!(&view(&w), &first);
+        prop_assert_eq!(&every_session(&w), &first);
     }
 
     /// Split equals whole: any file cut after any line, run, then
@@ -376,7 +324,7 @@ proptest! {
     fn append_equivalence(s in shape(), pick in 0usize..8, cut in 0usize..8) {
         let c = corpus(&s);
         let whole_archive = run_all_at_once(&c);
-        let whole = view(&whole_archive);
+        let whole = every_session(&whole_archive);
         let whole_search = search_index(&whole_archive);
         prop_assert!(!whole_search[0].1.is_empty());
         let f = pick % c.files.len();
@@ -402,7 +350,7 @@ proptest! {
         let added = lines[k..].iter().map(String::len).sum::<usize>() as u64;
         prop_assert_eq!(pass.bytes_read, checked + added);
         prop_assert_eq!(pass.bytes_stored, added);
-        prop_assert_eq!(&view(&w), &whole);
+        prop_assert_eq!(&every_session(&w), &whole);
         drop((e, _lock));
         prop_assert_eq!(search_index(&w), whole_search);
     }
@@ -417,7 +365,7 @@ proptest! {
         chunk in prop::sample::select(vec![1u64, 97, 4096, 64 << 20]),
     ) {
         let c = corpus(&s);
-        let whole = view(&run_all_at_once(&c));
+        let whole = every_session(&run_all_at_once(&c));
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
@@ -429,7 +377,7 @@ proptest! {
         }
         settle(&e);
         drop((e, lock));
-        prop_assert_eq!(&view(&w), &whole);
+        prop_assert_eq!(&every_session(&w), &whole);
         prop_assert_eq!(differences_from_one_pass(&w, None), "");
     }
 
@@ -439,7 +387,7 @@ proptest! {
     fn rebuild_equivalence(s in shape(), files_gone in any::<bool>()) {
         let c = corpus(&s);
         let w = run_all_at_once(&c);
-        let before = view(&w);
+        let before = every_session(&w);
         let archive = archive_inventory(&w);
         if files_gone {
             for (name, _) in &c.files {
@@ -450,7 +398,7 @@ proptest! {
         let (mut e, lock) = w.engine(64 << 20);
         prop_assert!(e.run_until_idle().unwrap().errors.is_empty());
         drop((e, lock));
-        prop_assert_eq!(&view(&w), &before);
+        prop_assert_eq!(&every_session(&w), &before);
         let removed = if files_gone { c.files.len() } else { 0 };
         check_rebuild_archive(archive, archive_inventory(&w), removed)?;
     }
@@ -541,7 +489,7 @@ proptest! {
             }
             settle(&e);
         }
-        let whole = view(&at_once);
+        let whole = every_session(&at_once);
         let mut idx: Vec<usize> = (0..c.files.len()).collect();
         idx.sort_by_key(|i| (order[i % order.len()], *i));
         let w = ClaudeHome::new();
@@ -592,7 +540,7 @@ proptest! {
             settle(e);
         }
         drop(engine);
-        prop_assert_eq!(&view(&w), &whole);
+        prop_assert_eq!(&every_session(&w), &whole);
         let export = imported.map(|_| w.dir.path().join("account"));
         prop_assert_eq!(in_few_passes.differences(&w, export.as_deref()), "");
     }

@@ -186,24 +186,38 @@ impl Schedule {
         Self { chunk, steps }
     }
 
-    /// The files in reverse order, each in two pieces (a document whole)
-    /// with a store after each and a new engine between them. A file's
-    /// later contents are saved in their order, each stored.
+    /// The files in reverse order, each stored by an engine of its own; a
+    /// file's later contents are saved in their order, each stored.
+    pub fn reversed(files: &[File]) -> Self {
+        Self::last_first(files, false)
+    }
+
+    /// [`Schedule::reversed`], with each file's first contents (but a
+    /// document's) in two pieces, the first stored before the second is
+    /// written.
     pub fn in_pieces(files: &[File]) -> Self {
+        Self::last_first(files, true)
+    }
+
+    fn last_first(files: &[File], cut: bool) -> Self {
         let mut steps: Vec<ScheduleStep> = imports(files).rev().collect();
         for (file, f) in files.iter().enumerate().rev() {
             if is_export(f) || saved_before(files, file) {
                 continue;
             }
             let end = f.bytes.len();
-            if !is_document(f) {
+            let half = end / 2;
+            for end in (cut && !is_document(f))
+                .then_some(half)
+                .into_iter()
+                .chain([end])
+            {
                 steps.extend([
-                    ScheduleStep::Write { file, end: end / 2 },
+                    ScheduleStep::Write { file, end },
                     ScheduleStep::Store,
                     ScheduleStep::Restart,
                 ]);
             }
-            steps.extend([ScheduleStep::Write { file, end }, ScheduleStep::Store]);
             for (later, g) in files.iter().enumerate().skip(file + 1) {
                 if g.path == f.path {
                     steps.extend([ScheduleStep::Rewrite { file: later }, ScheduleStep::Store]);
@@ -214,6 +228,25 @@ impl Schedule {
             chunk: WHOLE_FILES,
             steps,
         }
+    }
+
+    /// Whether every contents of every file is stored whole and nothing
+    /// else is, so that the archive holds the same revisions of each input
+    /// as after [`Schedule::whole`].
+    pub fn stores_whole_contents(&self, files: &[File]) -> bool {
+        self.steps.iter().all(|step| match *step {
+            ScheduleStep::Write { file, end } => end == files[file].bytes.len(),
+            ScheduleStep::Rewrite { .. }
+            | ScheduleStep::Store
+            | ScheduleStep::Restart
+            | ScheduleStep::Rebuild
+            | ScheduleStep::FailsOnce
+            | ScheduleStep::Remove { .. }
+            | ScheduleStep::Import {
+                interrupted: false, ..
+            } => true,
+            _ => false,
+        })
     }
 }
 

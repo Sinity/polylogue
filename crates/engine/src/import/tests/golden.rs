@@ -4,25 +4,21 @@
 use super::*;
 use polylogue_sources::Support;
 use polylogue_store::index_rows;
-use polylogue_testkit::ClaudeHome;
+use polylogue_testkit::{ClaudeHome, index_differences, set_index_aside};
 
-/// Small enough that most inputs are read in several parts. Both builds use
-/// it: an event its reader gives no range, as Codex's
-/// `response_boundaries_unknown`, cites the part it was read in.
+/// Small enough that the first build reads most inputs in several parts;
+/// the second reads each whole.
 const PART: u64 = 256;
 
-/// Ends the engine once its summaries and search entries are written, and
-/// leaves its index at the returned path.
-fn close(engine: Engine, w: &ClaudeHome) -> PathBuf {
+/// Ends the engine once its summaries and search entries are written.
+fn close(engine: Engine, w: &ClaudeHome) {
     let report = engine.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     drop(engine);
-    let index = w.index_db();
     assert_eq!(
-        index_rows::pending(&index).unwrap(),
+        index_rows::pending(&w.index_db()).unwrap(),
         index_rows::Queued::default()
     );
-    index
 }
 
 /// The index built as each input was imported, and the one built from the
@@ -42,7 +38,7 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
         let mut cases: Vec<_> = cases.map(|case| case.unwrap().path()).collect();
         cases.sort();
         let w = ClaudeHome::new();
-        let imported = {
+        {
             let (mut engine, _lock) = engine(&w, PART);
             for case in &cases {
                 let recorded = std::fs::read_to_string(case.join("path")).unwrap();
@@ -79,22 +75,14 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
                 "every {} input is read",
                 origin.name
             );
-            close(engine, &w)
-        };
-        // The index, with its full-text files, makes way for the second.
-        let first = w.dir.path().join("first");
-        std::fs::rename(imported.parent().unwrap(), &first).unwrap();
-        let (mut engine, _lock) = engine(&w, PART);
+            close(engine, &w);
+        }
+        let first = set_index_aside(&w);
+        let (mut engine, _lock) = engine(&w, 64 << 20);
         let rebuilt = engine.run_until_idle().unwrap();
         assert!(rebuilt.errors.is_empty(), "{}: {rebuilt:?}", origin.name);
-        let second = close(engine, &w);
-        let compared =
-            index_rows::compare(&first.join(imported.file_name().unwrap()), &second, 5).unwrap();
-        let differences: String = compared
-            .differences
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        close(engine, &w);
+        let differences = index_differences(&first, &w.index_db());
         assert!(differences.is_empty(), "{}: {differences}", origin.name);
     }
     assert!(inputs > 90, "{inputs} golden inputs");

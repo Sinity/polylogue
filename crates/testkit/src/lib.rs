@@ -23,7 +23,10 @@ pub mod schedule;
 pub mod view;
 
 pub use activity::{Activity, File, Transcript};
-pub use bundle::session_bundle;
+pub use bundle::{
+    assert_references_hold, every_session, index_differences, search_index, session_bundle,
+    set_index_aside,
+};
 pub use claude_home::{
     ClaudeHome, claude_assistant, claude_file, claude_user, delete_index, install_empty_index,
 };

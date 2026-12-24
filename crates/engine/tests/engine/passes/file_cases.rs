@@ -2,7 +2,7 @@
 //! however it was cut, saved again or read, and after a rebuild.
 
 use super::{capture_file, chatgpt_conversation};
-use polylogue_model::{Message, SessionId};
+use polylogue_model::{Block, Message, SessionId};
 use polylogue_testkit::schedule::{EXPORTS, Schedule};
 use polylogue_testkit::{
     ClaudeHome, File, FileCase, Schedules, check, claude_assistant as assistant, claude_file,
@@ -261,7 +261,17 @@ fn tool_calls_of_codex_and_gemini_are_read_to_the_end_of_their_files() {
     };
 
     check_in_parts(&[long, short, gemini], 4 << 10, &|home| {
-        assert_eq!(shown(home, &format!("codex:{LONG}")), prompts);
+        let id = SessionId::parse(&format!("codex:{LONG}")).unwrap();
+        let mut messages = home.read(|reader| reader.messages(&id, false));
+        // The unknown item is a message that says what it is.
+        let unread = messages.pop().unwrap();
+        assert!(
+            matches!(&unread.blocks[..], [Block::Other { type_name, data }]
+                if type_name == "ghost_snapshot" && data["ghost_commit"]["id"] == "c1"),
+            "{unread:?}"
+        );
+        let texts: Vec<String> = messages.iter().map(Message::text).collect();
+        assert_eq!(texts, prompts);
         let unread = "SELECT count(*) AS n FROM parse_state WHERE state<>'parsed' OR waiting>0";
         assert_eq!(home.count(unread), 0);
         let furthest = "SELECT max(parsed_length) AS n FROM parse_state";
