@@ -695,12 +695,8 @@ fn normal_revision_of_an_undated_rubric_uses_its_own_request_time_and_slot() {
     assert_eq!(revised.root, original.root);
     assert_eq!(get(&conn, "undated").unwrap().unwrap().fact, original);
     assert_eq!(
-        crate::annotations::current_revisions::stored_heads(&conn, Entity::Annotation, "undated")
-            .unwrap(),
-        [Reference::Annotation(RevisionReference::exact(
-            "undated".into(),
-            outcome.id
-        ))]
+        head_ids(&conn, Entity::Annotation, "undated").unwrap(),
+        [outcome.id]
     );
 }
 

@@ -89,71 +89,44 @@ pub(crate) struct SavedQuerySnapshot {
     pub definitions: BTreeMap<String, Vec<CurrentSavedDefinition>>,
 }
 
-pub(crate) fn saved_definition(
+fn saved_definition(
     fact: &AnnotationFact,
     conflicts: &[Reference],
-) -> Result<Option<(String, CurrentSavedDefinition)>> {
-    if fact.kind != AnnotationKind::SavedQuery {
-        return Ok(None);
-    }
-    let name = fact
-        .key
-        .clone()
-        .ok_or_else(|| crate::StoreError::stored_data("saved definition has no name"))?;
-    let values::Value::SavedQuery(value) = fact
-        .validate()
-        .map_err(|error| crate::StoreError::stored_data(error.to_string()))?
-    else {
-        return Err(crate::StoreError::stored_data(
-            "saved definition has another value shape",
-        ));
-    };
-    Ok(Some((
-        name,
-        CurrentSavedDefinition {
-            reference: RevisionReference::exact(fact.root.clone(), fact.id.clone()),
-            value: *value,
-            conflicts: conflicts.to_vec(),
-        },
-    )))
+) -> Result<CurrentSavedDefinition> {
+    Ok(CurrentSavedDefinition {
+        reference: RevisionReference::exact(fact.root.clone(), fact.id.clone()),
+        value: *fact
+            .value_as::<values::SavedQuery>()
+            .map_err(StoreError::stored_data)?,
+        conflicts: conflicts.to_vec(),
+    })
 }
 
 /// Decode one current family without dropping forks that changed its name.
 /// A conflict carries every head, including those under a different key.
 pub(crate) fn saved_family(conn: &Connection, root: &str) -> Result<SavedQuerySnapshot> {
-    let heads = heads(
-        conn,
-        &Reference::Annotation(RevisionReference {
-            root: root.into(),
-            revision: None,
-        }),
-    )?;
-    let conflicts = if heads.len() > 1 {
-        heads.clone()
+    let heads = head_ids(conn, Entity::Annotation, root)?;
+    let conflicts: Vec<_> = if heads.len() > 1 {
+        heads
+            .iter()
+            .map(|id| Entity::Annotation.reference(root, Some(id)))
+            .collect()
     } else {
         Vec::new()
     };
     let mut definitions = SavedQuerySnapshot::default();
-    for reference in heads {
-        let Reference::Annotation(revision) = reference else {
-            return Err(crate::StoreError::stored_data(
-                "saved definition head is not an annotation",
-            ));
-        };
-        let id = revision
-            .revision
-            .as_ref()
-            .ok_or_else(|| crate::StoreError::stored_data("saved definition head is not exact"))?;
-        let row = get(conn, id)?.ok_or_else(|| {
-            StoreError::NotFound(Reference::Annotation(revision.clone()).to_string())
-        })?;
-        if let Some((name, definition)) = saved_definition(&row.fact, &conflicts)? {
-            definitions
-                .definitions
-                .entry(name)
-                .or_default()
-                .push(definition);
+    for id in heads {
+        let row = get(conn, &id)?.ok_or(StoreError::NotFound(id))?;
+        if row.fact.kind != AnnotationKind::SavedQuery {
+            continue;
         }
+        let definition = saved_definition(&row.fact, &conflicts)?;
+        // The kind requires a name, which `validate` has just checked.
+        definitions
+            .definitions
+            .entry(row.fact.key.unwrap_or_default())
+            .or_default()
+            .push(definition);
     }
     Ok(definitions)
 }
@@ -409,9 +382,7 @@ pub(crate) fn named_revision(
             });
         }
     };
-    saved_definition(&row.fact, &[])?
-        .map(|(_, definition)| definition)
-        .ok_or_else(|| StoreError::stored_data("numbered revision is not a saved query"))
+    saved_definition(&row.fact, &[])
 }
 
 impl crate::Reader<'_> {
@@ -468,8 +439,7 @@ impl crate::Reader<'_> {
         for SavedNameRow { key: name } in names {
             let current = named_current(conn, AnnotationKind::SavedQuery, &name)?;
             if let [row] = current.as_slice() {
-                let (_, definition) = saved_definition(&row.fact, &[])?
-                    .ok_or_else(|| StoreError::stored_data("dependent query has another kind"))?;
+                let definition = saved_definition(&row.fact, &[])?;
                 definitions.push(polylogue_model::saved_queries::DependentSavedQuery {
                     name,
                     revision: definition.reference,
@@ -495,8 +465,7 @@ impl crate::Reader<'_> {
         let mut revisions = Vec::new();
         let mut hashes = std::collections::BTreeSet::new();
         for (number, row) in rows {
-            let (_, definition) = saved_definition(&row.fact, &[])?
-                .ok_or_else(|| StoreError::stored_data("saved history contains another kind"))?;
+            let definition = saved_definition(&row.fact, &[])?;
             let hash = format!("query:{}", definition.value.hash);
             hashes.insert(hash.clone());
             revisions.push(SavedRevision {
