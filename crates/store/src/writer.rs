@@ -155,8 +155,6 @@ enum IndexWriterMessage {
     FinishSearch(SearchReply),
     /// How many sessions wait for their summaries.
     SummariesPending(SyncSender<Result<u64>>),
-    /// A file counts to store in place of the last one.
-    Counts(crate::read::FileCounts),
     /// Finished stages' rates to keep for later estimates.
     StageRuns(Vec<crate::activity::StageRun>),
     /// Catch-up has walked every input with nothing pending: the index's
@@ -1174,8 +1172,6 @@ struct OpenBatch {
     /// Replay can be interrupted unless the batch also carries a live write
     /// or a diagnosis which must survive cancellation.
     cancellable: bool,
-    /// Inputs whose parse positions become visible at the outer commit.
-    parsed: Vec<crate::read::completeness::ParsedInputs>,
     /// Priority before this transaction, restored if its units roll back.
     foreground_before: HashSet<i64>,
     started: std::time::Instant,
@@ -1211,7 +1207,6 @@ impl OpenBatch {
             },
             pending: None,
             cancellable: true,
-            parsed: Vec::new(),
             foreground_before,
             started,
             written: started,
@@ -1302,10 +1297,8 @@ impl IndexWriterThread {
             return;
         }
         let started = std::time::Instant::now();
-        let committed = self.files.counts.commit_parsing(&batch.parsed, || {
-            crate::fault::check("write.batch_commit", "")?;
-            Ok(self.index.execute_batch("COMMIT")?)
-        });
+        let committed = crate::fault::check("write.batch_commit", "")
+            .and_then(|()| Ok(self.index.execute_batch("COMMIT")?));
         match committed {
             Ok(()) => {
                 batch.publisher.resolve(PublicationOutcome::Visible);
@@ -1644,7 +1637,6 @@ impl IndexWriterThread {
         let mut flushes = Vec::new();
         let mut summarize_waits = Vec::new();
         let mut pending_counts = Vec::new();
-        let mut counts_cache = Vec::new();
         let mut stage_runs = Vec::new();
         let mut filled = false;
         let mut recomputes = Vec::new();
@@ -1853,10 +1845,6 @@ impl IndexWriterThread {
                 }
                 IndexWriterMessage::SummariesPending(reply) => {
                     pending_counts.push(reply);
-                    false
-                }
-                IndexWriterMessage::Counts(counts) => {
-                    counts_cache.push(counts);
                     false
                 }
                 IndexWriterMessage::StageRuns(runs) => {
@@ -2189,12 +2177,6 @@ impl IndexWriterThread {
                 }
                 // The unit has already settled independently of the waiter.
                 reply.send(result).ok();
-            }
-            if let Some(counts) = counts_cache.drain(..).next_back()
-                && let Err(error) =
-                    crate::run_state::record_counts(&self.location.paths.run_state(), &counts)
-            {
-                crate::log!(warning, "writer: file counts: {error}");
             }
             if !stage_runs.is_empty() {
                 let runs = std::mem::take(&mut stage_runs);
@@ -2921,7 +2903,6 @@ impl IndexWriterThread {
             &mut parses::ChangedNames,
         ) -> Result<()>,
     ) -> Result<(u64, std::time::Duration)> {
-        let scope = self.location.scope_token().ok();
         let mut meter = record::WorkMeter::parse(&self.index);
         let appends_from = record::append_cost::Counters::now(&self.index);
         let started = std::time::Instant::now();
@@ -2932,7 +2913,6 @@ impl IndexWriterThread {
         let archive = self.archive_reads.unchecked_transaction()?;
         preflight(&tx, &archive)?;
         self.consult(&tx, &archive, ArchiveSchema::Inputs)?;
-        let previous = crate::read::completeness::parsing_commit(&tx)?;
         let counter = bump_counter(&tx)?;
         let composes = crate::summary::unread_fill::composes(&tx)?;
         let mut unit = rows::Pending {
@@ -2959,12 +2939,6 @@ impl IndexWriterThread {
         if let Some(input) = reparsed {
             crate::fault::check("reparse.commit", input)?;
         }
-        let parsed = scope.map(|scope| crate::read::completeness::ParsedInputs {
-            scope,
-            before: previous,
-            through: counter,
-            inputs: inputs.iter().map(|&input| input.to_owned()).collect(),
-        });
         let commit_time = if reparsed.is_none() || self.batch.is_some() {
             tx.release_into_batch()?;
             let batch = self.batch.get_or_insert_with(|| {
@@ -2983,16 +2957,13 @@ impl IndexWriterThread {
             } else {
                 batch.pending = Some(unit);
             }
-            batch.parsed.extend(parsed);
             std::time::Duration::ZERO
         } else {
             meter.composing();
             let foreground = unit.finish(&tx, &mut meter.messages, &self.foreground_summaries)?;
             meter.composed();
             let started = std::time::Instant::now();
-            self.files
-                .counts
-                .commit_parsing(parsed.as_slice(), || tx.commit())?;
+            tx.commit()?;
             self.foreground_summaries.extend(foreground);
             started.elapsed()
         };

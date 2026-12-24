@@ -1426,7 +1426,7 @@ fn rows_page<'daemon>(
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
-    let current = !polylogue_model::missing::degrades(&missing);
+    let current = missing.is_empty();
     crate::daemon::query::with_ranking(
         &reader,
         &d.warm,

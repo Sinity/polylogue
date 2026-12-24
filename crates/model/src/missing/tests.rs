@@ -33,8 +33,8 @@ fn every_kind_has_one_plain_sentence() {
             "watched folders are still being checked for new files since the start; files not reached yet are not in this reply",
         ),
         (
-            Missing::new(CountFromPreviousRun),
-            "the file counts are from before the restart; this run's count is still being made",
+            Missing::new(FilesBeingCounted),
+            "stored files are still being counted; more files than this reply names can be waiting to be parsed",
         ),
         (
             left(Missing::counted(SessionDetails, 9_400, false), [300, 420]),
@@ -81,17 +81,6 @@ fn every_kind_has_one_plain_sentence() {
     ] {
         assert!(!words.contains(jargon), "{jargon} in {words}");
     }
-}
-
-#[test]
-fn only_the_previous_run_count_is_a_note() {
-    let note = Missing::new(MissingKind::CountFromPreviousRun);
-    let gap = Missing::files(MissingKind::FilesNotRead, "codex", 3);
-    assert!(!degrades(std::slice::from_ref(&note)));
-    assert!(degrades(&[note.clone(), gap.clone()]));
-    let (missing, notes) = sentences(&[note.clone(), gap.clone()]);
-    assert_eq!(missing, vec![gap.sentence()]);
-    assert_eq!(notes, vec![note.sentence()]);
 }
 
 #[test]
@@ -171,9 +160,9 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
         ]
     );
 
-    // Before this run has counted the files, and before the walk has read
-    // a page, the fill is still said.
-    let said: Vec<String> = folded(vec![Missing::new(CountFromPreviousRun)], Some(None))
+    // While the files are being counted, and before the walk has read a
+    // page, the fill alone is said.
+    let said: Vec<String> = folded(vec![Missing::new(FilesBeingCounted)], Some(None))
         .iter()
         .map(Missing::sentence)
         .collect();
@@ -181,7 +170,6 @@ fn a_reply_folds_the_files_of_every_origin_into_one_item() {
         said,
         [
             "the index is being filled from the stored files, newest first: this reply covers only the part indexed so far",
-            "the file counts are from before the restart; this run's count is still being made",
         ]
     );
     assert!(folded(Vec::new(), None).is_empty());

@@ -69,9 +69,8 @@ fn another_index_follows_the_existing_archive_writer() {
             .filter(|item| item.origin.is_some())
             .collect::<Vec<_>>()
     };
-    let current_counts = files(selected.missing(&contracts).unwrap());
     assert_eq!(
-        current_counts,
+        files(selected.missing(&contracts, None).unwrap()),
         [Missing::files(
             MissingKind::FilesReadAgain,
             "claude-code",
@@ -79,12 +78,8 @@ fn another_index_follows_the_existing_archive_writer() {
         )]
     );
     assert_eq!(
-        files(reader.missing(&contracts).unwrap()),
+        files(reader.missing(&contracts, None).unwrap()),
         [Missing::files(MissingKind::FilesNotRead, "claude-code", 2)]
-    );
-    assert_eq!(
-        files(selected.missing_during_catch_up(&contracts).unwrap()),
-        current_counts
     );
     drop(reader);
 

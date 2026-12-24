@@ -182,8 +182,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
 }
 
 /// A changed `parse` group starts an empty index: every group but `base`
-/// and `capture_facts` depends on it, and dropping its tables would free
-/// most of the index's pages one by one. The open path leaves the file as
+/// depends on it, and dropping its tables would free most of the index's pages one by one. The open path leaves the file as
 /// it was, every row and identity in place.
 #[test]
 fn a_changed_parse_group_starts_the_index_empty_and_leaves_the_file_alone() {

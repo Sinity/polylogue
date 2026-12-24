@@ -231,7 +231,7 @@ pub(crate) fn measure(
 ) -> Vec<Measured> {
     use polylogue_store::read::FileState;
     let mut measured = Vec::new();
-    if let Some(files) = files.filter(|files| !files.from_previous_run) {
+    if let Some(files) = files.filter(|files| !files.counting) {
         let (mut read_bytes, mut files_pending, mut bytes_pending) = (0_u64, 0_u64, 0_u64);
         let mut hooks_pending = 0_u64;
         for count in &files.counts {

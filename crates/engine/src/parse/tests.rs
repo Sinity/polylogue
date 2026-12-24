@@ -163,7 +163,7 @@ fn raw_only_capture_keeps_bytes_without_inventing_a_parser_checkpoint_or_parsing
         let rows = reader.query("SELECT count(*) AS n FROM parse_state p JOIN input_key i ON i.pk=p.input_pk WHERE i.id=?1", &[polylogue_store::read::SqlValue::Text(input)]).unwrap();
         assert_eq!(rows[0]["n"], 0);
         let contracts = crate::parser_contracts();
-        let missing = reader.missing(&contracts).unwrap();
+        let missing = reader.missing(&contracts, None).unwrap();
         assert!(
             missing.iter().all(|item| item.origin.is_none()),
             "{missing:?}"
@@ -1110,7 +1110,7 @@ fn an_invalid_marker_is_counted_without_losing_the_next_note() {
             .any(|error| error.to_string().contains("unsupported marker setting")),
         "{report:?}"
     );
-    assert_eq!(home.read(|reader| reader.status(&[])).unapplied_markers, 1);
+    assert_eq!(home.read(|reader| reader.status()).unapplied_markers, 1);
     assert_eq!(
         home.count(
             "SELECT count(*) AS n FROM authored.annotation WHERE kind='note' AND via='markup'"

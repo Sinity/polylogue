@@ -386,12 +386,8 @@ fn write_out_keeps_the_earlier_failure_status() {
 }
 
 #[test]
-fn write_out_installs_a_completed_read_while_file_counts_are_from_the_previous_run() {
+fn write_out_of_a_read_with_missing_work_is_degraded() {
     use polylogue_model::missing::{Missing, MissingKind};
-    let mut header = begin();
-    header["snapshot"]["missing"] =
-        serde_json::to_value([Missing::new(MissingKind::CountFromPreviousRun)]).unwrap();
-    assert_eq!(write_with_snapshot(header), 0);
     let mut header = begin();
     header["snapshot"]["missing"] =
         serde_json::to_value([Missing::counted(MissingKind::SearchText, 3, false)]).unwrap();

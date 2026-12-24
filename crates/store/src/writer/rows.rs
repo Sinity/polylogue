@@ -259,8 +259,7 @@ impl Pending {
         }
         crate::places::compose(tx, &std::mem::take(&mut touched.directories))?;
         super::session_rows::fold_order(tx, touched)?;
-        super::session_rows::validate_sparse(tx, touched)?;
-        crate::meta_set(tx, "parsing_position", touched.counter)
+        super::session_rows::validate_sparse(tx, touched)
     }
 
     pub fn merge(&mut self, unit: Self) {

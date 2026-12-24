@@ -65,14 +65,8 @@ struct Snapshot {
 impl Snapshot {
     /// Each part is read in a read of its own (the reader restarts between
     /// them), so no read is held for longer than one part takes. Each part
-    /// shows at least the `commits_read` commits. With `earlier` file counts
-    /// the stored files are not counted: those stand in.
-    fn read(
-        d: &Daemon,
-        reader: &polylogue_store::Reader<'_>,
-        commits_read: u64,
-        earlier: Option<polylogue_store::read::FileCounts>,
-    ) -> Self {
+    /// shows at least the `commits_read` commits.
+    fn read(d: &Daemon, reader: &polylogue_store::Reader<'_>, commits_read: u64) -> Self {
         let read_at = d.clock.now();
         let now = read_at.as_millisecond();
         let contracts = polylogue_engine::parser_contracts();
@@ -85,27 +79,16 @@ impl Snapshot {
             }
         };
         let scope = reader.scope_token();
-        // Measures the counts once; the file counts reuse it.
-        let missing = if earlier.is_some() {
-            reader.missing_and_summaries_due_before_counting(&contracts)
-        } else {
-            reader.missing_and_summaries_due(&contracts)
+        let summaries_due = reader.summaries_due();
+        let (missing, summaries_due) = match (reader.missing(&contracts, None), summaries_due) {
+            (Ok(missing), Ok(due)) => (Ok(missing), due),
+            (Err(error), _) | (_, Err(error)) => (Err(error), Vec::new()),
         };
-        let (missing, summaries_due) = match missing {
-            Ok(now) => (Ok(now.missing), now.summaries_due),
-            Err(error) => (Err(error), Vec::new()),
-        };
-        let counting = earlier.is_none();
-        let files = earlier.map_or_else(|| reader.file_counts(&contracts).map_err(text), Ok);
+        let files = reader.file_counts(&contracts).map_err(text);
         restart();
         let missing_context = crate::hook::missing_context(reader).ok();
         restart();
-        let store = if counting {
-            reader.status(&contracts)
-        } else {
-            reader.status_before_counting()
-        }
-        .map_err(text);
+        let store = reader.status().map_err(text);
         restart();
         let notices = crate::notices::recent(reader, now).map_err(text);
         let running = reader.running_candidates(now).map_err(text);
@@ -175,14 +158,6 @@ impl Snapshot {
             missing,
         }
     }
-
-    /// Whether its files were counted, not taken from the run before.
-    fn counted(&self) -> bool {
-        !self
-            .files
-            .as_ref()
-            .is_ok_and(|files| files.from_previous_run)
-    }
 }
 
 /// The latest [`Snapshot`], or since when there is none.
@@ -209,7 +184,10 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
     missing.iter().any(|item| {
         matches!(
             item.kind,
-            MissingKind::FilesNotRead | MissingKind::FilesReadAgain | MissingKind::IndexBuilding
+            MissingKind::FilesNotRead
+                | MissingKind::FilesReadAgain
+                | MissingKind::FilesBeingCounted
+                | MissingKind::IndexBuilding
         )
     })
 }
@@ -217,12 +195,11 @@ fn shows_catch_up(missing: &[Missing]) -> bool {
 /// Whether stored files are still being read, as `reader`'s own snapshot
 /// shows it rather than the cached status snapshot: what a decision that
 /// acts on it reads (closing deliveries, resuming, starting another
-/// instance). The count it reads advances from the last one by the inputs
-/// captured or parsed since, so it costs about what those changes cost. A
-/// counts that cannot be read counts as catching up, which defers the act.
+/// instance). Counts that cannot be read count as catching up, which defers
+/// the act.
 pub(crate) fn catching_up_in(reader: &polylogue_store::Reader<'_>) -> bool {
     reader
-        .missing(&polylogue_engine::parser_contracts())
+        .missing(&polylogue_engine::parser_contracts(), None)
         .map_or(true, |missing| shows_catch_up(&missing))
 }
 
@@ -240,40 +217,9 @@ impl Default for StatusSnapshot {
 }
 
 impl StatusSnapshot {
-    /// After a start, publishes the figures with the file counts the last run
-    /// stored, marked as such. Counting every stored file reads its rows from
-    /// a cold cache, for minutes on a large archive, and status would have no
-    /// figures until then. Does nothing once a snapshot is read, or when no
-    /// counts are stored.
-    pub(crate) fn show_before_counting(
-        &self,
-        d: &Daemon,
-        reader: &polylogue_store::Reader<'_>,
-        commits_read: u64,
-    ) {
-        if !matches!(
-            self.latest(),
-            LatestSnapshot::NotRead(crate::protocol::status::NotReadSince::Start)
-        ) {
-            return;
-        }
-        let Some(earlier) = reader
-            .stored_file_counts()
-            .ok()
-            .filter(|files| files.from_previous_run)
-        else {
-            return;
-        };
-        let snapshot = Snapshot::read(d, reader, commits_read, Some(earlier));
-        *self.latest.locked() = LatestSnapshot::Read(std::sync::Arc::new(snapshot));
-        d.status.changed();
-    }
-
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap. The file counts go to the run state beside the index when they
-    /// changed, so the next start can show them before its own count; the
-    /// finished stages go to `stage_run`, and the stored runs come back for
+    /// the swap. The finished stages go to `stage_run`, and the stored runs come back for
     /// estimates.
     pub(crate) fn refresh(
         &self,
@@ -282,16 +228,7 @@ impl StatusSnapshot {
         commits_read: u64,
     ) {
         let started = std::time::Instant::now();
-        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read, None));
-        let previous = match &*self.latest.locked() {
-            LatestSnapshot::Read(previous) => previous.files.clone().ok(),
-            LatestSnapshot::NotRead(_) => None,
-        };
-        if let Ok(files) = &snapshot.files
-            && previous.as_ref() != Some(files)
-        {
-            d.writer().record_file_counts(files.clone());
-        }
+        let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
         let runs = polylogue_store::activity::take_finished_runs();
         if !runs.is_empty() {
             d.writer().record_stage_runs(runs);
@@ -346,15 +283,15 @@ impl StatusSnapshot {
     /// an updated reader, an index being filled, or sessions put together
     /// again. Assumed until a snapshot says otherwise. A live file's new
     /// lines are not this. The snapshot can be up to [`REFRESH_GAP`] and a
-    /// read old, and is assumed while the files are not counted: this is for display and for planning; a decision that acts on
-    /// it reads [`catching_up_in`] instead.
+    /// read old: this is for display and for planning; a decision that acts
+    /// on it reads [`catching_up_in`] instead.
     pub(crate) fn catching_up(&self) -> bool {
         match self.latest() {
-            LatestSnapshot::Read(snapshot) if snapshot.counted() => snapshot
+            LatestSnapshot::Read(snapshot) => snapshot
                 .missing
                 .as_ref()
                 .map_or(true, |missing| shows_catch_up(missing)),
-            LatestSnapshot::Read(_) | LatestSnapshot::NotRead(_) => true,
+            LatestSnapshot::NotRead(_) => true,
         }
     }
 
@@ -372,11 +309,10 @@ impl StatusSnapshot {
         d.status.changed();
     }
 
-    /// Whether a snapshot with this run's file counts has been read since the
-    /// daemon started or the index was last replaced.
+    /// Whether a snapshot has been read since the daemon started or the index was last replaced.
     #[cfg(test)]
     pub(crate) fn is_read(&self) -> bool {
-        matches!(self.latest(), LatestSnapshot::Read(snapshot) if snapshot.counted())
+        matches!(self.latest(), LatestSnapshot::Read(_))
     }
 
     fn latest(&self) -> LatestSnapshot {
@@ -483,7 +419,7 @@ fn with_stage_time_left(missing: &mut [Missing], stages: &[Stage]) {
         .iter_mut()
         .filter(|item| item.left_seconds.is_none())
     {
-        if let Some(stage) = item.stage().and_then(|name| find(stages, name)) {
+        if let Some(stage) = find(stages, item.stage()) {
             item.left_seconds = stage.left_seconds;
         }
     }
@@ -724,11 +660,8 @@ fn compose(
             && status.loop_status.capture_stalled.is_none()
             && snapshot.missing.is_ok()
             && status.store.is_some()
-            && status
-                .files
-                .as_ref()
-                .is_some_and(|files| !files.from_previous_run)
-            && !polylogue_model::missing::degrades(&missing);
+            && status.files.is_some()
+            && missing.is_empty();
         status.caught_up = settled && snapshot.commits_read >= d.writer().commits_made();
         status.caught_up_recently = settled
             && !status.caught_up
@@ -892,14 +825,14 @@ fn finish(
                     .is_some_and(|worker| worker.problem(&thread.name).is_some())
         });
     }
-    let (gaps, notes) = polylogue_model::missing::sentences(&headline::said_missing(&status));
-    problems.extend(gaps);
+    problems.extend(polylogue_model::missing::sentences(
+        &headline::said_missing(&status),
+    ));
     let mut answer = if problems.is_empty() {
         command_surface::Answer::ok(status)
     } else {
         command_surface::Answer::degraded(status, problems)
     };
-    answer.envelope.notes.extend(notes);
     if let Some(sources) = answer.value().and_then(|status| status.sources.as_ref()) {
         let mut source_notes = Vec::new();
         if sources.drive_authorization_needed {
