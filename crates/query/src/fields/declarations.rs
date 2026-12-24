@@ -1192,7 +1192,7 @@ macro_rules! polylogue_field_declarations {
             SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
                 => Rule::NONE.custom(custom::session_id).sql("{r}.parent_id"),
             SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)
-                => Rule::NONE.custom(custom::link_child).sql("{r}.child_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.child_id"),
             SessionLinksPending = f(SessionLinks, "pending", Bool, "the parent is not in the archive")
                 => Rule::NONE.sql("(NOT EXISTS (SELECT 1 FROM session lp WHERE lp.id = {r}.parent_id))"),
             SessionLinksEvidence = f(

@@ -1049,13 +1049,6 @@ pub(crate) fn session_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
     Ok(c.session_reference(&id, "id", &x.value()?, false))
 }
 
-/// Compares the child's own row: for a child that is not in the archive
-/// neither the condition nor its NOT matches.
-pub(crate) fn link_child(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    let id = x.scope.a.expand("{r}c.id");
-    Ok(c.session_reference(&id, "id", &x.value()?, false))
-}
-
 /// A note about the reference; a bare session ID is a `session:` reference.
 pub(crate) fn annotation_about(
     c: &mut Compiler<'_>,

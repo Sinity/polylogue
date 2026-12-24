@@ -436,7 +436,7 @@ fn combined_words_give_each_row_its_snippet() {
 
 /// `kid` is in the archive, `gone` is only named by its link.
 #[test]
-fn a_link_to_an_absent_child_meets_no_condition_on_the_child() {
+fn a_link_names_its_child_whether_or_not_it_is_in_the_archive() {
     use polylogue_model::{LinkKind, Session, SessionId, SessionKind};
     use polylogue_store::fixture::writer::{link, prompt_in};
     let mut w = WriterArchive::new();
@@ -450,33 +450,26 @@ fn a_link_to_an_absent_child_meets_no_condition_on_the_child() {
             vec![prompt_in(id, &format!("{id}-p"), 1_000)],
         );
     }
-    let kid = || Cells(json!([{"child": "claude-code:kid"}]));
+    let to = |child: &str| json!({"child": child, "reason": null});
+    let (gone, kid) = (to("claude-code:gone"), to("claude-code:kid"));
     check(
         &w,
         &[
+            ("session_links", Cells(json!([gone, kid]))),
             (
-                "session_links | group by child | sort by child",
-                Cells(json!([{"child": "claude-code:gone"}, {"child": "claude-code:kid"}])),
+                "session_links where child:claude-code:kid",
+                Cells(json!([kid])),
             ),
             (
-                "session_links where child:claude-code:kid | group by child",
-                kid(),
+                "session_links where NOT child:claude-code:kid",
+                Cells(json!([gone])),
             ),
-            // The condition reads the child session, which `gone` has not:
-            // unknown, so NOT leaves its link out too.
+            // A condition takes the ID of a session in the archive: no row
+            // meets one on any other ID, and every row meets its NOT.
+            ("session_links where child:claude-code:gone", Ids(&[])),
             (
-                "session_links where NOT child:claude-code:kid | group by child",
-                Ids(&[]),
-            ),
-            // No session has this ID, so no row meets the condition and
-            // each link with a known child meets its NOT.
-            (
-                "session_links where child:claude-code:gone | group by child",
-                Ids(&[]),
-            ),
-            (
-                "session_links where NOT child:claude-code:gone | group by child",
-                kid(),
+                "session_links where NOT child:claude-code:gone",
+                Cells(json!([gone, kid])),
             ),
         ],
     );

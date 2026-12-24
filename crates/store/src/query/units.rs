@@ -510,6 +510,18 @@ pub(crate) fn in_query_archive(unit: Unit) -> bool {
     matches!(unit, Unit::Queries | Unit::Runs)
 }
 
+/// Whether NULL is a value of this part of a row's identity. The writer
+/// keeps one link for each reason, branch point and spawning call, none
+/// included. Any other part is always known: without it two rows could be
+/// taken for one.
+pub(crate) fn none_identifies(unit: Unit, part: usize) -> bool {
+    unit == Unit::SessionLinks
+        && matches!(
+            spec(unit).identity[part],
+            "{r}.reason" | "{r}.branch_point" | "{r}.spawning_call"
+        )
+}
+
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]
 }
