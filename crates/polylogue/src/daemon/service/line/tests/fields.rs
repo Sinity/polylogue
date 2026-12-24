@@ -270,7 +270,7 @@ fn the_next_page_of_a_listing_keeps_the_asked_columns() {
         &d,
         agent("codex"),
         "fill",
-        json!({"steps":[{"verb":"fill","answers":[answer("s1", "yes"), answer("s2", "no")]}]}),
+        json!({"steps":[{"verb":"fill","lines":lines(json!([answer("s1", "yes"), answer("s2", "no")]))}]}),
     );
     // The query names no asked field: only the listing's columns do.
     let page = |cursor: Option<&str>| {
