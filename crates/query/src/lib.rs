@@ -2,6 +2,7 @@
 //! read is a query, the columns it shows and the format it is printed in.
 //! Parsing and binding produce a typed Plan. Store alone lowers and executes it.
 
+pub mod asked;
 pub mod ast;
 pub mod bound;
 pub mod catalog;
@@ -14,6 +15,7 @@ pub mod parse;
 pub mod plan;
 pub mod predicate;
 mod reads;
+mod sample;
 pub mod search;
 pub mod selection;
 pub mod time;

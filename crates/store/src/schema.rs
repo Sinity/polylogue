@@ -163,6 +163,21 @@ CREATE INDEX delivery_chat ON delivery(at, id) WHERE chat IS NOT NULL;",
         "DROP TABLE chat_action_event;
 DROP TABLE chat_action_attachment;
 DROP TABLE chat_action;",
+        // Every current answer by field and row, derived from the `value`
+        // annotations in the transaction that writes them
+        // (`annotations::fields`). No such annotation is older than this
+        // table, so it starts empty. `origin_json` names the program and the
+        // inputs of a result whose rows came from outside.
+        "CREATE TABLE value_cell (
+  field      TEXT NOT NULL,
+  target     TEXT NOT NULL,
+  annotation TEXT NOT NULL REFERENCES annotation(id),
+  author     TEXT NOT NULL,
+  state      TEXT NOT NULL,
+  value      ANY,
+  PRIMARY KEY (field, target, annotation)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE saved_result ADD COLUMN origin_json TEXT;",
     ],
     conversions: &[
         Conversion {

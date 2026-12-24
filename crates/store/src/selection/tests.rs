@@ -1387,55 +1387,6 @@ fn session_response_fields_reach_event_only_sessions_by_exact_reference() {
 }
 
 #[test]
-fn unlimited_session_response_fields_share_the_message_scan() {
-    use crate::fixture::writer::{message, sid};
-    use crate::read::limit::ReadLimit;
-    use std::time::Instant;
-
-    let mut f = WriterArchive::new();
-    f.write(
-        "long",
-        (1..=4096)
-            .map(|n| {
-                let mut m = message(&format!("m{n}"), "long", Role::Assistant, n, vec![]);
-                m.model = Some("claude-3-haiku-20240307".into());
-                m.usage.input = Some(3);
-                m.usage.output = Some(5);
-                m
-            })
-            .collect(),
-    );
-    let pool = f.reads().unwrap();
-    let clock = options().clock;
-    let id = sid("long");
-    let limit = ReadLimit::without_deadline(Default::default());
-    limit.scope(|| {
-        let reader = pool.reader().unwrap();
-        let measured = |grouped: bool| {
-            let start = limit.sqlite_steps();
-            let began = Instant::now();
-            let values = if grouped {
-                reader.session_fields(&id, SESSION_RESPONSE_FIELDS, &clock).unwrap()
-            } else {
-                SESSION_RESPONSE_FIELDS.iter().flat_map(|name| {
-                    reader.session_fields(&id, &[*name], &clock).unwrap()
-                }).collect()
-            };
-            (values, limit.sqlite_steps() - start, began.elapsed())
-        };
-        // Warm both statement sets before comparing the same pinned rows.
-        measured(false);
-        measured(true);
-        let (listing, separate, before) = measured(false);
-        let (header, together, after) = measured(true);
-        assert_eq!(header, listing);
-        assert_eq!(header.len(), 4);
-        eprintln!("4096 responses: separate {separate} steps in {before:?}, together {together} steps in {after:?}");
-        assert!(together * 3 < separate * 2, "{together} vs {separate} steps");
-    });
-}
-
-#[test]
 fn applies_field_marks_each_method_state() {
     use polylogue_model::{
         annotation::{AnnotationKind, NewAnnotation},

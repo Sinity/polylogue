@@ -200,6 +200,11 @@ The archive files, each written by exactly one writer
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
 | `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
 
+On btrfs a new home has copy-on-write off, which also turns the file system's
+checksums off: segments and `inputs.db` are read against the hashes they are
+named by, and the index can be computed again. `authored.db` alone is created
+with copy-on-write on, because nothing else would notice a changed byte in it.
+
 Each archive file has its own commit counter (meta `commit_number`), raised
 once by each committed transaction; every row records the number of the
 transaction that wrote it. No transaction writes two files. Where one action
@@ -658,9 +663,10 @@ open path does only that work:
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
 | `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
+| `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
-| `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to | `parse` |
+| `capture_facts` | inputs' activity order, each archived chain beside how far it is parsed with totals of those rows, side files and the sessions they belong to, import members | `parse` |
 
 What a change costs:
 

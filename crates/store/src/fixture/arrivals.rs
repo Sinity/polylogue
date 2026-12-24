@@ -260,7 +260,7 @@ pub struct Header {
     pub title: Option<u8>,
     /// The session records the copy as its alias.
     pub records_copy: bool,
-    /// The session ran in the directory a repository lookup can state.
+    /// The session ran in the directory a statement can place.
     pub in_directory: bool,
 }
 
@@ -836,41 +836,27 @@ pub fn reading(
         }
     }));
     let repositories = part.repository.iter();
-    output.repo_lookups.extend(
-        repositories.map(|remote| polylogue_model::batch::RepoLookup {
-            path: "/work/project".into(),
-            remote: Some(format!("https://example.invalid/remote-{remote}")),
-            root_commits: vec![format!("{remote:040}")],
-        }),
-    );
+    output.directories.extend(repositories.map(|remote| {
+        super::writer::checkout(
+            "/work/project",
+            Some(&format!("https://example.invalid/remote-{remote}")),
+            &[&format!("{remote:040}")],
+        )
+    }));
     step.counts =
         counts((read_whole + part.turns.len() + filler.len() + part.documents.len()) as u64);
     read
 }
 
-/// A part as an export's callbacks deliver it: the container's header, then
+/// A part as an export's parse delivers it: the container's header, then
 /// the part as one item of it.
 pub fn delivered(mut item: ParsePart) -> Vec<ParsePart> {
-    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
     let mut header = ParsePart::new(Output::default(), RecordCounts::default(), 0..0, false);
     header.parse_version = item.parse_version.clone();
-    header.reset = true;
-    header
-        .seal_export(
-            0,
-            ExportDeliverySource::ContainerHeader,
-            ExportDelivery::seed(),
-        )
-        .unwrap();
+    header.delivery = Some(0);
     // An item moves no byte cursor: the container's end does.
-    item.reset = false;
     (item.start, item.parsed_upto, item.at_end) = (0, 0, false);
-    item.seal_export(
-        1,
-        ExportDeliverySource::Item { start: 0, end: 100 },
-        header.delivery.as_ref().unwrap().prefix_hash,
-    )
-    .unwrap();
+    (item.reset, item.delivery) = (false, Some(1));
     vec![header, item]
 }
 

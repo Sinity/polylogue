@@ -36,7 +36,6 @@ pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
-mod export_cursor;
 pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
@@ -71,7 +70,7 @@ pub mod read;
 pub mod reference;
 mod resident;
 pub use resident::{Prepared, ResidentOrder, ResidentSummary, ResidentView};
-mod repo_lookup;
+mod places;
 pub mod requests;
 pub(crate) mod row;
 pub mod schema;

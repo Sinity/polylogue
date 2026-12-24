@@ -205,6 +205,16 @@ const SESSION_HAS_NAMES: [&str; 8] = [
 ];
 const MESSAGE_HAS_NAMES: [&str; 4] = ["thinking", "tool_calls", "attachments", "code"];
 pub const LIVE_STATES: &[&str] = polylogue_model::live::LiveState::NAMES;
+/// How an annotation stands, from the first that applies.
+pub const STANDINGS: [&str; 6] = [
+    "withdrawn",
+    "replaced",
+    "rejected",
+    "challenged",
+    "undermined",
+    "stands",
+];
+
 /// The query value for a session with no current outcome annotation.
 pub const NO_SESSION_OUTCOME: &str = "none";
 pub const SESSION_OUTCOMES: &[&str] = &{
@@ -249,12 +259,19 @@ macro_rules! fields {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum FieldId {
             $($(#[$doc])* $id,)*
+            /// A field defined in the archive.
+            Asked(crate::asked::Asked),
         }
+        #[derive(Clone, Copy)]
+        enum DeclaredOrder { $($id,)* }
         impl FieldId {
             pub const ALL: &'static [FieldId] = &[$(FieldId::$id,)*];
             /// This field's one declaration.
             pub fn declaration(self) -> &'static Field {
-                &FIELDS[self as usize]
+                match self {
+                    $(FieldId::$id => &FIELDS[DeclaredOrder::$id as usize],)*
+                    FieldId::Asked(asked) => asked.declaration(),
+                }
             }
         }
         pub static FIELDS: &[Field] = &[$($declaration,)*];

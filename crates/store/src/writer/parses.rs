@@ -51,6 +51,8 @@ pub(crate) struct ChangedNames {
     /// both state; restating a stored link leaves every origin as it was.
     pub origin_links: BTreeSet<Vec<u8>>,
     pub documents: BTreeSet<String>,
+    /// Directories whose statements changed.
+    pub directories: BTreeSet<String>,
     /// Event IDs whose only change is statements from inputs that stated
     /// nothing for them before, with those statements' rows. Their
     /// selection compares the newcomers with the statement shown instead of
@@ -108,6 +110,7 @@ impl ChangedNames {
         self.links.extend(unit.links);
         self.origin_links.extend(unit.origin_links);
         self.documents.extend(unit.documents);
+        self.directories.extend(unit.directories);
         for (id, added) in unit.message_additions {
             self.message_additions.entry(id).or_default().extend(added);
         }
@@ -337,8 +340,13 @@ pub(crate) fn write(
             .execute(params![chain.input_pk, chain.chain, origin, at])?;
         }
     }
-    for lookup in &step.rows.repo_lookups {
-        crate::repo_lookup::upsert_lookup(tx, lookup, chain.input_pk, chain.chain)?;
+    for statement in &step.rows.directories {
+        crate::places::state(
+            tx,
+            statement,
+            (chain.input_pk, chain.chain),
+            &mut touched.directories,
+        )?;
     }
     write_background_outcomes(tx, chain, step, touched)?;
     if chain.holds_changed {

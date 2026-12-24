@@ -177,15 +177,20 @@ impl MeasuredBlocks {
             Block::ToolCall {
                 call_id,
                 tool,
+                action,
                 input,
                 written_text,
                 command,
                 path,
                 ..
             } => {
-                *input = Json::Null;
+                // The call's row still reads its working directory.
+                let directory =
+                    polylogue_model::place::stated_directory(*action, input).map(str::to_owned);
+                let kept = bytes(&directory);
+                *input = directory.map_or(Json::Null, |at| serde_json::json!({"workdir": at}));
                 *written_text = None;
-                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path)
+                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path) + kept
             }
             Block::ToolResult {
                 call_id,
@@ -440,6 +445,7 @@ pub(super) struct CallFacts {
     /// The tool's name; `None` when the source does not give it.
     tool: Option<String>,
     action: &'static str,
+    directory: Option<String>,
     command: Option<String>,
     path: Option<String>,
     run_by_script: bool,
@@ -451,6 +457,7 @@ pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
     let Block::ToolCall {
         tool,
         action,
+        input,
         command,
         path,
         run_by_script,
@@ -462,6 +469,7 @@ pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
     Some(CallFacts {
         tool: tool.clone(),
         action: action.as_str(),
+        directory: polylogue_model::place::stated_directory(*action, input).map(str::to_owned),
         command: command.clone(),
         path: path.clone(),
         run_by_script: *run_by_script,
@@ -587,6 +595,8 @@ impl<'c> CompositionWork<'_, 'c> {
             withdrawn_events: _,
             replaced: _,
             counter: _,
+            // Composed with each chain (`rows::Pending::finish_chains`).
+            directories: _,
         } = touched;
         self.reducer.reads.peak_prepared_charge = prepared.charge as u64;
         self.reducer.prepared = prepared;

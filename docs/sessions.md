@@ -139,6 +139,15 @@ An attachment is a stored entity, not a flag on a block:
 - **Cited conversations.** A reference to another ChatGPT conversation's page is a `reference` link with the reason `mention` from the citing message. It resolves when that conversation arrives; the reference keeps its own title and snippet.
 - `polylogue attachment:<message>#<n> read --to FILE` works for every origin and writes the exact bytes for any caller, through a temporary file that replaces `FILE` only once the length and hash agree ([reading.md](reading.md#attachments)).
 
+## Orders
+
+A subagent can be given work many times in one session, so delegated work is counted by the order, not by the session. An order starts at an instruction, a message another agent or a person wrote to the subagent, and runs until the next one. The unit `orders` has one row for each, with the session it came `from`, its latest answer, its tool calls, tokens and cost.
+
+- **A message from a peer is not an instruction.** Peers are the subagent's siblings and the agents it started itself. Claude Code says in the message's opening words whether the coordinator or another session sent it; Codex names the author and the recipient, and the author gives orders when it is the recipient's parent.
+- **The orders of a session cover it once.** What precedes the first instruction belongs to the first order, and a session with no recorded instruction is one order, so the costs of a session's orders add up to its own.
+
+`polylogue 'orders where since:7d | group by model | agg count(), sum(cost)'` compares what orders cost by the model that did them.
+
 ## Sidecars and linked materials
 
 - **A sidecar is read into its session, never as a session:** `.meta.json` files, tool-result overflow files, Gemini tool outputs, Grok terminal logs, workflow journals, compaction files.

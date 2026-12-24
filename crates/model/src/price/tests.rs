@@ -532,3 +532,129 @@ fn an_exact_effort_price_takes_precedence_even_before_its_first_day() {
         Some(1_000_000)
     );
 }
+
+mod sums {
+    use super::*;
+    use proptest::prelude::*;
+
+    const DAY_MS: i64 = 86_400_000;
+    /// 2026-10-06 UTC, the day the second price row applies from.
+    const CHANGE: i64 = 1_791_244_800_000;
+
+    fn catalog() -> Catalog {
+        serde_json::from_value(serde_json::json!({
+            "version": "test",
+            "models": {"tide-1": [
+                {"input": 3, "cached_input": 0.3, "cache_write": 3.75, "cache_write_long": 6,
+                 "output": 15, "tiers": {"flex": 0.5, "fast": 2.5},
+                 "long": {"above": 200000, "input": 6, "cached_input": 0.6, "cache_write": 7.5,
+                          "cache_write_long": 12, "output": 22.5}},
+                {"effective": "2026-10-06", "input": 2, "cached_input": 0.2, "cache_write": 2.5,
+                 "cache_write_long": 4, "output": 10, "tiers": {"flex": 0.5, "fast": 2.5},
+                 "long": {"above": 200000, "input": 4, "cached_input": 0.4, "cache_write": 5,
+                          "cache_write_long": 8, "output": 15}}
+            ]}
+        }))
+        .unwrap()
+    }
+
+    fn response() -> impl Strategy<Value = (i64, Usage)> {
+        let at = prop_oneof![
+            Just(CHANGE - 1),
+            Just(CHANGE),
+            (CHANGE - 2 * DAY_MS)..(CHANGE + 2 * DAY_MS)
+        ];
+        // Prompts at and just above each limit, and anywhere.
+        let prompt = prop_oneof![
+            prop::sample::select(PROMPT_BANDS.to_vec()),
+            prop::sample::select(PROMPT_BANDS.map(|band| band + 1).to_vec()),
+            0..400_000_u64
+        ];
+        let tier = prop::sample::select(vec![None, Some("flex"), Some("fast")]);
+        (at, prompt, 0..100_u64, 0..50_000_u64, tier).prop_map(
+            |(at, prompt, share, output, tier)| {
+                let cached = prompt * share / 100;
+                let write = (prompt - cached) / 3;
+                (
+                    at,
+                    Usage {
+                        input: Some(prompt - cached - write),
+                        cached_input: Some(cached),
+                        cache_write: Some(write),
+                        cache_write_long: Some(write / 2),
+                        output: Some(output),
+                        reasoning: Some(output / 4),
+                        service_tier: tier.map(str::to_owned),
+                        ..Usage::default()
+                    },
+                )
+            },
+        )
+    }
+
+    proptest! {
+        /// Sums by UTC day, tier and prompt band cost what their responses
+        /// cost together, to the last pico-USD.
+        #[test]
+        fn a_sum_costs_what_its_responses_cost(
+            responses in prop::collection::vec(response(), 1..60)
+        ) {
+            let catalog = catalog();
+            let mut each = 0;
+            let mut rows: BTreeMap<(i64, Option<String>, u64), Usage> = BTreeMap::new();
+            for (at, usage) in &responses {
+                let prompt = usage.total_input().unwrap();
+                each += catalog
+                    .price_tokens(Some("tide-1"), Some(*at), usage, prompt)
+                    .unwrap();
+                let key = (
+                    at.div_euclid(DAY_MS),
+                    usage.service_tier.clone(),
+                    prompt_band(prompt),
+                );
+                let row = rows.entry(key).or_insert_with(|| Usage {
+                    service_tier: usage.service_tier.clone(),
+                    ..Usage::default()
+                });
+                for (sum, part) in [
+                    (&mut row.input, usage.input),
+                    (&mut row.cached_input, usage.cached_input),
+                    (&mut row.cache_write, usage.cache_write),
+                    (&mut row.cache_write_long, usage.cache_write_long),
+                    (&mut row.output, usage.output),
+                    (&mut row.reasoning, usage.reasoning),
+                ] {
+                    *sum = Some(sum.unwrap_or(0) + part.unwrap());
+                }
+            }
+            let summed: i128 = rows
+                .iter()
+                .map(|((day, _, band), usage)| {
+                    catalog
+                        .price_tokens(Some("tide-1"), Some(day * DAY_MS), usage, band + 1)
+                        .unwrap()
+                })
+                .sum();
+            prop_assert_eq!(summed, each);
+        }
+    }
+
+    #[test]
+    fn a_prompt_at_a_limit_is_below_it() {
+        for band in PROMPT_BANDS {
+            assert!(prompt_band(band) < band);
+            assert_eq!(prompt_band(band + 1), band);
+        }
+        assert_eq!(prompt_band(0), 0);
+    }
+
+    #[test]
+    fn built_in_prices_change_only_at_the_bands() {
+        assert!(Catalog::builtin().fits_prompt_bands());
+        let other = serde_json::from_value(serde_json::json!({
+            "tide-1": {"input": 1, "output": 1, "long": {"above": 64000, "input": 2, "output": 2}}
+        }))
+        .unwrap();
+        assert!(!Catalog::builtin().with_overrides(other).fits_prompt_bands());
+    }
+}

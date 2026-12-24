@@ -262,42 +262,51 @@ fn publication_rollback_rejects_suffix_when_counter_and_offset_repeat() {
     );
 }
 
+/// An export's parse goes on only after the deliveries it has committed of
+/// the same bytes: one sent again, one that leaves another out and one of
+/// another length are refused and change nothing.
 #[test]
-fn publication_duplicate_export_inherits_tentative_receipt() {
-    use crate::fault::{self, Action};
-    use polylogue_model::batch::{ExportDelivery, ExportDeliverySource};
+fn an_export_delivery_is_written_only_after_the_one_before_it() {
     let w = test_archive();
     let input = blake3::hash(&SOURCE_RECORD).to_string();
-    let mut export = batch(&input, Route::Export, 0, vec![], &[]);
-    let header = &mut export.parse[0];
-    header.parsed_upto = 0;
-    header.at_end = false;
-    header
-        .seal_export(
-            0,
-            ExportDeliverySource::ContainerHeader,
-            ExportDelivery::seed(),
-        )
-        .unwrap();
-    let export = w.commit_source(export, &SOURCE_RECORD).unwrap();
-    let base = checkpoint(&w, &export);
-    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
-    let first = commit_part(&w, export.clone(), base.clone()).unwrap();
-    let duplicate = commit_part(&w, export.clone(), first.clone()).unwrap();
-    assert_eq!(first.state, duplicate.state);
-    assert!(!w.writer.flush_rows().unwrap().errors.is_empty());
-    fault::clear();
-    for checkpoint in [first, duplicate] {
-        assert!(matches!(
-            checkpoint.receipt().unwrap().outcome(),
-            Some(PublicationOutcome::RolledBack(_))
-        ));
-    }
-    commit_part(&w, export.clone(), base).unwrap();
-    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let durable = commit_part(&w, export.clone(), checkpoint(&w, &export)).unwrap();
-    assert!(durable.receipt().is_none());
-    assert_eq!(w.writer.flush_rows().unwrap().batches, 0);
+    let deliver = |number: u64, at_end: bool| {
+        let id = format!("m{number}");
+        let message = text_message(&id, "s", Role::User, "text", None);
+        let mut export = batch(&input, Route::Export, 0, vec![row(0, message)], &["s"]);
+        let part = &mut export.parse[0];
+        if !at_end {
+            (part.parsed_upto, part.at_end) = (0, false);
+        }
+        (part.delivery, part.reset) = (Some(number), number == 0);
+        w.commit_source(export, &SOURCE_RECORD).unwrap()
+    };
+    let pool = ReadPool::open(&w.archive).unwrap();
+    let state = || pool.reader().unwrap().chain_state(&input, 1).unwrap();
+    let length = SOURCE_RECORD.len() as u64;
+    let refused = |number, at_end| {
+        let before = state();
+        let answer = w.store_reading(deliver(number, at_end), None);
+        assert!(
+            matches!(answer, Err(StoreError::StalePart { .. })),
+            "{number}: {answer:?}"
+        );
+        assert_eq!(state(), before, "{number}");
+    };
+    refused(1, false);
+    w.store_reading(deliver(0, false), None).unwrap();
+    refused(2, false);
+    w.store_reading(deliver(1, false), None).unwrap();
+    refused(1, false);
+    refused(3, true);
+    assert_eq!((state().parsed_to(), state().deliveries(length)), (0, 2));
+    // The same items of a longer export can be in another order.
+    assert_eq!(state().deliveries(length + 1), 0);
+
+    w.store_reading(deliver(2, true), None).unwrap();
+    assert_eq!((state().parsed_to(), state().resume()), (length, None));
+    refused(2, true);
+    let messages = pool.reader().unwrap().messages(&sid("s"), false).unwrap();
+    assert_eq!(messages.len(), 3);
 }
 
 #[test]

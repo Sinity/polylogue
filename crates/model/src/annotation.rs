@@ -2,6 +2,7 @@
 //! current follows the shared descendant rule of the `authored` crate over
 //! these links; the store keeps that in an index written with each record.
 use crate::JsonExt;
+pub mod fields;
 pub mod policy;
 pub mod uniqueness;
 pub mod values;
@@ -19,11 +20,12 @@ const TAG: Option<Uniqueness> = Some(Uniqueness::new(
     &["about", "key", "value"],
     WhenHeld::Already,
 ));
-/// One record per name: rubrics, saved queries, signals, methods, roles, pages.
+/// One record per name: studies, fields, saved queries, signals, methods, roles, pages.
 const ONE_PER_NAME: Option<Uniqueness> = Some(Uniqueness::new(&["key"], WhenHeld::Revise));
-/// One answer per row, rubric revision, field and author.
-const RUBRIC_VALUE: Option<Uniqueness> = Some(Uniqueness::new(
-    &["about", "rubric", "key", "author"],
+/// One answer per row, field and author, whichever wording it was made under:
+/// answering again revises the earlier answer.
+const VALUE: Option<Uniqueness> = Some(Uniqueness::new(
+    &["about", "key", "author"],
     WhenHeld::Revise,
 ));
 /// One judgment per judged revision and judge: judging again revises it, so
@@ -54,9 +56,9 @@ pub enum ValueShape {
     Forecast,
     Judgment,
     Comparison,
-    Rubric,
-    RubricRun,
-    RubricValue,
+    Field,
+    FieldValue,
+    Study,
     Method,
     SavedQuery,
     Signal,
@@ -122,10 +124,10 @@ annotation_kinds! {
     Forecast => ("forecast",Forecast,MANY,Anything,Required),
     Judgment => ("judgment",Judgment,JUDGMENT,ExactAnnotation,Required),
     Comparison => ("comparison",Comparison,MANY,Several,Required),
-    Rubric => ("rubric",Rubric,ONE_PER_NAME,None,Required),
-    RubricRun => ("rubric_run",RubricRun,MANY,None,None),
-    RubricValue => ("rubric_value",RubricValue,RUBRIC_VALUE,One,Required),
+    Field => ("field",Field,ONE_PER_NAME,None,Required),
+    Value => ("value",FieldValue,VALUE,One,Required),
     Memory => ("memory",Text,MEMORY,None,Required),
+    Study => ("study",Study,ONE_PER_NAME,None,Required),
     Method => ("method",Method,ONE_PER_NAME,None,Required),
     SavedQuery => ("saved_query",SavedQuery,ONE_PER_NAME,None,Required),
     Signal => ("notice_rule",Signal,ONE_PER_NAME,None,Required),
@@ -450,7 +452,10 @@ impl AnnotationFact {
 fn statement_text(kind: AnnotationKind, value: Option<&Json>) -> Option<&str> {
     let value = value?;
     match kind.spec().value {
-        ValueShape::Rubric | ValueShape::Role => value.str("instructions"),
+        ValueShape::Study => value.str("question"),
+        ValueShape::Field => value.str("instruction"),
+        ValueShape::FieldValue => value.str("rationale").or_else(|| value.str("abstain")),
+        ValueShape::Role => value.str("instructions"),
         ValueShape::Judgment => value.as_str().or_else(|| value.str("reason")),
         _ => values::text(value),
     }

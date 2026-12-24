@@ -51,15 +51,13 @@ impl<'a> Compiler<'a> {
     ) -> Result<(String, ColKind), QueryError> {
         query_language::depth::deeper(|| {
             self.note_field(field);
-            expression::expression(
-                self.text,
-                scope.unit,
-                scope.a.clone(),
-                field,
-                self.opts.clock.now.as_millisecond(),
-                at,
-                &mut self.aliases,
-            )
+            expression::Expressions {
+                text: self.text,
+                now: self.opts.clock.now.as_millisecond(),
+                asked: &self.bindings.asked,
+                aliases: &mut self.aliases,
+            }
+            .expr(field, scope, at)
         })
     }
 
@@ -68,7 +66,7 @@ impl<'a> Compiler<'a> {
             Unit::Sessions => {
                 session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
             }
-            Unit::Turns | Unit::Messages => field == "cost",
+            Unit::Turns | Unit::Orders | Unit::Messages => field == "cost",
             _ => false,
         }
     }
@@ -112,6 +110,10 @@ impl<'a> Compiler<'a> {
             let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
             let partial = match (scope.unit, field) {
                 (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
+                (Unit::Orders, "cost") => Some(format!(
+                    "NOT {}",
+                    crate::query::orders::cost_complete(&scope.a)
+                )),
                 (Unit::Sessions, "cost") => Some(format!("{} > 0", unpriced(&format!("{s}.pk")))),
                 (Unit::Sessions, "tree_cost") => {
                     let tree = fields::spawn_tree(s);
@@ -132,6 +134,7 @@ impl<'a> Compiler<'a> {
             }
             let responses = match (scope.unit, field) {
                 (Unit::Turns, "cost") => Some(scope.a.expand("{r}.unpriced_responses")),
+                (Unit::Orders, "cost") => Some(crate::query::orders::unpriced_responses(&scope.a)),
                 (Unit::Sessions, "cost") => Some(unpriced(&format!("{s}.pk"))),
                 (Unit::Sessions, "tree_cost") => Some(unpriced(&fields::spawn_tree(s))),
                 (Unit::Messages, "cost") => Some(format!(

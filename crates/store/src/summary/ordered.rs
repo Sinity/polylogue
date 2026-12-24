@@ -255,6 +255,9 @@ pub(crate) struct CallRow {
     /// `None` when the source does not name the tool.
     pub tool: Option<String>,
     pub action: Option<String>,
+    /// The working directory the call itself gives.
+    pub directory: Option<String>,
+    pub path: Option<String>,
     pub command: Option<String>,
     pub command_norm: Option<String>,
     pub run_by_script: bool,
@@ -396,6 +399,7 @@ ordered_summaries! {
     title: super::title::Title,
     links: super::links::Links,
     live: super::live::Live,
+    work: super::work::Work,
 }
 
 /// Steps every ordered summary over one row, noting the first that has to
@@ -973,7 +977,7 @@ impl Rows {
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
                             CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
-                            t.result_message_id IS NOT NULL
+                            t.result_message_id IS NOT NULL, t.directory, t.path
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
@@ -987,6 +991,8 @@ impl Rows {
                         block_pk: r.get(1)?,
                         tool: r.get(2)?,
                         action: r.get(3)?,
+                        directory: r.get(13)?,
+                        path: r.get(14)?,
                         command: r.get(4)?,
                         command_norm: r.get(5)?,
                         run_by_script: r.get(6)?,

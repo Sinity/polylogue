@@ -254,6 +254,7 @@ pub(crate) fn step_reply(
         StepAnswer::WroteEach(report) => wrote_each(report, verb),
         StepAnswer::Revised(report) => revised(report),
         StepAnswer::Wrote(outcome) => wrote(outcome, verb),
+        StepAnswer::Sheet(rows) => sheet(rows, via),
         StepAnswer::Annotated {
             outcome,
             accepted,
@@ -283,6 +284,62 @@ pub(crate) fn step_reply(
         }
         StepAnswer::Attachment(page) => json(page, style),
     }
+}
+
+/// The questions, what the rows hold, and one line to complete per answer.
+fn sheet(sheet: &protocol::line::Sheet, via: command_surface::Via) -> String {
+    use polylogue_render::terminal::escape;
+    let mut out = String::new();
+    for field in &sheet.fields {
+        let evidence = if field.evidence {
+            "; link what it rests on as evidence"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{} ({}{evidence})\n  {}",
+            escape(&field.name),
+            escape(&field.takes),
+            escape(&field.instruction)
+        )
+        .expect("writing to a String");
+    }
+    writeln!(
+        out,
+        "\n{} of {} rows still need your answer; {} here",
+        sheet.left,
+        sheet.selected,
+        sheet.rows.len()
+    )
+    .expect("writing to a String");
+    if let Some(page) = &sheet.reading {
+        out.push('\n');
+        out.push_str(&read(page, via));
+    }
+    if sheet.rows.is_empty() {
+        return out;
+    }
+    out.push_str(
+        "\nComplete these lines for fill, or replace value by cannot_say with the reason; the same sheet then gives the next rows.\n",
+    );
+    for row in &sheet.rows {
+        for answer in &row.answers {
+            writeln!(
+                out,
+                "# {} answered {} {}",
+                escape(&answer.author),
+                escape(&answer.field),
+                escape(&answer.value.to_string())
+            )
+            .expect("writing to a String");
+        }
+        for field in &row.fields {
+            let line = serde_json::json!({"target": row.target, "field": field, "value": null});
+            writeln!(out, "{line}").expect("writing to a String");
+        }
+    }
+    out
 }
 
 /// One annotation write: what it wrote, or that it repeated an earlier one.

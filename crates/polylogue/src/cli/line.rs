@@ -826,7 +826,12 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
         && let Some(step) = steps.first()
         && !matches!(
             step,
-            Step::Read(_) | Step::Resume(_) | Step::Brief(_) | Step::ImportLines(_)
+            Step::Read(_)
+                | Step::Resume(_)
+                | Step::Brief(_)
+                | Step::ImportLines(_)
+                | Step::Fill(_)
+                | Step::Field(_)
         )
     {
         let verb = step.verb();

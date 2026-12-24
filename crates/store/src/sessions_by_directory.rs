@@ -1,6 +1,7 @@
 //! Directory context at the caller's pinned archive and index positions.
-//! Recent work, repositories and claims use the last cwd. A live peer may
-//! have worked here at any point, even if its latest cwd is elsewhere.
+//! Recent work and claims use the last cwd and the directories calls worked
+//! in. A live peer may have recorded a directory here at any point, even if
+//! its latest cwd is elsewhere.
 
 use crate::row::Columns;
 use crate::{Reader, Result};
@@ -113,12 +114,23 @@ fn bounds(dirs: &[String]) -> Result<String> {
 const ROOTS: &str = "roots(exact,first,end) AS (
     SELECT value ->> 0, value ->> 1, value ->> 2 FROM json_each(?1)
 )";
+/// Sessions whose calls ran or changed files here, wherever they started.
+const WORKED: &str = "worked(pk) AS (
+    SELECT p.session_pk FROM roots CROSS JOIN session_place p INDEXED BY session_place_directory
+     WHERE p.directory = exact AND p.calls > 0
+    UNION
+    SELECT p.session_pk FROM roots CROSS JOIN session_place p INDEXED BY session_place_directory
+     WHERE p.directory >= first AND p.directory < end AND p.calls > 0
+)";
 const LATEST: &str = "latest(pk) AS (
     SELECT s.pk FROM roots CROSS JOIN session s INDEXED BY session_cwd
      WHERE exact <> first AND s.cwd = exact AND s.kind='main' AND s.has_transcript=1
-    UNION ALL
+    UNION
     SELECT s.pk FROM roots CROSS JOIN session s INDEXED BY session_cwd
      WHERE s.cwd >= first AND s.cwd < end AND s.kind='main' AND s.has_transcript=1
+    UNION
+    SELECT s.pk FROM worked CROSS JOIN session s ON s.pk = worked.pk
+     WHERE s.kind='main' AND s.has_transcript=1
 )";
 const ORDER: &str = "last_active_at DESC, origin, id";
 
@@ -159,15 +171,18 @@ impl Reader<'_> {
         let roots = bounds(dirs)?;
         let prefix = format!(
             "WITH {ROOTS}, recent AS MATERIALIZED (
-            SELECT id,origin,last_active_at,cwd FROM session INDEXED BY session_directory_recency
+            SELECT pk,id,origin,last_active_at,cwd FROM session INDEXED BY session_directory_recency
             WHERE kind='main' AND has_transcript=1 AND cwd IS NOT NULL
             ORDER BY {ORDER} LIMIT 128)
             SELECT id FROM recent WHERE EXISTS (
-              SELECT 1 FROM roots WHERE cwd=exact OR (cwd>=first AND cwd<end))
+              SELECT 1 FROM roots WHERE cwd=exact OR (cwd>=first AND cwd<end)
+              UNION ALL
+              SELECT 1 FROM roots CROSS JOIN session_place p WHERE p.session_pk=recent.pk AND p.calls>0
+                AND (p.directory=exact OR (p.directory>=first AND p.directory<end)))
             ORDER BY {ORDER} LIMIT ?2"
         );
         let fallback = format!(
-            "WITH {ROOTS}, {LATEST}
+            "WITH {ROOTS}, {WORKED}, {LATEST}
             SELECT id FROM latest CROSS JOIN session s ON s.pk=latest.pk
             ORDER BY {ORDER} LIMIT ?2"
         );
@@ -197,12 +212,15 @@ impl Reader<'_> {
         after: Option<Timestamp>,
     ) -> Result<Vec<ScopeSession>> {
         let mut stmt = self.conn()?.prepare_cached(&format!(
-            "WITH {ROOTS}, {LATEST}, members(pk) AS (
+            "WITH {ROOTS}, {WORKED}, {LATEST}, members(pk) AS (
                 SELECT m.pk FROM roots CROSS JOIN session m INDEXED BY session_cwd
                  WHERE exact <> first AND m.cwd = exact AND m.kind<>'main'
                 UNION ALL
                 SELECT m.pk FROM roots CROSS JOIN session m INDEXED BY session_cwd
                  WHERE m.cwd >= first AND m.cwd < end AND m.kind<>'main'
+                UNION ALL
+                SELECT m.pk FROM worked CROSS JOIN session m ON m.pk = worked.pk
+                 WHERE m.kind<>'main'
             ), grouped(pk) AS (
                 SELECT DISTINCT coalesce(
                   (SELECT r.pk FROM session_lineage l CROSS JOIN session r ON r.id=l.root
@@ -264,42 +282,15 @@ impl Reader<'_> {
         Ok(self
             .conn()?
             .prepare_cached(&format!(
-                "WITH {ROOTS}, {LATEST} SELECT count(*) FROM latest"
+                "WITH {ROOTS}, {WORKED}, {LATEST} SELECT count(*) FROM latest"
             ))?
             .query_row([bounds(dirs)?], |row| row.get(0))?)
-    }
-
-    /// Check only a repository named by an advisory. A basename isn't evidence.
-    pub fn repo_under(&self, dir: &str, repo: &str) -> Result<bool> {
-        let [exact, first, end] = crate::session_sql::directory_bounds(dir);
-        Ok(self.conn()?.prepare_cached("SELECT EXISTS(
-            SELECT 1 FROM session INDEXED BY session_repo WHERE repo=?1 AND kind='main' AND has_transcript=1
-              AND (cwd=?2 OR (cwd>=?3 AND cwd<?4)))")?
-            .query_row(params![repo,exact,first,end], |row| row.get(0))?)
-    }
-
-    /// Repository names in order of their most recent session.
-    pub fn repos_under(&self, dirs: &[String]) -> Result<Vec<String>> {
-        let mut stmt = self.conn()?.prepare_cached(&format!(
-            "WITH {ROOTS}, {LATEST}
-            SELECT repo FROM latest CROSS JOIN session s ON s.pk=latest.pk
-            WHERE repo IS NOT NULL ORDER BY {ORDER}"
-        ))?;
-        let mut seen = BTreeSet::new();
-        let mut repos = Vec::new();
-        for repo in stmt.query_map([bounds(dirs)?], |row| row.get::<_, String>(0))? {
-            let repo = repo?;
-            if seen.insert(repo.clone()) {
-                repos.push(repo);
-            }
-        }
-        Ok(repos)
     }
 
     /// Claims do not expire with inactivity. Keep the newest claimant per task.
     pub fn open_beads(&self, dirs: &[String]) -> Result<Vec<OpenBead>> {
         let mut stmt = self.conn()?.prepare_cached(&format!(
-            "WITH {ROOTS}, {LATEST}
+            "WITH {ROOTS}, {WORKED}, {LATEST}
             SELECT json_extract(live_facts,'$.task'),id,last_active_at
             FROM latest CROSS JOIN session s ON s.pk=latest.pk
             WHERE json_extract(live_facts,'$.task') IS NOT NULL ORDER BY {ORDER}"

@@ -604,9 +604,10 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
 
 /// A relaunch that brings up a program the daemon still refuses happens
 /// once: the relaunched server, now the installed program, says the daemon
-/// is not the installed build, on every later call too.
+/// is not the installed build, on every later call too. Once another program
+/// is installed it relaunches again, in the same session.
 #[test]
-fn an_mcp_server_relaunches_at_most_once() {
+fn an_mcp_server_relaunches_once_as_each_installed_program() {
     let dir = tempfile::tempdir().unwrap();
     let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
@@ -635,6 +636,30 @@ fn an_mcp_server_relaunches_at_most_once() {
     // Relaunched once, then refused twice by the relaunched server.
     assert!(relaunched(older.pid()));
     assert_eq!(downgrading.downgraded(), 3);
+
+    // The next activation installs another file under the same name.
+    let next = dir.path().join("next-polylogue");
+    std::fs::copy(&installed, &next).unwrap();
+    let link = downgrading
+        .socket
+        .with_file_name("installed")
+        .join("polylogue");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let reply = older.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["error"]["reason"]["name"], "daemon_not_installed",
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{}/exe", older.pid())).unwrap(),
+        next
+    );
+    // Refused once as the program replaced, and once as the new one.
+    assert_eq!(downgrading.downgraded(), 5);
 }
 
 /// A relaunched server that cannot read what was handed over exits at once

@@ -57,10 +57,22 @@ fn median(mut values: Vec<i64>) -> Option<f64> {
 fn expected(reader: &Reader<'_>) -> (Vec<Value>, BTreeMap<String, Value>) {
     let sessions = sql(
         reader,
-        "SELECT s.pk, s.id, s.last_active_at AS at, s.repo_root, s.repo, t.wall_ms,
+        "SELECT s.pk, s.id, s.last_active_at AS at, t.wall_ms,
                 json_extract(s.live_facts, '$.todo') AS todo
          FROM session s LEFT JOIN session_timing t ON t.session_pk = s.pk ORDER BY s.id",
     );
+    let repository_of: BTreeMap<String, Value> =
+        rows(reader, "sessions where physical:true", &["id", "repo"])
+            .iter()
+            .map(|row| (text(&row["id"]).unwrap().to_owned(), row["repo"].clone()))
+            .collect();
+    let repositories: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            let known = repository_of.get(text(&s["id"]).unwrap());
+            known.cloned().unwrap_or_default()
+        })
+        .collect();
     let mut messages = sql(
         reader,
         "SELECT pk, id, session_pk, hex(session_order) AS place, role, written_by, prompt_kind,
@@ -202,11 +214,9 @@ fn expected(reader: &Reader<'_>) -> (Vec<Value>, BTreeMap<String, Value>) {
             let before: Vec<usize> = (0..sessions.len())
                 .filter(|&i| {
                     let other = &sessions[i];
-                    let same = if s["repo_root"].is_null() {
-                        !s["repo"].is_null() && other["repo"] == s["repo"]
-                    } else {
-                        other["repo_root"] == s["repo_root"]
-                    };
+                    // Each session here worked in one repository at most.
+                    let same = !repositories[i].is_null()
+                        && Some(&repositories[i]) == repository_of.get(text(&s["id"]).unwrap());
                     same && at
                         .zip(other["at"].as_i64())
                         .is_some_and(|(at, other)| (at - THIRTY_DAYS_MS..at).contains(&other))

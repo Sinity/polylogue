@@ -1,5 +1,5 @@
 //! A session's own columns (kind, title, working directories, branch,
-//! tool version, start, repository named by its records) from the facts
+//! tool version, start) from the facts
 //! every input states about it (`session_parse`), by rules that depend on
 //! the records and their times, never on which input arrived first:
 //!
@@ -14,8 +14,8 @@
 //! - working directories: each input's in its own order, inputs by their
 //!   earliest time, each directory once where first used; `cwd` is the
 //!   last;
-//! - branch, tool version, mode and the record's repository: the latest
-//!   input that states one; then the greater value;
+//! - branch, tool version and mode: the latest input that states one; then
+//!   the greater value;
 //! - start: the earliest.
 //!
 //! Remaining ties between inputs with equal times go to the greater
@@ -241,22 +241,6 @@ pub(super) fn compute(conn: &Connection, session_pk: i64, out: &mut Output) -> R
     Ok(())
 }
 
-/// The session's working directory and the repository its records name,
-/// as computed in this run, or as stored when its inputs state none: what
-/// the repository summary reads.
-pub(super) fn place(
-    conn: &Connection,
-    session_pk: i64,
-    facts: &SessionSummaryFacts,
-) -> Result<(Option<String>, Option<String>)> {
-    Ok(match &facts.session {
-        Some(session) => (session.cwd.last().cloned(), session.repo.clone()),
-        None => conn
-            .prepare_cached("SELECT cwd, record_repo FROM session WHERE pk = ?1")?
-            .query_row([session_pk], |r| <(_, _)>::try_from(r))?,
-    })
-}
-
 pub(super) fn apply(tx: &Connection, session_pk: i64, facts: &SessionSummaryFacts) -> Result<()> {
     let (at, until, precision) = &facts.last_active;
     tx.prepare_cached(
@@ -310,7 +294,6 @@ fn merge(inputs: &[Input]) -> Session {
     s.instructions = latest(|f| &f.instructions);
     s.tool_version = latest(|f| &f.tool_version);
     s.mode = latest(|f| &f.mode);
-    s.repo = latest(|f| &f.repo);
     if let Some(input) = inputs
         .iter()
         .filter(|i| i.facts.started.is_some())

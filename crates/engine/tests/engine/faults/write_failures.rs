@@ -381,19 +381,24 @@ fn killed_child() {
     std::process::exit(87);
 }
 
-// The two tests share the declared inventory. Each restart has its
-// own durable directory, so the harness can schedule them independently.
-fn storage_point(point: &str) -> bool {
+// The three tests share the declared inventory: two take the points of their
+// areas, and the last every other one. Each restart has its own durable
+// directory, so the harness can schedule them independently.
+fn write_point(point: &str) -> bool {
+    matches!(point.split('.').next(), Some("index" | "write"))
+}
+
+fn capture_point(point: &str) -> bool {
     matches!(
         point.split('.').next(),
-        Some("capture" | "index" | "segment" | "summary" | "write")
+        Some("capture" | "segment" | "summary")
     )
 }
 
 #[test]
-fn restart_after_kill_at_storage_points() {
+fn restart_after_kill_at_capture_points() {
     check_restarts(
-        storage_point,
+        capture_point,
         &[
             "capture.after_commit",
             "capture.between_put_and_commit",
@@ -403,6 +408,15 @@ fn restart_after_kill_at_storage_points() {
             "summary.before_apply",
             "summary.computed",
             "summary.requested_computed",
+        ],
+    );
+}
+
+#[test]
+fn restart_after_kill_at_write_points() {
+    check_restarts(
+        write_point,
+        &[
             "write.archive_commit",
             "write.archive_sync",
             "write.batch_commit",
@@ -427,7 +441,7 @@ fn contended_point(point: &str) -> bool {
 #[test]
 fn restart_after_kill_at_other_points() {
     check_restarts(
-        |point| !storage_point(point) && !contended_point(point),
+        |point| !write_point(point) && !capture_point(point) && !contended_point(point),
         &[
             "bytes.rows",
             "catch_up.walk_page",

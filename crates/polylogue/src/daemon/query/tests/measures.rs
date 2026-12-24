@@ -987,21 +987,19 @@ fn agreement_counts_denominator_and_exclusions() {
             .unwrap();
         Reference::parse(&format!("annotation:{id}@{id}")).unwrap()
     };
-    let rubric = write(
-        AnnotationKind::Rubric,
-        Some("quality"),
-        Some(
-            json!({"instructions":"assess","unit_query":"messages","fields":[{"name":"clear","value_type":"boolean"}],"abstain":true,"confidence":false}),
-        ),
+    write(
+        AnnotationKind::Field,
+        Some("review/clear"),
+        Some(json!({"type":"bool","on":["messages"],"instruction":"Is it clear?"})),
         vec![],
     );
-    let pass = write(
-        AnnotationKind::RubricRun,
-        None,
-        Some(json!({"rubric":rubric,"population":null,"counts":{}})),
-        vec![],
-    );
-    for (i, decision) in [
+    let about = |n: usize| {
+        vec![NewAnnotationLink {
+            role: LinkRole::About,
+            reference: Reference::parse(&format!("message:codex:item{n}")).unwrap(),
+        }]
+    };
+    for (n, verdict) in [
         Some("accepted"),
         Some("rejected"),
         Some("deferred"),
@@ -1011,50 +1009,33 @@ fn agreement_counts_denominator_and_exclusions() {
     .into_iter()
     .enumerate()
     {
-        let (key, value) = if i == 4 {
-            ("abstain", json!("no evidence"))
+        let value = if n == 4 {
+            json!({"abstain":"no evidence"})
         } else {
-            ("clear", json!(true))
+            json!({"value":true})
         };
-        let target = write(
-            AnnotationKind::RubricValue,
-            Some(key),
-            Some(json!({"value":value})),
-            vec![
-                NewAnnotationLink {
-                    role: LinkRole::About,
-                    reference: Reference::parse(&format!("message:codex:item{i}")).unwrap(),
-                },
-                NewAnnotationLink {
-                    role: LinkRole::DerivedFrom,
-                    reference: rubric.clone(),
-                },
-                NewAnnotationLink {
-                    role: LinkRole::Origin,
-                    reference: pass.clone(),
-                },
-            ],
+        let answer = write(
+            AnnotationKind::Value,
+            Some("review/clear"),
+            Some(value),
+            about(n),
         );
-        if let Some(key) = decision {
+        if let Some(verdict) = verdict {
             write(
                 AnnotationKind::Judgment,
-                Some(key),
+                Some(verdict),
                 None,
                 vec![NewAnnotationLink {
                     role: LinkRole::About,
-                    reference: target,
+                    reference: answer,
                 }],
             );
         }
     }
-    let result = q(
-        &archive,
-        "annotations where kind:rubric_value | measure agreement",
-    );
+    let result = q(&archive, "annotations where kind:value | measure agreement");
     let overall = &result["data"]["overall"];
     assert_eq!(overall["compared"], 2);
     assert_eq!(overall["excluded"], 3);
     assert_eq!(overall["agreement"], 0.5);
-    assert_eq!(result["data"]["fields"]["clear"]["excluded"], 2);
-    assert!(result["data"]["fields"]["abstain"]["agreement"].is_null());
+    assert_eq!(result["data"]["fields"]["review/clear"]["excluded"], 3);
 }

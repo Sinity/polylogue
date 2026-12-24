@@ -43,6 +43,7 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::items::declared_rows(&mut check);
     crate::ordered_blocks::declared_rows(&mut check);
     crate::read::declared_rows(&mut check);
+    crate::measure::judging::declared_rows(&mut check);
     crate::measure::tool_calls::declared_rows(&mut check);
     crate::parse_state::declared_rows(&mut check);
     crate::stored_chains::declared_rows(&mut check);
