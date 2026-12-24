@@ -58,6 +58,7 @@ memmap2 = "0.9"
 rustix = { version = "1", features = ["fs", "net", "process", "event", "termios"] }
 proptest = "1"
 shuttle = "0.9"
+stacker = "0.1"
 tempfile = "3"
 base64 = "0.23"
 zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }

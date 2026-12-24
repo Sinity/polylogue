@@ -144,6 +144,25 @@ static FIELDS: Fields = Fields::new(
     ],
 );
 
+static CONVERSION_FIELDS: Fields = Fields::new(
+    "conversion",
+    &[
+        ("source", Rule::Read(T::String)),
+        ("cascadeId", Rule::Read(T::String)),
+        ("conversationFile", Rule::Read(T::Object)),
+        ("conversationFile.size", Rule::Read(T::Number)),
+        ("conversationFile.modified_seconds", Rule::Read(T::Number)),
+        (
+            "conversationFile.modified_nanoseconds",
+            Rule::Read(T::Number),
+        ),
+        ("status", Rule::Read(T::String)),
+        ("server_pid", Rule::Read(T::Number)),
+        ("error", Rule::Read(T::String)),
+        ("dataDir", Rule::Read(T::String)),
+    ],
+);
+
 impl DocumentParser for Antigravity {
     fn document(&self, bytes: &[u8], sink: &mut Sink<'_>) {
         let Ok(value) = serde_json::from_slice::<Json>(bytes) else {
@@ -154,28 +173,8 @@ impl DocumentParser for Antigravity {
             return;
         };
         if value["source"] == "antigravity_conversion" {
-            sink.records.fields(
-                "conversion",
-                &value,
-                &Fields::new(
-                    "conversion",
-                    &[
-                        ("source", Rule::Read(T::String)),
-                        ("cascadeId", Rule::Read(T::String)),
-                        ("conversationFile", Rule::Read(T::Object)),
-                        ("conversationFile.size", Rule::Read(T::Number)),
-                        ("conversationFile.modified_seconds", Rule::Read(T::Number)),
-                        (
-                            "conversationFile.modified_nanoseconds",
-                            Rule::Read(T::Number),
-                        ),
-                        ("status", Rule::Read(T::String)),
-                        ("server_pid", Rule::Read(T::Number)),
-                        ("error", Rule::Read(T::String)),
-                        ("dataDir", Rule::Read(T::String)),
-                    ],
-                ),
-            );
+            sink.records
+                .fields("conversion", &value, &CONVERSION_FIELDS);
             let Some(id) = value
                 .text("cascadeId")
                 .and_then(|id| session_id(ORIGIN, id))

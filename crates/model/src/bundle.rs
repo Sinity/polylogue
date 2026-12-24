@@ -17,7 +17,7 @@ pub const VERSION: u32 = 3;
 /// their order and multiplicity, independent of deduplication of source records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SelectionProof {
+pub enum BundleSelection {
     Query {
         query: BlobHash,
     },
@@ -31,7 +31,7 @@ pub enum SelectionProof {
     },
 }
 
-impl SelectionProof {
+impl BundleSelection {
     pub fn fixed(references: Vec<Reference>) -> Result<Self, BundleError> {
         let identity = Self::fixed_identity(&references)?;
         Ok(Self::Fixed {
@@ -71,7 +71,7 @@ impl SelectionProof {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadSnapshot {
-    pub selection: SelectionProof,
+    pub selection: BundleSelection,
     /// The original selector, before resolution to an exact source or query.
     pub selector: String,
     /// A recorded read execution, separate from the objects it reads.
@@ -97,7 +97,7 @@ pub struct ReadSnapshot {
 pub struct Manifest {
     pub format: String,
     pub version: u32,
-    pub selection: SelectionProof,
+    pub selection: BundleSelection,
     pub selector: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<crate::RunId>,
@@ -238,7 +238,7 @@ pub struct SessionRecord {
 #[serde(deny_unknown_fields)]
 pub struct CopyDeclaration {
     pub run: CopyRun<PrefixSource>,
-    /// Number of witnesses known in the original reading, including any the
+    /// Number of copied messages known in the original reading, including any the
     /// bundle did not select. Zero can record a genuinely empty list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_members: Option<u64>,
@@ -285,7 +285,7 @@ pub struct CopiedFor {
     pub run: CopyRun<PrefixSource>,
     pub position: [u64; 2],
     /// Digest of the selected block layout for which a restatement proved
-    /// agreement. A witness is never itself a message statement.
+    /// agreement. This is never itself a message statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agreeing_blocks: Option<BlobHash>,
 }
