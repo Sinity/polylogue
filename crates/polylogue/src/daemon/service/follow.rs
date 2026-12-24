@@ -182,16 +182,13 @@ fn select(
         return execute().map(|completed| completed.value);
     };
     let query_options = polylogue_store::query::execute::options_snapshot(&options, false, None)?;
-    let accepted = operation
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Failure::internal)?;
     let binding = prepared.execution_binding(
         query_options,
         polylogue_model::query_objects::ExecutionPresentation::Query,
-        accepted,
+        operation
+            .invocation()
+            .accepted_value()
+            .map_err(Failure::internal)?,
     )?;
     crate::daemon::query::history::RecordedQuery::from_binding(
         call.daemon,

@@ -817,12 +817,6 @@ fn compiled_run(
         false,
         ranking_identity.map(str::to_owned),
     )?;
-    let accepted = operation
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Error::internal)?;
     let mut binding = selection.execution_binding(
         query_options,
         ExecutionPresentation::Read {
@@ -831,24 +825,24 @@ fn compiled_run(
             format: reading.format,
             page_budget: reading.budget,
         },
-        accepted,
+        operation
+            .invocation()
+            .accepted_value()
+            .map_err(Error::internal)?,
     )?;
     binding
         .replay
         .context
         .versions
         .extend(operation.cursor_versions());
-    let run = QueryRun {
-        id: crate::operation::new_run_id(),
-        query_id: Some(selection.query_id()),
-        at: operation.invocation().at,
-        read_position: reader.read_position()?,
-        machine: operation.invocation().machine.clone(),
-        authorship: operation.invocation().authorship.clone(),
-        binding: RunBinding::Original {
+    let run = operation.invocation().begin_run(
+        crate::operation::new_run_id(),
+        Some(selection.query_id()),
+        reader.read_position()?,
+        RunBinding::Original {
             execution: Box::new(binding),
         },
-    };
+    );
     Ok((object, run))
 }
 
@@ -971,23 +965,19 @@ fn record_fixed(
     next: Option<ReadyCall>,
 ) -> Result<(), Error> {
     use polylogue_model::query_objects::{
-        FixedReadPopulation, QueryRun, QueryRunOutcome, RunBinding, RunOutcome,
+        FixedReadPopulation, QueryRunOutcome, RunBinding, RunOutcome,
     };
-    let invocation = operation.invocation();
-    let run = QueryRun {
-        id: fixed.id.clone(),
-        query_id: None,
-        at: invocation.at,
-        read_position: reader.read_position()?,
-        machine: invocation.machine.clone(),
-        authorship: invocation.authorship.clone(),
-        binding: RunBinding::FixedRead {
+    let run = operation.invocation().begin_run(
+        fixed.id.clone(),
+        None,
+        reader.read_position()?,
+        RunBinding::FixedRead {
             population: FixedReadPopulation {
                 identity: fixed.identity,
                 references,
             },
         },
-    };
+    );
     let outcome = QueryRunOutcome {
         run: fixed.id,
         binding_hash: run.binding_hash().map_err(Error::internal)?,

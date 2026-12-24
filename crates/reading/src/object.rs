@@ -4,15 +4,6 @@ use super::*;
 use polylogue_model::Reason;
 use polylogue_model::{Reference, query_objects::*};
 
-fn accepted(operation: &crate::operation::Context) -> Result<Option<serde_json::Value>, Error> {
-    operation
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Error::internal)
-}
-
 pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> {
     let target = &request.target;
     use polylogue_model::ReferenceKind as Kind;
@@ -81,22 +72,22 @@ fn execute<T>(
             format,
             page_budget: budget,
         },
-        accepted_request: accepted(operation)?,
+        accepted_request: operation
+            .invocation()
+            .accepted_value()
+            .map_err(Error::internal)?,
     };
     binding.validate().map_err(Error::internal)?;
     let id = crate::operation::new_run_id();
     let hash = binding.hash().map_err(Error::internal)?;
-    let begin = QueryRun {
-        id: id.clone(),
-        query_id: None,
-        at: operation.invocation().at,
-        read_position: positions.clone(),
-        machine: operation.invocation().machine.clone(),
-        authorship: operation.invocation().authorship.clone(),
-        binding: RunBinding::OriginalObject {
+    let begin = operation.invocation().begin_run(
+        id.clone(),
+        None,
+        positions.clone(),
+        RunBinding::OriginalObject {
             execution: Box::new(binding),
         },
-    };
+    );
     let writer = services
         .writer()
         .ok_or_else(|| Error::not_yet_available("the read's run record is unavailable"))?;
