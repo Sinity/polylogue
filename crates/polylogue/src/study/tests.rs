@@ -486,3 +486,46 @@ fn a_brief_names_every_record_and_keeps_the_open_questions_together() {
         assert!(text.contains(&format!("Reading {n:02}")), "no reading {n}");
     }
 }
+
+#[test]
+fn a_sheet_asks_about_orders_and_about_a_kept_sample_of_them() {
+    let d = test_daemon::start_over_morrow(&|_| {});
+    let asked = Call::new(
+        "rows",
+        json!({"steps":[{"verb":"field","name":"order/kind","instruction":"What kind of work was it?",
+                         "type":"enum","values":["build","review"],"on":["orders"]}]}),
+    )
+    .id("define")
+    .answer(&d.daemon);
+    crate::test_answers::line(asked);
+    let orders = rows(&d, "orders", &["id"]);
+    assert!(!orders.is_empty());
+    let kept = Call::new(
+        "rows",
+        json!({"selection":"orders","fields":["id","cost"],"all":true,
+               "steps":[{"verb":"save","name":"sample"}]}),
+    )
+    .id("keep")
+    .answer(&d.daemon);
+    crate::test_answers::line(kept);
+    let left = format!("\"left\":{}", orders.len());
+    for (id, selection) in [("live", "orders"), ("kept", "result:sample")] {
+        let sheet = shown(
+            &d,
+            id,
+            selection,
+            json!({"verb":"sheet","fields":["order/kind"]}),
+        );
+        assert!(sheet.contains(&left), "{selection}: {sheet}");
+    }
+    let order = format!("message:{}", orders[0]["id"].as_str().unwrap());
+    let answered = act(
+        &d,
+        "answer",
+        &order,
+        json!({"verb":"set","answer":"order/kind=build"}),
+    );
+    assert_eq!(answered["status"], "done", "{answered}");
+    let costs = rows(&d, "orders | group by order/kind | agg count()", &[]);
+    assert_eq!(costs[0]["count"], json!(1), "{costs:?}");
+}
