@@ -32,6 +32,19 @@ crate::stored_names! {
     }
 }
 
+/// The units whose rows keep one reference, so that an answer finds its row
+/// again.
+pub const UNITS: [&str; 8] = [
+    "sessions",
+    "messages",
+    "orders",
+    "blocks",
+    "tool_calls",
+    "documents",
+    "deliveries",
+    "annotations",
+];
+
 /// The definition a `field` annotation holds; its key is the field's name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +68,35 @@ pub struct Field {
     /// On a revision: whether the earlier answers still count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meaning: Option<Meaning>,
+}
+
+/// What a query has to know of a field it names. Two are the same field to
+/// a query when type and units agree: more values to choose from change no
+/// query already written.
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Shape {
+    #[serde(rename = "type")]
+    pub value_type: FieldType,
+    pub on: Vec<String>,
+    #[serde(skip)]
+    pub values: Option<Vec<String>>,
+}
+impl PartialEq for Shape {
+    fn eq(&self, other: &Self) -> bool {
+        self.value_type == other.value_type && self.on == other.on
+    }
+}
+impl From<&Field> for Shape {
+    fn from(field: &Field) -> Self {
+        let mut on = field.on.clone();
+        on.sort();
+        on.dedup();
+        Shape {
+            value_type: field.value_type,
+            on,
+            values: field.values.clone(),
+        }
+    }
 }
 
 /// What a `value` annotation holds: an answer, or why there is none.
@@ -94,6 +136,12 @@ impl Field {
         }
         if self.on.is_empty() {
             return Err("a field names the units it is asked of, as in on: [\"sessions\"]".into());
+        }
+        if let Some(unit) = self.on.iter().find(|unit| !UNITS.contains(&unit.as_str())) {
+            return Err(format!(
+                "no field is asked of {unit}; units: {}",
+                UNITS.join(", ")
+            ));
         }
         let ranged = matches!(
             self.value_type,
@@ -174,6 +222,73 @@ impl Field {
                 self.takes()
             ))
         }
+    }
+
+    /// `value` as this field stores it, so that two equal answers are equal
+    /// JSON. A text is read as the field's type: that is how a command, a
+    /// marker and a table's cell give one.
+    pub fn read(&self, value: &Json) -> Result<Json, String> {
+        let misfit = || format!("{} does not fit: {}", canonical(value), self.takes());
+        let text = value.as_str().map(str::trim);
+        let read = match (self.value_type, text) {
+            (FieldType::Bool, Some(text)) => match text {
+                "true" | "yes" => Json::Bool(true),
+                "false" | "no" => Json::Bool(false),
+                _ => return Err(misfit()),
+            },
+            (FieldType::Integer | FieldType::Number | FieldType::Money, Some(text)) => {
+                let text = match self.value_type {
+                    FieldType::Money => text.strip_prefix('$').unwrap_or(text),
+                    _ => text,
+                };
+                Json::Number(serde_json::from_str(text).map_err(|_| misfit())?)
+            }
+            (FieldType::Time, Some(text)) => {
+                let time: jiff::Timestamp = text.parse().map_err(|_| misfit())?;
+                Json::String(time.to_string())
+            }
+            (FieldType::Ref, Some(text)) => Json::String(
+                crate::Reference::parse(text)
+                    .map_err(|_| misfit())?
+                    .to_string(),
+            ),
+            (FieldType::Set, _) => {
+                let chosen: Vec<Json> = match (value, text) {
+                    (Json::Array(items), _) => items.clone(),
+                    (_, Some(text)) => text
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty())
+                        .map(Json::from)
+                        .collect(),
+                    _ => return Err(misfit()),
+                };
+                self.accepts(&Json::Array(chosen.clone()))?;
+                // In the order the field lists them.
+                Json::Array(
+                    self.values
+                        .iter()
+                        .flatten()
+                        .map(|value| Json::from(value.as_str()))
+                        .filter(|value| chosen.contains(value))
+                        .collect(),
+                )
+            }
+            _ => value.clone(),
+        };
+        self.accepts(&read)?;
+        Ok(read)
+    }
+
+    /// Whether an answer to `earlier` could be read under this wording at
+    /// all: the same type, and no answer it chose from is gone.
+    pub fn reads_answers_of(&self, earlier: &Self) -> bool {
+        self.value_type == earlier.value_type
+            && earlier.values.iter().flatten().all(|value| {
+                self.values
+                    .as_ref()
+                    .is_some_and(|values| values.contains(value))
+            })
     }
 
     /// What an answer looks like, for a sheet's heading and a refusal.

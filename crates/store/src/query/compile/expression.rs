@@ -4,6 +4,7 @@ use polylogue_query::predicate::{ScalarComparison, ScalarPredicate};
 struct Expressions<'a> {
     text: &'a str,
     now: i64,
+    asked: &'a polylogue_query::asked::AskedFields,
     aliases: &'a mut usize,
 }
 /// True when any part holds; an empty list holds nothing.
@@ -75,17 +76,13 @@ impl Expressions<'_> {
                 };
                 return self.expr(rest, &sub, at);
             }
-            let id = if let Some(id) = fields::lookup(scope.unit, &lower) {
-                id
-            } else if fields::has_session(scope.unit)
-                && let Some(id) = fields::lookup(Unit::Sessions, &lower)
-            {
-                id
-            } else {
+            let Some(id) =
+                polylogue_query::asked::field_with_session(self.asked, scope.unit, &lower)
+            else {
                 return Err(unknown_field(self.text, field, scope.unit, span));
             };
             let def = id.declaration();
-            let Some(expr) = fields::rule(id).expr(a, self.now) else {
+            let Some(expr) = fields::expr(id, a, self.now) else {
                 scalar(def.column_kind(), def.name, at)?;
                 return Err(QueryError::Invalid {
                     message: format!("{} cannot be grouped or sorted by", def.name),
@@ -109,12 +106,14 @@ pub(super) fn expression(
     aliases: Aliases,
     field: &str,
     now: i64,
+    asked: &polylogue_query::asked::AskedFields,
     at: usize,
     next: &mut usize,
 ) -> Result<(String, ColKind), QueryError> {
     Expressions {
         text,
         now,
+        asked,
         aliases: next,
     }
     .expr(field, &RowContext { unit, a: aliases }, at)

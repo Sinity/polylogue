@@ -57,6 +57,7 @@ impl<'a> Compiler<'a> {
                 scope.a.clone(),
                 field,
                 self.opts.clock.now.as_millisecond(),
+                &self.bindings.asked,
                 at,
                 &mut self.aliases,
             )

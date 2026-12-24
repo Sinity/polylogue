@@ -75,9 +75,9 @@ fn annotation_text_keeps_declared_fields_and_empty_strings() {
             Some("read 💡 exactly"),
         ),
         (
-            AnnotationKind::Rubric,
-            Some("quality"),
-            serde_json::json!({"instructions":"check evidence","unit_query":"messages","fields":[],"abstain":true,"confidence":false,"rationale":false}),
+            AnnotationKind::Field,
+            Some("text/quality"),
+            serde_json::json!({"type":"bool","on":["messages"],"instruction":"check evidence"}),
             Some("check evidence"),
         ),
         (
@@ -213,11 +213,12 @@ fn only_a_span_link_carries_a_quote() {
 #[test]
 fn authored_unknown_time_and_known_wire_identity_round_trip() {
     let mut fact: AnnotationFact = serde_json::from_value(serde_json::json!({
-        "id":"synthetic", "root":"synthetic", "kind":"rubric", "key":"synthetic",
-        "value":{"instructions":"Classify", "unit_query":"sessions", "fields":[], "abstain":false,"confidence":false,"rationale":false},
+        "id":"synthetic", "root":"synthetic", "kind":"field", "key":"text/synthetic",
+        "value":{"type":"bool", "on":["sessions"], "instruction":"Classify"},
         "author":"unattributed", "via":"import", "machine":"synthetic-host",
         "created_at":null, "valid_until":null, "links":[]
-    })).unwrap();
+    }))
+    .unwrap();
     let wire = serde_json::to_value(&fact).unwrap();
     assert!(wire["created_at"].is_null());
     assert_eq!(

@@ -173,6 +173,95 @@ pub struct TagStep {
     pub name: String,
 }
 
+/// `field NAME [INSTRUCTION]`: define a field that rows can be asked, or word it anew.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FieldStep {
+    /// The field: GROUP/NAME
+    #[schemars(extend("argument_form" = "positional"))]
+    pub name: String,
+    /// What the person or agent answering is told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("argument_form" = "positional"))]
+    pub instruction: Option<String>,
+    /// What an answer is: bool, integer, number, enum, set, text, time, money or ref
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<String>,
+    /// The answers an enum or a set chooses from
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// The least number it takes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum: Option<String>,
+    /// The greatest number it takes
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum: Option<String>,
+    /// The units whose rows it is asked of, such as sessions, orders or tool_calls
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<String>,
+    /// Every answer has to link what it rests on
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_evidence: bool,
+    /// On new words for a field: same if earlier answers still count, changed if they do not
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meaning: Option<String>,
+}
+
+/// `set FIELD=VALUE`: answer a field for each row.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetStep {
+    /// The answer: GROUP/NAME=VALUE, or GROUP/NAME alone with cannot_say
+    #[schemars(extend("argument_form" = "positional"))]
+    pub answer: String,
+    /// Why there is no answer, instead of one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cannot_say: Option<String>,
+    /// Why this answer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// References the answer rests on
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+/// `sheet`: the rows you have not answered yet, with the instruction and what to read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SheetStep {
+    /// The fields to answer
+    pub fields: Vec<String>,
+    /// One of several disjoint parts, as K/N
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
+    /// Rows to hand out (default 20)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<std::num::NonZeroUsize>,
+    /// The view the rows are shown in, as for read
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<polylogue_model::read::View>,
+    /// Show what others answered
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub with_answers: bool,
+}
+
+/// `fill ANSWERS`: return many answers at once; good ones are kept and bad ones named.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FillStep {
+    /// Answers as JSON lines, - for standard input, or a list. Each has target, field and value, or cannot_say with the reason; optional why and evidence.
+    #[schemars(extend("argument_form" = "positional"))]
+    pub answers: Answers,
+}
+
+/// The answers of a `fill`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Answers {
+    Lines(String),
+    Each(Vec<serde_json::Value>),
+}
+
 /// `edit [TEXT]`: write a new revision of each annotation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

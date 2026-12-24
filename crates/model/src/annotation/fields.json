@@ -10,7 +10,7 @@
       "not_observed"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow the work order frames the requested action.",
     "evidence": true
@@ -24,7 +24,7 @@
       "multiple"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow explicitly the work order constrains forbidden actions.",
     "evidence": true
@@ -38,7 +38,7 @@
       "unspecified"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow much execution discretion the delegate receives.",
     "evidence": true
@@ -52,7 +52,7 @@
       "machine_readable"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow specifically the expected result shape is declared.",
     "evidence": true
@@ -66,7 +66,7 @@
       "owned_and_avoid_paths"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow the work order bounds the implementation surface.",
     "evidence": true
@@ -80,7 +80,7 @@
       "broad_gate"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nThe strongest explicit verification obligation.",
     "evidence": true
@@ -94,7 +94,7 @@
       "both"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nWhether checkpoints or escalation conditions are specified.",
     "evidence": true
@@ -109,7 +109,7 @@
       "mixed"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nThe interpersonal frame expressed by the work order.",
     "evidence": true
@@ -122,7 +122,7 @@
       "explicit"
     ],
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nHow much rationale for constraints and choices is exposed.",
     "evidence": true
@@ -130,7 +130,7 @@
   "delegation/applicable": {
     "type": "bool",
     "on": [
-      "sessions"
+      "orders"
     ],
     "instruction": "Classify how the work was delegated and cite evidence of the instructions and constraints.\n\nWhether the discourse construct applies to this delegation.",
     "evidence": true

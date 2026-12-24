@@ -40,6 +40,7 @@ fn a_definition_that_nothing_could_answer_is_refused() {
         json!({"type":"text","minimum":1}),
         json!({"type":"number","minimum":2,"maximum":1}),
         json!({"type":"bool","on":[]}),
+        json!({"type":"bool","on":["days"]}),
         json!({"type":"bool","instruction":" "}),
         json!({"type":"bool","confidence":true}),
     ] {
@@ -131,4 +132,93 @@ fn every_shipped_field_can_be_asked() {
     let scope = &shipped()["delegation/scope_control"];
     assert!(scope.accepts(&json!("bounded")).is_ok());
     assert!(scope.accepts(&json!("wide")).is_err());
+}
+
+/// A definition with the exact decimals `minimum` and `maximum`.
+fn ranged(kind: &str, minimum: &str, maximum: &str) -> Field {
+    let text = format!(
+        r#"{{"type":"{kind}","minimum":{minimum},"maximum":{maximum},"on":["sessions"],"instruction":"Say how much."}}"#
+    );
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn a_range_compares_exact_decimals_of_any_size() {
+    let answer = |text: &str| -> Json { serde_json::from_str(text).unwrap() };
+    for (range, inside, outside) in [
+        (
+            ranged("number", "0", "1"),
+            vec!["1e-1000000"],
+            vec!["-1e-1000000", "1.000000000000000000000001"],
+        ),
+        (
+            ranged("number", "9007199254740993", "9007199254740994"),
+            vec!["9007199254740993.0000000000000000001"],
+            vec![
+                "9007199254740992.9999999999999999999",
+                "9007199254740994.0000000000000000001",
+            ],
+        ),
+        (
+            ranged(
+                "number",
+                "1e999999999999999999999999",
+                "1e1000000000000000000000000",
+            ),
+            vec!["10e999999999999999999999999", "99e999999999999999999999998"],
+            vec!["9e999999999999999999999998", "1e1000000000000000000000001"],
+        ),
+        (
+            ranged("integer", "0", "20"),
+            vec!["-0.0", "1.00", "1.5e1"],
+            vec!["0.1", "1.5000001e1"],
+        ),
+    ] {
+        range.validate().unwrap();
+        for text in inside {
+            assert_eq!(range.accepts(&answer(text)), Ok(()), "{text}");
+        }
+        for text in outside {
+            assert!(range.accepts(&answer(text)).is_err(), "{text}");
+        }
+    }
+    assert!(
+        ranged("number", "1.0000000000000000001", "1")
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn a_typed_text_reads_as_its_fields_type() {
+    for (definition, text, stored) in [
+        (json!({"type":"bool"}), "yes", json!(true)),
+        (json!({"type":"integer"}), " 3 ", json!(3)),
+        (json!({"type":"money"}), "$1.25", json!(1.25)),
+        (
+            json!({"type":"time"}),
+            "2026-10-29T14:00:00+02:00",
+            json!("2026-10-29T12:00:00Z"),
+        ),
+        (
+            json!({"type":"set","values":["wind","moon"]}),
+            "moon, wind",
+            json!(["wind", "moon"]),
+        ),
+    ] {
+        let field = field(definition).unwrap();
+        assert_eq!(field.read(&json!(text)), Ok(stored), "{text}");
+    }
+    let integer = field(json!({"type":"integer"})).unwrap();
+    assert!(integer.read(&json!("three")).is_err());
+}
+
+#[test]
+fn a_wording_can_add_an_answer_but_not_take_one_away() {
+    let two = field(json!({"type":"enum","values":["good","bad"]})).unwrap();
+    let three = field(json!({"type":"enum","values":["good","fair","bad"]})).unwrap();
+    assert!(three.reads_answers_of(&two));
+    assert!(!two.reads_answers_of(&three));
+    let text = field(json!({"type":"text"})).unwrap();
+    assert!(!text.reads_answers_of(&two));
 }

@@ -1,5 +1,6 @@
-//! Read current authored comparisons and rubric answers at the query cut.
+//! Read current authored comparisons and answers to fields at the query cut.
 use super::{Reader, Result, Selection, StoreError};
+use crate::row::{Rows as _, row};
 use polylogue_model::{
     Reference,
     annotation::{
@@ -282,33 +283,33 @@ impl AgreementCounts {
     }
 }
 
-fn rubric(reader: &Reader<'_>, fact: &AnnotationFact) -> Result<Reference> {
-    crate::annotations::rubric_of(
-        reader.conn()?,
-        fact.links.iter().map(|link| (link.role, &link.reference)),
-    )?
-    .ok_or_else(|| StoreError::stored_data("rubric answer has no rubric revision"))
+/// What the reference judge holds: judgments of annotations, and its own
+/// answer to a field for a row.
+struct Judge {
+    author: polylogue_model::Author,
+    decisions: BTreeMap<String, BTreeMap<Reference, BTreeSet<String>>>,
 }
 
-type ReferenceValues = BTreeMap<(Reference, String), Vec<(Reference, String, serde_json::Value)>>;
-#[derive(Default)]
-struct Judge {
-    decisions: BTreeMap<String, BTreeMap<Reference, BTreeSet<String>>>,
-    values: ReferenceValues,
+row! {
+    struct Cell { state: String, value: String, }
+    statements {
+        const OF_ANNOTATION = "SELECT state, quote(value) AS value FROM authored.value_cell
+            WHERE field=?1 AND target=?2 AND annotation=?3";
+        const OF_JUDGE = "SELECT state, quote(value) AS value FROM authored.value_cell
+            WHERE field=?1 AND target=?2 AND author=?3 AND annotation<>?4";
+    }
 }
 
 impl Judge {
-    fn read(reader: &Reader<'_>, author: &polylogue_model::Author) -> Result<Self> {
-        let mut judge = Self::default();
-        let all = Selection::default();
-        selected(reader, &all, "judgment", |fact| {
-            if &fact.author == author
+    fn read(reader: &Reader<'_>, author: polylogue_model::Author) -> Result<Self> {
+        let mut decisions = BTreeMap::<String, BTreeMap<Reference, BTreeSet<String>>>::new();
+        selected(reader, &Selection::default(), "judgment", |fact| {
+            if fact.author == author
                 && let Some(key) = &fact.key
             {
                 for target in fact.about() {
                     if let Reference::Annotation(revision) = target {
-                        judge
-                            .decisions
+                        decisions
                             .entry(revision.root.clone())
                             .or_default()
                             .entry(target.clone())
@@ -319,30 +320,11 @@ impl Judge {
             }
             Ok(())
         })?;
-        selected(reader, &all, "rubric_value", |fact| {
-            if &fact.author == author
-                && let Some(key) = &fact.key
-            {
-                let definition = rubric(reader, &fact)?;
-                let value = answer(&fact)?;
-                for row in fact.about() {
-                    judge
-                        .values
-                        .entry((row.clone(), key.clone()))
-                        .or_default()
-                        .push((definition.clone(), fact.id.clone(), value.clone()));
-                }
-            }
-            Ok(())
-        })?;
-        Ok(judge)
+        Ok(Self { author, decisions })
     }
 
-    fn compare(&self, reader: &Reader<'_>, fact: &AnnotationFact, key: &str) -> Result<Outcome> {
-        if key == "abstain" {
-            return Ok(Outcome::Excluded);
-        }
-        let mut incompatible = false;
+    fn compare(&self, reader: &Reader<'_>, fact: &AnnotationFact, field: &str) -> Result<Outcome> {
+        let mut earlier = false;
         let mut answers = BTreeSet::new();
         if let Some(revisions) = self.decisions.get(&fact.root) {
             if let Some(keys) = revisions.get(&fact.reference()) {
@@ -359,44 +341,48 @@ impl Judge {
                     answers.insert(false);
                 }
             } else {
-                incompatible = true;
+                earlier = true;
             }
         }
-        let definition = rubric(reader, fact)?;
-        let observed = answer(fact)?;
-        let mut prior = None;
-        for row in fact.about() {
-            if let Some(values) = self.values.get(&(row.clone(), key.to_owned())) {
-                for (other, id, value) in values {
-                    if id == &fact.id {
+        let conn = reader.conn()?;
+        for target in fact.about() {
+            let target = target.to_string();
+            let Some(own) = conn.maybe(&Cell::OF_ANNOTATION, [field, &target, &fact.id])? else {
+                continue;
+            };
+            match own.state.as_str() {
+                "answer" => {}
+                "earlier" => return Ok(Outcome::Incompatible),
+                _ => return Ok(Outcome::Excluded),
+            }
+            let judge = self.author.to_string();
+            let mut held = None;
+            for cell in conn.all(&Cell::OF_JUDGE, [field, &target, &judge, &fact.id])? {
+                match cell.state.as_str() {
+                    "answer" => {}
+                    "earlier" => {
+                        earlier = true;
                         continue;
                     }
-                    if other != &definition {
-                        incompatible = true;
-                        continue;
-                    }
-                    if prior.replace(value).is_some_and(|earlier| earlier != value) {
-                        return Ok(Outcome::Conflict);
-                    }
-                    answers.insert(value == &observed);
+                    _ => continue,
+                }
+                answers.insert(cell.value == own.value);
+                if held
+                    .replace(cell.value.clone())
+                    .is_some_and(|other| other != cell.value)
+                {
+                    return Ok(Outcome::Conflict);
                 }
             }
         }
         Ok(match answers.len() {
-            0 if incompatible => Outcome::Incompatible,
+            0 if earlier => Outcome::Incompatible,
             0 => Outcome::Excluded,
             1 if answers.contains(&true) => Outcome::Agrees,
             1 => Outcome::Disagrees,
             _ => Outcome::Conflict,
         })
     }
-}
-fn answer(fact: &AnnotationFact) -> Result<serde_json::Value> {
-    fact.value
-        .as_ref()
-        .and_then(|value| value.get("value"))
-        .cloned()
-        .ok_or_else(|| StoreError::stored_data("missing rubric field value"))
 }
 
 pub fn agreement(reader: &Reader<'_>, selection: &Selection<'_>, judge: &str) -> Result<Agreement> {
@@ -408,16 +394,16 @@ pub fn agreement(reader: &Reader<'_>, selection: &Selection<'_>, judge: &str) ->
             message: error.to_string(),
         })?
     };
-    let reference = Judge::read(reader, &author)?;
+    let reference = Judge::read(reader, author)?;
     let mut result = Agreement {
-        judge: author.to_string(),
+        judge: reference.author.to_string(),
         ..Default::default()
     };
-    selected(reader, selection, "rubric_value", |fact| {
+    selected(reader, selection, "value", |fact| {
         let key = fact
             .key
             .as_deref()
-            .ok_or_else(|| StoreError::stored_data("missing rubric field"))?;
+            .ok_or_else(|| StoreError::stored_data("an answer names no field"))?;
         let outcome = reference.compare(reader, &fact, key)?;
         result.overall.add(outcome);
         result.fields.entry(key.into()).or_default().add(outcome);

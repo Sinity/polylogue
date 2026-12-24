@@ -100,6 +100,27 @@ impl Call<'_, '_, '_> {
     }
 }
 
+/// `F:VALUE` on a field that takes several values: one of the answers is it.
+pub(crate) fn one_of_several(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let answer = fields::answer(x.unit, x.name, &x.scope.a)
+        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
+    if let Some(presence) = x.presence(|| format!("{answer} IS NULL")) {
+        return Ok(presence);
+    }
+    let wanted: Vec<String> = x.values().iter().map(|value| c.text_param(value)).collect();
+    if wanted.is_empty() {
+        return Err(x.need_value());
+    }
+    // No answer is unknown, neither the condition nor its opposite.
+    Ok(format!(
+        "(SELECT CASE WHEN fa.answer IS NOT NULL THEN EXISTS (SELECT 1 FROM json_each(fa.answer) fv WHERE fv.value IN ({})) END FROM (SELECT {answer} AS answer) fa)",
+        wanted.join(", ")
+    ))
+}
+
 /// `physical:true` lifts logical-session folding; false is the default form.
 pub(crate) fn physical(_: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     match x.test {
