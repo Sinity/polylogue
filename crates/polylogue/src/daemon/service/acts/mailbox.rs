@@ -2,7 +2,7 @@
 //! stops before one does.
 use super::observer::{Scope, observe, register, transcript_offset};
 use super::record::{consume, now, worker};
-use super::running::{Running, running_apart_from_hosting};
+use super::running::running_apart_from_hosting;
 use crate::daemon::handler::Call;
 use crate::daemon::service::{Daemon, Failure};
 use crate::hook::handed_over::TranscriptOffset;
@@ -12,6 +12,7 @@ use crate::protocol::acts::{
 use command_surface::Answer;
 use polylogue_model::SessionId;
 use polylogue_model::live::channel::Channel;
+use polylogue_model::live::channel::Running;
 use polylogue_reading::operation::Invocation;
 use polylogue_store::user_writes::{Mailbox, new_request_id};
 use std::cell::OnceCell;
@@ -185,7 +186,7 @@ pub(super) fn finish_pending(
             .as_ref()
             .is_some_and(|s| s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended)
             && matches!(
-                running_apart_from_hosting(d, &session, state.as_ref(), index_current),
+                running_apart_from_hosting(d, &session, state.as_ref(), index_current).running,
                 Running::Stopped
             )
         {
@@ -211,7 +212,7 @@ pub(super) fn finish_pending(
                 .as_ref()
                 .is_none_or(polylogue_store::LiveSession::stopped)
             {
-                match running_apart_from_hosting(d, &id, state.as_ref(), index_current) {
+                match running_apart_from_hosting(d, &id, state.as_ref(), index_current).running {
                     Running::Absent if !d.acts.is_hosted(&id) => Some(None),
                     Running::Stopped if !d.acts.is_hosted(&id) => {
                         Some(state.map(|state| state.view.state))

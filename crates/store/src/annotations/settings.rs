@@ -18,43 +18,34 @@ fn candidates(
     key: &str,
     target: Option<&str>,
     families: impl IntoIterator<Item = String>,
-    mut heads: impl FnMut(String) -> Result<Vec<Reference>>,
+    mut heads: impl FnMut(&str) -> Result<Vec<String>>,
 ) -> Result<(Vec<Candidate>, BTreeSet<Reference>)> {
     let mut candidates = Vec::new();
     let mut conflicts = BTreeSet::new();
     for root in families {
         check_read()?;
-        let heads = heads(root)?;
+        let heads = heads(&root)?;
         let mut matched = false;
-        for reference in &heads {
-            let Reference::Annotation(RevisionReference {
-                revision: Some(id), ..
-            }) = reference
-            else {
-                return Err(crate::StoreError::stored_data(
-                    "a setting head is not an exact annotation",
-                ));
-            };
-            let row = get(conn, id)?.ok_or_else(|| StoreError::NotFound(reference.to_string()))?;
+        for id in &heads {
+            let row = get(conn, id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
             if row.fact.kind != AnnotationKind::Setting || row.fact.key.as_deref() != Some(key) {
                 continue;
             }
-            let values::Value::Setting(value) = row
+            let value = row
                 .fact
-                .validate()
-                .map_err(|error| crate::StoreError::stored_data(error.to_string()))?
-            else {
-                return Err(crate::StoreError::stored_data(
-                    "a setting annotation has another value shape",
-                ));
-            };
+                .value_as::<values::Setting>()
+                .map_err(StoreError::stored_data)?;
             if value.machine.as_deref() == target {
                 matched = true;
-                candidates.push((reference.clone(), row.fact, value.value));
+                candidates.push((row.fact.reference(), row.fact, value.value));
             }
         }
         if matched && heads.len() > 1 {
-            conflicts.extend(heads);
+            conflicts.extend(
+                heads
+                    .iter()
+                    .map(|id| Entity::Annotation.reference(&root, Some(id))),
+            );
         }
     }
     if candidates.len() > 1 {
@@ -127,13 +118,7 @@ pub(crate) fn current(
         settings::target_machine(key, None, machine).map_err(polylogue_model::Reason::from)?;
     let (mut candidates, conflicts) =
         candidates(conn, key, target.as_deref(), roots(conn, key)?, |root| {
-            heads(
-                conn,
-                &Reference::Annotation(RevisionReference {
-                    root,
-                    revision: None,
-                }),
-            )
+            head_ids(conn, Entity::Annotation, root)
         })?;
     let default = spec
         .default
@@ -192,36 +177,29 @@ impl crate::Reader<'_> {
         for id in ids {
             self.check()?;
             let annotation = get(conn, &id)?.ok_or_else(|| StoreError::NotFound(id.clone()))?;
-            let values::Value::Setting(value) = annotation
+            let value = annotation
                 .fact
-                .validate()
-                .map_err(|error| crate::StoreError::stored_data(error.to_string()))?
-            else {
-                return Err(crate::StoreError::stored_data(
-                    "a setting revision has another value shape",
-                ));
-            };
+                .value_as::<values::Setting>()
+                .map_err(StoreError::stored_data)?;
             // A record's machine says who wrote it; the value's machine is
             // the host the setting applies to, including remote writes.
             if value.machine != target {
                 continue;
             }
-            let revision = RevisionReference::exact(annotation.fact.root.clone(), id.clone());
-            let state = self.annotation_revision_state(&revision)?.ok_or_else(|| {
-                crate::StoreError::stored_data("a setting revision has no current-revision state")
+            let standing = current_revisions::annotation_standing(conn, &id)?.ok_or_else(|| {
+                StoreError::stored_data("a setting revision has no current-revision state")
             })?;
             history.push(settings::HistoryEntry {
                 authored: settings::SettingAuthorship {
-                    reference: Reference::Annotation(revision),
+                    reference: annotation.fact.reference(),
                     machine: annotation.fact.machine,
                     author: annotation.fact.author,
                     via: annotation.fact.via,
                     at: annotation.fact.created_at,
                 },
                 value: value.value,
-                current: state.is_current(),
-                withdrawn: state.standing
-                    == crate::annotations::current_revisions::Standing::Withdrawn,
+                current: standing == current_revisions::Standing::Current,
+                withdrawn: standing == current_revisions::Standing::Withdrawn,
             });
         }
         self.check()?;
@@ -278,10 +256,10 @@ fn history(conn: &Connection, key: &str, until: Timestamp) -> Result<Vec<(Timest
             candidates(conn, key, None, families.iter().cloned(), |root| {
                 Ok(
                     CurrentRevisions::new(&mut StoredLinks::as_of(conn, boundary)?)
-                        .heads(&Entity::Annotation.key(&root))
+                        .heads(&Entity::Annotation.key(root))
                         .map_err(revisions_error)?
                         .iter()
-                        .map(reference)
+                        .map(|head| native(&head.rev).into_owned())
                         .collect(),
                 )
             })?;

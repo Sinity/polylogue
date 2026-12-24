@@ -297,12 +297,8 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
 
 #[test]
 fn a_current_status_does_not_inherit_a_replaced_scope_read() {
-    use polylogue_store::completion::CommitEvents;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
+    use polylogue_store::completion::{CommitEvents, CommitWait};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     let daemon = crate::test_daemon::start("synthetic source");
@@ -314,23 +310,21 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
         .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
 
     let events = CommitEvents::default();
+    let stop = polylogue_store::cancellation::Cancellation::default();
     let subscription = events.subscribe();
-    let wake = subscription.wake_handle();
     // The second attempt starts only after the follower has handled the
     // old token's error. Hold it before it can report a successful read.
-    wake.try_send(()).unwrap();
+    subscription.wake_handle().try_send(()).unwrap();
+    let commits = CommitWait::new(subscription, &stop);
     let (retrying, retry) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
     let worker = std::thread::Builder::new()
         .name("replaced scope read test".into())
         .spawn(move || {
             let mut first = true;
             polylogue_store::activity::follow::follow(
                 "replaced scope read test",
-                Some(&subscription),
-                &stopped,
+                &commits,
                 || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                 || {},
                 || None,
@@ -350,11 +344,9 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
         .unwrap();
     let reached = retry.recv_timeout(Duration::from_secs(10));
     let reply = answer(d, None, false, false);
-    stop.store(true, Ordering::Release);
+    stop.cancel();
     drop(release);
-    // The worker may already have observed stop. Its join checks the exit.
-    wake.try_send(()).ok();
-    assert!(worker.join().unwrap());
+    worker.join().unwrap();
     reached.unwrap();
 
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
@@ -798,28 +790,24 @@ fn status_lists_what_each_busy_thread_is_doing() {
 #[test]
 fn lasting_worker_failure_is_a_status_problem() {
     use polylogue_model::{Cause, Code, Failure};
-    use polylogue_store::{StoreError, completion::CommitEvents};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+    use polylogue_store::{
+        StoreError,
+        completion::{CommitEvents, CommitWait},
     };
+    use std::sync::mpsc;
 
     let daemon = crate::test_daemon::start("synthetic source");
     for cause in [Cause::Transient, Cause::Environment] {
         let events = CommitEvents::default();
-        let subscription = events.subscribe();
-        let wake = subscription.wake_handle();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let stop = polylogue_store::cancellation::Cancellation::default();
+        let commits = CommitWait::new(events.subscribe(), &stop);
         let (sent, changed) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("status failure test".into())
             .spawn(move || {
                 polylogue_store::activity::follow::follow(
                     "status failure test",
-                    Some(&subscription),
-                    &stopped,
+                    &commits,
                     || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                     || sent.send(()).unwrap(),
                     || None,
@@ -871,10 +859,8 @@ fn lasting_worker_failure_is_a_status_problem() {
                 Some(expected.clone())
             );
         }
-        stop.store(true, Ordering::Release);
-        // The worker may already have observed stop. Its join checks the exit.
-        wake.try_send(()).ok();
-        assert!(thread.join().unwrap());
+        stop.cancel();
+        thread.join().unwrap();
     }
 }
 

@@ -1,6 +1,7 @@
 //! Particular sequences of arrivals, each stored in the orders named and
 //! compared with one build of the final parses.
 use super::*;
+use std::collections::BTreeMap;
 
 fn records_the_copy() -> Option<Header> {
     Some(Header {
@@ -134,7 +135,7 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
         &Schedule {
             flush: vec![false],
             derive: vec![false],
-            recompute: None,
+            ..Schedule::flushed()
         },
     );
     let parent_route = |archive| {
@@ -634,6 +635,7 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
+            restart: None,
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");
@@ -907,7 +909,7 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
         .unwrap()
         .outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
-    super::super::recompute::settled(&build.w);
+    crate::fixture::arrivals::settled(&build.w);
     assert_eq!(differences(&reference, &build.w), "");
     assert_eq!(
         query(
@@ -1075,10 +1077,10 @@ fn an_inputs_route_change_reselects_a_background_outcome_on_another_chain() {
     replay.change = Change::Reparse { chain: sibling };
     replay.observation = None;
     incremental.store_reading(replay, None).unwrap();
-    super::super::recompute::settled(&incremental);
+    crate::fixture::arrivals::settled(&incremental);
 
     let (rebuilt, _) = build(Route::Recorded);
-    super::super::recompute::settled(&rebuilt);
+    crate::fixture::arrivals::settled(&rebuilt);
     assert_eq!(
         query(&rebuilt, &calls()),
         [json!({"call_id": "s~t0:code1", "outcome": "error", "outcome_reason": null})]
@@ -1373,7 +1375,7 @@ fn a_session_a_capture_states_later_marks_the_same_repeated_messages() {
             flushed(&w);
             w.writer.summarize().unwrap();
         }
-        super::super::recompute::settled(&w);
+        crate::fixture::arrivals::settled(&w);
         query(&w, "SELECT id, duplicate_of FROM message ORDER BY id")
     };
     let stated_first = marked(true);
@@ -1954,7 +1956,7 @@ fn fifty_chains(w: &TestArchive) -> Vec<Batch> {
         w.writer.send(original).unwrap();
         replacements.push(four_messages(&stored.input, "as parsed again").into_parsed(&stored));
     }
-    super::super::recompute::settled(w);
+    crate::fixture::arrivals::settled(w);
     replacements
 }
 

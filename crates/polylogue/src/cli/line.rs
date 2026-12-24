@@ -1,20 +1,40 @@
 //! One selection followed by declared verbs. Shell arguments retain their boundaries.
+use crate::protocol::{line::Rows, verbs::Step};
 pub(crate) use command_surface::line::FirstWord;
 use command_surface::{
-    ArgumentForm,
+    ArgumentForm, Format, Request, RunnableRequest,
     line::{SelectionRules, SplitError},
 };
 use polylogue_model::Code;
 use serde_json::Value;
 use std::{ops::Range, path::PathBuf};
 
+/// A line as the parser read it: the typed request it makes, and what only
+/// this process keeps of it.
 #[derive(Debug)]
-pub(crate) struct ParsedLine {
+pub(crate) struct Line {
     pub first: FirstWord,
-    pub selection: Option<SelectionWord>,
-    pub listing: ListingOptions,
-    pub steps: Vec<ParsedStep>,
-    pub line: LineOptions,
+    pub request: Request<Rows>,
+    /// `--request-id` named the request; otherwise its ID is new.
+    pub names_request: bool,
+    /// The request's steps as their words gave them, one for each.
+    pub written: Vec<WrittenStep>,
+    /// Where the listing goes.
+    pub to: Option<Destination>,
+    pub stdin: Option<Stdin>,
+}
+/// A step in the order of its words and without the defaults nobody wrote:
+/// this is what is sent, so a retry prints the options as they were typed.
+#[derive(Debug)]
+pub(crate) struct WrittenStep {
+    pub step: Value,
+    pub to: Option<Destination>,
+}
+/// What standard input holds, until it is read.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Stdin {
+    References,
+    Field { step: usize, name: String },
 }
 /// The rule of `docs/interfaces.md#the-first-word` that read the first
 /// word, with its number there.
@@ -33,43 +53,6 @@ pub(crate) fn first_word_rule(first: &FirstWord) -> (u8, String) {
         FirstWord::SearchWord => (9, "a single word, searched".into()),
         FirstWord::Additional(never) => match *never {},
     }
-}
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SelectionWord {
-    Stdin,
-    Text(String),
-    References(Vec<String>),
-}
-#[derive(Debug)]
-pub(crate) struct ParsedStep {
-    pub opens_editor: bool,
-    pub verb: &'static str,
-    pub step: Value,
-    pub to: Option<Destination>,
-    pub words: Range<usize>,
-    pub stdin: Option<String>,
-    /// A read that follows live events, which only the last step may do.
-    pub follow: bool,
-}
-#[derive(Debug, Default)]
-pub(crate) struct LineOptions {
-    pub json: bool,
-    pub fresh: bool,
-    pub deadline: Option<String>,
-    pub request_id: Option<String>,
-    pub dry_run: bool,
-    pub explain: bool,
-    pub all: bool,
-    pub wait: Option<String>,
-}
-#[derive(Debug, Default)]
-pub(crate) struct ListingOptions {
-    pub page_size: Option<std::num::NonZeroU64>,
-    pub fields: Vec<String>,
-    pub why: bool,
-    pub to: Option<Destination>,
-    pub cursor: Option<String>,
-    pub budget: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Destination {
@@ -217,34 +200,119 @@ fn value(args: &[String], index: &mut usize, assigned: Option<&str>) -> Result<S
         .cloned()
         .ok_or_else(|| Refusal::new(Code::BadRequest, "option needs a value"))
 }
-fn line_option(
+/// What an option of the line or its listing sets.
+enum Set {
+    Flag(fn(&mut Line, bool)),
+    Value(fn(&mut Line, &str) -> Result<(), Refusal>),
+}
+/// The options outside a verb, and whether each belongs to the listing, so
+/// that it stands before the first verb only.
+fn line_option(name: &str) -> Option<(bool, Set)> {
+    use Set::{Flag, Value};
+    Some(match name {
+        "--json" => (
+            false,
+            Flag(|line, on| line.request.format = if on { Format::Json } else { Format::Text }),
+        ),
+        "--fresh" => (false, Flag(|line, on| line.request.fresh = on)),
+        "--dry-run" => (false, Flag(|line, on| line.request.arguments.dry_run = on)),
+        "--explain" => (false, Flag(|line, on| line.request.arguments.explain = on)),
+        "--all" => (false, Flag(|line, on| line.request.arguments.all = on)),
+        "--deadline" => (
+            false,
+            Value(|line, text| {
+                line.request.deadline = text.parse().map_err(refused)?;
+                Ok(())
+            }),
+        ),
+        "--request-id" => (
+            false,
+            Value(|line, text| {
+                line.request.request_id = text.into();
+                line.names_request = true;
+                Ok(())
+            }),
+        ),
+        "--wait" => (
+            false,
+            Value(|line, text| {
+                line.request.arguments.wait = Some(text.into());
+                Ok(())
+            }),
+        ),
+        "--page-size" => (
+            true,
+            Value(|line, text| {
+                line.request.arguments.page_size = Some(text.parse().map_err(|error| {
+                    Refusal::new(
+                        Code::BadValue,
+                        format!("--page-size needs a positive integer: {error}"),
+                    )
+                })?);
+                Ok(())
+            }),
+        ),
+        "--fields" => (
+            true,
+            Value(|line, text| {
+                line.request.arguments.fields = text.split(',').map(str::to_owned).collect();
+                Ok(())
+            }),
+        ),
+        "--why" => (true, Flag(|line, on| line.request.arguments.why = on)),
+        "--to" => (
+            true,
+            Value(|line, text| {
+                line.to = Some(Destination::parse(text)?);
+                Ok(())
+            }),
+        ),
+        "--cursor" => (
+            true,
+            Value(|line, text| {
+                line.request.cursor = Some(text.into());
+                Ok(())
+            }),
+        ),
+        "--budget" => (
+            true,
+            Value(|line, text| {
+                line.request.budget_tokens = text.parse().map_err(refused)?;
+                Ok(())
+            }),
+        ),
+        _ => return None,
+    })
+}
+fn refused(failure: command_surface::Failure) -> Refusal {
+    Refusal::new(Code::BadRequest, failure.message)
+}
+/// Takes the option at `index` into the line, leaving `index` at its last
+/// word; false for another word, or a listing option where none stands.
+fn take_option(
     args: &[String],
     index: &mut usize,
-    line: &mut LineOptions,
+    line: &mut Line,
+    listing: bool,
 ) -> Result<bool, Refusal> {
     let (word, assigned) = split_option(&args[*index]);
-    let flag = match word {
-        "--json" => Some(&mut line.json),
-        "--fresh" => Some(&mut line.fresh),
-        "--dry-run" => Some(&mut line.dry_run),
-        "--explain" => Some(&mut line.explain),
-        "--all" => Some(&mut line.all),
-        _ => None,
+    let Some((_, set)) = line_option(word).filter(|(of_listing, _)| listing || !of_listing) else {
+        return Ok(false);
     };
-    if let Some(flag) = flag {
-        *flag = flag_value(word, assigned)?;
-        return Ok(true);
-    }
-    match word {
-        "--deadline" => {
+    match set {
+        Set::Flag(set) => set(line, flag_value(word, assigned)?),
+        Set::Value(set) => {
             let text = value(args, index, assigned)?;
-            if let Some((message, milliseconds)) = deadline_refusal(&text) {
-                let refusal = Refusal {
-                    position: Some(*index),
-                    ..Refusal::new(Code::BadValue, message)
-                };
-                return Err(match milliseconds {
-                    Some(milliseconds) => {
+            if let Err(refusal) = set(line, &text) {
+                return Err(match deadline_refusal(&text) {
+                    Some((message, instead)) if word == "--deadline" => {
+                        let refusal = Refusal {
+                            position: Some(*index),
+                            ..Refusal::new(Code::BadValue, message)
+                        };
+                        let Some(milliseconds) = instead else {
+                            return Err(refusal);
+                        };
                         let mut corrected = args.to_vec();
                         corrected[*index] = match assigned {
                             Some(_) => format!("--deadline={milliseconds}"),
@@ -252,56 +320,16 @@ fn line_option(
                         };
                         refusal.at(*index, &corrected)
                     }
-                    None => refusal,
+                    _ => refusal,
                 });
             }
-            line.deadline = Some(text)
         }
-        "--request-id" => line.request_id = Some(value(args, index, assigned)?),
-        "--wait" => line.wait = Some(value(args, index, assigned)?),
-        _ => return Ok(false),
     }
     Ok(true)
 }
-fn listing_option(
-    args: &[String],
-    index: &mut usize,
-    listing: &mut ListingOptions,
-) -> Result<bool, Refusal> {
-    let (word, assigned) = split_option(&args[*index]);
-    match word {
-        "--page-size" => {
-            listing.page_size = Some(value(args, index, assigned)?.parse().map_err(|error| {
-                Refusal::new(
-                    Code::BadValue,
-                    format!("--page-size needs a positive integer: {error}"),
-                )
-            })?)
-        }
-        "--fields" => {
-            listing.fields = value(args, index, assigned)?
-                .split(',')
-                .map(str::to_owned)
-                .collect()
-        }
-        "--why" => listing.why = flag_value(word, assigned)?,
-        "--to" => listing.to = Some(Destination::parse(&value(args, index, assigned)?)?),
-        "--cursor" => listing.cursor = Some(value(args, index, assigned)?),
-        "--budget" => listing.budget = Some(value(args, index, assigned)?),
-        _ => return Ok(false),
-    }
-    Ok(true)
-}
-/// Skips the line and listing options before the selection.
-fn leading_options(
-    args: &[String],
-    index: &mut usize,
-    line: &mut LineOptions,
-    listing: &mut ListingOptions,
-) -> Result<(), Refusal> {
-    while *index < args.len()
-        && (line_option(args, index, line)? || listing_option(args, index, listing)?)
-    {
+/// Takes the line and listing options before the selection.
+fn leading_options(args: &[String], index: &mut usize, line: &mut Line) -> Result<(), Refusal> {
+    while *index < args.len() && take_option(args, index, line, true)? {
         *index += 1;
     }
     Ok(())
@@ -322,8 +350,8 @@ fn option_words(
     if assigned.is_some() {
         return Some(1);
     }
-    let takes_value = match line_or_listing_option(name) {
-        Some(takes_value) => takes_value,
+    let takes_value = match line_option(name) {
+        Some((_, set)) => matches!(set, Set::Value(_)),
         None => {
             let field = option_field(name);
             declarations
@@ -337,17 +365,6 @@ fn option_words(
         }
     };
     Some(if takes_value { 2 } else { 1 })
-}
-
-/// Whether a line or listing option takes a value; `None` for any other
-/// option name.
-fn line_or_listing_option(name: &str) -> Option<bool> {
-    match name {
-        "--deadline" | "--request-id" | "--wait" | "--page-size" | "--fields" | "--to"
-        | "--cursor" | "--budget" => Some(true),
-        "--json" | "--fresh" | "--dry-run" | "--explain" | "--all" | "--why" => Some(false),
-        _ => None,
-    }
 }
 
 /// The declared argument an option word names: `--save-as` is `save_as`.
@@ -455,7 +472,7 @@ fn joined_text(
         match option_words(args, index, declarations) {
             Some(width) => {
                 let end = (index + width).min(range.end);
-                if line_or_listing_option(split_option(&args[index]).0).is_some() {
+                if line_option(split_option(&args[index]).0).is_some() {
                     options.extend_from_slice(&args[index..end]);
                 } else {
                     verb_options.extend_from_slice(&args[index..end]);
@@ -498,13 +515,7 @@ fn unbuilt_unit(unit: &str, page: &str, position: usize) -> Refusal {
 /// first word but without parsing the rest of the line.
 pub(crate) fn names_command(args: &[String]) -> bool {
     let mut index = 0;
-    if leading_options(
-        args,
-        &mut index,
-        &mut LineOptions::default(),
-        &mut ListingOptions::default(),
-    )
-    .is_err()
+    if leading_options(args, &mut index, &mut Line::new()).is_err()
         || args.get(index).is_some_and(|word| word == "--")
     {
         return false;
@@ -512,38 +523,103 @@ pub(crate) fn names_command(args: &[String]) -> bool {
     command_surface::line::classify_first(
         args.get(index).map(String::as_str),
         &FirstWords,
-        &crate::protocol::verbs::declarations(),
+        crate::protocol::verbs::declarations(),
     ) == FirstWord::Command
 }
-impl ParsedLine {
+impl Line {
+    fn new() -> Self {
+        let request = RunnableRequest::new(
+            "rows",
+            Value::Null,
+            polylogue_store::user_writes::new_request_id(),
+        );
+        Self {
+            first: FirstWord::Nothing,
+            request: with_arguments(&request, Rows::default()),
+            names_request: false,
+            written: vec![],
+            to: None,
+            stdin: None,
+        }
+    }
+
+    pub(crate) fn json(&self) -> bool {
+        self.request.format == Format::Json
+    }
+
     /// Whether the first word is a single word shaped like a saved query
     /// name. The daemon reads it as that saved query when one has the name
     /// and as a search otherwise, so this parser cannot say which.
     pub(crate) fn saved_name_shaped(&self) -> bool {
-        matches!(
-            (&self.first, &self.selection),
-            (FirstWord::SearchWord, Some(SelectionWord::Text(word)))
-                if polylogue_model::annotation::policy::valid_saved_name(word)
-        )
+        self.first == FirstWord::SearchWord
+            && self
+                .request
+                .arguments
+                .selection
+                .as_deref()
+                .is_some_and(polylogue_model::annotation::policy::valid_saved_name)
+    }
+
+    /// The request to send, once standard input has been read.
+    pub(crate) fn sent(&self) -> Result<RunnableRequest, Refusal> {
+        // No selection would mean the usual rows, which `-` did not ask for.
+        if self.first == FirstWord::Stdin && self.request.arguments.references.is_empty() {
+            return Err(Refusal::new(
+                Code::BadRequest,
+                "standard input names no references",
+            ));
+        }
+        Ok(self.sent_as(&self.request, 0..self.written.len()))
+    }
+
+    /// `request` with these of the line's steps, as they were written.
+    pub(crate) fn sent_as(&self, request: &Request<Rows>, steps: Range<usize>) -> RunnableRequest {
+        let mut sent = sent(&with_arguments(
+            request,
+            Rows {
+                steps: vec![],
+                ..request.arguments.clone()
+            },
+        ));
+        if !steps.is_empty() {
+            sent.arguments["steps"] = self.written[steps]
+                .iter()
+                .map(|written| written.step.clone())
+                .collect();
+        }
+        sent
     }
 }
+fn with_arguments<T, U>(request: &Request<T>, arguments: U) -> Request<U> {
+    Request {
+        operation: request.operation.clone(),
+        arguments,
+        request_id: request.request_id.clone(),
+        deadline: request.deadline,
+        budget_tokens: request.budget_tokens,
+        cursor: request.cursor.clone(),
+        fresh: request.fresh,
+        format: request.format,
+    }
+}
+/// A typed request on the wire.
+pub(crate) fn sent(request: &Request<Rows>) -> RunnableRequest {
+    with_arguments(
+        request,
+        serde_json::to_value(&request.arguments).expect("a line's arguments serialize"),
+    )
+}
 /// Parses without reading stdin or contacting the daemon.
-pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refusal> {
+pub(crate) fn parse(args: &[String], terminal: bool) -> Result<Line, Refusal> {
     let rules = &FirstWords;
     let declarations = crate::protocol::verbs::declarations();
-    let mut parsed = ParsedLine {
-        first: FirstWord::Nothing,
-        selection: None,
-        listing: ListingOptions::default(),
-        steps: vec![],
-        line: LineOptions::default(),
-    };
+    let mut parsed = Line::new();
     let mut index = 0;
-    leading_options(args, &mut index, &mut parsed.line, &mut parsed.listing)?;
+    leading_options(args, &mut index, &mut parsed)?;
     if args.get(index).is_some_and(|word| {
         word.starts_with('-') && word != "-" && word != "--" && !rules.is_command(word)
     }) {
-        return Err(unknown_leading_option(args, index, &declarations));
+        return Err(unknown_leading_option(args, index, declarations));
     }
     let selection_index = index;
     let literal_selection = args.get(index).is_some_and(|word| word == "--");
@@ -559,7 +635,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         command_surface::line::classify_first(
             args.get(index).map(String::as_str),
             rules,
-            &declarations,
+            declarations,
         )
     };
     if parsed.first == FirstWord::Command {
@@ -579,29 +655,29 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
     match &parsed.first {
         FirstWord::Nothing | FirstWord::Verb => {}
         FirstWord::Stdin => {
-            parsed.selection = Some(SelectionWord::Stdin);
+            parsed.stdin = Some(Stdin::References);
             index += 1;
         }
         _ => {
-            parsed.selection = Some(SelectionWord::Text(args[index].clone()));
+            parsed.request.arguments.selection = Some(args[index].clone());
             index += 1;
         }
     }
-    let mut stdin_count = usize::from(parsed.first == FirstWord::Stdin);
+    let has_rows = !matches!(parsed.first, FirstWord::Nothing | FirstWord::Verb);
+    // Where the last step's words start.
+    let mut last_start = index;
+    let mut stdin_twice = false;
     while index < args.len() {
-        if line_option(args, &mut index, &mut parsed.line)? {
+        let listing = parsed.written.is_empty();
+        if take_option(args, &mut index, &mut parsed, listing)? {
             index += 1;
             continue;
         }
-        if parsed.steps.is_empty() && args[index].starts_with('-') {
-            if !listing_option(args, &mut index, &mut parsed.listing)? {
-                return Err(Refusal::new(
-                    Code::BadRequest,
-                    format!("unknown listing option {}", args[index]),
-                ));
-            }
-            index += 1;
-            continue;
+        if listing && args[index].starts_with('-') {
+            return Err(Refusal::new(
+                Code::BadRequest,
+                format!("unknown listing option {}", args[index]),
+            ));
         }
         let Some(declaration) = declarations
             .verbs()
@@ -610,7 +686,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         else {
             let mut corrected = Some(args[..index].to_vec());
             let mut message = format!("{:?} is not a verb", args[index]);
-            if parsed.steps.is_empty() {
+            if listing {
                 let end = (index..args.len())
                     .find(|&i| {
                         declarations
@@ -622,18 +698,19 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
                 // The `--` marker stays its own word, so the suggested line
                 // keeps taking the next word literally.
                 let query_start = selection_index + usize::from(literal_selection);
-                let (joined, verb_options) = joined_text(args, query_start..end, &declarations);
+                let (joined, verb_options) = joined_text(args, query_start..end, declarations);
                 let mut line = args[..query_start].to_vec();
                 line.extend(joined);
                 let verb_at = line.len();
                 line.extend_from_slice(&args[end..]);
-                corrected = with_verb_options(line, verb_at, verb_options, &declarations);
+                corrected = with_verb_options(line, verb_at, verb_options, declarations);
                 message.push_str("; a query is one argument");
-            } else if let Some(step) = parsed.steps.last() {
+            } else if let Some(step) = parsed.request.arguments.steps.last() {
+                let verb = step.verb();
                 let words = declarations
                     .verbs()
                     .iter()
-                    .find(|verb| verb.verb() == step.verb)
+                    .find(|declared| declared.verb() == verb)
                     .unwrap()
                     .arguments()
                     .iter()
@@ -644,20 +721,20 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
                     1 => "one word".to_owned(),
                     n => format!("{n} words"),
                 };
-                message.push_str(&format!("; {} takes {count}", step.verb));
-                if parsed.selection.is_none() && parsed.steps.len() == 1 && step.verb == "read" {
+                message.push_str(&format!("; {verb} takes {count}"));
+                if !has_rows && parsed.written.len() == 1 && verb == "read" {
                     let mut line = args[index..].to_vec();
                     line.extend_from_slice(&args[..index]);
                     corrected = Some(line);
-                } else if parsed.selection.is_none() {
+                } else if !has_rows {
                     // A write with no rows has no line to suggest: joining
                     // its words would make a text out of what may have been
                     // a selection.
                     corrected = None;
-                } else if matches!(step.verb, "note" | "send" | "edit" | "answer") {
+                } else if matches!(verb, "note" | "send" | "edit" | "answer") {
                     let (joined, verb_options) =
-                        joined_text(args, step.words.start + 1..args.len(), &declarations);
-                    let mut line = args[..step.words.start + 1].to_vec();
+                        joined_text(args, last_start + 1..args.len(), declarations);
+                    let mut line = args[..last_start + 1].to_vec();
                     line.extend(joined);
                     line.extend(verb_options);
                     corrected = Some(line);
@@ -676,7 +753,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         let mut to = None;
         let split = declarations
             .split_step(args, start, |verb, args, index| {
-                if line_option(args, index, &mut parsed.line)? {
+                if take_option(args, index, &mut parsed, false)? {
                     return Ok(true);
                 }
                 let (word, assigned) = split_option(&args[*index]);
@@ -716,43 +793,43 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
                 SplitError::UnknownVerb { .. } => unreachable!("the selected verb is declared"),
             })?;
         index = split.end;
-        let mut stdin = None;
+        last_start = start;
         for word in &split.argument_words {
-            if !word.literal
-                && args[word.index] == "-"
-                && (word.positional || word.field == "parts")
-            {
-                stdin_count += 1;
-                stdin = Some(word.field.clone());
+            if !word.literal && word.positional && args[word.index] == "-" {
+                stdin_twice |= parsed.stdin.is_some();
+                parsed.stdin = Some(Stdin::Field {
+                    step: parsed.written.len(),
+                    name: word.field.clone(),
+                });
             }
         }
-        let step = split.step;
-        let typed: crate::protocol::line::Step = serde_json::from_value(step.clone())
-            .map_err(|error| Refusal::new(Code::BadRequest, error.to_string()))?;
-        let follow = matches!(&typed, crate::protocol::verbs::Step::Read(read) if read.follow);
-        parsed.steps.push(ParsedStep {
-            verb: typed.verb(),
-            opens_editor:matches!(&typed,crate::protocol::verbs::Step::Edit(edit) if edit == &Default::default()),
-            follow,
-            step,
+        parsed
+            .request
+            .arguments
+            .steps
+            .push(serde::Deserialize::deserialize(&split.step).map_err(
+                |error: serde_json::Error| Refusal::new(Code::BadRequest, error.to_string()),
+            )?);
+        parsed.written.push(WrittenStep {
+            step: split.step,
             to,
-            words: start..index,
-            stdin,
         });
     }
-    if stdin_count > 1 {
+    if stdin_twice {
         return Err(Refusal::new(
             Code::BadRequest,
             "standard input can be read once per line",
         ));
     }
+    let steps = parsed.request.arguments.steps.as_slice();
     if parsed.first == FirstWord::Verb
+        && let Some(step) = steps.first()
         && !matches!(
-            parsed.steps.first().map(|step| step.verb),
-            Some("read" | "resume" | "brief" | "import-lines")
+            step,
+            Step::Read(_) | Step::Resume(_) | Step::Brief(_) | Step::ImportLines(_)
         )
     {
-        let verb = parsed.steps.first().unwrap().verb;
+        let verb = step.verb();
         let mut corrected = args.to_vec();
         corrected.insert(selection_index, "@1".into());
         let mut refusal = Refusal::new(Code::BadRequest, format!("{verb} needs rows first"))
@@ -764,13 +841,15 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
             .push(crate::print::shell_line(&corrected));
         return Err(refusal);
     }
-    for (index, step) in parsed.steps.iter().enumerate() {
-        if step.follow && index + 1 != parsed.steps.len() {
-            return Err(Refusal::new(
-                Code::BadRequest,
-                "read --follow must be the last step",
-            ));
-        }
+    if let [before @ .., _] = steps
+        && before
+            .iter()
+            .any(|step| matches!(step, Step::Read(read) if read.follow))
+    {
+        return Err(Refusal::new(
+            Code::BadRequest,
+            "read --follow must be the last step",
+        ));
     }
     Ok(parsed)
 }

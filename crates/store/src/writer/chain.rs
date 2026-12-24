@@ -52,7 +52,7 @@ struct Target {
 impl Replacement {
     /// A replacement staged in the system's temporary directory, for
     /// tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fixture"))]
     pub(crate) fn new() -> Result<Self> {
         Self::staged(tempfile::NamedTempFile::new()?)
     }

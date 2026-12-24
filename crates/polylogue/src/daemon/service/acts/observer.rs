@@ -1,10 +1,11 @@
 //! Watches recipients' transcripts for the messages handed to them.
 use super::record::{report_outcome, worker};
-use super::running::{Running, running};
+use super::running::running;
 use crate::daemon::service::Daemon;
 use crate::hook::handed_over::{Progress, TranscriptOffset, Transcripts, Watch};
 use polylogue_model::authored::DeliveryFacts;
 use polylogue_model::live::channel::Channel;
+use polylogue_model::live::channel::Running;
 use polylogue_model::{DeliveryOutcome, SessionId};
 use std::collections::BTreeMap;
 use std::sync::mpsc;
@@ -180,7 +181,7 @@ impl Observer {
             {
                 d.reads.reader().ok().and_then(|reader| {
                     let live = reader.live_state(&session.to_string(), now).ok()?;
-                    Some(running(d, &reader, session, live.as_ref()))
+                    Some(running(d, &reader, session, live.as_ref()).running)
                 })
             } else {
                 None

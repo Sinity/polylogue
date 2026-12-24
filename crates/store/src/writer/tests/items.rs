@@ -1258,6 +1258,60 @@ fn reply_batches_keep_changed_and_unchanged_parent_branch_points_current() {
     assert_matches_rows(&w, "s");
 }
 
+/// A sparse message, one an event already follows and another statement of
+/// its turn are placed from their rows: no message is made from its blocks.
+#[test]
+fn placing_a_message_reads_no_bodies() {
+    use polylogue_model::bundle::ShownBlocks;
+
+    let w = test_archive();
+    let said = |name: &str, text: &str, at| {
+        let mut message = message(name, Role::User, text);
+        message.at = Timestamp::from_unix_ms(at);
+        message
+    };
+    let mut opening = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![row(10, said("first", "first", 10_000))],
+        &["s"],
+    );
+    let mut hook = hook_event(5_000, (20, 21));
+    hook.after = Some(MessageId::parse("claude-code:late").unwrap());
+    opening.parse[0].output.push_event(hook);
+    let mut whole = said("sparse", "kept", 20_000);
+    whole.blocks.push(Block::Text {
+        text: "omitted".into(),
+    });
+    let selection = ShownBlocks {
+        source_version: whole.content_hash().unwrap(),
+        block_count: 2,
+        block_ordinals: vec![0],
+    };
+    whole.blocks.truncate(1);
+    let mut sparse = row(110, whole);
+    sparse.attributes.block_selection = Some(selection);
+    let sparse = batch("messages", Route::Live, 100, vec![sparse], &["s"]);
+    let late = vec![row(10, said("late", "late", 30_000))];
+    let mut late = batch("capture", Route::Capture, 0, late, &["s"]);
+    late.input.format = "browser-capture".into();
+    let exported = vec![row(210, said("exported", "late", 40_000))];
+    let exported = batch("messages", Route::Live, 200, exported, &["s"]);
+
+    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    for (how, arrival) in [("sparse", sparse), ("late", late), ("exported", exported)] {
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(arrival, Some(&SOURCE_RECORD)).unwrap();
+            w.writer.flush().unwrap()
+        });
+        assert!(report.errors.is_empty(), "{how}: {report:?}");
+        assert!(counted[3] > 0, "{how}: its lines were written");
+        assert_eq!(counted[2], 0, "{how}: {counted:?}");
+    }
+}
+
 /// An append reads from the event table only the events it reaches. Events
 /// placed before the appended message (after the message they follow, or
 /// by their time) are stored history the append does not change; their

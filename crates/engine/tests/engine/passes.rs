@@ -17,6 +17,7 @@ mod codex_prompts;
 mod compaction;
 mod export_round_trip;
 mod export_turns;
+mod file_cases;
 mod group_recompute;
 mod growing_files;
 mod hook_events;

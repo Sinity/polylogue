@@ -152,11 +152,10 @@ fn visit_retained(
 
 pub(super) fn capture_matches(
     reader: &Reader<'_>,
-    near: Option<&NearFn<'_>>,
     prepared: &polylogue_store::selection::PreparedSelection<'_>,
 ) -> Result<Option<LineMatches>, Failure> {
     let mut rows = Vec::new();
-    let program = reader.visit_selection_matches(prepared, near, |value| {
+    let program = reader.visit_selection_matches(prepared, |value| {
         rows.push(serde_json::from_value(value).map_err(Failure::internal)?);
         Ok::<_, Failure>(std::ops::ControlFlow::Continue(()))
     })?;
@@ -184,17 +183,11 @@ pub(super) fn describe_saved(
     // values later, before presentation, so keep their declarations as well.
     let mut columns = program.columns.clone();
     let mut schema = program.output_schema().clone();
-    let snippet = program.shape == Shape::Rows
-        && !program.snippet_terms.is_empty()
-        && matches!(
-            program.unit,
-            polylogue_query::ast::Unit::Sessions | polylogue_query::ast::Unit::Messages
-        );
     for name in program
         .attach
         .iter()
         .map(|attachment| attachment.name.as_str())
-        .chain(snippet.then_some("snippet"))
+        .chain(program.gives_snippets().then_some("snippet"))
     {
         if columns.iter().any(|column| column.name == name) {
             continue;
@@ -342,13 +335,6 @@ pub(in crate::daemon) fn accept_selection(
             }),
         };
     }
-    let accepted = ask
-        .context
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Failure::internal)?;
     let mut binding = prepared.execution_binding(
         polylogue_store::query::execute::options_snapshot(
             &options,
@@ -356,7 +342,10 @@ pub(in crate::daemon) fn accept_selection(
             ask.ranking_identity.clone(),
         )?,
         ExecutionPresentation::Query,
-        accepted,
+        ask.context
+            .invocation()
+            .accepted_value()
+            .map_err(Failure::internal)?,
     )?;
     if prepared.program().uses_search_postings() {
         page::bind_search_position(&mut binding.replay.context, reader, false, false)?;
@@ -383,13 +372,7 @@ pub(in crate::daemon) fn accept_selection(
         .transpose()?;
     let run = history.as_ref().map(|history| history.id().clone());
     let execute = || {
-        let similarity = prepared.ranking(reader, ask.near)?;
-        let ready = |_: &str| {
-            similarity.clone().ok_or_else(|| {
-                polylogue_store::StoreError::from(polylogue_model::Reason::EmbeddingsOff {})
-            })
-        };
-        let near = ask.near.map(|_| &ready as &NearFn<'_>);
+        prepared.ranking(reader, ask.near)?;
         let program = prepared.program();
         if picking && (!current || !program.incomplete.is_empty()) {
             return Err(Failure::not_yet_available(
@@ -420,7 +403,7 @@ pub(in crate::daemon) fn accept_selection(
             references = Some(fixed.to_vec());
             seen = fixed.len();
         } else if !measure {
-            reader.visit_occurrences(&prepared, near, capture || picking, |ordinal, row| {
+            reader.visit_occurrences(&prepared, capture || picking, |ordinal, row| {
                 seen = ordinal + 1;
                 if let SelectionUse::Gather(send) = &mut usage {
                     let target = row
@@ -491,7 +474,7 @@ pub(in crate::daemon) fn accept_selection(
         let retained = if capture || (!picking && references.as_ref().is_some_and(Vec::is_empty)) {
             let current_fields = current_fields.cloned();
             let matches = if capture && !measure {
-                capture_matches(reader, near, &prepared)?
+                capture_matches(reader, &prepared)?
             } else {
                 None
             };
@@ -499,9 +482,8 @@ pub(in crate::daemon) fn accept_selection(
                 None
             } else {
                 let mut saved = if measure {
-                    reader.with_selection(&prepared, near, |program| {
-                        save_measure(reader, ask, program)
-                    })?
+                    reader
+                        .with_selection(&prepared, |program| save_measure(reader, ask, program))?
                 } else {
                     describe_saved(
                         reader,

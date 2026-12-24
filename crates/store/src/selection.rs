@@ -89,7 +89,7 @@ impl PreparedSelection<'_> {
         &mut self,
         reader: &Reader<'_>,
         near: Option<&NearFn<'_>>,
-    ) -> Result<Option<Arc<crate::vectors::Similarity>>, StoreError> {
+    ) -> Result<(), StoreError> {
         self.program.ranking(reader, near)
     }
 
@@ -543,7 +543,7 @@ impl Reader<'_> {
             }
             prepared.scope.check()?;
         } else {
-            self.visit_query_values(prepared.program(), None, |value| {
+            self.visit_query_values(prepared.program(), |value| {
                 row = Some(value);
                 Ok::<_, StoreError>(ControlFlow::Break(()))
             })?;
@@ -582,13 +582,12 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         from: crate::read::VisitFrom<&OrderPosition>,
-        near: Option<&NearFn<'_>>,
         mut visit: impl FnMut(SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E>
     where
         E: From<StoreError>,
     {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             use crate::read::VisitFrom;
             let (after, reverse) = match from {
                 VisitFrom::First => (None, false),
@@ -700,11 +699,10 @@ impl Reader<'_> {
     pub fn visit_occurrences<E: From<StoreError>>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         capture: bool,
         mut visit: impl FnMut(usize, SelectionRow) -> Result<ControlFlow<()>, E>,
     ) -> Result<(), E> {
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let mut ordinal = 0;
             self.visit_selection_scoped_in_direction(
                 selection,
@@ -812,7 +810,6 @@ impl Reader<'_> {
     pub fn visit_selection_matches<E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         visit: impl FnMut(Value) -> Result<ControlFlow<()>, E>,
     ) -> Result<Option<Program>, E>
     where
@@ -827,12 +824,13 @@ impl Reader<'_> {
         else {
             return Ok(None);
         };
-        let program = self
+        let mut program = self
             .with_clock(&options.clock, || {
                 self.lower_bound_plan(&selection.plan, Some(&bound), options)
             })
             .map_err(E::from)?;
-        self.visit_query_values(&program, near, visit)?;
+        program.similarity.clone_from(&selection.program.similarity);
+        self.visit_query_values(&program, visit)?;
         selection.scope.check().map_err(E::from)?;
         Ok(Some(program))
     }
@@ -842,14 +840,13 @@ impl Reader<'_> {
     pub fn with_selection<T, E>(
         &self,
         selection: &PreparedSelection<'_>,
-        near: Option<&NearFn<'_>>,
         run: impl FnOnce(&Program) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<StoreError>,
     {
         selection.check_owner(self).map_err(E::from)?;
-        self.with_query_context(&selection.program, near, || {
+        self.with_query_context(&selection.program, || {
             let result = run(&selection.program);
             selection.scope.check().map_err(E::from)?;
             result
@@ -889,12 +886,11 @@ impl Reader<'_> {
         &self,
         selection: &PreparedSelection<'_>,
         reference: &Reference,
-        near: Option<&NearFn<'_>>,
     ) -> Result<bool, StoreError> {
         if selection.visiting.get() {
             return self.selection_contains_scoped(selection, reference);
         }
-        self.with_selection(selection, near, |_| {
+        self.with_selection(selection, |_| {
             let _visit = VisitGuard {
                 previous: selection.visiting.replace(true),
                 cell: &selection.visiting,

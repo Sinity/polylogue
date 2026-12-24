@@ -1,29 +1,12 @@
 use super::*;
 use crate::ReadPool;
-use crate::fixture::writer::WriterArchive as TestArchive;
+use crate::fixture::writer::{WriterArchive as TestArchive, batch, counts, row, sid, text_message};
 use crate::staging::{PreparedBatch, StoredInput};
 use polylogue_model::{
     Json, LinkKind, MessageId, MessageRow, PromptKind, RecordOutcome, Role, Route, SessionKind,
     TitleSource, Usage,
 };
 use std::sync::mpsc::TryRecvError;
-
-impl WriterSender {
-    /// Replaces one chain's parsed rows in one index transaction and waits
-    /// for its commit, as a replacement's `end` does.
-    pub(crate) fn replace_chain(
-        &self,
-        input: InputKey,
-        chain: i64,
-        length: u64,
-        parse: Replacement,
-    ) -> Result<u64> {
-        let (reply, wait) = sync_channel(1);
-        self.send_chain(input, chain, length, parse, reply)?;
-        wait.recv()
-            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
-    }
-}
 
 mod annotations;
 mod append_cost;
@@ -38,6 +21,8 @@ mod hook_catch_up;
 mod index_writer;
 mod input_events;
 mod items;
+mod line_cases;
+mod message_cases;
 mod message_statements;
 mod one_fact_cuts;
 mod parallel_summaries;
@@ -73,38 +58,6 @@ fn commit_unit(writer: &Writer, batch: Batch) -> Result<()> {
 }
 
 impl TestArchive {
-    /// Close every handle before changing the index, then take a fresh lock.
-    fn reopen_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
-        let (mut writer, archive, lock, dir) = self.into_parts();
-        writer.stop();
-        drop(writer);
-        let root = archive.root.clone();
-        let index = archive.paths.index_db();
-        let summary_work = archive.summary_work_kib();
-        let log = archive.index_log_limit();
-        let catalog = archive.state.prices.catalog.clone();
-        drop(archive);
-        drop(lock);
-        change(&index);
-        // Another test spawning a process can briefly inherit the lock
-        // until exec closes the descriptor.
-        let (archive, lock, _) = loop {
-            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
-                Err(StoreError::Locked { .. }) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                opened => break opened.unwrap(),
-            }
-        };
-        Self::start(
-            dir,
-            archive
-                .with_summary_work_kib(summary_work)
-                .with_index_log_limit(log),
-            lock,
-        )
-    }
-
     fn reopened_without_index(self) -> Self {
         self.reopen_after(|index| {
             std::fs::remove_file(index).unwrap();
@@ -116,39 +69,6 @@ impl TestArchive {
                 }
             }
         })
-    }
-
-    fn commit_reading(&self, batch: Batch, bytes: &[u8]) -> Result<(StoredInput, Batch)> {
-        self.commit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
-            .pop()
-            .ok_or_else(|| StoreError::internal("no source receipt"))
-    }
-
-    /// Wait for this reading's own result. No implicit summary or search flush.
-    fn store_reading(&self, mut batch: Batch, bytes: Option<&[u8]>) -> Result<StoredInput> {
-        let original = if let Some(bytes) = bytes {
-            let (stored, parse) = self.commit_reading(batch, bytes)?;
-            if parse.parse.is_empty() {
-                return Ok(stored);
-            }
-            batch = parse;
-            Some(stored)
-        } else {
-            assert!(matches!(batch.change, Change::Reparse { .. }));
-            batch.observation = None;
-            None
-        };
-        let committed = self
-            .writer
-            .store_group(vec![PreparedBatch::new(batch, vec![])])?
-            .pop()
-            .expect("one reading")?;
-        Ok(original.unwrap_or(committed.stored))
-    }
-
-    /// Return the parse at the raw acknowledgment boundary, before queueing it.
-    fn commit_source(&self, batch: Batch, bytes: &[u8]) -> Result<Batch> {
-        self.commit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 }
 
@@ -167,32 +87,6 @@ fn retained_bytes(w: &TestArchive, input: &str) -> Vec<u8> {
     chain
         .read_range(&w.archive.blobs().unwrap(), 0, head.stored)
         .unwrap()
-}
-
-fn sid(n: &str) -> SessionId {
-    SessionId::parse(&format!("claude-code:{n}")).unwrap()
-}
-
-fn text_message(id: &str, session: &str, role: Role, text: &str, stop: Option<&str>) -> Message {
-    Message {
-        at_quality: polylogue_model::TimeQuality::Intrinsic,
-        at_precision: Some(polylogue_model::Precision::Instant),
-        at_until: None,
-        id: MessageId::parse(&format!("claude-code:{id}")).unwrap(),
-        session: sid(session),
-        parent: None,
-        role,
-        at: Timestamp::from_unix_ms(1_000),
-        model: None,
-        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
-        blocks: vec![Block::Text { text: text.into() }],
-        usage: Usage::default(),
-        stop_reason: stop.map(Into::into),
-        reported_cost_usd: None,
-        duration_ms: None,
-        production: Default::default(),
-        attrs: Default::default(),
-    }
 }
 
 /// A Hermes path marker has no opinion about messages supplied only by
@@ -259,67 +153,6 @@ fn active_path_follows_the_selected_statement_of_an_unchanged_message() {
     assert_eq!(selected(), ("hermes".to_owned(), Some(0)));
 }
 
-fn counts(n: u64) -> RecordCounts {
-    let mut a = RecordCounts {
-        records: n,
-        ..RecordCounts::default()
-    };
-    for _ in 0..n {
-        a.add("user", &RecordOutcome::Used);
-    }
-    a
-}
-
-fn batch(input: &str, route: Route, start: u64, rows: Vec<MessageRow>, sessions: &[&str]) -> Batch {
-    let n = rows.len() as u64;
-    Batch {
-        input: InputKey {
-            id: input.into(),
-            format: "claude-code".into(),
-            route,
-        },
-        change: if start == 0 {
-            Change::First
-        } else {
-            Change::Appended { from: start }
-        },
-        observation: Some(Observation {
-            machine: "m".into(),
-            host: "h".into(),
-            path: format!("/p/{input}"),
-            path_bytes: format!("/p/{input}").into_bytes(),
-            facts: None,
-            seen_at_ms: 1,
-            import: None,
-            container: None,
-            database: None,
-        }),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
-        length: start + 100,
-        parse: vec![{
-            let mut step = ParsePart::new(
-                Output {
-                    sessions: sessions
-                        .iter()
-                        .map(|s| Session::new(sid(s), SessionKind::Main))
-                        .collect(),
-                    messages: rows,
-                    ..Output::default()
-                },
-                counts(n),
-                start..start + 100,
-                true,
-            );
-            step.parse_version = "synthetic=1".into();
-            step
-        }],
-        capture_read: None,
-        release: InFlight::default(),
-    }
-}
-
 /// An input ID that sorts before `other` among inputs whose messages share
 /// an order time: by the digest of the ID the session order holds
 /// (docs/sessions.md, messages), not by the ID's text.
@@ -329,18 +162,6 @@ fn input_sorting_before(other: &str, stem: &str) -> String {
         .map(|n| format!("{stem}-{n}"))
         .find(|id| digest(id) < digest(other))
         .expect("some name sorts first")
-}
-
-fn row(offset: u64, message: Message) -> MessageRow {
-    MessageRow {
-        response: None,
-        page_text: false,
-        id_kind: polylogue_model::IdKind::Native,
-        offset,
-        end: offset,
-        message,
-        attributes: Default::default(),
-    }
 }
 
 fn texts(w: &TestArchive, session: &str) -> Vec<String> {

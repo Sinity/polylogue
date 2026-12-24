@@ -11,10 +11,10 @@
 //! Every schedule of the same files must give the same stored view
 //! (docs/architecture.md, One path).
 
+use crate::{ClaudeHome, File, claude_user, delete_index};
 use polylogue_engine::{Engine, Lifetime, LoopMsg, SharedLoopStatus};
 use polylogue_store::ArchiveLock;
 use polylogue_store::fault::{self, Action};
-use polylogue_testkit::{ClaudeHome, File, claude_user, delete_index};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -112,6 +112,9 @@ pub enum ScheduleStep {
     Truncate { file: usize, end: usize },
     /// Deletes the file and writes the bytes it held as a new file.
     Recreate { file: usize },
+    /// Saves the file's bytes over what its path holds, as an editor saves
+    /// an earlier file of the same path with other contents.
+    Rewrite { file: usize },
     /// Deletes a file that is complete and stored.
     Remove { file: usize },
     /// Replaces a complete Codex rollout with its compressed form, where
@@ -132,33 +135,135 @@ pub enum ScheduleStep {
 
 impl Schedule {
     /// Every file written whole, in order, then stored once; exports
-    /// imported whole.
+    /// imported whole. A file saved again with other contents is stored
+    /// before each save.
     pub fn whole(files: &[File]) -> Self {
-        let mut steps: Vec<ScheduleStep> = files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| !is_export(f))
-            .map(|(file, f)| ScheduleStep::Write {
-                file,
-                end: f.bytes.len(),
-            })
-            .collect();
-        steps.push(ScheduleStep::Store);
-        steps.extend(
-            files
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| is_export(f))
-                .map(|(file, _)| ScheduleStep::Import {
+        let mut steps = Vec::new();
+        for (file, f) in files.iter().enumerate().filter(|(_, f)| !is_export(f)) {
+            if saved_before(files, file) {
+                steps.extend([ScheduleStep::Store, ScheduleStep::Rewrite { file }]);
+            } else {
+                steps.push(ScheduleStep::Write {
                     file,
-                    interrupted: false,
-                }),
-        );
+                    end: f.bytes.len(),
+                });
+            }
+        }
+        steps.push(ScheduleStep::Store);
+        steps.extend(imports(files));
         Self {
             chunk: WHOLE_FILES,
             steps,
         }
     }
+
+    /// Each file's contents in turn, stored by a new engine that reads
+    /// `chunk` bytes at a time; then the files go and the index is built
+    /// again from the stored bytes, as small parts.
+    pub fn one_by_one(files: &[File], chunk: u64) -> Self {
+        let mut steps = Vec::new();
+        for (file, f) in files.iter().enumerate() {
+            if is_export(f) {
+                steps.push(ScheduleStep::Import {
+                    file,
+                    interrupted: false,
+                });
+            } else {
+                steps.extend([
+                    ScheduleStep::Rewrite { file },
+                    ScheduleStep::Store,
+                    ScheduleStep::Restart,
+                ]);
+            }
+        }
+        for (file, f) in files.iter().enumerate() {
+            let saved_again = files[file + 1..].iter().any(|g| g.path == f.path);
+            if !is_export(f) && !saved_again {
+                steps.push(ScheduleStep::Remove { file });
+            }
+        }
+        steps.push(ScheduleStep::Rebuild);
+        Self { chunk, steps }
+    }
+
+    /// The files in reverse order, each stored by an engine of its own; a
+    /// file's later contents are saved in their order, each stored.
+    pub fn reversed(files: &[File]) -> Self {
+        Self::last_first(files, false)
+    }
+
+    /// [`Schedule::reversed`], with each file's first contents (but a
+    /// document's) in two pieces, the first stored before the second is
+    /// written.
+    pub fn in_pieces(files: &[File]) -> Self {
+        Self::last_first(files, true)
+    }
+
+    fn last_first(files: &[File], cut: bool) -> Self {
+        let mut steps: Vec<ScheduleStep> = imports(files).rev().collect();
+        for (file, f) in files.iter().enumerate().rev() {
+            if is_export(f) || saved_before(files, file) {
+                continue;
+            }
+            let end = f.bytes.len();
+            let half = end / 2;
+            for end in (cut && !is_document(f))
+                .then_some(half)
+                .into_iter()
+                .chain([end])
+            {
+                steps.extend([
+                    ScheduleStep::Write { file, end },
+                    ScheduleStep::Store,
+                    ScheduleStep::Restart,
+                ]);
+            }
+            for (later, g) in files.iter().enumerate().skip(file + 1) {
+                if g.path == f.path {
+                    steps.extend([ScheduleStep::Rewrite { file: later }, ScheduleStep::Store]);
+                }
+            }
+        }
+        Self {
+            chunk: WHOLE_FILES,
+            steps,
+        }
+    }
+
+    /// Whether every contents of every file is stored whole and nothing
+    /// else is, so that the archive holds the same revisions of each input
+    /// as after [`Schedule::whole`].
+    pub fn stores_whole_contents(&self, files: &[File]) -> bool {
+        self.steps.iter().all(|step| match *step {
+            ScheduleStep::Write { file, end } => end == files[file].bytes.len(),
+            ScheduleStep::Rewrite { .. }
+            | ScheduleStep::Store
+            | ScheduleStep::Restart
+            | ScheduleStep::Rebuild
+            | ScheduleStep::FailsOnce
+            | ScheduleStep::Remove { .. }
+            | ScheduleStep::Import {
+                interrupted: false, ..
+            } => true,
+            _ => false,
+        })
+    }
+}
+
+/// Whether an earlier entry of `files` is an earlier contents of `file`.
+fn saved_before(files: &[File], file: usize) -> bool {
+    files[..file].iter().any(|f| f.path == files[file].path)
+}
+
+fn imports(files: &[File]) -> impl DoubleEndedIterator<Item = ScheduleStep> + '_ {
+    files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| is_export(f))
+        .map(|(file, _)| ScheduleStep::Import {
+            file,
+            interrupted: false,
+        })
 }
 
 /// Whether `file` reaches the archive through `import`.
@@ -167,9 +272,11 @@ pub fn is_export(file: &File) -> bool {
 }
 
 /// Whether `file` is a document: a file parsed whole, and so written
-/// whole.
+/// whole. A browser capture is one JSON object, or a log of them that grows.
 pub fn is_document(file: &File) -> bool {
+    let capture = Path::new(".local/state/polylogue/browser-capture");
     file.path.starts_with(".gemini")
+        || file.path.starts_with(capture) && file.bytes.first() == Some(&b'{')
 }
 
 /// A Gemini CLI chat of one prompt, which is a document.
@@ -373,6 +480,13 @@ impl Delivery<'_> {
             }
             ScheduleStep::Truncate { file, end } => self.truncate(file, end),
             ScheduleStep::Recreate { file } => self.recreate(file),
+            ScheduleStep::Rewrite { file } => {
+                let f = &self.files[file];
+                let path = path_of(self.home, f);
+                std::fs::create_dir_all(path.parent().expect("a source directory")).unwrap();
+                std::fs::write(path, &f.bytes).unwrap();
+                self.written[file] = f.bytes.len();
+            }
             ScheduleStep::Remove { file } => {
                 self.complete(file);
                 std::fs::remove_file(path_of(self.home, &self.files[file])).unwrap();

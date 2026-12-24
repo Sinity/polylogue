@@ -4,7 +4,6 @@ pub(crate) mod citation;
 mod source_text;
 
 use crate::ConnExt as _;
-use crate::OptionExt as _;
 use crate::{Reader, Result, StoreError};
 use polylogue_model::{
     BlobHash, Block, Reference, SpanBounds, SpanError, SpanUnit, TEXT_BODY_SEPARATOR,
@@ -250,17 +249,13 @@ impl<'a> ReferenceText<'a> {
         let id = if let Some(id) = &revision.revision {
             id.clone()
         } else {
-            let heads = crate::annotations::heads(self.authored, &reference)?;
-            if heads.len() > 1 {
-                return Err(StoreError::Ambiguous {
-                    reference: reference.to_string(),
-                    candidates: heads.iter().map(ToString::to_string).collect(),
-                });
-            }
-            if let Some(Reference::Annotation(head)) = heads.first() {
-                head.revision
-                    .clone()
-                    .or_stored("annotation head names no revision")?
+            let heads = crate::annotations::head_ids(
+                self.authored,
+                crate::annotations::Entity::Annotation,
+                &revision.root,
+            )?;
+            if let Some(head) = crate::annotations::one_head(&revision.root, heads)? {
+                head
             } else {
                 if crate::annotations::family_present(self.authored, &revision.root)? {
                     return Err(unavailable(

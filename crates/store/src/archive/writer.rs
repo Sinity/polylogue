@@ -761,25 +761,47 @@ impl ArchiveSender {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Acts and retries are described by the same committed evidence.
-    pub fn accepted_delivery(&self, id: &str) -> Result<Option<AcceptedDelivery>> {
+    /// The committed request `id` with the deliveries it made, each with
+    /// every event so far. Acts and retries are described by it.
+    pub fn accepted_act(&self, id: &str) -> Result<Option<AcceptedAct>> {
         let conn = self.authored_reads()?;
         let Some(receipt) = crate::authored_records::stored_request(&conn, id)? else {
             return Ok(None);
         };
-        let request = receipt.request;
-        let known: bool = conn
-            .prepare_cached("SELECT 1 FROM authored.delivery WHERE id = ?1")?
-            .exists([id])?;
-        let delivery = match known
-            && matches!(
-                request.write,
-                UserWrite::Deliver(_) | UserWrite::Delivered(_)
-            ) {
-            false => None,
-            true => Some(crate::authored_records::delivery_from(&conn, id)?),
-        };
-        Ok(Some(AcceptedDelivery { request, delivery }))
+        let deliveries = crate::user_writes::literal_deliveries(&receipt.request)
+            .iter()
+            .map(|change| crate::authored_records::delivery_from(&conn, &change.delivery.id))
+            .collect::<Result<_>>()?;
+        Ok(Some(AcceptedAct {
+            request: receipt.request,
+            deliveries,
+        }))
+    }
+
+    /// One committed delivery with every event so far.
+    pub fn delivery(&self, id: &str) -> Result<Option<polylogue_model::authored::DeliveryRecord>> {
+        crate::authored_records::known_delivery(&self.authored_reads()?, id)
+    }
+
+    /// The deliveries of the send `id` accepted when its message and each
+    /// delivery were requests of their own, `ID-message` or `ID-N-message`
+    /// and `ID-N` or `ID-N-M`.
+    pub fn separate_deliveries(
+        &self,
+        id: &str,
+    ) -> Result<Vec<polylogue_model::authored::DeliveryRecord>> {
+        use crate::row::Rows as _;
+        let conn = self.authored_reads()?;
+        // `.` follows `-` in byte order.
+        let ids = conn.values::<String>(
+            "SELECT id FROM authored.delivery WHERE id>?1||'-' AND id<?1||'.'
+               AND event='message' AND json_extract(refs_json,'$[0]') LIKE 'annotation:%-message'
+             ORDER BY commit_number",
+            [id],
+        )?;
+        ids.iter()
+            .map(|id| crate::authored_records::delivery_from(&conn, id))
+            .collect()
     }
 
     /// The outcomes committed on a delivery, including those recorded while
@@ -810,10 +832,10 @@ impl ArchiveSender {
     }
 }
 
-/// A request an act was accepted under ([`ArchiveSender::accepted_delivery`]).
-pub struct AcceptedDelivery {
+/// A request an act was accepted under ([`ArchiveSender::accepted_act`]).
+pub struct AcceptedAct {
     pub request: UserRequest,
-    pub delivery: Option<polylogue_model::authored::DeliveryRecord>,
+    pub deliveries: Vec<polylogue_model::authored::DeliveryRecord>,
 }
 
 /// Where [`ArchiveSender::try_submit`] left a request.

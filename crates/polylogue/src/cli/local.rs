@@ -8,16 +8,12 @@ mod instructions;
 mod shell;
 
 use super::fail;
-use crate::commands::Command;
+use crate::commands::LocalCall;
 use std::process::ExitCode;
 
-pub fn daemon(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    arguments: arguments::Daemon,
-    startup: &crate::config::Startup,
-    json: bool,
-) -> ExitCode {
+pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    let json = call.parsed.json;
     let run = crate::daemon::server::DaemonRun {
         captures: !arguments.no_sources,
         prepared_index: arguments.prepared_index,
@@ -27,7 +23,7 @@ pub fn daemon(
             polylogue_engine::Lifetime::UntilStopped
         },
     };
-    let outcome = crate::daemon::server::serve(startup, run);
+    let outcome = crate::daemon::server::serve(&startup, run);
     match &outcome.result {
         Ok(None) => {}
         Ok(Some(summary)) => {
@@ -50,16 +46,11 @@ pub fn daemon(
             )
         ),
     }
-    ExitCode::from(outcome.exit)
+    Ok(ExitCode::from(outcome.exit))
 }
 
-pub fn mcp(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    _: crate::protocol::NoArguments,
-    client: &crate::config::Client,
-    _: bool,
-) -> ExitCode {
+pub fn mcp(_: crate::protocol::NoArguments, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let client = (call.client)()?;
     let target = match &client.mcp_socket {
         Some(socket) => crate::client::Target::Socket(socket.clone()),
         None => crate::client::Target::Daemon(crate::client::Address::of(
@@ -76,26 +67,25 @@ pub fn mcp(
         relaunch.scratch = Some(client.paths.runtime_dir(&client.archive));
     }
     match crate::mcp::serve_stdio(target, relaunch) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => Ok(ExitCode::SUCCESS),
         // Standard output carries the MCP protocol, so the failure goes to
         // standard error as text.
-        Err(error) => fail(
+        Err(error) => Err(fail(
             client.output,
             false,
             polylogue_model::Code::Io,
             &format!("mcp: {error}"),
-        ),
+        )),
     }
 }
 
-pub fn hook(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    arguments: arguments::Hook,
-    startup: &crate::config::Startup,
-    _: bool,
-) -> ExitCode {
-    crate::hook::run(arguments.harness, &arguments.event, startup)
+pub fn hook(arguments: arguments::Hook, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    Ok(crate::hook::run(
+        arguments.harness,
+        &arguments.event,
+        &startup,
+    ))
 }
 
 pub(crate) fn assistant_frame() -> Result<serde_json::Value, crate::daemon::Failure> {
@@ -121,50 +111,43 @@ pub(crate) fn assistant_frame() -> Result<serde_json::Value, crate::daemon::Fail
     serde_json::to_value(frame).map_err(Failure::internal)
 }
 
-pub fn web(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    _: crate::protocol::NoArguments,
-    client: &crate::config::Client,
-    json: bool,
-) -> ExitCode {
-    open_reader(client, json)
+pub fn web(_: crate::protocol::NoArguments, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let client = (call.client)()?;
+    let json = call.parsed.json;
+    Ok(open_reader(&client, json))
 }
 
 pub fn browser_host(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
     _: crate::protocol::NoArguments,
-    startup: &crate::config::Startup,
-    _: bool,
-) -> ExitCode {
-    crate::browser::native::run(
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    Ok(crate::browser::native::run(
         &startup.engine,
         startup.config.paths.socket(&startup.config.archive),
-    )
+    ))
 }
 
 /// `dev discover ROOT`: every file the daemon's discovery walk finds with
 /// ROOT as home, newest first, one line each (one JSON object with
 /// `--json`). It opens no archive and needs no daemon.
 pub fn discover(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
     arguments: arguments::Discover,
-    startup: &crate::config::Startup,
-    json: bool,
-) -> ExitCode {
+    call: &LocalCall<'_>,
+) -> Result<ExitCode, ExitCode> {
+    let startup = (call.startup)()?;
+    let json = call.parsed.json;
     use std::io::Write as _;
     let output = startup.client.output;
     let root = match std::path::Path::new(&arguments.root).canonicalize() {
         Ok(root) => root,
         Err(error) => {
-            return fail(
+            return Err(fail(
                 output,
                 json,
                 polylogue_model::Code::Io,
                 &format!("{}: {error}", arguments.root),
-            );
+            ));
         }
     };
     let engine = &startup.engine;
@@ -177,12 +160,12 @@ pub fn discover(
     ) {
         Ok(config) => config,
         Err(error) => {
-            return fail(
+            return Err(fail(
                 output,
                 json,
                 polylogue_model::Code::BadRequest,
                 &error.to_string(),
-            );
+            ));
         }
     };
     let mut out = std::io::stdout().lock();
@@ -200,47 +183,36 @@ pub fn discover(
             )
         };
         if writeln!(out, "{line}").is_err() {
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
     }
-    ExitCode::SUCCESS
+    Ok(ExitCode::SUCCESS)
 }
 
-/// Whether an install call runs on the client configuration: every target
-/// but Drive, whose authorization reads the engine's state and the machine
-/// identity. A package build runs these previews where there is no machine
-/// identity.
-pub fn installs_on_client(arguments: &arguments::Install) -> bool {
-    arguments.instructions || arguments.target != "drive"
-}
-
-/// Install harness hooks, browser or shell integration, or preview them.
-pub fn install(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    arguments: arguments::Install,
-    client: &crate::config::Client,
-    json: bool,
-) -> ExitCode {
-    install_with_output(&arguments, client, json, &mut std::io::stdout().lock())
-}
-
-/// Authorize Google Drive, or take the authorization back.
-pub fn install_drive(
-    _: &Command,
-    parsed: &command_surface::ParsedCommand,
-    arguments: arguments::Install,
-    startup: &crate::config::Startup,
-    json: bool,
-) -> ExitCode {
-    authorize_drive(
-        parsed,
-        startup,
+/// Install harness hooks, browser or shell integration, or preview them;
+/// authorize Google Drive, or take the authorization back. Only Drive reads
+/// the engine's state and the machine identity.
+pub fn install(arguments: arguments::Install, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let json = call.parsed.json;
+    let output = &mut std::io::stdout().lock();
+    if arguments.target != "drive" || arguments.instructions {
+        return Ok(install_with_output(
+            &arguments,
+            &(call.client)()?,
+            json,
+            output,
+        ));
+    }
+    let drive = crate::auth::Drive::default();
+    let startup = (call.startup)()?;
+    Ok(authorize_drive(
+        call.parsed,
+        &startup,
         &arguments,
         json,
-        &mut std::io::stdout().lock(),
-        &crate::auth::Drive::default(),
-    )
+        output,
+        &drive,
+    ))
 }
 
 fn install_with_output(
@@ -603,13 +575,9 @@ fn open_reader(client: &crate::config::Client, json: bool) -> ExitCode {
 
 /// `polylogue internal host`: holds a hosted agent's stdio for the daemon until the
 /// agent exits (`crate::hosting`).
-pub fn host(
-    _: &Command,
-    _: &command_surface::ParsedCommand,
-    arguments: arguments::Host,
-    output: crate::config::OutputConfig,
-    json: bool,
-) -> ExitCode {
+pub fn host(arguments: arguments::Host, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
+    let output = call.output;
+    let json = call.parsed.json;
     let arguments::Host {
         harness,
         socket,
@@ -626,12 +594,12 @@ pub fn host(
     let argv = match crate::hosting::agent_command(&harness, session_id.as_deref()) {
         Ok(argv) => argv,
         Err(unsafe_id) => {
-            return fail(
+            return Err(fail(
                 output,
                 json,
                 polylogue_model::Code::BadRequest,
                 &unsafe_id.to_string(),
-            );
+            ));
         }
     };
     let (Some(argv), Some(protocol)) = (
@@ -640,23 +608,23 @@ pub fn host(
             .ok()
             .and_then(crate::hosting::StdioProtocol::of),
     ) else {
-        return fail(
+        return Err(fail(
             output,
             json,
             polylogue_model::Code::BadRequest,
             &format!("{harness} is not a harness Polylogue hosts over stdio"),
-        );
+        ));
     };
     let (Some(socket), Some(cwd)) = (
         socket.map(std::path::PathBuf::from),
         cwd.map(std::path::PathBuf::from),
     ) else {
-        return fail(
+        return Err(fail(
             output,
             json,
             polylogue_model::Code::BadRequest,
             "host requires --socket and --cwd",
-        );
+        ));
     };
     let config = crate::hosting::HostConfig {
         harness,
@@ -668,8 +636,13 @@ pub fn host(
         session_id,
     };
     match crate::hosting::serve(&config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => fail(output, json, polylogue_model::Code::Io, &e.to_string()),
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(e) => Err(fail(
+            output,
+            json,
+            polylogue_model::Code::Io,
+            &e.to_string(),
+        )),
     }
 }
 

@@ -37,9 +37,6 @@ pub struct UnitSpec {
     /// The default order is the identity alone: the unit has no time of its
     /// own, so a key its rows hold for good orders it.
     pub order_by_identity: bool,
-    /// `since:` and `until:`: a condition on `{v}`, the resolved instant.
-    pub since: Option<&'static str>,
-    pub until: Option<&'static str>,
     /// The expression naming the row's session key (`session.pk`).
     pub session_pk: &'static str,
     /// For a unit not in one session: its rows related to the sessions
@@ -513,6 +510,18 @@ pub(crate) fn in_query_archive(unit: Unit) -> bool {
     matches!(unit, Unit::Queries | Unit::Runs)
 }
 
+/// Whether NULL is a value of this part of a row's identity. The writer
+/// keeps one link for each reason, branch point and spawning call, none
+/// included. Any other part is always known: without it two rows could be
+/// taken for one.
+pub(crate) fn none_identifies(unit: Unit, part: usize) -> bool {
+    unit == Unit::SessionLinks
+        && matches!(
+            spec(unit).identity[part],
+            "{r}.reason" | "{r}.branch_point" | "{r}.spawning_call"
+        )
+}
+
 pub fn spec(unit: Unit) -> &'static UnitSpec {
     &UNITS[unit as usize]
 }
@@ -767,12 +776,7 @@ fn reference_kind(reference: &str) -> String {
 
 /// When a page last changed: the newest write of its record or of a slot
 /// placed on it.
-macro_rules! page_last_change {
-    () => {
-        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)"
-    };
-}
-pub(crate) const PAGE_LAST_CHANGE: &str = page_last_change!();
+pub(crate) const PAGE_LAST_CHANGE: &str = "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)";
 
 pub(crate) fn slot_page(a: &Aliases) -> String {
     page_name(&a.expand(

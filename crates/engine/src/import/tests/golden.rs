@@ -4,29 +4,26 @@
 use super::*;
 use polylogue_sources::Support;
 use polylogue_store::index_rows;
-use polylogue_testkit::ClaudeHome;
+use polylogue_testkit::{ClaudeHome, index_differences, set_index_aside};
 
-/// The parts of the first build, small enough that most inputs are read in
-/// several, and of the second, which reads each input whole.
-const PARTS: [u64; 2] = [256, 1 << 20];
+/// Small enough that the first build reads most inputs in several parts;
+/// the second reads each whole.
+const PART: u64 = 256;
 
-/// Ends the engine once its summaries and search entries are written, and
-/// leaves its index at the returned path.
-fn close(engine: Engine, w: &ClaudeHome) -> PathBuf {
+/// Ends the engine once its summaries and search entries are written.
+fn close(engine: Engine, w: &ClaudeHome) {
     let report = engine.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     drop(engine);
-    let index = w.index_db();
     assert_eq!(
-        index_rows::pending(&index).unwrap(),
+        index_rows::pending(&w.index_db()).unwrap(),
         index_rows::Queued::default()
     );
-    index
 }
 
 /// The index built as each input was imported, and the one built from the
 /// archive, with no source file ever at the recorded path, hold the same
-/// rows, however the inputs were divided for reading.
+/// rows.
 #[test]
 fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sources");
@@ -41,8 +38,8 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
         let mut cases: Vec<_> = cases.map(|case| case.unwrap().path()).collect();
         cases.sort();
         let w = ClaudeHome::new();
-        let imported = {
-            let (mut engine, _lock) = engine(&w, PARTS[0]);
+        {
+            let (mut engine, _lock) = engine(&w, PART);
             for case in &cases {
                 let recorded = std::fs::read_to_string(case.join("path")).unwrap();
                 let input = std::fs::read_dir(case)
@@ -78,22 +75,14 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
                 "every {} input is read",
                 origin.name
             );
-            close(engine, &w)
-        };
-        // The index, with its full-text files, makes way for the second.
-        let first = w.dir.path().join("first");
-        std::fs::rename(imported.parent().unwrap(), &first).unwrap();
-        let (mut engine, _lock) = engine(&w, PARTS[1]);
+            close(engine, &w);
+        }
+        let first = set_index_aside(&w);
+        let (mut engine, _lock) = engine(&w, 64 << 20);
         let rebuilt = engine.run_until_idle().unwrap();
         assert!(rebuilt.errors.is_empty(), "{}: {rebuilt:?}", origin.name);
-        let second = close(engine, &w);
-        let compared =
-            index_rows::compare(&first.join(imported.file_name().unwrap()), &second, 5).unwrap();
-        let differences: String = compared
-            .differences
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        close(engine, &w);
+        let differences = index_differences(&first, &w.index_db());
         assert!(differences.is_empty(), "{}: {differences}", origin.name);
     }
     assert!(inputs > 90, "{inputs} golden inputs");

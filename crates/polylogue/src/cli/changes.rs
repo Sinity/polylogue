@@ -1,9 +1,7 @@
 //! Printing the change feed. A completion line is forwarded only after every
-//! preceding line has been validated and written, then stdout is flushed.
+//! preceding line has been written, then stdout is flushed.
 use super::fail;
 use crate::protocol::feed::Line;
-use polylogue_model::JsonExt as _;
-use polylogue_model::ReadPosition;
 use serde::Deserialize;
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -52,131 +50,40 @@ fn send(
     output: &mut impl Write,
     timeout: Option<std::time::Duration>,
 ) -> io::Result<u8> {
-    let previous = request.arguments.str("after");
-    consume(output, previous, |callback| {
+    consume(output, |callback| {
         crate::client::call_streaming(daemon, request, timeout, callback)
     })
 }
 
 #[cfg(test)]
-fn receive(mut input: &[u8], output: &mut impl Write, previous: Option<&str>) -> io::Result<u8> {
-    consume(output, previous, |callback| {
+fn receive(mut input: &[u8], output: &mut impl Write) -> io::Result<u8> {
+    consume(output, |callback| {
         crate::client::receive(&mut input, None, callback)
     })
 }
 
+/// The daemon is of this build, so its lines are forwarded as they are.
+/// What can happen to them is a cut stream: only the completion line makes
+/// the batch a success.
 fn consume(
     output: &mut impl Write,
-    previous: Option<&str>,
     run: impl FnOnce(
         &mut dyn FnMut(command_surface::SseEvent) -> io::Result<bool>,
     ) -> io::Result<Option<command_surface::Answer<serde_json::Value>>>,
 ) -> io::Result<u8> {
-    let mut begun = None;
-    let mut seen = 0_u64;
     let result = run(&mut |frame| {
         let value: serde_json::Value =
             serde_json::from_str(&frame.data).map_err(io::Error::other)?;
-        let line = Line::deserialize(&value).map_err(io::Error::other)?;
-        if frame.event != line.event_name() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "the stream event does not match its payload",
-            ));
-        }
-        let complete = match line {
-            Line::Begin {
-                position,
-                index_instance,
-                replacement,
-                ..
-            } => {
-                if begun.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the change feed repeated its header",
-                    ));
-                }
-                if position.as_deref() != previous || index_instance.is_empty() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the feed header does not continue the requested position",
-                    ));
-                }
-                begun = Some((position, index_instance, replacement));
-                false
-            }
-            Line::Change { position, .. } => {
-                let Some((previous, _, _)) = &begun else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the change feed omitted its header",
-                    ));
-                };
-                if &position != previous {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "an event advanced the completed change position",
-                    ));
-                }
-                seen = seen.checked_add(1).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "the change count is too large")
-                })?;
-                false
-            }
-            Line::Complete {
-                position,
-                count,
-                replacement,
-            } => {
-                let Some((previous, index_instance, expected_replacement)) = &begun else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the change feed omitted its header",
-                    ));
-                };
-                let target = ReadPosition::parse(&position).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the completed change position is invalid",
-                    )
-                })?;
-                if &target.index_instance != index_instance
-                    || count != seen
-                    || &replacement != expected_replacement
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the change feed completion does not describe its delivered batch",
-                    ));
-                }
-                if !replacement
-                    && previous
-                        .as_ref()
-                        .and_then(|p| ReadPosition::parse(p))
-                        .is_some_and(|p| {
-                            p.index_instance != target.index_instance
-                                || p.index > target.index
-                                || p.inputs > target.inputs
-                                || p.authored > target.authored
-                                || p.queries > target.queries
-                        })
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the change feed completion moved its position backwards",
-                    ));
-                }
-                true
-            }
-        };
+        let complete = matches!(
+            Line::deserialize(&value).map_err(io::Error::other)?,
+            Line::Complete { .. }
+        );
         output.write_all(polylogue_render::terminal::json(&value, false).as_bytes())?;
         output.write_all(b"\n")?;
         if complete {
             output.flush()?;
-            return Ok(true);
         }
-        Ok(false)
+        Ok(complete)
     });
     match result? {
         None => Ok(0),
