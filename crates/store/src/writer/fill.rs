@@ -189,7 +189,7 @@ impl IndexWriterThread {
                 rx.try_recv().ok()
             };
             match message {
-                Some(IndexWriterMessage::LogCopied(done, _)) => {
+                Some(IndexWriterMessage::LogCopied(done)) => {
                     self.copying = None;
                     self.after_log_copy(done);
                 }

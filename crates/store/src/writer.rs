@@ -131,7 +131,7 @@ enum IndexWriterMessage {
     ParsesDrained,
     /// The copy of the index log into the index ended, with what it did,
     /// in this time ([`log_copy`]).
-    LogCopied(log_copy::Copied, std::time::Duration),
+    LogCopied(log_copy::Copied),
     /// Parsed rows of stored bytes, answered once committed when a caller
     /// waits for them.
     Batch(capture::ParsedGroup),
@@ -1737,8 +1737,8 @@ impl IndexWriterThread {
                     held_back.push_back(m);
                     false
                 }
-                IndexWriterMessage::LogCopied(done, time) => {
-                    copied = Some((done, time));
+                IndexWriterMessage::LogCopied(done) => {
+                    copied = Some(done);
                     false
                 }
                 IndexWriterMessage::Coverage(fact, reply) => {
@@ -1849,7 +1849,7 @@ impl IndexWriterThread {
                     }
                 }
             }
-            if let Some((done, time)) = copied {
+            if let Some(done) = copied {
                 self.copying = None;
                 facts::log_copied(done.busy);
                 self.after_log_copy(done);
