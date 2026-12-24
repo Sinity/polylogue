@@ -83,6 +83,7 @@ fn ids(w: &WriterArchive, text: &str) -> Vec<String> {
     ids
 }
 
+/// The rows `text` selects, without the columns that only order them.
 fn rows(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Json> {
     let opts = crate::query::Options {
         page_size: Some(100),
@@ -92,7 +93,18 @@ fn rows(w: &WriterArchive, text: &str, fields: &[&str]) -> Vec<Json> {
     let pool = w.reads().unwrap();
     let reader = pool.reader().unwrap();
     let plan = crate::query::compile(text, &opts).unwrap_or_else(|e| panic!("{text}: {e}"));
-    reader.query_rows(&plan).unwrap()
+    let mut rows = reader.query_rows(&plan).unwrap();
+    for row in &mut rows {
+        row.as_object_mut()
+            .unwrap()
+            .retain(|key, _| !key.starts_with('_'));
+    }
+    rows
+}
+
+/// An amount a reply gives in dollars, in nano-USD.
+fn nusd(value: &Json) -> i64 {
+    (value.as_f64().unwrap() * 1e9).round() as i64
 }
 
 fn lookups(w: &mut WriterArchive, statements: Vec<DirectoryStatement>) {
@@ -623,7 +635,7 @@ fn responses_take_the_nearest_evidence_and_shared_work_stays_whole() {
     .map(|g| {
         (
             g["worked_in"].as_str().map(str::to_owned),
-            g["spent"].as_i64().unwrap(),
+            nusd(&g["spent"]),
         )
     })
     .collect();
@@ -643,8 +655,8 @@ fn responses_take_the_nearest_evidence_and_shared_work_stays_whole() {
         &[],
     );
     assert_eq!(
-        whole[0]["spent"].as_i64(),
-        Some(groups.iter().map(|(_, spent)| spent).sum())
+        nusd(&whole[0]["spent"]),
+        groups.iter().map(|(_, spent)| spent).sum::<i64>()
     );
 }
 
@@ -761,7 +773,7 @@ fn a_project_is_the_places_stated_for_it_old_and_new() {
         .map(|g| {
             (
                 g["worked_in"].as_str().unwrap().to_owned(),
-                g["spent"].as_i64().unwrap(),
+                nusd(&g["spent"]),
             )
         })
         .collect()

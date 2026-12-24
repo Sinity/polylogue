@@ -376,8 +376,10 @@ fn summaries(w: &WriterArchive) -> Json {
         ),
         (
             "spans",
-            "SELECT s.id, hex(w.from_order) AS from_order, w.places, w.basis FROM work_span w
-             JOIN session s ON s.pk = w.session_pk ORDER BY s.id, w.from_order",
+            // Which message it starts at: a span no message starts is wrong.
+            "SELECT s.id, (SELECT m.id FROM message m WHERE m.session_pk = w.session_pk
+                 AND m.session_order = w.from_order) AS from_message, w.places, w.basis
+             FROM work_span w JOIN session s ON s.pk = w.session_pk ORDER BY s.id, w.from_order",
         ),
         (
             "places",

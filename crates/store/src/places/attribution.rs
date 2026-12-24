@@ -915,7 +915,8 @@ impl Reader<'_> {
     }
 
     /// The names a note can give what `directories` belong to now: a
-    /// repository's name, `owner/name` and remote, else the project's name.
+    /// repository's name, `owner/name` and remote, else the directory's own
+    /// name, which a checkout has before any lookup recorded it.
     pub fn names_at(&self, directories: &[String]) -> Result<Vec<String>> {
         let checkouts = Checkouts::read(self.conn()?)?;
         let no_statements = StatedProjects::default();
@@ -924,7 +925,13 @@ impl Reader<'_> {
             // Notes are filed by repository and directory, not by a project
             // that several of them make up.
             let project = checkouts.project(directory_key(directory), None, None, &no_statements);
-            names.push(project.derived_name().to_owned());
+            names.push(if project.repository.is_some() {
+                project.derived_name().to_owned()
+            } else {
+                super::directory_name(directory)
+                    .unwrap_or(directory)
+                    .to_owned()
+            });
             if let Some(repository) = &project.repository
                 && !repository.key.starts_with("root:")
             {

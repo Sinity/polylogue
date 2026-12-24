@@ -21,9 +21,15 @@ pub(super) fn tags_sql() -> String {
         WHERE n.kind='tag' AND {}",crate::annotations::sql::current_annotation("n"))
 }
 
-/// Each repository a session recorded or worked in.
+/// Each repository a session recorded or worked in; a session without one
+/// counts as unknown.
 pub(crate) fn repositories() -> String {
-    crate::places::attribution::sessions_and("repo", "recorded")
+    format!(
+        "WITH found AS MATERIALIZED ({})
+         SELECT pk, value FROM found
+         UNION ALL SELECT pk, NULL FROM session WHERE pk NOT IN (SELECT pk FROM found)",
+        crate::places::attribution::sessions_and("repo", "recorded")
+    )
 }
 
 pub fn families(options: &str) -> Result<Vec<&'static str>> {

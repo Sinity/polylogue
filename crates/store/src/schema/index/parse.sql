@@ -310,7 +310,7 @@ CREATE TABLE directory_statement (
   path              TEXT NOT NULL,           -- without a trailing '/'
   from_at           INTEGER,                 -- NULL: the source gives no time
   until_at          INTEGER,                 -- the last time the same was seen
-  was               TEXT NOT NULL CHECK (was IN ('checkout', 'inside', 'outside')),
+  was               TEXT NOT NULL,                     -- checkout | inside | outside
   repository        TEXT,                    -- the normalised remote, else root:HASH; NULL: not stated
   remote            TEXT,                    -- the remote as recorded
   root              TEXT,                    -- the first of its sorted root commits

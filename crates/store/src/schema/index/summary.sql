@@ -168,7 +168,7 @@ CREATE TABLE work_span (
   session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
   from_order        BLOB NOT NULL,           -- message.session_order
   places            TEXT NOT NULL,           -- JSON array of directories, sorted; [] with basis `start`
-  basis             TEXT NOT NULL CHECK (basis IN ('stated', 'command', 'same_turn', 'carried', 'start')),
+  basis             TEXT NOT NULL,           -- stated | command | same_turn | carried | start
   PRIMARY KEY (session_pk, from_order)
 ) STRICT, WITHOUT ROWID;
 
