@@ -30,7 +30,7 @@ pub(crate) fn output(
         None => write_ranges(values, answer, client, &mut io::stdout().lock()),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::SUCCESS,
         Err(stop) => super::fail_answer(client.output, json, &stop.answer(Code::Io)),
     }
 }
@@ -41,9 +41,11 @@ fn write_file(
     client: &crate::config::Client,
     path: &Path,
     json: bool,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let mut file = super::staged_file::StagedFile::new(path)?;
-    write_ranges(values, answer, client, &mut file)?;
+    if !write_ranges(values, answer, client, &mut file)? {
+        return Err("the file was not written to its end".into());
+    }
     let written = file.commit()?;
     if json {
         println!(
@@ -52,17 +54,18 @@ fn write_file(
                 .expect("answer serializes")
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Writes the ranges from the one in `answer` to the end the first one
-/// named; bytes the input gains meanwhile are left out.
+/// named; bytes the input gains meanwhile are left out. False when whoever
+/// read the output closed it before the end.
 fn write_ranges(
     values: &ParsedCommand,
     answer: &Answer<Value>,
     client: &crate::config::Client,
     out: &mut impl Write,
-) -> Result<(), Stop> {
+) -> Result<bool, Stop> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
     let mut request = values.request.clone();
     let mut page = page(answer)?;
@@ -101,13 +104,12 @@ fn write_ranges(
     if content.is_some_and(|content| hasher.finalize().as_bytes() != &content.0) {
         return Err("the bytes do not hash to the input's ID".into());
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Whoever read standard output and closed it has what it wanted.
-fn ended(error: io::Error) -> Result<(), Stop> {
+fn ended(error: io::Error) -> Result<bool, Stop> {
     if error.kind() == io::ErrorKind::BrokenPipe {
-        Ok(())
+        Ok(false)
     } else {
         Err(error.into())
     }

@@ -143,9 +143,9 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
         parsed.request.arguments.selection.as_deref(),
         Some("query:focus | count")
     );
-    assert_eq!(parsed.steps.len(), 1);
+    assert_eq!(parsed.written.len(), 1);
     assert_eq!(
-        parsed.steps[0].step["denominator"],
+        parsed.written[0].step["denominator"],
         before.revisions[0].hash
     );
     for format in [Format::Terminal, Format::Markdown, Format::Html] {

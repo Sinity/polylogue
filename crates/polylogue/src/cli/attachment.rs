@@ -1,8 +1,8 @@
 //! `attachment:… read --to FILE` writes the file only after every byte range
 //! and the whole BLAKE3 check out. The temporary file is private and removed
 //! on failure.
-use crate::protocol::line::BytePage;
-use crate::protocol::line::{LineAnswer, Rows, StepAnswer, StepOutcome};
+use super::Stop;
+use crate::protocol::line::{Rows, StepAnswer};
 use crate::protocol::verbs::Step;
 use base64::Engine as _;
 use command_surface::{Answer, RunnableRequest};

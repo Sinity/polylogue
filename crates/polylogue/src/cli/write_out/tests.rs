@@ -18,7 +18,7 @@ fn begin() -> serde_json::Value {
     })
 }
 
-fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, OutputError> {
+fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, Stop> {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(destination.parent().unwrap().to_owned()),
         "synthetic-machine".into(),
@@ -168,7 +168,7 @@ fn stream_line(
     root: &Path,
     words: &[&str],
     events: &[(&str, serde_json::Value)],
-) -> Result<u8, OutputError> {
+) -> Result<u8, Stop> {
     observe_stream_line(root, words, events, &mut Vec::new(), |_| {})
 }
 
@@ -178,7 +178,7 @@ fn observe_stream_line(
     events: &[(&str, serde_json::Value)],
     output: &mut Vec<u8>,
     mut after: impl FnMut(&str),
-) -> Result<u8, OutputError> {
+) -> Result<u8, Stop> {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(root.to_owned()),
         "synthetic-machine".into(),
@@ -293,8 +293,8 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
         assert!(temporary().is_none());
         if let Some(failure) = failure {
             let error = match result {
-                Err(OutputError::Text(error)) => error,
-                Err(OutputError::Answer(answer)) => answer.failure().unwrap().message.clone(),
+                Err(Stop::Local(error)) => error,
+                Err(Stop::Refused(answer)) => answer.failure().unwrap().message.clone(),
                 Ok(6) => {
                     let event: serde_json::Value = serde_json::from_slice(
                         output
@@ -482,7 +482,7 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
                 &mut Vec::new(),
                 |callback| crate::client::receive(&mut socket, Some(until), callback),
             );
-            let Err(OutputError::Answer(answer)) = result else {
+            let Err(Stop::Refused(answer)) = result else {
                 panic!("a client deadline must return the read deadline reply");
             };
             let error = answer.failure().unwrap();
