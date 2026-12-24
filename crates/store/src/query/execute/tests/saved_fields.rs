@@ -1032,7 +1032,7 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
 }
 
 #[test]
-fn here_matches_worktrees_and_repo_root() {
+fn here_matches_worktrees_and_the_repository() {
     let mut f = WriterArchive::new();
     for (id, cwd, root) in [
         ("test:main", "/workspace/main/src", None),
@@ -1043,11 +1043,8 @@ fn here_matches_worktrees_and_repo_root() {
         // A repository's root commit comes from a lookup of the directory
         // the session worked in.
         if let Some(root) = root {
-            f.repo_lookups.push(polylogue_model::RepoLookup {
-                path: cwd.into(),
-                remote: None,
-                root_commits: vec![root.into()],
-            });
+            f.directories
+                .push(crate::fixture::writer::checkout(cwd, None, &[root]));
         }
         let mut session = session_of(id);
         session.offer_cwd(cwd);
@@ -1067,7 +1064,7 @@ fn here_matches_worktrees_and_repo_root() {
     opts.fields = vec!["id".into()];
     opts.here = Some(polylogue_model::query_objects::HereScope {
         paths: vec!["/workspace/main".into(), "/workspace/branch".into()],
-        repo_roots: vec!["shared-root".into()],
+        repositories: vec!["root:shared-root".into()],
     });
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
@@ -1175,7 +1172,7 @@ fn outlier_uses_only_the_repositorys_preceding_thirty_days() {
     ] {
         let name = format!("test:{id}");
         let mut session = session_of(&name);
-        session.repo = Some(repo.into());
+        session.offer_cwd(&format!("/checkouts/{repo}"));
         f.write_session(
             session,
             vec![priced(&name, &format!("test:{id}-m"), at, cost)],
@@ -1672,16 +1669,16 @@ fn shipped_queries_find_their_expected_populations() {
     opts.page_size = Some(100);
     opts.here = Some(HereScope {
         paths: vec!["/workspace/morrow".into()],
-        repo_roots: vec!["demo-root".into()],
+        repositories: vec!["root:demo-root".into()],
     });
     let now = opts.clock.now.as_millisecond();
     // The repository at the live sessions' directory has the root commit
     // the here scope names.
-    fixture.repo_lookups.push(polylogue_model::RepoLookup {
-        path: "/workspace/morrow".into(),
-        remote: None,
-        root_commits: vec!["demo-root".into()],
-    });
+    fixture.directories.push(crate::fixture::writer::checkout(
+        "/workspace/morrow",
+        None,
+        &["demo-root"],
+    ));
     for (id, cwd, live, waiting) in [
         ("test:running", "/workspace/morrow", true, None),
         (

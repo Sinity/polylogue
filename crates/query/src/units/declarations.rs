@@ -20,7 +20,7 @@ macro_rules! polylogue_unit_declarations {
                     ("started", Time, T("{s}.started_at")),
                     ("last_active", Time, T("{s}.last_active_at")),
                     ("cwd", Text, T("{s}.cwd")),
-                    ("repo", Text, T("{s}.repo")),
+                    ("repo", Text, Expr::Fn(session_repo)),
                 ],
                 words: index(true, [Prose, Output], sessions_hits),
                 relations: [],

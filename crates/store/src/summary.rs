@@ -29,14 +29,15 @@ mod live;
 pub(crate) mod ordered;
 pub(crate) mod owners;
 pub(crate) mod parallel;
-mod repository;
 pub(crate) mod session;
 pub(crate) mod span;
 mod title;
+mod tokens;
 mod tool_calls;
 pub(crate) mod triage;
 pub(crate) mod unread_fill;
 pub(crate) mod values;
+pub(crate) mod work;
 
 pub(crate) use active_path::{is_marker as is_path_marker, read_elsewhere as path_read_elsewhere};
 pub(crate) use ordered::Key;
@@ -125,8 +126,8 @@ const ALL: &[Summary] = &[
         kind: Kind::Ordered,
     },
     session::SUMMARY,
-    repository::SUMMARY,
     triage::SUMMARY,
+    tokens::SUMMARY,
 ];
 
 /// The stamp in `summary_state` that says whether the session summary
@@ -176,8 +177,9 @@ pub(crate) struct Output {
     pub links: Option<links::CallLinks>,
     pub live: live::LiveSummaryOutput,
     pub session: Option<Box<session::SessionSummaryFacts>>,
-    pub repository: Option<(Option<String>, Option<String>)>,
+    pub work: Option<work::Found>,
     pub triage: Option<triage::Facts>,
+    pub tokens: Option<tokens::Rows>,
 }
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
@@ -1311,6 +1313,10 @@ fn apply_in(tx: &Connection, write: &Write, versions: &Versions) -> Result<Appli
             if let Some(found) = &session.output.links {
                 links::apply(tx, session.pk, &folded.after, found)?;
             }
+            if let Some(found) = &session.output.work {
+                work::apply_spans(tx, session.pk, &folded.after, None, found)?;
+                work::apply_places(tx, session.pk, found)?;
+            }
             ordered::keep(tx, session.pk, &folded.after, &folded.kept)?;
         }
         for &i in &session.computed {
@@ -1403,6 +1409,13 @@ fn keep_before_recent(tx: &Connection, session: &SessionWrite) -> Result<()> {
         return Ok(());
     }
     ordered::keep(tx, session.pk, &folded.after, &folded.kept[..count])?;
+    if let Some(found) = &session.output.work {
+        // Almost every row can change where work happened, so the spans up to
+        // the state the next fold resumes from are written now. That fold
+        // replaces them from the first response its state leaves open.
+        let resumes = &folded.kept[count - 1].after;
+        work::apply_spans(tx, session.pk, &folded.after, Some(resumes), found)?;
+    }
     tx.prepare_cached(
         "UPDATE summary_pending SET from_order = max(from_order, ?2) WHERE session_pk = ?1",
     )?
@@ -1438,11 +1451,11 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     if let Some(facts) = &output.session {
         session::apply(tx, pk, facts)?;
     }
-    if let Some((repo, root)) = &output.repository {
-        repository::apply(tx, pk, repo, root)?;
-    }
     if let Some(facts) = &output.triage {
         triage::apply(tx, pk, facts)?;
+    }
+    if let Some(rows) = &output.tokens {
+        tokens::apply(tx, pk, rows)?;
     }
     Ok(())
 }

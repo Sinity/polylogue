@@ -31,7 +31,7 @@ pub fn directory_bounds(directory: &str) -> [String; 3] {
     [exact.into(), format!("{base}/"), format!("{base}0")]
 }
 
-/// A directory as `repository.path` stores it: without trailing `/`,
+/// A directory as statements store it: without trailing `/`,
 /// except the root itself.
 pub fn directory_key(directory: &str) -> &str {
     let base = directory.trim_end_matches('/');
@@ -484,8 +484,7 @@ pub(crate) fn command_runs(condition: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT t.session_pk, coalesce(sess.repo_root, 'cwd:' || sess.cwd) AS repository,
-              sess.repo, sess.cwd, sess.id AS session, t.command_norm AS command,
+        "SELECT t.session_pk, sess.cwd, sess.id AS session, t.command_norm AS command,
               t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
               m.session_order, m.id AS message, b.position, t.call_id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
          FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
@@ -526,37 +525,25 @@ const OUTLIER_WINDOW_MS: i64 = 30 * 86_400_000;
 
 /// Whether the session cost, or lasted, at least three times the median of
 /// its repository's sessions of the preceding thirty days, never of later
-/// ones. A repository is its root commit; a session without one compares
-/// with every session of the same repository name. The set of outliers is
-/// computed once a statement, in one pass over the sessions in time order:
-/// stored, one session's change would rewrite those of the next thirty days.
+/// ones; of a session that worked in several, in any of them. The set of
+/// outliers is computed once a statement, in one pass over the sessions in
+/// time order: stored, one session's change would rewrite those of the next
+/// thirty days.
 pub fn outlier(s: &str) -> String {
-    let compared = |repository: &str, rows: &str| {
-        format!(
-            "SELECT pk, repo_root, cost, wall, pl_median(cost) OVER preceding AS usual_cost,
-                    pl_median(wall) OVER preceding AS usual_wall
-             FROM compared WHERE {rows}
-             WINDOW preceding AS (PARTITION BY {repository} ORDER BY at
-                                  RANGE BETWEEN {OUTLIER_WINDOW_MS} PRECEDING AND 1 PRECEDING)"
-        )
-    };
     format!(
-        "({s}.pk IN (WITH compared AS MATERIALIZED (
-              SELECT o.pk, o.repo_root, o.repo, o.last_active_at AS at, {cost} AS cost, {wall} AS wall
-              FROM session o
-              WHERE o.last_active_at IS NOT NULL AND (o.repo_root IS NOT NULL OR o.repo IS NOT NULL))
-            SELECT pk FROM (
-              SELECT * FROM ({by_root})
-              UNION ALL
-              SELECT * FROM ({by_name}) WHERE repo_root IS NULL)
-            WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)))",
+        "({s}.pk IN (WITH figures AS MATERIALIZED (
+               SELECT o.pk, o.last_active_at AS at, {cost} AS cost, {wall} AS wall
+               FROM session o WHERE o.last_active_at IS NOT NULL)
+             SELECT pk FROM (
+               SELECT f.pk, f.cost, f.wall, pl_median(f.cost) OVER preceding AS usual_cost,
+                      pl_median(f.wall) OVER preceding AS usual_wall
+               FROM ({repositories}) r JOIN figures f ON f.pk = r.pk
+               WINDOW preceding AS (PARTITION BY r.value ORDER BY f.at
+                                    RANGE BETWEEN {OUTLIER_WINDOW_MS} PRECEDING AND 1 PRECEDING))
+             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)))",
         cost = own_cost("o"),
         wall = span("o", "wall_ms"),
-        by_root = compared("repo_root", "repo_root IS NOT NULL"),
-        by_name = compared(
-            "repo",
-            "repo IN (SELECT repo FROM compared WHERE repo_root IS NULL)"
-        ),
+        repositories = crate::places::attribution::sessions_and("key", "worked"),
     )
 }
 pub fn triage_score(s: &str) -> String {
@@ -622,20 +609,25 @@ pub(crate) fn may_inherit(s: &str) -> String {
 pub fn cost_with_parents(s: &str) -> String {
     format!(
         "CASE WHEN {} THEN
-           (SELECT sum({cost}) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+           (SELECT pl_nusd(sum({cost})) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
             CROSS JOIN message m ON m.pk=k.value WHERE {})
          ELSE {} END",
         may_inherit(s),
         own_responses(),
         own_cost(s),
-        cost = crate::cost::COST,
+        cost = crate::cost::EXACT_COST,
     )
 }
 
 pub fn cost_complete(s: &str) -> String {
     format!(
-        "(NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) AND NOT {})",
-        response_cost_unknown(),
+        "(CASE WHEN pl_prices_fit() AND {}
+           THEN NOT EXISTS(SELECT 1 FROM session_tokens t WHERE t.session_pk={s}.pk AND {} IS NULL)
+           ELSE NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) END
+          AND NOT {})",
+        current(s, "tokens"),
+        crate::cost::TOKENS_COST,
+        message_cost_unknown(),
         session_boundaries_unknown(&format!("{s}.pk"))
     )
 }
@@ -724,20 +716,47 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     )
 }
 
+/// What the sessions `sessions` (an SQL set of session keys) sum to: each
+/// from its `session_tokens` rows `t` while they are current and the prices
+/// fit them, else from its messages `m`.
+fn from_tokens(sessions: &str, rows: &str, messages: &str) -> String {
+    format!(
+        "(SELECT sum(CASE WHEN pl_prices_fit() AND {}
+                       THEN (SELECT {rows} FROM session_tokens t WHERE t.session_pk = x.pk)
+                       ELSE (SELECT {messages} FROM message m WHERE m.session_pk = x.pk) END)
+          FROM session x WHERE x.pk IN ({sessions}))",
+        current("x", "tokens")
+    )
+}
+
 /// How many own responses of the sessions `sessions` have no price: above
 /// zero, their cost is a lower bound.
 pub(crate) fn unpriced_in(sessions: &str) -> String {
     format!(
-        "(SELECT count(*) FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
-        response_unpriced()
+        "coalesce({},0)",
+        from_tokens(
+            sessions,
+            &format!(
+                "sum(t.responses) FILTER (WHERE t.state <> 2 AND {} IS NULL)",
+                crate::cost::TOKENS_COST
+            ),
+            &format!("count(*) FILTER (WHERE {})", response_unpriced()),
+        )
     )
 }
 
 /// The one session cost: the known cost of the own responses of the
-/// sessions `sessions` (an SQL set of session keys); none when no response
-/// is priced. The field, `agg`, `compare` and `usage` all read it.
+/// sessions `sessions`; none when no response is priced. It is summed
+/// exactly and rounded once. The field, `agg` and `compare` read it.
 pub(crate) fn cost_of(sessions: &str) -> String {
-    own_responses_sum(sessions, crate::cost::COST)
+    format!(
+        "pl_nusd({})",
+        from_tokens(
+            sessions,
+            &format!("sum({})", crate::cost::TOKENS_COST),
+            &format!("sum({})", response_value(crate::cost::EXACT_COST)),
+        )
+    )
 }
 
 #[cfg(test)]

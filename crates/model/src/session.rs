@@ -64,10 +64,6 @@ pub struct Session {
     pub model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// The repository the session worked in, as the tool names it (a
-    /// remote URL), when it records one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
     /// Version of the tool that wrote the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_version: Option<String>,
@@ -116,7 +112,6 @@ impl Session {
             git_commit: None,
             model_provider: None,
             instructions: None,
-            repo: None,
             tool_version: None,
             started: None,
             started_quality: crate::TimeQuality::Unknown,
@@ -193,9 +188,6 @@ impl Session {
         }
         if other.instructions.is_some() {
             self.instructions.clone_from(&other.instructions);
-        }
-        if other.repo.is_some() {
-            self.repo.clone_from(&other.repo);
         }
         if other.tool_version.is_some() {
             self.tool_version.clone_from(&other.tool_version);

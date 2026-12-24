@@ -20,7 +20,7 @@ fn fixture() -> WriterArchive {
                     ..Default::default()
                 };
                 let placed = Session {
-                    repo: Some(repo.into()),
+                    cwd: vec![format!("/checkouts/{repo}")],
                     ..session_of(&session)
                 };
                 (placed, vec![response])

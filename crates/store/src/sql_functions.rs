@@ -27,7 +27,7 @@
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
 //! - `pl_directories_above(path)`: a JSON array of the directory and each
-//!   one above it, in the stored `repository.path` form;
+//!   one above it, in the form directories are stored in;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
@@ -48,6 +48,8 @@
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
 //! Calendar labels and similarities depend on the explicit operation scope.
+//! The functions over directories ([`crate::places::attribution`]) read the
+//! index's `checkout` rows once per revision of them.
 //! `pl_composed_keys(session_pk, id)` reads the current snapshot's ordered
 //! message keys, NULL for an incomplete history.
 
@@ -120,6 +122,7 @@ pub(crate) fn register_with_prices(
     register_index(conn)?;
     crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
+    crate::places::attribution::register(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
         2,
