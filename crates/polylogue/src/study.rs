@@ -62,6 +62,8 @@ pub(crate) enum Coverage {
         population: String,
         rows: usize,
         fields: Vec<polylogue_store::annotations::FieldCoverage>,
+        /// Of rows dealt to arms: how, when, and the answers in each arm.
+        arms: Option<Vec<String>>,
     },
     Unknown(String),
 }
@@ -79,19 +81,26 @@ impl Coverage {
         else {
             return Ok(None);
         };
-        let population = annotation
+        let about = annotation
             .fact
             .links
             .iter()
             .find(|link| link.role == LinkRole::About)
-            .map(|link| link.reference.to_string())
+            .map(|link| &link.reference)
             .ok_or_else(|| StoreError::stored_data("a run names no rows"))?;
+        let population = about.to_string();
         Ok(Some(
             match annotations::rows_of(reader, &population, context) {
                 Ok(rows) => Self::Rows {
                     population,
                     rows: rows.len(),
                     fields: reader.coverage(&run.fields, &rows)?,
+                    arms: match about {
+                        Reference::Result { id, row: None } => {
+                            arms(reader, id, &run.fields, &rows, context)?
+                        }
+                        _ => None,
+                    },
                 },
                 Err(failure) => Self::Unknown(format!("{population}: {}", failure.message)),
             },
@@ -106,6 +115,7 @@ impl Coverage {
                 population,
                 rows,
                 fields,
+                arms,
             } => std::iter::once(format!("over the {rows} rows of {population}"))
                 .chain(fields.iter().map(|field| {
                     let authors = field
@@ -132,8 +142,90 @@ impl Coverage {
                         if authors.is_empty() { "" } else { " · " },
                     )
                 }))
+                .chain(arms.iter().flatten().cloned())
                 .collect(),
         }
+    }
+}
+
+/// What an experiment reports of its arms, or nothing when no rule dealt the
+/// rows. A unit without an answer stays in the total: its share is a range
+/// from none of the unanswered to all of them.
+fn arms(
+    reader: &Reader<'_>,
+    result: &str,
+    fields: &[String],
+    rows: &[Reference],
+    context: &Context,
+) -> Result<Option<Vec<String>>, StoreError> {
+    let Some(assignment) = reader.assignment(result)? else {
+        return Ok(None);
+    };
+    let mut units = Vec::new();
+    for arm in &assignment.arms {
+        let query = format!("result:{result} | where arm:\"{arm}\"");
+        let rows = annotations::rows_of(reader, &query, context)
+            .map_err(|failure| StoreError::stored_data(format!("{query}: {}", failure.message)))?;
+        units.push((arm, rows));
+    }
+    let exposure = reader.exposure(rows, fields, assignment.at)?;
+    let mut said = vec![
+        format!(
+            "dealt to {}: {}",
+            assignment.how,
+            units
+                .iter()
+                .map(|(arm, rows)| format!("{arm} {}", rows.len()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        format!(
+            "assigned before the work began {}, after {}, order unknown {}",
+            exposure.before, exposure.after, exposure.unknown
+        ),
+    ];
+    for field in fields {
+        let mut counts = Vec::new();
+        for (arm, rows) in &units {
+            if let Some(answers) = reader.answer_counts(field, rows)? {
+                counts.push((arm, rows.len() as u64, answers));
+            }
+        }
+        let answers: std::collections::BTreeSet<&String> = counts
+            .iter()
+            .flat_map(|(_, _, answers)| answers.iter().map(|(answer, _)| answer))
+            .collect();
+        for answer in answers {
+            let shares = counts
+                .iter()
+                .map(|(arm, units, answers)| {
+                    let with = answers
+                        .iter()
+                        .find(|(given, _)| given == answer)
+                        .map_or(0, |(_, count)| *count);
+                    let known: u64 = answers.iter().map(|(_, count)| count).sum();
+                    format!("{arm} {}", share(with, *units - known, *units))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            said.push(format!("{field}={answer}: {shares}"));
+        }
+    }
+    Ok(Some(said))
+}
+
+/// `with` of `units`, and what it can become when the unknown are answered.
+fn share(with: u64, unknown: u64, units: u64) -> String {
+    let percent = |count: u64| (count as f64 * 100.0 / units.max(1) as f64).round();
+    if unknown == 0 {
+        format!("{with} of {units} ({}%)", percent(with))
+    } else {
+        let most = with + unknown;
+        format!(
+            "{with} to {most} of {units} ({} to {}%)",
+            percent(with),
+            percent(most)
+        )
     }
 }
 
@@ -216,6 +308,22 @@ impl Study {
 
     pub fn count(&self, of: impl Fn(&Entry) -> bool) -> usize {
         self.entries.iter().filter(|entry| of(entry)).count()
+    }
+
+    /// Whether a rule dealt the rows that its runs answer. Without one, a
+    /// difference between groups of rows is only observed.
+    pub fn design(&self) -> Option<&'static str> {
+        let mut design = None;
+        for entry in &self.entries {
+            match &entry.coverage {
+                Some(Coverage::Rows { arms: Some(_), .. }) => {
+                    return Some("experiment: rows were dealt to arms by a seed");
+                }
+                Some(_) => design = Some("observational: no rows were dealt to arms"),
+                None => {}
+            }
+        }
+        design
     }
 
     /// What an entry says about the one it is placed under, and how it

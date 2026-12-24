@@ -109,7 +109,12 @@ pub(crate) fn rows_of(
     let prepared = reader.prepare_query_selection(text, &options)?;
     reader
         .query_references(prepared.program())?
-        .ok_or_else(|| crate::daemon::Failure::bad_request(format!("{text} has no rows of a unit")))
+        .ok_or_else(|| {
+            crate::daemon::Failure::bad_request(format!("{text} has no rows of a unit"))
+        })?
+        .into_iter()
+        .map(|row| Ok(reader.answered_row(row)?))
+        .collect()
 }
 
 /// Every row `annotations where CONDITIONS` selects, in one pass.
