@@ -49,7 +49,7 @@ fn responses() -> Vec<Message> {
         ..tokens(1_000, None, 0)
     };
     let mut unbounded = response(8, CHANGE, "tide", tokens(5, None, 5));
-    unbounded.production.response_boundary_unknown = true;
+    unbounded.production.response_boundary_unknown = Some(true);
     vec![
         response(1, CHANGE - 2, "tide", tokens(100, Some(7), 1)),
         response(2, CHANGE - 1, "tide", tokens(200, Some(8), 2)),
