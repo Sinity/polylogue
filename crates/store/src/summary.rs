@@ -31,6 +31,7 @@ pub(crate) mod parallel;
 pub(crate) mod session;
 pub(crate) mod span;
 mod title;
+mod tokens;
 mod tool_calls;
 pub(crate) mod triage;
 pub(crate) mod unread_fill;
@@ -125,6 +126,7 @@ const ALL: &[Summary] = &[
     },
     session::SUMMARY,
     triage::SUMMARY,
+    tokens::SUMMARY,
 ];
 
 /// The stamp in `summary_state` that says whether the session summary
@@ -176,6 +178,7 @@ pub(crate) struct Output {
     pub session: Option<Box<session::SessionSummaryFacts>>,
     pub work: Option<work::Found>,
     pub triage: Option<triage::Facts>,
+    pub tokens: Option<tokens::Rows>,
 }
 
 pub(crate) type Versions = BTreeMap<&'static str, String>;
@@ -1451,6 +1454,9 @@ fn apply_output(tx: &Connection, pk: i64, output: &Output) -> Result<()> {
     }
     if let Some(facts) = &output.triage {
         triage::apply(tx, pk, facts)?;
+    }
+    if let Some(rows) = &output.tokens {
+        tokens::apply(tx, pk, rows)?;
     }
     Ok(())
 }

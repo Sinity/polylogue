@@ -862,7 +862,7 @@ pub(crate) fn session_responses() -> String {
         .expect("the session model has a value expression");
     format!(
         "WITH totals AS (
-             SELECT sum({cost}) AS cost,
+             SELECT pl_nusd(sum({cost})) AS cost,
                     count(*) FILTER (WHERE m.duplicate_of IS NULL AND {unknown}) AS missing,
                     count(*) FILTER (WHERE m.model='') AS empty_names
              FROM message m WHERE m.session_pk=?1
@@ -878,7 +878,7 @@ pub(crate) fn session_responses() -> String {
                 totals.cost AS cost, {children} AS subagent_cost,
                 (totals.missing=0 AND NOT {boundaries}) AS cost_complete
          FROM session s CROSS JOIN totals WHERE s.pk=?1",
-        cost = session_sql::response_value(crate::cost::COST),
+        cost = session_sql::response_value(crate::cost::EXACT_COST),
         unknown = session_sql::message_cost_unknown(),
         current = session_sql::current("s", "values"),
         children = subagent_cost_with_own("s", "totals.cost"),

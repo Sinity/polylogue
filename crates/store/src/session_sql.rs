@@ -609,20 +609,25 @@ pub(crate) fn may_inherit(s: &str) -> String {
 pub fn cost_with_parents(s: &str) -> String {
     format!(
         "CASE WHEN {} THEN
-           (SELECT sum({cost}) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+           (SELECT pl_nusd(sum({cost})) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
             CROSS JOIN message m ON m.pk=k.value WHERE {})
          ELSE {} END",
         may_inherit(s),
         own_responses(),
         own_cost(s),
-        cost = crate::cost::COST,
+        cost = crate::cost::EXACT_COST,
     )
 }
 
 pub fn cost_complete(s: &str) -> String {
     format!(
-        "(NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) AND NOT {})",
-        response_cost_unknown(),
+        "(CASE WHEN pl_prices_fit() AND {}
+           THEN NOT EXISTS(SELECT 1 FROM session_tokens t WHERE t.session_pk={s}.pk AND {} IS NULL)
+           ELSE NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) END
+          AND NOT {})",
+        current(s, "tokens"),
+        crate::cost::TOKENS_COST,
+        message_cost_unknown(),
         session_boundaries_unknown(&format!("{s}.pk"))
     )
 }
@@ -711,20 +716,47 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     )
 }
 
+/// What the sessions `sessions` (an SQL set of session keys) sum to: each
+/// from its `session_tokens` rows `t` while they are current and the prices
+/// fit them, else from its messages `m`.
+fn from_tokens(sessions: &str, rows: &str, messages: &str) -> String {
+    format!(
+        "(SELECT sum(CASE WHEN pl_prices_fit() AND {}
+                       THEN (SELECT {rows} FROM session_tokens t WHERE t.session_pk = x.pk)
+                       ELSE (SELECT {messages} FROM message m WHERE m.session_pk = x.pk) END)
+          FROM session x WHERE x.pk IN ({sessions}))",
+        current("x", "tokens")
+    )
+}
+
 /// How many own responses of the sessions `sessions` have no price: above
 /// zero, their cost is a lower bound.
 pub(crate) fn unpriced_in(sessions: &str) -> String {
     format!(
-        "(SELECT count(*) FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
-        response_unpriced()
+        "coalesce({},0)",
+        from_tokens(
+            sessions,
+            &format!(
+                "sum(t.responses) FILTER (WHERE t.state <> 2 AND {} IS NULL)",
+                crate::cost::TOKENS_COST
+            ),
+            &format!("count(*) FILTER (WHERE {})", response_unpriced()),
+        )
     )
 }
 
 /// The one session cost: the known cost of the own responses of the
-/// sessions `sessions` (an SQL set of session keys); none when no response
-/// is priced. The field, `agg`, `compare` and `usage` all read it.
+/// sessions `sessions`; none when no response is priced. It is summed
+/// exactly and rounded once. The field, `agg` and `compare` read it.
 pub(crate) fn cost_of(sessions: &str) -> String {
-    own_responses_sum(sessions, crate::cost::COST)
+    format!(
+        "pl_nusd({})",
+        from_tokens(
+            sessions,
+            &format!("sum({})", crate::cost::TOKENS_COST),
+            &format!("sum({})", response_value(crate::cost::EXACT_COST)),
+        )
+    )
 }
 
 #[cfg(test)]

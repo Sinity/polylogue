@@ -99,6 +99,29 @@ CREATE TABLE session_triage (
   failure_streak    INTEGER NOT NULL
 ) STRICT;
 
+-- The tokens of a session's own responses (summary/tokens.rs), summed over
+-- those one price row prices alike. Costs are priced from it at reading.
+CREATE TABLE session_tokens (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  state             INTEGER NOT NULL,        -- 0: measured; 1: size not reported, or inconsistent; 2: response boundary unknown
+  model             TEXT,
+  day               INTEGER,                 -- days since 1970-01-01 UTC; NULL: no time
+  service_tier      TEXT,
+  speed             TEXT,
+  prompt_band       INTEGER NOT NULL,        -- the largest price limit the prompts are above, or 0
+  reported          INTEGER NOT NULL,        -- which counts every response of the row states, as bits in column order
+  responses         INTEGER NOT NULL,
+  input             INTEGER,
+  output            INTEGER,
+  cache_read        INTEGER,
+  cache_write       INTEGER,
+  reasoning         INTEGER,
+  cache_write_long  INTEGER,                 -- part of cache_write
+  provider_cost_nusd INTEGER,
+  provider_costs    INTEGER NOT NULL         -- responses the provider gave a cost for
+) STRICT;
+CREATE INDEX session_tokens_session ON session_tokens(session_pk);
+
 -- The moments one session was active: its clustered intervals, sorted and
 -- disjoint, so a selection's time unions them across sessions.
 CREATE TABLE session_active (
