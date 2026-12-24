@@ -503,7 +503,7 @@ impl<'a> Compiler<'a> {
             .clone()
             .unwrap_or_else(|| self.default_order(scope, ranking));
         let row_ctes_start = self.ctes.len();
-        let (pk, cols, mut columns) = self.shown_columns(selection, scope)?;
+        let (pk, cols, mut columns) = self.shown_columns(selection, scope, parts.purpose.answer)?;
         // Only these native identities have a lossless address back to
         // the same unit. A slot opens an annotation and a call opens a block.
         if parts.purpose.answer
@@ -827,10 +827,31 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// An answer that shows a cost shows how many responses it leaves out:
+    /// a partly priced cost is a lower bound and reads as one.
+    fn unpriced_beside_costs(
+        &mut self,
+        scope: &RowContext,
+        columns: &mut Vec<RowColumn>,
+    ) -> Result<(), QueryError> {
+        if !matches!(scope.unit, Unit::Sessions | Unit::Turns) {
+            return Ok(());
+        }
+        for (cost, unpriced) in polylogue_model::price::UNPRICED_BESIDE {
+            if columns.iter().any(|c| c.field == cost)
+                && !columns.iter().any(|c| c.column.name == unpriced)
+            {
+                columns.push(self.output_field(scope, unpriced)?);
+            }
+        }
+        Ok(())
+    }
+
     fn shown_columns(
         &mut self,
         selection: &Selection,
         scope: &RowContext,
+        answer: bool,
     ) -> Result<(String, Vec<RowColumn>, Vec<RelationColumn>), QueryError> {
         let (pk, mut cols) =
             row_columns(scope.unit, &scope.a, self.opts.clock.now.as_millisecond());
@@ -838,6 +859,9 @@ impl<'a> Compiler<'a> {
             cols.clear();
             for field in fields {
                 cols.push(self.output_field(scope, field)?);
+            }
+            if answer {
+                self.unpriced_beside_costs(scope, &mut cols)?;
             }
             self.shown.clear();
         }

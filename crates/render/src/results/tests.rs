@@ -370,3 +370,39 @@ fn a_projected_reference_is_a_cell_not_a_row_target() {
     assert!(!displayed.contains("/m/"));
     assert!(!terminal(&data).contains("@1"));
 }
+
+/// A cost that leaves responses out reads as a lower bound that says how
+/// many; a total does so from the counts beside it.
+#[test]
+fn a_partly_priced_cost_reads_as_a_lower_bound() {
+    let listed = terminal(&json!({
+        "columns": [
+            {"name": "id", "kind": "text"},
+            {"name": "cost", "kind": "money"},
+            {"name": "unpriced_responses", "kind": "number"}
+        ],
+        "rows": [
+            {"id": "a", "cost": 1.5, "unpriced_responses": 3},
+            {"id": "b", "cost": 2.0, "unpriced_responses": 0},
+            {"id": "c", "cost": null, "unpriced_responses": 4}
+        ],
+        "count": 3,
+    }));
+    let lines: Vec<&str> = listed.lines().map(str::trim).collect();
+    assert_eq!(lines[0], "id  cost", "{listed}");
+    assert_eq!(lines[1], "a   ≥ $1.50 (3 unpriced)", "{listed}");
+    assert_eq!(lines[2], "b   $2.00", "{listed}");
+    assert_eq!(lines[3], "c   –", "{listed}");
+    let total = terminal(&json!({
+        "columns": [
+            {"name": "sum_cost", "kind": "money"},
+            {"name": "unpriced_cost", "kind": "number"}
+        ],
+        "rows": [{"sum_cost": 1.5, "unpriced_cost": 3}],
+        "count": 1,
+    }));
+    assert!(
+        total.contains("≥ $1.50") && total.contains("unpriced_cost"),
+        "{total}"
+    );
+}

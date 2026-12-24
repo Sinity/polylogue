@@ -4,6 +4,7 @@
 //! empty result. The count and the calls that page on are the answer's.
 
 use crate::{Format, html::escape};
+use polylogue_model::price::UNPRICED_BESIDE;
 use serde_json::Value;
 use std::io::{self, Write};
 
@@ -93,6 +94,24 @@ fn cell_url(reference: &str, value: &Value) -> Option<String> {
     crate::html::safe_url(&url).then_some(url)
 }
 
+fn columns_named(data: &Value, name: &str) -> bool {
+    data["columns"]
+        .as_array()
+        .is_some_and(|columns| columns.iter().any(|column| column["name"] == name))
+}
+
+/// Whether a sum of costs leaves out a response or a session of a tree,
+/// by the counts beside it.
+fn is_lower_bound(row: &Value, column: &str) -> bool {
+    column.strip_prefix("sum_").is_some_and(|field| {
+        ["unpriced", "partial"].iter().any(|count| {
+            row[format!("{count}_{field}")]
+                .as_u64()
+                .is_some_and(|count| count > 0)
+        })
+    })
+}
+
 /// `format` is `Terminal` or `Html`; `counted` leaves out the HTML count line.
 fn render_table(
     data: &Value,
@@ -111,8 +130,22 @@ fn render_table(
             Some((name.to_owned(), c["kind"].as_str().unwrap_or_default()))
         })
         .collect();
-    let columns: Vec<String> = described.iter().map(|(name, _)| name.clone()).collect();
     let rows: Vec<&Value> = data["rows"].as_array().into_iter().flatten().collect();
+    // The count of responses a cost leaves out is part of that cost's cell.
+    let (described, left_out): (Vec<_>, Vec<_>) = described.into_iter().partition(|(name, _)| {
+        !UNPRICED_BESIDE
+            .iter()
+            .any(|(cost, count)| count == name && columns_named(data, cost))
+    });
+    let left_out = |row: &Value, cost: &str| {
+        UNPRICED_BESIDE
+            .iter()
+            .find(|(name, _)| *name == cost)
+            .filter(|(_, count)| left_out.iter().any(|(name, _)| name == count))
+            .and_then(|(_, count)| row[*count].as_u64())
+            .filter(|count| *count > 0)
+    };
+    let columns: Vec<String> = described.iter().map(|(name, _)| name.clone()).collect();
     let cells: Vec<Vec<String>> = rows
         .iter()
         .map(|r| {
@@ -124,7 +157,11 @@ fn render_table(
                         && let Some(text) = polylogue_model::money::nusd_from_usd(&n.to_string())
                             .map(polylogue_model::money::usd_display)
                     {
-                        text
+                        match left_out(r, c) {
+                            Some(unpriced) => format!("≥ {text} ({unpriced} unpriced)"),
+                            None if is_lower_bound(r, c) => format!("≥ {text}"),
+                            None => text,
+                        }
                     } else if let (Some(unit), Value::Number(_)) = (duration_unit(kind), value) {
                         // A duration keeps its unit: milliseconds and seconds
                         // are both plain numbers in the reply.

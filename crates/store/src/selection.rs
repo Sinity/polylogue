@@ -555,6 +555,9 @@ impl Reader<'_> {
             .program()
             .columns
             .iter()
+            // An answer adds the unpriced count behind a cost; the caller
+            // gets the fields it named.
+            .take(fields.len())
             .map(|column| SessionField {
                 value: row[&column.name].clone(),
                 unit: match column.kind {

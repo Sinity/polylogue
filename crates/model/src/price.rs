@@ -67,6 +67,13 @@ struct Multiplier {
     millionths: i128,
 }
 
+/// Each cost field and the field that counts the responses it leaves out:
+/// above zero, the cost is a lower bound.
+pub const UNPRICED_BESIDE: [(&str, &str); 2] = [
+    ("cost", "unpriced_responses"),
+    ("tree_cost", "tree_unpriced_responses"),
+];
+
 const ONE: Multiplier = Multiplier {
     millionths: 1_000_000,
 };
