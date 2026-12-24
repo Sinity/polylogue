@@ -4,25 +4,9 @@ use super::{Entity, StoredLinks, native, revisions_error};
 use crate::row::Columns as _;
 use crate::{Reader, Result};
 use authored::CurrentRevisions;
-use polylogue_model::{Reference, RevisionReference, Timestamp};
+use polylogue_model::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeSet;
-
-/// Whether an annotation family is present and which of its revisions are
-/// current. No current revision means every revision is withdrawn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FamilyState {
-    pub root: Reference,
-    pub heads: Vec<Reference>,
-}
-impl FamilyState {
-    pub fn withdrawn(&self) -> bool {
-        self.heads.is_empty()
-    }
-    pub fn conflict(&self) -> bool {
-        self.heads.len() > 1
-    }
-}
 
 polylogue_model::stored_names! {
     /// A revision's place in its family, as `revision_standing.state` stores it.
@@ -49,19 +33,6 @@ impl Standing {
                 "the current-revisions rule called a withdrawn revision current",
             )),
         }
-    }
-}
-
-/// One revision's state in its family.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevisionState {
-    pub reference: Reference,
-    pub standing: Standing,
-}
-
-impl RevisionState {
-    pub fn is_current(&self) -> bool {
-        self.standing == Standing::Current
     }
 }
 
@@ -150,33 +121,15 @@ pub(crate) fn head_ids(conn: &Connection, entity: Entity, root: &str) -> Result<
         .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn stored_heads(
-    conn: &Connection,
-    entity: Entity,
-    root: &str,
-) -> Result<Vec<Reference>> {
-    Ok(head_ids(conn, entity, root)?
-        .into_iter()
-        .map(|id| entity.reference(root, Some(&id)))
-        .collect())
-}
-
-fn family(conn: &Connection, root: &str) -> Result<Option<FamilyState>> {
-    let present = conn
-        .prepare_cached(
-            "SELECT 1 FROM authored.revision_standing WHERE kind='annotation' AND root=?1 LIMIT 1",
-        )?
-        .exists([root])?;
-    if !present {
-        return Ok(None);
-    }
-    Ok(Some(FamilyState {
-        root: Reference::Annotation(RevisionReference {
-            root: root.into(),
-            revision: None,
-        }),
-        heads: stored_heads(conn, Entity::Annotation, root)?,
-    }))
+/// The stored standing of one annotation revision.
+pub(crate) fn annotation_standing(conn: &Connection, id: &str) -> Result<Option<Standing>> {
+    Ok(conn
+        .query_row(
+            "SELECT state FROM authored.revision_standing WHERE kind='annotation' AND id=?1",
+            [id],
+            |row| row.name(0),
+        )
+        .optional()?)
 }
 
 /// Fills `temp.annotation_history` with each revision's standing among the
@@ -233,40 +186,21 @@ pub(crate) fn prepare_history(conn: &Connection, cutoff: i64) -> Result<()> {
 }
 
 impl Reader<'_> {
-    pub fn annotation_family_state(&self, root: &RevisionReference) -> Result<Option<FamilyState>> {
-        if root.revision.is_some() {
-            return Err(crate::StoreError::internal(
-                "family state requires an annotation root",
-            ));
-        }
-        let state = family(self.conn()?, &root.root)?;
-        self.check()?;
-        Ok(state)
-    }
-    pub fn annotation_revision_state(
-        &self,
-        revision: &RevisionReference,
-    ) -> Result<Option<RevisionState>> {
-        let Some(id) = &revision.revision else {
-            return Err(crate::StoreError::internal(
-                "revision state requires an exact annotation",
-            ));
-        };
+    /// The current revisions of an annotation family, sorted; more than one
+    /// is a conflict and none means every revision is withdrawn. `None` when
+    /// no revision of the family is stored.
+    pub fn annotation_family_heads(&self, root: &str) -> Result<Option<Vec<String>>> {
         let conn = self.conn()?;
-        let state = conn
-            .query_row(
-                "SELECT r.state FROM authored.revision_standing r WHERE r.kind='annotation' AND r.id=?1 AND r.root=?2",
-                params![id, revision.root],
-                |row| {
-                    Ok(RevisionState {
-                        reference: Reference::Annotation(revision.clone()),
-                        standing: row.name(0)?,
-                    })
-                },
-            )
-            .optional()?;
+        let present = conn
+            .prepare_cached(
+                "SELECT 1 FROM authored.revision_standing WHERE kind='annotation' AND root=?1 LIMIT 1",
+            )?
+            .exists([root])?;
+        let heads = present
+            .then(|| head_ids(conn, Entity::Annotation, root))
+            .transpose()?;
         self.check()?;
-        Ok(state)
+        Ok(heads)
     }
 }
 

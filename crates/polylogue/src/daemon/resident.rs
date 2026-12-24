@@ -3,8 +3,8 @@
 //! woken by content and authored commits. While stored files are still being
 //! read the set holds only live sessions, within a quarter of its budget,
 //! and it grows back once that work has been done for a minute.
-use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
+use polylogue_store::completion::{CommitWait, Woken};
 use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Prepared, ResidentOrder};
 use std::time::{Duration, Instant};
@@ -80,13 +80,7 @@ pub(crate) fn prepare(
 pub(crate) fn run(daemon: &Daemon) {
     let stop = daemon.archive.stop();
     // Query runs are not followed: the order reads them when it is read again.
-    let rest = IdleWait::new(
-        daemon,
-        polylogue_store::completion::CommittedParts {
-            query_records: false,
-            ..polylogue_store::completion::CommittedParts::EVERY
-        },
-    );
+    let rest = CommitWait::new(daemon.writer().content_and_authored_commits(), stop);
     let mut caught_up_since: Option<Instant> = None;
     // The order and budget of the turns since they were read, and what they
     // were read for: catching up, and the budget shrunk.
@@ -117,7 +111,7 @@ pub(crate) fn run(daemon: &Daemon) {
                 } else {
                     IDLE_WAIT
                 };
-                if rest.wait(wait) == Woken::Stopped {
+                if rest.wait(Some(Instant::now() + wait)) == Woken::Stopped {
                     break;
                 }
                 plan = None;
@@ -135,7 +129,7 @@ pub(crate) fn run(daemon: &Daemon) {
             // A read that failed is tried again on the next commit.
             Some(Err(_)) | None => {
                 plan = None;
-                if rest.wait(IDLE_WAIT) == Woken::Stopped {
+                if rest.wait(Some(Instant::now() + IDLE_WAIT)) == Woken::Stopped {
                     break;
                 }
             }
