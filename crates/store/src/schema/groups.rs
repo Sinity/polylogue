@@ -119,6 +119,16 @@ const GROUP_VERSIONS: &str = "group_versions";
 /// Groups recreated empty whose rows the writer still has to recompute.
 pub const RECOMPUTE_QUEUE: &str = "recompute_queue";
 
+/// Whether `group` still has to be recomputed, in `conn`'s snapshot.
+pub(crate) fn recompute_queued(conn: &Connection, group: &str) -> Result<bool> {
+    use crate::helpers::ConnExt as _;
+    conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.meta, json_each(main.meta.value) queued
+             WHERE main.meta.key = ?1 AND queued.value = ?2)",
+        [RECOMPUTE_QUEUE, group],
+    )
+}
+
 /// Creates every group in an empty index file, its index instance and its
 /// full-text files, writes `group_versions`, and attaches the full-text
 /// files. Runs in one transaction (its own when `conn` has none open).

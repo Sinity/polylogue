@@ -41,7 +41,7 @@ pub(crate) fn query_outcome(
     {
         notes.push("nothing matched in the part of the archive indexed so far".to_owned());
     }
-    let degraded = !gaps.is_empty();
+    let degraded = polylogue_model::missing::gaps(missing);
     notes.extend(gaps);
     if degraded || incomplete {
         return Answer::degraded(value, notes);
@@ -385,21 +385,16 @@ pub(crate) fn context(
     }
     // A brief made before the archive caught up is degraded, as a listing
     // or a read over the same snapshot is.
-    let gaps = coverage
+    let missing = coverage
         .as_ref()
-        .map(|coverage| polylogue_model::missing::sentences(&coverage.missing))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |coverage| coverage.missing.clone());
     let reply = crate::brief::BriefReply {
         delivery: record.is_some().then_some(request_id),
         record,
         prepared,
         coverage,
     };
-    if gaps.is_empty() {
-        Answer::ok(reply)
-    } else {
-        Answer::degraded(reply, gaps)
-    }
+    crate::protocol::read(reply, &missing)
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

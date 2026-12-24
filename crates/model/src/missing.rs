@@ -13,6 +13,7 @@ pub mod stages {
     pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
     pub const LIVE_STATES: &str = "replaying live session states";
+    pub const PLACES: &str = "computing directories and repositories";
     pub const CAPTURE_FACTS: &str = "refilling file order and counts";
     pub const CHECKING: &str = "checking watched folders";
     pub const IMPORT: &str = "importing";
@@ -41,6 +42,8 @@ stored_names! {
         SearchText => "search_text",
         /// Live session states being replayed after an upgrade.
         LiveStates => "live_states",
+        /// Directories and repositories being computed again after an upgrade.
+        Places => "places",
         /// The index started empty (a new archive, or a version whose
         /// base or parse tables changed) and is being filled from the
         /// stored files, newest first. It stands in a reply for the
@@ -62,6 +65,9 @@ pub struct Missing {
     /// `count` stopped at its bound: there are at least this many.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
+    /// It is due only for new lines of sessions computed before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_new_lines: bool,
     /// Seconds until the stage that ends it finishes, soonest and latest;
     /// equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,12 +81,19 @@ pub struct Missing {
 }
 
 impl Missing {
+    /// Whether a reply may lack something for it. New lines of a session
+    /// read before only make the reply as old as its read position says.
+    pub fn leaves_gap(&self) -> bool {
+        self.kind != MissingKind::NewLinesNotRead && !self.only_new_lines
+    }
+
     pub fn new(kind: MissingKind) -> Self {
         Self {
             kind,
             origin: None,
             count: None,
             at_least: false,
+            only_new_lines: false,
             left_seconds: None,
             reached: None,
         }
@@ -118,6 +131,7 @@ impl Missing {
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,
             LiveStates => stages::LIVE_STATES,
+            Places => stages::PLACES,
             FilesBeingCounted => stages::CAPTURE_FACTS,
         }
     }
@@ -129,7 +143,9 @@ impl Missing {
         let files = || files_of(self.origin.as_deref(), n);
         let left = self.left();
         let many = |one: &str, more: &str| {
-            if self.at_least {
+            if self.count.is_none() {
+                more.to_owned()
+            } else if self.at_least {
                 format!("more than {} {more}", thousands(n))
             } else if n == 1 {
                 format!("1 {one}")
@@ -176,6 +192,7 @@ impl Missing {
                 many("text", "texts")
             ),
             LiveStates => "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds".to_owned(),
+            Places => "directories and repositories are being computed again after the upgrade; a query by one can miss sessions".to_owned(),
             IndexBuilding => {
                 let mut said = Vec::new();
                 if self.count.is_some() {
@@ -270,6 +287,11 @@ pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) 
         );
     }
     out
+}
+
+/// Whether a reply missing these may lack something.
+pub fn gaps(missing: &[Missing]) -> bool {
+    missing.iter().any(Missing::leaves_gap)
 }
 
 /// The sentence of each item.

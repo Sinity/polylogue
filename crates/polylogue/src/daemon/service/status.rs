@@ -5,10 +5,6 @@ use polylogue_model::LockExt as _;
 use polylogue_model::missing::{Missing, MissingKind, folded, stages};
 use polylogue_store::activity::Stage;
 
-/// How many failed files `status` names with their reasons; the counts
-/// cover the rest.
-const FAILED_CHAINS_SHOWN: usize = 5;
-
 /// After commits, the snapshot is read again once the reader has been free
 /// for `REFRESH_PAUSES` times as long as its last read took, and at most
 /// this long after that read ended. Reading it after every commit kept a
@@ -52,14 +48,14 @@ struct Snapshot {
     summaries_due: Vec<i64>,
     /// Every stored file's state by origin.
     files: Result<polylogue_store::read::FileCounts, String>,
-    /// Some of the chains whose parse failed, with the reasons their
+    /// The newest of the chains whose parse failed, with the reason its
     /// states hold.
-    failed: Result<Vec<polylogue_store::read::FailedChain>, String>,
+    failed: Result<Option<polylogue_store::read::FailedChain>, String>,
     side_files: Result<Vec<polylogue_store::read::SideFiles>, String>,
     origins: Result<Vec<polylogue_store::read::OriginSessions>, String>,
     /// Source observations have their own read failures and no index cut.
     source_walks: Result<Vec<polylogue_model::capture::FileWalk>, String>,
-    drive_unauthorized: bool,
+    drive_token_missing: bool,
     drive_revisions: crate::protocol::status::DriveRevisions,
 }
 
@@ -123,7 +119,10 @@ impl Snapshot {
                 (models, std::time::Instant::now())
             }
         };
-        let failed = reader.failed_chains(FAILED_CHAINS_SHOWN).map_err(text);
+        let failed = reader
+            .failed_chains(1)
+            .map(|mut newest| newest.pop())
+            .map_err(text);
         let side_files = reader.side_files().map_err(text);
         let origins = reader.origin_sessions().map_err(text);
         Self {
@@ -143,7 +142,7 @@ impl Snapshot {
             side_files,
             origins,
             source_walks: d.archive.source_walks().map_err(text),
-            drive_unauthorized: polylogue_engine::collectors::drive::needs_authorization(
+            drive_token_missing: polylogue_engine::collectors::drive::needs_authorization(
                 &d.state_dir,
             ),
             drive_revisions: match polylogue_engine::collectors::drive::revision_coverage(
@@ -455,37 +454,69 @@ fn with_summaries_due(mut missing: Vec<Missing>, due: &[i64], now: i64) -> Vec<M
 }
 
 /// The problems status names from the file counts: files that could not be
-/// read, of an origin this version does not know, or of a kind an origin's
-/// reader does not read. Files of a tool with no reader yet are counted in
-/// `files`, not here.
-fn file_problems(files: &polylogue_store::read::FileCounts) -> Vec<String> {
+/// parsed, in one sentence with the path and reason of the newest, and files
+/// of an origin this version does not know. Files of a tool with no reader
+/// yet are counted in `files`, not here.
+fn file_problems(
+    files: &polylogue_store::read::FileCounts,
+    newest: Option<&polylogue_store::read::FailedChain>,
+) -> Vec<String> {
+    use polylogue_model::missing::thousands;
     use polylogue_store::read::FileState;
+    let mut failed = std::collections::BTreeMap::<&str, u64>::new();
     let mut problems = Vec::new();
     for count in files.counts.iter().filter(|count| count.count > 0) {
-        let (n, origin) = (
-            polylogue_model::missing::thousands(count.count),
-            &count.origin,
-        );
-        let (files, they, their) = if count.count == 1 {
-            ("file", "it is", "its")
-        } else {
-            ("files", "they are", "their")
-        };
-        let them = if count.count == 1 { "it" } else { "them" };
-        let are = if count.count == 1 { "is" } else { "are" };
         match count.state {
-            FileState::Refused => problems.push(format!(
-                "{n} {origin} {files} could not be parsed: {their} content does not match the {origin} format; {they} parsed again when the file or the {origin} reader changes"
-            )),
-            FileState::Failed => problems.push(format!(
-                "{n} {origin} {files} could not be parsed: the {origin} reader failed on {them}; {they} parsed again when the file or the reader changes"
-            )),
+            FileState::Refused | FileState::Failed => {
+                *failed.entry(&count.origin).or_default() += count.count;
+            }
             FileState::UnknownOrigin => problems.push(format!(
-                "{n} stored {files} {are} of an origin this version does not know ({origin}); a newer Polylogue stored them"
+                "{} stored {} of an origin this version does not know ({}); a newer Polylogue stored them",
+                thousands(count.count),
+                if count.count == 1 { "file is" } else { "files are" },
+                count.origin
             )),
             _ => {}
         }
     }
+    let total = failed.values().sum::<u64>();
+    if total == 0 {
+        return problems;
+    }
+    let named = newest.map_or_else(String::new, |failed| {
+        let name = match &failed.path {
+            Some(path) => path.display().to_string(),
+            None => failed.input.clone(),
+        };
+        format!("{name}: {}", failed.detail)
+    });
+    let sentence = if total == 1 {
+        let origin = failed.keys().next().copied().unwrap_or_default();
+        let named = if named.is_empty() {
+            named
+        } else {
+            format!(": {named}")
+        };
+        format!(
+            "1 {origin} file could not be parsed{named}; it is parsed again when the file or its reader changes"
+        )
+    } else {
+        let origins: Vec<_> = failed
+            .iter()
+            .map(|(origin, count)| format!("{} {origin}", thousands(*count)))
+            .collect();
+        let named = if named.is_empty() {
+            named
+        } else {
+            format!(", the newest {named}")
+        };
+        format!(
+            "{} files could not be parsed ({}){named}; they are parsed again when the file or its reader changes",
+            thousands(total),
+            origins.join(", ")
+        )
+    };
+    problems.insert(0, sentence);
     problems
 }
 
@@ -703,30 +734,27 @@ fn fill_from_snapshot(
     if let DriveRevisions::Unavailable { error } = &snapshot.drive_revisions {
         problems.push(format!("Drive revision coverage: {error}"));
     }
+    // Who never set Drive up lacks nothing.
+    let drive_authorization_needed = snapshot.drive_token_missing
+        && !matches!(snapshot.drive_revisions, DriveRevisions::NotObserved);
+    if drive_authorization_needed {
+        problems.push(
+            "AI Studio through Drive is no longer authorized; run `polylogue install drive` to go on collecting it"
+                .to_owned(),
+        );
+    }
     status.sources = Some(SourceCoverage {
         watching: d.captures_sources,
         walks,
-        drive_authorization_needed: snapshot.drive_unauthorized,
+        drive_authorization_needed,
         drive_revisions: snapshot.drive_revisions.clone(),
     });
     match &snapshot.files {
         Ok(files) => {
-            // The files' plain sentences lead; the failures behind them
-            // follow with their details.
-            let counted = file_problems(files);
-            let details = counted.len();
-            problems.splice(0..0, counted);
-            match &snapshot.failed {
-                Ok(failed) => {
-                    problems.splice(
-                        details..details,
-                        failed.iter().map(|failed| match &failed.path {
-                            Some(path) => format!("{}: {}", path.display(), failed.detail),
-                            None => format!("{}: {}", failed.input, failed.detail),
-                        }),
-                    );
-                }
-                Err(error) => problems.push(format!("failed files: {error}")),
+            let newest = snapshot.failed.as_ref().ok().and_then(Option::as_ref);
+            problems.splice(0..0, file_problems(files, newest));
+            if let Err(error) = &snapshot.failed {
+                problems.push(format!("failed files: {error}"));
             }
             status.files = Some(files.clone());
         }
@@ -828,28 +856,19 @@ fn finish(
     } else {
         command_surface::Answer::degraded(status, problems)
     };
-    if let Some(sources) = answer.value().and_then(|status| status.sources.as_ref()) {
-        let mut source_notes = Vec::new();
-        if sources.drive_authorization_needed {
-            source_notes.push(
-                "AI Studio through Drive is not authorized; run `polylogue install drive` to collect it"
-                    .into(),
-            );
-        }
-        if let crate::protocol::status::DriveRevisions::Observed { undownloadable } =
+    if let Some(sources) = answer.value().and_then(|status| status.sources.as_ref())
+        && let crate::protocol::status::DriveRevisions::Observed { undownloadable } =
             sources.drive_revisions
-            && undownloadable > 0
-        {
-            source_notes.push(format!(
-                "Drive declined to serve {undownloadable} AI Studio prompt {}",
-                if undownloadable == 1 {
-                    "revision"
-                } else {
-                    "revisions"
-                }
-            ));
-        }
-        answer.envelope.notes.extend(source_notes);
+        && undownloadable > 0
+    {
+        let revisions = if undownloadable == 1 {
+            "revision"
+        } else {
+            "revisions"
+        };
+        answer.envelope.notes.push(format!(
+            "Drive declined to serve {undownloadable} AI Studio prompt {revisions}"
+        ));
     }
     answer
 }

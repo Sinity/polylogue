@@ -481,7 +481,7 @@ PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
     status.files = Some(files(&[("codex", FileState::Failed, 12)]));
     assert!(
         plain(&status, &[problem])
-            .contains("           12 could not be parsed (PROBLEMS says which)\n")
+            .contains("           12 could not be parsed (PROBLEMS says why)\n")
     );
 }
 

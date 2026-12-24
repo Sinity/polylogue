@@ -309,7 +309,11 @@ pub(crate) fn record_start(
 /// recorded start means the fill is still running, which is what replies
 /// and the status headline say (docs/operations.md, What it shows).
 pub(crate) fn clear_start(index: &Connection) -> Result<bool> {
-    Ok(index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])? != 0)
+    let ended = index.execute("DELETE FROM main.meta WHERE key = ?1", [INDEX_START])? != 0;
+    if ended {
+        crate::search::files::mark_refill(index)?;
+    }
+    Ok(ended)
 }
 
 fn open_installed(path: &Path) -> Result<Option<Connection>> {

@@ -114,7 +114,7 @@ impl Reader<'_> {
     }
 
     /// Up to `limit` failed parses and current import refusals, each with
-    /// its recorded reason, in no particular order. A failed chain
+    /// its recorded reason, the last observed first. A failed chain
     /// whose bytes or parser changed since is pending, and is listed until
     /// its new parse replaces the state.
     pub fn failed_chains(&self, limit: usize) -> Result<Vec<FailedChain>> {
@@ -125,16 +125,17 @@ impl Reader<'_> {
                 "SELECT k.id, p.failure_detail,
                     (SELECT o.path_bytes FROM inputs.observation o
                      WHERE o.input = k.id AND o.path_bytes IS NOT NULL
-                     ORDER BY o.id DESC LIMIT 1)
+                     ORDER BY o.id DESC LIMIT 1),
+                    (SELECT max(o.id) FROM inputs.observation o WHERE o.input = k.id) AS observed
                  FROM parse_state p JOIN input_key k ON k.pk = p.input_pk
                  WHERE p.state = 'failed'
                  UNION ALL
-                 SELECT r.id, r.not_expanded, r.path_bytes
+                 SELECT r.id, r.not_expanded, r.path_bytes, o.id
                  FROM inputs.observation o INDEXED BY observation_not_expanded
                  CROSS JOIN inputs.input_reading r ON r.id = o.input AND r.observation = o.id
                  WHERE o.kind = 'imported' AND json_valid(o.details_json)
                    AND json_extract(o.details_json, '$.import.not_expanded') IS NOT NULL
-                 LIMIT ?1",
+                 ORDER BY observed DESC LIMIT ?1",
             )?
             .query_map([limit as i64], |row| {
                 Ok(FailedChain {

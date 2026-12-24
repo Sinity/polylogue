@@ -219,6 +219,7 @@ impl Engine {
             use polylogue_model::missing::stages;
             let name = match step.group.as_str() {
                 "live" => stages::LIVE_STATES.to_owned(),
+                "places" => stages::PLACES.to_owned(),
                 "capture_facts" => stages::CAPTURE_FACTS.to_owned(),
                 group => format!("recomputing the {group} tables"),
             };

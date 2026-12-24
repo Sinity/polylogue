@@ -160,11 +160,22 @@ impl Reader<'_> {
             rusqlite::params![quiet_since(), own],
         )?;
         if sessions > 0 {
-            missing.push(Missing::counted(
-                MissingKind::SessionDetails,
-                sessions,
-                more,
-            ));
+            let behind = conn.scalar::<bool>(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM main.summary_pending p
+                         WHERE {MARKED_AT} <= ?2 AND session_pk IS NOT ?3 AND {})",
+                    crate::summary::behind("p.session_pk")
+                ),
+                rusqlite::params![
+                    serde_json::to_string(&*crate::summary::VERSIONS)?,
+                    quiet_since(),
+                    own
+                ],
+            )?;
+            missing.push(Missing {
+                only_new_lines: !behind,
+                ..Missing::counted(MissingKind::SessionDetails, sessions, more)
+            });
         }
         let (texts, more) = bounded(
             conn,
@@ -172,7 +183,25 @@ impl Reader<'_> {
             [],
         )?;
         if texts > 0 {
-            missing.push(Missing::counted(MissingKind::SearchText, texts, more));
+            // A queue past the bound is not looked through in every reply.
+            let gap = more
+                || crate::search::files::refilling(conn)?
+                || crate::search::files::new_session_waits(conn)?;
+            missing.push(Missing {
+                only_new_lines: !gap,
+                ..Missing::counted(MissingKind::SearchText, texts, more)
+            });
+        }
+        // These groups stand empty from the upgrade until their step commits.
+        for (group, kind) in [
+            ("summary", MissingKind::SessionDetails),
+            ("search", MissingKind::SearchText),
+            ("places", MissingKind::Places),
+            ("live", MissingKind::LiveStates),
+        ] {
+            if crate::schema::groups::recompute_queued(conn, group)? {
+                missing.push(Missing::new(kind));
+            }
         }
         token.check()?;
         Ok(missing)

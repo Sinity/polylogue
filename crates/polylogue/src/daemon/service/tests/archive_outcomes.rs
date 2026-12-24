@@ -91,16 +91,13 @@ fn a_failed_parse_leaves_reads_ok_and_status_names_it_with_its_origin() {
     let status = test_daemon::call(&d.daemon, "status", json!({}));
     assert_eq!(status.exit_code(), 5, "{status:?}");
     let (value, notes) = test_answers::degraded(status);
-    let [count, detail] = notes.as_slice() else {
-        panic!("the counts and source failure must both be reported: {notes:?}");
+    let [problem] = notes.as_slice() else {
+        panic!("one file is one problem: {notes:?}");
     };
-    assert_eq!(
-        count,
-        "1 claude-code file could not be parsed: the claude-code reader failed on it; it is parsed again when the file or the reader changes"
-    );
     assert!(
-        detail.contains("generated-broken.jsonl: panicked: injected panic at parse"),
-        "{detail}"
+        problem.starts_with("1 claude-code file could not be parsed: /")
+            && problem.contains("generated-broken.jsonl: panicked: injected panic at parse"),
+        "{problem}"
     );
     // Counted as a failed file with its stored bytes, never as pending work.
     let counts = value["files"]["counts"].as_array().unwrap();

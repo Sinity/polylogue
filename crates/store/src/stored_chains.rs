@@ -193,12 +193,9 @@ const UNFOLLOWED_COMMITS: u64 = 1_000;
 /// that: the index is taking in the archive's commits from the newest, or
 /// refilling the group these tables belong to.
 fn unfollowed(conn: &Connection) -> Result<Option<(u64, u64)>> {
-    let refilling = conn.scalar::<bool>(
-        "SELECT EXISTS (SELECT 1 FROM main.meta, json_each(main.meta.value) queued
-             WHERE main.meta.key = ?1 AND queued.value = 'capture_facts')",
-        [crate::schema::groups::RECOMPUTE_QUEUE],
-    )?;
-    if refilling || crate::writer::taking_in(conn)?.is_some() {
+    if crate::schema::groups::recompute_queued(conn, "capture_facts")?
+        || crate::writer::taking_in(conn)?.is_some()
+    {
         return Ok(None);
     }
     let after = crate::index::file::index_position(conn)?.inputs;
