@@ -456,14 +456,9 @@ pub(crate) fn run_ready(
             run_line::ready(&call, rows, json, ready.socket.as_deref(), &client)
         }
         ReadyCall::Command(command) => {
-            let spec = crate::commands::declarations()
-                .spec_named(command.name)
-                .expect("declared command");
             let values = ParsedCommand {
-                request: call,
-                kind: spec.kind.clone(),
                 json,
-                calling_process: Default::default(),
+                ..command_call(command, call)
             };
             request(command, &values, &client)
         }
@@ -546,29 +541,33 @@ fn answered_here(
     show(cmd, values, answer, policy, None)
 }
 
-/// Bare `polylogue`: `status`, with the line options the line carried
+/// Bare `polylogue`: `status`, with the options of the line it takes
 /// (`--json`, `--deadline`, `--request-id`, `--wait`).
-pub(crate) fn bare_status(line: &line::LineOptions, client: &crate::config::Client) -> ExitCode {
-    let mut argv = vec!["polylogue".to_owned(), "status".to_owned()];
-    if line.json {
-        argv.push("--json".into());
+pub(crate) fn bare_status(
+    line: &command_surface::Request<crate::protocol::line::Rows>,
+    client: &crate::config::Client,
+) -> ExitCode {
+    let command = crate::commands::command("status").expect("status is a command");
+    let mut arguments = serde_json::json!({});
+    if let Some(wait) = &line.arguments.wait {
+        arguments["wait"] = wait.as_str().into();
     }
-    for (name, value) in [
-        ("--deadline", &line.deadline),
-        ("--request-id", &line.request_id),
-        ("--wait", &line.wait),
-    ] {
-        if let Some(value) = value {
-            argv.extend([name.to_owned(), value.clone()]);
-        }
-    }
-    let matches = match command().try_get_matches_from(&argv) {
-        Ok(matches) => matches,
-        Err(error) => return parse_error(error, client.output),
-    };
-    match command_values(&argv[1..], &matches, client.output) {
-        Ok((command, values)) => request(command, &values, client),
-        Err(exit) => exit,
+    let mut call = RunnableRequest::new(command.name, arguments, &line.request_id);
+    call.deadline = line.deadline;
+    call.format = line.format;
+    request(command, &command_call(command, call), client)
+}
+
+/// A complete request as the parsed form of its command's words.
+fn command_call(command: &Command, request: RunnableRequest) -> ParsedCommand {
+    let spec = crate::commands::declarations()
+        .spec_named(command.name)
+        .expect("declared command");
+    ParsedCommand {
+        json: request.format == command_surface::Format::Json,
+        request,
+        kind: spec.kind.clone(),
+        calling_process: Default::default(),
     }
 }
 

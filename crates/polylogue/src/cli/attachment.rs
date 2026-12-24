@@ -2,7 +2,8 @@
 //! and the whole BLAKE3 check out. The temporary file is private and removed
 //! on failure.
 use crate::protocol::line::BytePage;
-use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
+use crate::protocol::line::{LineAnswer, Rows, StepAnswer, StepOutcome};
+use crate::protocol::verbs::Step;
 use base64::Engine as _;
 use command_surface::{Answer, RunnableRequest};
 use polylogue_model::Code;
@@ -13,15 +14,14 @@ use std::process::ExitCode;
 
 /// Whether the line reads an attachment: its selection is one
 /// `attachment:` reference and its one step is `read`.
-pub(crate) fn reads_attachment(request: &RunnableRequest) -> bool {
-    let arguments = &request.arguments;
-    arguments["selection"]
-        .as_str()
-        .and_then(|text| polylogue_model::Reference::parse(text.trim()).ok())
-        .is_some_and(|reference| matches!(reference, polylogue_model::Reference::Attachment { .. }))
-        && arguments["steps"]
-            .as_array()
-            .is_some_and(|steps| steps.len() == 1 && steps[0]["verb"] == "read")
+pub(crate) fn reads_attachment(rows: &Rows) -> bool {
+    matches!(rows.steps.as_slice(), [Step::Read(_)])
+        && rows.selection.as_deref().is_some_and(|text| {
+            matches!(
+                polylogue_model::Reference::parse(text.trim()),
+                Ok(polylogue_model::Reference::Attachment { .. })
+            )
+        })
 }
 
 /// Reads every range of the attachment and writes it to `path`.

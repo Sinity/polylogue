@@ -123,59 +123,37 @@ pub(crate) fn line_stream(
     delivery: &super::run_line::Delivery<'_>,
     state: &mut super::run_line::OutputState,
 ) -> u8 {
+    use super::line::Destination;
     let mut call = delivery.request.clone();
-    for (index, wire) in call.arguments["steps"]
-        .as_array_mut()
-        .expect("line steps")
-        .iter_mut()
-        .enumerate()
-    {
-        let to = delivery.destination(index);
-        if wire["follow"] == true {
-            wire.as_object_mut()
-                .expect("read step")
-                .remove("until_idle");
+    for index in 0..delivery.rows.steps.len() {
+        let (Some(read), Some(to)) = (delivery.read(index), delivery.destination(index)) else {
+            continue;
+        };
+        let (directory, format) = match to {
+            Destination::File(path) if !path.is_dir() => {
+                (false, polylogue_render::Format::for_file(path))
+            }
+            Destination::File(_) | Destination::Dir(_) => {
+                (true, polylogue_render::Format::Markdown)
+            }
+            Destination::Stdout | Destination::Pager => continue,
+        };
+        let wire = &mut call.arguments["steps"][index];
+        wire["delivery"] = serde_json::json!(if directory {
+            ReadDelivery::Bundle
+        } else {
+            ReadDelivery::Stream
+        });
+        // Bundles carry the bytes of their attachments, and preserve
+        // inherited prefixes unless explicitly hidden.
+        let named = |words: &[String]| words.iter().any(|word| word == "inherited");
+        if directory && !named(&read.options.hide) && !named(&read.options.show) {
+            let mut show = read.options.show.clone();
+            show.push("inherited".into());
+            wire["show"] = serde_json::json!(show);
         }
-        if wire["verb"] == "read"
-            && matches!(
-                to,
-                Some(super::line::Destination::File(_) | super::line::Destination::Dir(_))
-            )
-        {
-            // Bundles carry the bytes of their attachments, and preserve
-            // inherited prefixes unless explicitly hidden.
-            let directory = match to {
-                Some(super::line::Destination::Dir(_)) => true,
-                Some(super::line::Destination::File(path)) => path.is_dir(),
-                _ => false,
-            };
-            wire["delivery"] = serde_json::json!(if directory { "bundle" } else { "stream" });
-            if directory {
-                let hidden = wire["hide"]
-                    .as_array()
-                    .is_some_and(|words| words.iter().any(|word| word == "inherited"));
-                if !hidden {
-                    let show = wire
-                        .as_object_mut()
-                        .expect("read step")
-                        .entry("show")
-                        .or_insert_with(|| serde_json::json!([]))
-                        .as_array_mut()
-                        .expect("typed read show words");
-                    if !show.iter().any(|word| word == "inherited") {
-                        show.push(serde_json::json!("inherited"));
-                    }
-                }
-            }
-            if wire["format"].is_null() {
-                let format = match to {
-                    Some(super::line::Destination::File(path)) if !directory => {
-                        polylogue_render::Format::for_file(path)
-                    }
-                    _ => polylogue_render::Format::Markdown,
-                };
-                wire["format"] = serde_json::json!(format.name());
-            }
+        if read.format.is_none() {
+            wire["format"] = serde_json::json!(format.name());
         }
     }
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
@@ -510,15 +488,11 @@ fn write_read_stream(
     use super::line::Destination;
     let json = delivery.json;
     let mut sink = None;
-    let mut stopped_early = false;
     let mut code = 0_u8;
 
     let mut on_frame = |frame: command_surface::SseEvent| {
-        let follow_record = frame.event == "record"
-            && delivery
-                .steps
-                .get(state.offset)
-                .is_some_and(|step| step["follow"] == true);
+        let follow_record =
+            frame.event == "record" && delivery.read(state.offset).is_some_and(|read| read.follow);
         if frame.event == "candidate" {
             state
                 .spool
@@ -537,18 +511,14 @@ fn write_read_stream(
             json_event(json_output, &frame.event, &data)?;
         }
         if follow_record {
-            let step = &delivery.steps[state.offset];
-            if super::follow::record(client, step, &frame.data, json)? {
-                stopped_early = true;
-                return Ok(true);
-            }
+            let read = delivery.read(state.offset).expect("a followed read");
+            super::follow::record(client, &read.options, &frame.data, json)?;
             return Ok(false);
         }
         match frame.event.as_str() {
             "begin" => {
-                let step = delivery
-                    .steps
-                    .get(state.offset)
+                let read = delivery
+                    .read(state.offset)
                     .ok_or_else(|| io::Error::other("read stream has no declared step"))?;
                 let to = delivery.destination(state.offset);
                 let destination = match to {
@@ -557,7 +527,7 @@ fn write_read_stream(
                 };
                 let directory = matches!(to, Some(Destination::Dir(_)))
                     || destination.is_some_and(|path| path.is_dir());
-                let format = match (step["format"].as_str(), destination) {
+                let format = match (read.format.as_deref(), destination) {
                     (Some(name), _) => polylogue_render::Format::parse(name)
                         .ok_or_else(|| io::Error::other("unknown read format"))?,
                     (None, Some(path)) if !directory => polylogue_render::Format::for_file(path),
@@ -783,7 +753,6 @@ fn write_read_stream(
                 },
             );
         }
-        Ok(None) if stopped_early => return Ok(state.local_exit.unwrap_or(code)),
         Ok(None) => return Err("the read stream stopped before validated completion".into()),
         Err(error)
             if matches!(

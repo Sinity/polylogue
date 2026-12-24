@@ -24,10 +24,10 @@ fn read(d: &Daemon, selection: &str) -> ReadPage {
     ];
     let parsed = crate::cli::line::parse(&words, false).unwrap();
     assert_eq!(
-        parsed.selection,
-        Some(crate::cli::line::SelectionWord::Text(selection.to_owned()))
+        parsed.request.arguments.selection.as_deref(),
+        Some(selection)
     );
-    let steps: Vec<_> = parsed.steps.into_iter().map(|step| step.step).collect();
+    let steps: Vec<_> = parsed.written.into_iter().map(|step| step.step).collect();
     crate::test_answers::read(
         Call::new("rows", json!({"selection":selection,"steps":steps})).answer(d),
     )
@@ -140,10 +140,8 @@ fn saved_query_read_lists_dependents_with_executable_resave_lines() {
     assert!(stdin.is_empty());
     let parsed = crate::cli::line::parse(&words, false).unwrap();
     assert_eq!(
-        parsed.selection,
-        Some(crate::cli::line::SelectionWord::Text(
-            "query:focus | count".into()
-        ))
+        parsed.request.arguments.selection.as_deref(),
+        Some("query:focus | count")
     );
     assert_eq!(parsed.steps.len(), 1);
     assert_eq!(

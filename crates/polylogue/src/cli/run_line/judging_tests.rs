@@ -31,7 +31,15 @@ fn picker_judges_the_listed_revision_through_the_daemon() {
     let source = Source {
         client,
         selection: selection.into(),
-        request: RunnableRequest::new("rows", arguments, "pick"),
+        request: Request {
+            arguments: Rows {
+                selection: Some(selection.into()),
+                ..Rows::default()
+            },
+            ..super::super::line::parse(&[selection.to_owned()], false)
+                .unwrap()
+                .request
+        },
         frozen: false,
         spool: Arc::default(),
         gather: Arc::default(),

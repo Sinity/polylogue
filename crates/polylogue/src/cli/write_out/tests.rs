@@ -1,4 +1,4 @@
-use super::super::run_line::{Delivery, request};
+use super::super::run_line::Delivery;
 use super::*;
 use polylogue_model::bundle::Record;
 use std::path::Path;
@@ -81,7 +81,7 @@ fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8,
     }
     write_read_stream(
         &startup.client,
-        &Delivery::words(&request(&parsed).unwrap(), &parsed),
+        &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
         output,
         |callback| crate::client::receive(&mut bytes.as_slice(), None, callback),
@@ -196,7 +196,7 @@ fn observe_stream_line(
     }
     write_read_stream(
         &startup.client,
-        &Delivery::words(&request(&parsed).unwrap(), &parsed),
+        &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
         output,
         |callback| {
@@ -474,10 +474,10 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
         ] {
             let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let until = std::time::Instant::now() + remaining;
-            let call = request(&parsed).unwrap();
+            let call = parsed.sent().unwrap();
             let result = write_read_stream(
                 &startup.client,
-                &Delivery::words(&call, &parsed),
+                &Delivery::words(&call, &parsed.request.arguments, &parsed),
                 &mut Default::default(),
                 &mut Vec::new(),
                 |callback| crate::client::receive(&mut socket, Some(until), callback),
