@@ -5,6 +5,7 @@ use query_language::catalog::{Catalog, Field, FieldKind, ReferenceForm, UnknownR
 use std::sync::{Arc, Mutex};
 
 pub const MEASURE: &str = "measure";
+pub const SAMPLE: &str = "sample";
 
 /// Words that name a session by position; a saved name cannot be one.
 pub const REFERENCE_WORDS: [&str; 3] = ["self", "here", "latest"];
@@ -93,6 +94,18 @@ fn build(origins: &[String]) -> Catalog {
             ]),
         ],
         help: "Measure the selected sessions".into(),
+    });
+    let named =
+        |word: &str, slot| ExtensionSlot::Optional(vec![ExtensionSlot::Keyword(word.into()), slot]);
+    catalog.extensions.push(Extension {
+        name: SAMPLE.into(),
+        position: ExtensionPosition::Transform,
+        arguments: vec![
+            ExtensionSlot::Value,
+            named("seed", ExtensionSlot::Value),
+            named("within", ExtensionSlot::Expression),
+        ],
+        help: "Keep N rows drawn at random, the same ones for the same seed (1 when none is given); `within F` keeps N for each value of F".into(),
     });
     catalog.units = Unit::all()
         .map(|unit| {

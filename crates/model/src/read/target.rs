@@ -91,6 +91,7 @@ impl TryFrom<Reference> for ReadTarget {
             | Reference::Alternate { .. }
             | Reference::Page(_)
             | Reference::Role(_)
+            | Reference::Study(_)
             | Reference::Query { .. }
             | Reference::Result { .. }
             | Reference::File { .. }

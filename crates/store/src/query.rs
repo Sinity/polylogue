@@ -5,6 +5,7 @@ pub mod continuation;
 pub mod execute;
 pub mod explain;
 pub mod fields;
+mod orders;
 pub(crate) mod references;
 pub mod time;
 pub mod units;

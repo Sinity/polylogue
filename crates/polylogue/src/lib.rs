@@ -36,6 +36,7 @@ mod resume;
 mod row_numbers;
 mod runtime_dir;
 mod socket;
+mod study;
 #[cfg(test)]
 mod test_answers;
 #[cfg(test)]

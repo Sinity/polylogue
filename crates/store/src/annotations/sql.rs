@@ -38,3 +38,91 @@ pub fn in_conflict(row: &str) -> String {
         kinds = single_valued.join(",")
     )
 }
+
+/// The roles by which a record rests on another: it was derived from it,
+/// cites it, or names it as evidence. `supports` is not one: a record that
+/// supports another does not fall with it.
+const BASIS: &str = "('derived_from','cites','evidence')";
+
+/// Whether the operator rejects revision `row`.
+fn rejected(row: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM authored.annotation_link rjl JOIN authored.annotation rj ON rj.id=rjl.annotation \
+         JOIN authored.revision_standing rjs ON rjs.kind='annotation' AND rjs.id=rj.id AND rjs.state='current' \
+         WHERE rjl.ref=pl_reference('annotation',{row}.root,{row}.id) AND rjl.role='about' \
+           AND rj.kind='judgment' AND rj.author='operator' AND rj.key='rejected')"
+    )
+}
+
+/// Whether a current record that the operator has not rejected challenges
+/// or corrects revision `row`.
+fn challenged(row: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM authored.annotation_link chl JOIN authored.annotation ch ON ch.id=chl.annotation \
+         JOIN authored.revision_standing chs ON chs.kind='annotation' AND chs.id=ch.id AND chs.state='current' \
+         WHERE chl.ref=pl_reference('annotation',{row}.root,{row}.id) AND chl.role IN ('challenges','corrects') \
+           AND NOT {})",
+        rejected("ch")
+    )
+}
+
+/// The revisions the ones in `seed` rest on, through any number of links. A
+/// link that names no revision follows the record to its current one.
+fn basis(seed: &str) -> String {
+    let step = |from: &str, of: &str| {
+        format!(
+            "SELECT bs.id FROM {from} JOIN authored.annotation_link bl ON bl.annotation={of} AND bl.role IN {BASIS} \
+             JOIN authored.revision_standing bs ON bs.kind='annotation' \
+               AND (bs.id=pl_reference_revision(bl.ref) \
+                 OR (bs.root=pl_reference_root(bl.ref) AND bs.state='current'))"
+        )
+    };
+    format!(
+        "WITH RECURSIVE basis(id) AS ({} UNION {}) SELECT id FROM basis",
+        step(&format!("({seed}) seed"), "seed.id"),
+        step("basis", "basis.id")
+    )
+}
+
+/// How annotation revision `row` stands: whether it was replaced, withdrawn,
+/// rejected or challenged, or rests on a record that was. Computed at each
+/// read, so a refutation shows on everything built on it at once.
+pub fn standing(row: &str) -> String {
+    format!(
+        "CASE WHEN {withdrawn} THEN 'withdrawn' WHEN NOT {current} THEN 'replaced' \
+         WHEN {rejected} THEN 'rejected' WHEN {challenged} THEN 'challenged' \
+         WHEN EXISTS(SELECT 1 FROM authored.annotation fallen WHERE fallen.id IN ({basis}) \
+           AND ({fallen_withdrawn} OR {fallen_rejected} OR {fallen_challenged})) THEN 'undermined' \
+         ELSE 'stands' END",
+        withdrawn = withdrawn_annotation(row),
+        current = current_annotation(row),
+        rejected = rejected(row),
+        challenged = challenged(row),
+        basis = basis(&format!("SELECT {row}.id AS id")),
+        fallen_withdrawn = withdrawn_annotation("fallen"),
+        fallen_rejected = rejected("fallen"),
+        fallen_challenged = challenged("fallen"),
+    )
+}
+
+/// The revisions that the record `reference`, a SQL value, rests on.
+pub(crate) fn basis_of(reference: &str) -> String {
+    basis(&format!(
+        "SELECT ts.id AS id FROM authored.revision_standing ts WHERE ts.kind='annotation' \
+         AND (ts.id=pl_reference_revision({reference}) \
+           OR (ts.root=pl_reference_root({reference}) AND ts.state='current'))"
+    ))
+}
+
+/// The current revisions that rest on `reference`, a SQL value: directly
+/// where `names` holds for a link's target, then through each other.
+pub(crate) fn built_on(names: &str) -> String {
+    let current = "JOIN authored.revision_standing us ON us.kind='annotation' AND us.id=l.annotation AND us.state='current'";
+    let next = crate::session_sql::names_record("l.ref", "pl_reference('annotation',ub.root)");
+    format!(
+        "WITH RECURSIVE built(id) AS (SELECT l.annotation FROM authored.annotation_link l {current} \
+           WHERE l.role IN {BASIS} AND {names} \
+         UNION SELECT l.annotation FROM built JOIN authored.annotation ub ON ub.id=built.id \
+           JOIN authored.annotation_link l ON {next} AND l.role IN {BASIS} {current}) SELECT id FROM built"
+    )
+}

@@ -539,6 +539,10 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 confidence: None,
                 rationale: None,
             })),
+            K::Study => Value::Study(Box::new(Study {
+                question: "What moves the tide gauge?".into(),
+                answer_shape: None,
+            })),
             K::Method => Value::Method(Box::new(Method {
                 inputs: vec!["archive".into()],
                 conditions: vec![Condition {

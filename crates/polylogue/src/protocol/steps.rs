@@ -150,6 +150,9 @@ pub struct NoteStep {
     /// With as page: how the page enters briefs: off, contents or full (default contents)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief: Option<String>,
+    /// With as study: what would count as an answer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_shape: Option<String>,
 }
 
 /// `import-lines LINES`: import newline-delimited annotation statements as one write.

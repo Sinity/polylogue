@@ -213,6 +213,7 @@ pub fn reference_url(reference: &str) -> Option<String> {
                     | Reference::Request(_)
                     | Reference::Query { .. }
                     | Reference::Page(_)
+                    | Reference::Study(_)
                     | Reference::Delivery(_)
             ) =>
         {

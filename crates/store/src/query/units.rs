@@ -10,6 +10,7 @@
 //! `{from}` and the condition on it as `{cond}`.
 
 use super::fields::STRUCTURAL_KINDS;
+use super::orders;
 use crate::content::EVENT_DATA_SQL;
 use crate::query::compile::ColKind;
 use crate::query::fields::{self, Aliases, CALL_OUTCOME_VALUE, Expr};

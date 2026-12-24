@@ -171,6 +171,20 @@ pub(crate) fn register_with_prices(
             .get(name.as_str())
             .is_some_and(|wanted| *wanted == version))
     })?;
+    // The first text of an agent's message and the block naming its sender
+    // and recipient, as stored.
+    conn.create_scalar_function("pl_from_peer", 2, FLAGS, |ctx| {
+        let parties: Option<serde_json::Value> = ctx
+            .get::<Option<String>>(1)?
+            .map(|body| serde_json::from_str(&body))
+            .transpose()
+            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+        let text = ctx.get_raw(0).as_str_or_null()?;
+        Ok(polylogue_model::from_peer(
+            text.unwrap_or_default(),
+            parties.as_ref().and_then(|body| body.get("data")),
+        ))
+    })?;
     conn.create_scalar_function("pl_is_prompt", 2, FLAGS, |ctx| {
         let role: String = ctx.get(0)?;
         let kind: Option<String> = ctx.get(1)?;

@@ -820,7 +820,8 @@ fn every_annotation_kind_round_trips_with_its_links() {
             K::Member => vec![session, link(L::MemberOf, "page:project")],
             K::Withdrawal => vec![link(L::Withdraws, "annotation:note@note")],
             K::RubricValue => vec![session, link(L::DerivedFrom, "annotation:rubric@rubric")],
-            K::Rubric
+            K::Study
+            | K::Rubric
             | K::RubricRun
             | K::Signal
             | K::SavedQuery

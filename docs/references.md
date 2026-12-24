@@ -27,6 +27,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 | `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
 | `page:<name>`, `page:<root>[@<rev>]` | a page by name (resolved to its root), by root, or one revision of its page record ([pages.md](pages.md#the-model)). A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
+| `study:<name>`, `study:<root>[@<rev>]` | a study by name, by root, or one revision of its question ([studies.md](studies.md)) |
 | `@<alias>` | the session a member alias resolves to when the line runs ([pages.md](pages.md#members)); `@` and a name starting with a letter, `all` excepted |
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
 | `file:<path>@<commit>` | a file at a commit, read through git |
@@ -62,7 +63,7 @@ reference   = kind ":" body
 session id  = origin ":" native            ; origin has no ':', so both split at the first ':'
 message:    = msg-id [ ".." msg-id ]       ; msg-id escapes a '.' followed by '.' or ending the ID
 tool:       = session-id{#} "#" call-id    ; call-id as written
-annotation: = root{@#} [ "@" rev{#} ]      ; also page:, role:
+annotation: = root{@#} [ "@" rev{#} ]      ; also page:, study:, role:
 alternate:  = root{@#} [ "@" rev{#} ] [ "#" n ]
 query:      = key{(} [ "(" name{=,} "=" value{,} *( "," name{=,} "=" value{,} ) ")" ]
 result:     = id{#} [ "#" n ]

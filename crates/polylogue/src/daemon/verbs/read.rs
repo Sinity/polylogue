@@ -57,6 +57,9 @@ impl Verb for Read {
         if let Some(page) = super::page::selected(selection)? {
             return super::page::read(step, page, call);
         }
+        if let Some(study) = super::study::selected(selection) {
+            return super::study::read(step, study, call);
+        }
         let fixed_run = step.fixed_run.clone();
         let request = request(step, selection)?;
         Ok(page(request, fixed_run, call)?

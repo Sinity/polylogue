@@ -19,7 +19,7 @@ const TAG: Option<Uniqueness> = Some(Uniqueness::new(
     &["about", "key", "value"],
     WhenHeld::Already,
 ));
-/// One record per name: rubrics, saved queries, signals, methods, roles, pages.
+/// One record per name: studies, rubrics, saved queries, signals, methods, roles, pages.
 const ONE_PER_NAME: Option<Uniqueness> = Some(Uniqueness::new(&["key"], WhenHeld::Revise));
 /// One answer per row, rubric revision, field and author.
 const RUBRIC_VALUE: Option<Uniqueness> = Some(Uniqueness::new(
@@ -57,6 +57,7 @@ pub enum ValueShape {
     Rubric,
     RubricRun,
     RubricValue,
+    Study,
     Method,
     SavedQuery,
     Signal,
@@ -126,6 +127,7 @@ annotation_kinds! {
     RubricRun => ("rubric_run",RubricRun,MANY,None,None),
     RubricValue => ("rubric_value",RubricValue,RUBRIC_VALUE,One,Required),
     Memory => ("memory",Text,MEMORY,None,Required),
+    Study => ("study",Study,ONE_PER_NAME,None,Required),
     Method => ("method",Method,ONE_PER_NAME,None,Required),
     SavedQuery => ("saved_query",SavedQuery,ONE_PER_NAME,None,Required),
     Signal => ("notice_rule",Signal,ONE_PER_NAME,None,Required),
@@ -443,6 +445,7 @@ impl AnnotationFact {
 fn statement_text(kind: AnnotationKind, value: Option<&Json>) -> Option<&str> {
     let value = value?;
     match kind.spec().value {
+        ValueShape::Study => value.str("question"),
         ValueShape::Rubric | ValueShape::Role => value.str("instructions"),
         ValueShape::Judgment => value.as_str().or_else(|| value.str("reason")),
         _ => values::text(value),

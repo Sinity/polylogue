@@ -630,6 +630,7 @@ mod round_trip {
                 .prop_map(|(revision, part)| Reference::Alternate { revision, part }),
             revision().prop_map(Reference::Page),
             revision().prop_map(Reference::Role),
+            revision().prop_map(Reference::Study),
             (native(), parameters)
                 .prop_map(|(key, parameters)| Reference::Query { key, parameters }),
             (native(), proptest::option::of(any::<u64>()))
