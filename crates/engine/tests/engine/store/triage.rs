@@ -415,7 +415,7 @@ fn stored_facts_equal_the_rules_over_morrow_after_notes_and_an_append() {
             note(AnnotationKind::Tag, Some("triaged"), None, &on(4)),
         ),
     ] {
-        submit(engine.writer(), id, write);
+        submit(&engine.writer(), id, write);
     }
     let noted = check(&morrow, "after the notes");
     assert_eq!(of(&noted, 1, "corrections"), 3);
