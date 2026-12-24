@@ -107,7 +107,7 @@ fn commit_rollout(engine: &mut Engine, path: &Path) -> String {
     let facts = FileFacts::of(&std::fs::metadata(path).unwrap());
     let work = engine
         .capture
-        .compare_file(&found, facts, false, &mut crate::Report::default())
+        .compare_file(&found, facts, false, false, &mut crate::Report::default())
         .unwrap()
         .expect("a new rollout is captured");
     let captured = work.run(&engine.worker_context(), engine.pool.shared());
