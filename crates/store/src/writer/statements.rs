@@ -201,14 +201,6 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "export_cursor",
-        // The last delivery of the chain's export.
-        ReadAsStated,
-        &[],
-        None,
-        true,
-    ),
-    statements(
         "unexpected_field",
         // What the chain's records held that their parser does not declare.
         ReadAsStated,

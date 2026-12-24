@@ -13,6 +13,36 @@ use serde::{Deserialize, Serialize};
 #[serde(transparent)]
 pub struct ParserState(pub Option<Json>);
 
+/// What an export's parse carries between two of its deliveries: how many
+/// are committed, and the length of the export they are from. Another length
+/// is another order of the same items.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Delivered {
+    deliveries: u64,
+    of_length: u64,
+}
+
+impl ParserState {
+    /// `deliveries` of an export of `of_length` bytes are committed.
+    pub fn delivered(deliveries: u64, of_length: u64) -> Self {
+        Self(Some(serde_json::json!(Delivered {
+            deliveries,
+            of_length
+        })))
+    }
+}
+
+impl ChainState {
+    /// How many deliveries of an export of `length` bytes the parse holds.
+    pub fn deliveries(&self, length: u64) -> u64 {
+        self.resume()
+            .and_then(|state| Delivered::deserialize(state.0.as_ref()?).ok())
+            .filter(|delivered| delivered.of_length == length)
+            .map_or(0, |delivered| delivered.deliveries)
+    }
+}
+
 /// How a chain's records ended so far: the three outcome counts, which sum
 /// to the records read.
 #[derive(

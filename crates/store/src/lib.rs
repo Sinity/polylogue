@@ -36,7 +36,6 @@ pub mod devkit_checks;
 pub(crate) mod documents;
 mod encoding;
 mod events;
-mod export_cursor;
 pub mod export_items;
 pub mod fault;
 #[cfg(any(test, feature = "fixture"))]
