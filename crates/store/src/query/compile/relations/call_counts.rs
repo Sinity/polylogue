@@ -200,6 +200,7 @@ impl Compiler<'_> {
             relation,
             counting.keys,
             counting.aggregates,
+            &[],
             counting.at,
             "coalesce(sum(r._count), 0)",
         )

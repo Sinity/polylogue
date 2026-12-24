@@ -630,7 +630,15 @@ pub(crate) fn live(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
 }
 
 pub(crate) fn waiting(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    live_flag(c, x, "('waiting')")
+    let waiting = live_flag(c, x, "('waiting')")?;
+    // A rule asks this after every commit: only sessions that can wait are
+    // read, not every session's live facts.
+    Ok(if x.value()?.eq_ignore_ascii_case("true") {
+        let can_wait = crate::session_sql::can_wait(c.opts.clock.now.as_millisecond());
+        format!("({}.id IN ({can_wait}) AND {waiting})", x.s())
+    } else {
+        waiting
+    })
 }
 
 pub(crate) fn running(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {

@@ -402,6 +402,17 @@ impl PreparedPart {
         found
     }
 
+    /// Leaves out the messages and events, which the index holds as stated
+    /// here, and the content only they name.
+    pub(crate) fn leave_stored_rows(&mut self) {
+        self.rows.messages = Vec::new();
+        self.rows.events = Vec::new();
+        if self.rows.documents.is_empty() {
+            self.rows.content = Default::default();
+            self.rows.texts = Default::default();
+        }
+    }
+
     /// Event identities are derived once from the complete parse. Portable
     /// imports keep the IDs they were given.
     pub fn event_identities(&self, input: &str, chain: i64) -> Result<Vec<String>> {
