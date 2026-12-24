@@ -959,7 +959,14 @@ fn copied_history_branch_point_survives_split_appends() {
             json!({"type":"message","id":"copied-last","role":"assistant",
             "content":[{"type":"output_text","text":"last copied context"}]}),
         ),
-        user(4, "own task"),
+        // The copied prefix ends where the thread branched, whatever a
+        // compaction after it restates.
+        env(
+            4,
+            "compacted",
+            json!({"message":"","replacement_history":[{"type":"message","id":"restated"}]}),
+        ),
+        user(5, "own task"),
     ];
     let input = jsonl(&records);
     for cut in [
@@ -967,6 +974,8 @@ fn copied_history_branch_point_survives_split_appends() {
         jsonl(&records[..1]).len(),
         jsonl(&records[..2]).len(),
         jsonl(&records[..3]).len(),
+        jsonl(&records[..4]).len(),
+        input.len(),
     ] {
         let mut state = ParserState::default();
         let first = run(&rollout(), &mut state, &input[..cut], 0).unwrap();
