@@ -1517,6 +1517,38 @@ fn counting_a_ranked_selection_scores_nothing() {
     assert_eq!(similarity.vectors_scored(), 0);
 }
 
+/// More records than one thread takes at a time: each is scored once, the
+/// order is the one of the scores, and a stop leaves a later read to finish.
+#[test]
+fn records_scored_on_several_threads_are_each_scored_once() {
+    let records = 300_000_i64;
+    let mut loading = super::search::LoadedVectors::empty(&Space::default())
+        .extended(1)
+        .unwrap();
+    // One vector points along the query; the others stand across it.
+    let nearest = 212_345;
+    for id in 1..=records {
+        let values = if id == nearest {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        loading.push(id, &id.to_be_bytes(), &values).unwrap();
+    }
+    let similarity = Arc::new(loading.finish()).similarity(&[1.0, 0.0]).unwrap();
+    let left = std::cell::Cell::new(1);
+    let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
+        0 => Err(StoreError::ReadDeadlineExceeded),
+        _ => Ok(()),
+    });
+    assert!(matches!(stopped, Err(StoreError::ReadDeadlineExceeded)));
+    for _ in 0..2 {
+        let best = similarity.best_texts(1, &|| Ok(())).unwrap();
+        assert_eq!(*best.texts[0].0, nearest.to_be_bytes());
+        assert_eq!(similarity.vectors_scored() as i64, records);
+    }
+}
+
 /// Vectors stored between pages change no later page, on either plan: a
 /// later chunk of a text the first page re-scored, nearer the query, is not
 /// read by the pages after it.
