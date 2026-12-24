@@ -937,6 +937,31 @@ pub(crate) fn fail(
     fail_with(output, json, &crate::protocol::failure(code, message), &[])
 }
 
+/// Why output made from several replies ended early.
+#[derive(Debug)]
+pub(crate) enum Stop {
+    /// The daemon refused one of the requests.
+    Refused(Box<Answer<Value>>),
+    /// What went wrong in this process.
+    Local(String),
+}
+
+impl<T: ToString> From<T> for Stop {
+    fn from(message: T) -> Self {
+        Self::Local(message.to_string())
+    }
+}
+
+impl Stop {
+    /// The answer to print; a local failure has the code of its output.
+    pub(crate) fn answer(self, code: polylogue_model::Code) -> Answer<Value> {
+        match self {
+            Self::Refused(answer) => *answer,
+            Self::Local(message) => Answer::error(crate::protocol::failure(code, message)),
+        }
+    }
+}
+
 /// One printer for every failure: the whole answer for programs; for a
 /// person, the code, the message, the corrected query and the notes.
 pub(crate) fn fail_with(

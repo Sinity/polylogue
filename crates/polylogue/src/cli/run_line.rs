@@ -5,7 +5,7 @@ use crate::protocol::ProductCode as _;
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
 use crate::protocol::{line::Rows, steps::ReadStep, verbs::Step};
 use command_surface::{Answer, Deadline, Outcome, Request, RunnableRequest};
-use polylogue_model::Code;
+use polylogue_model::{Code, read::ReadPage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -174,19 +174,21 @@ fn call(
 fn client_failure(error: io::Error) -> command_surface::Failure {
     crate::protocol::failure(Code::Io, error.to_string())
 }
+/// Ends its exchange when whoever waits for it is dropped.
+#[derive(Default)]
+struct HangUp(Arc<crate::client::Connection>);
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        self.0.hang_up();
+    }
+}
 async fn picker_call(
     daemon: &crate::client::Address,
     request: &RunnableRequest,
 ) -> picker::Result<Answer<Value>> {
     let (daemon, request) = (daemon.clone(), request.clone());
-    struct Cancel(Arc<crate::client::Connection>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.hang_up();
-        }
-    }
-    let cancel = Cancel(Arc::default());
-    let connection = cancel.0.clone();
+    let hang_up = HangUp::default();
+    let connection = hang_up.0.clone();
     tokio::task::spawn_blocking(move || connection.call(&daemon, &request))
         .await
         .map_err(crate::daemon::Failure::internal)?
@@ -201,8 +203,36 @@ pub(crate) fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surf
     if let Outcome::Error(error) = &answer.outcome {
         return Err(error.clone());
     }
-    serde_json::from_value(answer.value().cloned().unwrap_or(Value::Null))
+    LineAnswer::deserialize(answer.value().unwrap_or(&Value::Null))
         .map_err(|error| crate::protocol::protocol_mismatch("rows", error.to_string()))
+}
+
+/// The reply `pick` takes from the steps of a line that did not fail.
+pub(super) fn reply<T>(
+    answer: Answer<Value>,
+    what: &str,
+    pick: impl Fn(StepAnswer) -> Option<T>,
+) -> Result<T, super::Stop> {
+    if answer.is_error() {
+        return Err(super::Stop::Refused(Box::new(answer)));
+    }
+    let steps = match decoded(&answer).map_err(|failure| failure.message)? {
+        LineAnswer::Steps(steps) => steps.steps,
+        _ => vec![],
+    };
+    steps
+        .into_iter()
+        .find_map(|step| match step.outcome {
+            StepOutcome::Done { reply, .. } => pick(reply),
+            _ => None,
+        })
+        .ok_or_else(|| format!("the line returned no {what}").into())
+}
+pub(super) fn reading(answer: Answer<Value>) -> Result<ReadPage, super::Stop> {
+    reply(answer, "reading", |reply| match reply {
+        StepAnswer::Read(page) => Some(*page),
+        _ => None,
+    })
 }
 pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode {
     let json = parsed.json();
@@ -457,7 +487,7 @@ fn choose_in_picker(
                 request: before.clone(),
                 frozen,
                 spool: Arc::new(tokio::sync::Mutex::new(output_state.spool.take())),
-                gather: Arc::default(),
+                gather: HangUp::default(),
             });
             let options = picker::Options {
                 selection,
@@ -649,10 +679,7 @@ pub(crate) fn write_json(answer: &Answer<Value>) -> io::Result<()> {
     writeln!(
         stdout,
         "{}",
-        polylogue_render::terminal::json(
-            &serde_json::to_value(answer).map_err(io::Error::other)?,
-            false
-        )
+        polylogue_render::terminal::json(answer, false)
     )?;
     stdout.flush()
 }
@@ -1089,13 +1116,7 @@ struct Source {
     request: Request<Rows>,
     frozen: bool,
     spool: Arc<tokio::sync::Mutex<Option<picker::Spool>>>,
-    gather: Arc<crate::client::Connection>,
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        self.gather.hang_up();
-    }
+    gather: HangUp,
 }
 
 impl picker::Source for Source {
@@ -1119,7 +1140,7 @@ impl picker::Source for Source {
         {
             let directory = self.client.paths.runtime_dir(&self.client.archive);
             let mut slot = self.spool.clone().lock_owned().await;
-            let connection = self.gather.clone();
+            let connection = self.gather.0.clone();
             let mut call = self.request.clone();
             let (send, receive) = tokio::sync::oneshot::channel();
             // The gather belongs to the picker. Dropping a superseded filter
@@ -1260,34 +1281,21 @@ impl picker::Source for Source {
                 &request,
             )
             .map_err(crate::daemon::Failure::io)?;
-        let line = decoded(&answer).map_err(crate::daemon::Failure::from)?;
-        let LineAnswer::Steps(steps) = line else {
-            return Err(crate::daemon::Failure::internal("expected a reading"));
-        };
-        let Some(StepOutcome::Done {
-            reply: StepAnswer::Read(page),
-            ..
-        }) = steps.steps.first().map(|report| &report.outcome)
-        else {
-            return Err(answer
-                .failure()
-                .cloned()
-                .map(crate::daemon::Failure::from)
-                .unwrap_or_else(|| crate::daemon::Failure::internal("missing picker reading")));
-        };
+        let notes: Vec<_> = crate::protocol::notes(&answer).cloned().collect();
+        let page = reading(answer).map_err(|stop| {
+            let answer = stop.answer(Code::Internal);
+            crate::daemon::Failure::from(answer.failure().expect("a refusal").clone())
+        })?;
         super::write_out::line_page(
             &self.client,
-            page,
+            &page,
             &mut state,
             0,
             true,
             Some(&Destination::Pager),
             None,
         )?;
-        super::notes(
-            &crate::protocol::notes(&answer).cloned().collect::<Vec<_>>(),
-            self.client.output,
-        );
+        super::notes(&notes, self.client.output);
         Ok(())
     }
     fn shown(&self, selection: &str, rows: &[picker::Candidate]) -> picker::Result<()> {

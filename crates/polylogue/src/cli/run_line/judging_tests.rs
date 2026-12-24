@@ -42,7 +42,7 @@ fn picker_judges_the_listed_revision_through_the_daemon() {
         },
         frozen: false,
         spool: Arc::default(),
-        gather: Arc::default(),
+        gather: HangUp::default(),
     };
     // The socket peer may be a script. The judged field counts only the operator.
     let judgments = format!(r#"annotations where kind:judgment about:"{reference}""#);

@@ -42,47 +42,7 @@ pub(crate) fn write_to(
             }
             ExitCode::SUCCESS
         }
-        Err(AttachmentWrite::Refused(answer)) => super::fail_answer(client.output, json, &answer),
-        Err(AttachmentWrite::Output(message)) => {
-            super::fail(client.output, json, Code::AttachmentOutput, &message)
-        }
-    }
-}
-
-enum AttachmentWrite {
-    /// The daemon refused a range.
-    Refused(Box<Answer<Value>>),
-    /// The ranges do not make the attachment, or the file could not be written.
-    Output(String),
-}
-
-impl From<String> for AttachmentWrite {
-    fn from(message: String) -> Self {
-        Self::Output(message)
-    }
-}
-
-/// One range: the line answer's attachment page, or the refusal.
-fn range(
-    daemon: &crate::client::Address,
-    request: &RunnableRequest,
-) -> Result<BytePage, AttachmentWrite> {
-    let answer = crate::client::call_ready(daemon, request).map_err(|e| e.to_string())?;
-    if answer.is_error() {
-        return Err(AttachmentWrite::Refused(Box::new(answer)));
-    }
-    let value = answer.value().expect("successful attachment answer");
-    let line: LineAnswer = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    let LineAnswer::Steps(steps) = line else {
-        return Err("the line returned no attachment".to_owned().into());
-    };
-    match steps.steps.into_iter().next().map(|step| step.outcome) {
-        Some(StepOutcome::Done {
-            reply: StepAnswer::Attachment(page),
-            ..
-        }) => Ok(*page),
-
-        _ => Err("the line returned no attachment".to_owned().into()),
+        Err(stop) => super::fail_answer(client.output, json, &stop.answer(Code::AttachmentOutput)),
     }
 }
 
@@ -90,36 +50,38 @@ fn write(
     client: &crate::config::Client,
     request: &RunnableRequest,
     path: &Path,
-) -> Result<std::path::PathBuf, AttachmentWrite> {
+) -> Result<std::path::PathBuf, Stop> {
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let mut temporary = super::staged_file::StagedFile::new(path).map_err(|e| e.to_string())?;
+    let mut temporary = super::staged_file::StagedFile::new(path)?;
     let mut request = request.clone();
     let mut hasher = blake3::Hasher::new();
     let mut offset = 0;
     let mut selected = None;
     loop {
-        let page = range(&daemon, &request)?;
+        let answer = crate::client::call_ready(&daemon, &request)?;
+        let page = super::run_line::reply(answer, "attachment", |reply| match reply {
+            StepAnswer::Attachment(page) => Some(*page),
+            _ => None,
+        })?;
         if page.offset != offset {
-            return Err("attachment range is not contiguous".to_owned().into());
+            return Err("attachment range is not contiguous".into());
         }
         let identity = (page.input.clone(), page.blob, page.size);
         if selected
             .as_ref()
             .is_some_and(|previous| previous != &identity)
         {
-            return Err("attachment changed between ranges".to_owned().into());
+            return Err("attachment changed between ranges".into());
         }
         selected = Some(identity);
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(page.content_base64)
-            .map_err(|e| e.to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(page.content_base64)?;
         let end = offset
             .checked_add(bytes.len() as u64)
-            .ok_or("attachment offset overflow".to_owned())?;
+            .ok_or("attachment offset overflow")?;
         if end > page.size || bytes.is_empty() && page.next.is_some() {
-            return Err("invalid attachment range length".to_owned().into());
+            return Err("invalid attachment range length".into());
         }
-        temporary.write_all(&bytes).map_err(|e| e.to_string())?;
+        temporary.write_all(&bytes)?;
         hasher.update(&bytes);
         offset = end;
         match page.next {
@@ -128,11 +90,9 @@ fn write(
             }
             None => {
                 if offset != page.size || hasher.finalize().as_bytes() != &page.blob.0 {
-                    return Err("complete attachment length or hash differs"
-                        .to_owned()
-                        .into());
+                    return Err("complete attachment length or hash differs".into());
                 }
-                return Ok(temporary.commit().map_err(|e| e.to_string())?);
+                return Ok(temporary.commit()?);
             }
         }
     }
