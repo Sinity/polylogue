@@ -956,3 +956,22 @@ fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
     fault::clear();
     assert!(completed, "the session's new rows are not summarized");
 }
+
+/// An archive commit ends the open batch of a serving index. Its own commits
+/// must not, or each batch would cut the next one short.
+#[test]
+fn an_index_commit_is_not_announced_as_an_archive_commit() {
+    let w = test_archive();
+    let parses = group(&w, &["first"]);
+    let archive = w.writer.archive().commit_reader().subscribe(|| {});
+    let readers = w.writer.completion_commits();
+    for answer in w.writer.store_group(parses).unwrap() {
+        answer.unwrap();
+    }
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    assert!(readers.try_recv().unwrap().content);
+    assert!(archive.try_recv().is_err());
+    group(&w, &["second"]);
+    assert!(archive.try_recv().unwrap().content);
+    assert!(readers.try_recv().unwrap().content);
+}
