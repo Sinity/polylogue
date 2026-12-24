@@ -216,6 +216,7 @@ pub(super) fn refused(
     use polylogue_model::live::channel::RefusalReason;
     match refusal.reason {
         RefusalReason::SessionUnsettled => NotSentReason::SessionUnsettled,
+        RefusalReason::SessionMissing => NotSentReason::SessionMissing,
         RefusalReason::SessionNotLive => NotSentReason::SessionNotLive { state },
         RefusalReason::Unsupported => NotSentReason::Unsupported {
             message: refusal.detail.clone(),

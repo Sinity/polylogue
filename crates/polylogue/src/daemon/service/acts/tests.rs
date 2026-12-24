@@ -6,7 +6,7 @@ use super::record::{
     accepted_act, act_record, act_report, consume, now, outcome_request, record_outcome, report,
 };
 use super::resume::{QueuedRun, queued_run, resume_once};
-use super::running::{Running, running};
+use super::running::running;
 use super::send::{message_text, new_instance_message_text, reply_line};
 use super::*;
 use crate::hosting::SendFailure;
@@ -16,6 +16,7 @@ use crate::test_daemon;
 use polylogue_model::authored::DeliveryRecord;
 use polylogue_model::delivery::Control;
 use polylogue_model::live::channel::Channel;
+use polylogue_model::live::channel::Running;
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliverySender, SessionId};
 use polylogue_reading::operation::{Invocation, Wake};
@@ -1999,9 +2000,8 @@ fn scoped_send_expires_or_is_revoked_while_accepting_the_delivery() {
     );
     d.wait_for(|_| {
         let id = SessionId::parse("codex:t1").unwrap();
-        super::session_state(&d.daemon, &id, d.daemon.clock.now_ms())
-            .unwrap()
-            .is_some_and(|reach| reach.settled && reach.state.active())
+        let reach = super::session_state(&d.daemon, &id, d.daemon.clock.now_ms()).unwrap();
+        reach.settled && reach.state.active()
     });
     let recipient = polylogue_model::Reference::parse("session:codex:t1").unwrap();
     assert!(
@@ -2300,11 +2300,7 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     let d = test_daemon::start_with_clock("catching up", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
     d.wait_for(|_| !d.daemon.status_snapshot.catching_up());
-    let reach = || {
-        super::session_state(&d.daemon, &s1(), now)
-            .unwrap()
-            .unwrap()
-    };
+    let reach = || super::session_state(&d.daemon, &s1(), now).unwrap();
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, true));
     // The status snapshot is not read again (its worker halts at its next
     // pass), and a new session's transcript is stored but its parse held.
@@ -2320,10 +2316,15 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
 
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
     let s2 = SessionId::parse("claude-code:s2").unwrap();
-    assert!(matches!(
-        running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None),
+    assert_eq!(
+        running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None).running,
         Running::Unsettled
-    ));
+    );
+    // The archive does not hold it yet, which is not to say it is missing.
+    assert_eq!(
+        send_as(&d, "to-s2", "claude-code:s2", "hello").unwrap()["deliveries"][0]["reason"]["kind"],
+        "session_unsettled"
+    );
     assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);
     let refused = super::refuse_running_resume(&d.daemon, &s2).unwrap_err();
     assert!(
@@ -2691,9 +2692,7 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
 fn the_harnesss_live_record_chooses_the_inbox() {
     let d = test_daemon::start_with_clock("live word", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
-    let reach = super::session_state(&d.daemon, &s1(), now)
-        .unwrap()
-        .unwrap();
+    let reach = super::session_state(&d.daemon, &s1(), now).unwrap();
     assert!(!reach.state.running(), "{:?}", reach.state);
     let (fixture, received) = inbox_fixture(&d);
     let send = |request: &str| {
@@ -3443,9 +3442,8 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
     super::recover_host_submissions(&d.daemon);
     let target = host.session.to_string();
     let settled = |d: &test_daemon::TestDaemon| {
-        super::session_state(&d.daemon, &host.session, now(&d.daemon))
-            .unwrap()
-            .is_some_and(|reach| reach.settled && reach.state.active())
+        let reach = super::session_state(&d.daemon, &host.session, now(&d.daemon)).unwrap();
+        reach.settled && reach.state.active()
     };
     // The host publishes its status once its agent works: the first turn,
     // as a start gives it, then a message through the send verb, which
@@ -4035,4 +4033,223 @@ fn a_send_of_separate_requests_is_repeated_from_its_records() {
             "{row}"
         );
     }
+}
+
+/// Whether a session runs, by each source and where two disagree: the
+/// harness's own live record before hosting, hosting before the archive, and
+/// a state that is not settled is no evidence of an end, whatever it last
+/// read. A message still reaches the inbox of a session whose state is not
+/// settled; nothing resumes it.
+#[test]
+fn one_answer_says_whether_a_session_runs() {
+    use polylogue_model::live::LiveState;
+    let d = test_daemon::start_with_clock("one answer", at("2026-03-01T10:20:00Z"));
+    let now = d.daemon.clock.now_ms();
+    let reach = || super::session_state(&d.daemon, &s1(), now).unwrap();
+    let probed = || reach().probe(&d.daemon.acts, &s1()).running;
+    let resume = || {
+        super::refuse_running_resume(&d.daemon, &s1())
+            .err()
+            .map(|failure| failure.error.message.split(':').next().unwrap().to_owned())
+    };
+    let missing = SessionId::parse("claude-code:ghost").unwrap();
+    let ghost = super::session_state(&d.daemon, &missing, now).unwrap();
+    assert_eq!(ghost.found.running, Running::Absent);
+    // The archive alone: stopped, then running by a hook event.
+    assert_eq!((probed(), resume()), (Running::Stopped, None));
+    hook_events(
+        &d.config,
+        &[(
+            "claude-code",
+            "s1",
+            "UserPromptSubmit",
+            "2026-03-01T10:15:00Z",
+        )],
+    );
+    d.wait_for(|_| {
+        let reach = reach();
+        reach.settled && reach.state == LiveState::Working
+    });
+    assert_eq!(
+        (probed(), resume().as_deref()),
+        (Running::Archive, Some("session_running"))
+    );
+    // Last read as running, and its state waits to be computed again.
+    let pause = d.daemon.writer().pause_summary_for_test();
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .and_then(|mut file| {
+            use std::io::Write as _;
+            file.write_all(polylogue_testkit::claude_assistant("a1", "s1", "noted").as_bytes())
+        })
+        .unwrap();
+    until(&d, || !reach().settled);
+    assert_eq!(reach().state, LiveState::Working);
+    assert_eq!(
+        (probed(), resume().as_deref()),
+        (Running::Unsettled, Some("session_unsettled"))
+    );
+    // Its harness's own record says it runs: its inbox takes a message.
+    let (_fixture, received) = inbox_fixture(&d);
+    assert_eq!(
+        (probed(), resume().as_deref()),
+        (Running::LiveRecord, Some("session_running"))
+    );
+    assert_eq!(send_to_s1(&d, "to-inbox").0, Some(Channel::Inbox));
+    received
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    pause.release();
+}
+
+/// A connection Polylogue holds says the session runs, whatever the archive
+/// says of it.
+#[test]
+fn a_hosted_session_runs_whatever_the_archive_says() {
+    let d = test_daemon::start("hosted answer");
+    let host = crate::hosting::fixture::SurvivingHost::start(
+        &d.daemon.acts.hosts,
+        Some(&d.daemon.acts.spool),
+    );
+    super::recover_host_submissions(&d.daemon);
+    let reach = super::session_state(&d.daemon, &host.session, now(&d.daemon)).unwrap();
+    assert_eq!(reach.found.running, Running::Hosted);
+    let probe = reach.probe(&d.daemon.acts, &host.session);
+    assert_eq!((probe.hosted, probe.running), (true, Running::Hosted));
+    let refused = super::refuse_running_resume(&d.daemon, &host.session).unwrap_err();
+    assert!(
+        refused.error.message.starts_with("session_running: "),
+        "{}",
+        refused.error.message
+    );
+}
+
+/// A hosted session that also has its harness's own live record: the record
+/// says it runs, and a message still goes over the connection, once, not to
+/// the inbox the record names.
+#[test]
+fn a_live_record_does_not_move_a_hosted_session_off_its_connection() {
+    let d = test_daemon::start_with_clock("hosted record", at("2026-03-01T10:20:00Z"));
+    let codex = hosted_codex(&d);
+    let connection =
+        crate::live_acts::HostedCodex::create(&d.daemon.acts.codex(), "/home/op").unwrap();
+    d.daemon.acts.hold(
+        &s1(),
+        crate::live_acts::HostedSession::Codex(Box::new(connection)),
+    );
+    let (_fixture, received) = inbox_fixture(&d);
+    let reach = super::session_state(&d.daemon, &s1(), now(&d.daemon)).unwrap();
+    assert_eq!(reach.found.running, Running::LiveRecord);
+    assert!(reach.found.inbox.is_some());
+    let probe = reach.probe(&d.daemon.acts, &s1());
+    assert_eq!((probe.hosted, probe.running), (true, Running::LiveRecord));
+    assert_eq!(send_to_s1(&d, "over-connection").0, Some(Channel::Protocol));
+    assert_eq!(turns(codex.path()).len(), 1);
+    assert!(received.try_recv().is_err());
+    let refused = super::refuse_running_resume(&d.daemon, &s1()).unwrap_err();
+    assert!(
+        refused.error.message.starts_with("session_running: "),
+        "{}",
+        refused.error.message
+    );
+}
+
+/// Codex's app-server is asked for a thread that may be running: its word
+/// that the thread is loaded wins over the archive's, and without it a state
+/// that is not settled stays unsettled.
+#[test]
+fn codexs_app_server_says_whether_an_unsettled_thread_runs() {
+    use crate::live_events::fake_codex::FakeCodex;
+    let d = test_daemon::start_with_clock("codex answer", at("2026-03-01T10:20:00Z"));
+    let thread = SessionId::parse("codex:t1").unwrap();
+    let loaded = std::sync::Arc::new(std::sync::Mutex::new("notLoaded"));
+    let says = std::sync::Arc::clone(&loaded);
+    let socket = d.daemon.acts.codex();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
+        if request["method"] == "thread/read" {
+            json!({"thread": {"status": {"type": *says.lock().unwrap()}}})
+        } else {
+            json!({})
+        }
+    });
+    let asked = |running| {
+        let found = super::Found {
+            running,
+            inbox: None,
+        };
+        let facts = polylogue_model::live::LiveFacts::default();
+        let probe = crate::live_acts::probe(&d.daemon.acts, &thread, &facts, false, &found);
+        (probe.running, probe.idle)
+    };
+    for running in [Running::Archive, Running::Unsettled, Running::Stopped] {
+        assert_eq!(asked(running), (running, None));
+    }
+    for (status, idle) in [("idle", true), ("active", false)] {
+        *loaded.lock().unwrap() = status;
+        for running in [Running::Archive, Running::Unsettled] {
+            assert_eq!(asked(running), (Running::LiveRecord, Some(idle)));
+        }
+        // A settled end is not asked about.
+        assert_eq!(asked(Running::Stopped), (Running::Stopped, None));
+    }
+}
+
+/// A Codex send recorded as begun, whose daemon stopped before the thread
+/// queue was asked: it may have arrived for all the record says, so it is
+/// unknown after the restart and is not queued a second time.
+#[test]
+fn a_codex_send_that_stopped_before_its_attempt_is_not_sent_again() {
+    use crate::live_events::fake_codex::FakeCodex;
+    let mut d = test_daemon::start_with_clock("codex stop", at("2026-03-01T10:05:00Z"));
+    let session = SessionId::parse("codex:t9").unwrap();
+    let message = message_to(&["codex:t9"]);
+    author(
+        &d.daemon,
+        &invocation(&d),
+        "begun".into(),
+        UserWrite::Send {
+            message: Box::new(message),
+            deliveries: vec![Delivery {
+                recipient_kind: "session".into(),
+                recipient_id: Some(session.to_string()),
+                sender: DeliverySender::Act,
+                event: DeliveryEvent::Message,
+                cwd: None,
+                text: "hello".into(),
+                refs: vec!["annotation:begun".into()],
+                left_out: Vec::new(),
+                read_position: None,
+                channel: Some(Channel::Inbox),
+                control: None,
+                chat: None,
+            }],
+        },
+    )
+    .unwrap();
+    super::inbox::begin_inbox(&d.daemon, &invocation(&d), &session, "begun-0", None).unwrap();
+    d.restart();
+    let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = std::sync::Arc::clone(&methods);
+    let socket = d.daemon.acts.codex();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
+        seen.lock()
+            .unwrap()
+            .push(request["method"].as_str().unwrap_or_default().to_owned());
+        json!({"thread": {"status": {"type": "idle"}}})
+    });
+    for _ in 0..2 {
+        let again = send_as(&d, "begun", "codex:t9", "hello").unwrap();
+        assert_eq!(again["deliveries"][0]["outcome"], "unknown", "{again}");
+    }
+    assert_eq!(outcomes(&d, "begun-0"), ["unknown"]);
+    assert!(
+        !methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|method| method == "thread/queue/add")
+    );
 }

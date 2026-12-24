@@ -9,7 +9,7 @@ use crate::protocol::acts::{ActOutcome, ActReport, NotSentReason};
 use command_surface::Answer;
 use polylogue_model::authored::DeliveryFacts;
 use polylogue_model::delivery::Control;
-use polylogue_model::live::channel::{Channel, SessionAct, channel};
+use polylogue_model::live::channel::{Channel, RefusalReason, SessionAct, channel};
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliverySender, Reason, SessionId};
 use polylogue_reading::operation::Invocation;
@@ -70,18 +70,19 @@ pub(crate) fn answer(
         return Ok(answer_reply(act_report(d, &record, true)?));
     }
     let now = now(d);
-    let Some(reach) = session_state(d, session, now)? else {
-        return Ok(error(
-            polylogue_model::Code::NotFound,
-            format!("no session {session}"),
-        ));
-    };
+    let reach = session_state(d, session, now)?;
     let chosen = match channel(
         SessionAct::Answer,
         reach.state,
         &reach.probe(&d.acts, session),
     ) {
         Ok(chosen) => chosen,
+        Err(refusal) if refusal.reason == RefusalReason::SessionMissing => {
+            return Ok(error(
+                polylogue_model::Code::NotFound,
+                format!("no session {session}"),
+            ));
+        }
         // Nothing is recorded: no answer was accepted. The reason is the
         // one a send or an interrupt records for the same channel refusal.
         Err(refusal) => {
@@ -218,18 +219,19 @@ pub(super) fn interrupt_turn(
         return Ok(interrupt_reply(act_report(d, &record, true)?));
     }
     let now = now(d);
-    let Some(reach) = session_state(d, session, now)? else {
-        return Ok(error(
-            polylogue_model::Code::NotFound,
-            format!("no session {session}"),
-        ));
-    };
+    let reach = session_state(d, session, now)?;
     let chosen = channel(
         SessionAct::Interrupt,
         reach.state,
         &reach.probe(&d.acts, session),
     )
     .map_err(|refusal| refused(&refusal, reach.state));
+    if matches!(chosen, Err(NotSentReason::SessionMissing)) {
+        return Ok(error(
+            polylogue_model::Code::NotFound,
+            format!("no session {session}"),
+        ));
+    }
     author(
         d,
         invocation,

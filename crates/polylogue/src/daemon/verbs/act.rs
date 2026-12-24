@@ -13,7 +13,7 @@ use crate::protocol::line::StepAnswer;
 use crate::protocol::steps::{AnswerStep, InterruptStep, SendStep};
 use crate::protocol::verbs::LineVerb as _;
 use command_surface::{Answer as Answered, Envelope, Outcome};
-use polylogue_model::live::channel::{Channel, SessionAct, channel};
+use polylogue_model::live::channel::{Channel, RefusalReason, SessionAct, channel};
 use polylogue_model::{Reason, Reference, SessionId};
 
 #[cfg(test)]
@@ -82,11 +82,12 @@ fn would_reach(
 ) -> Result<String, Failure> {
     let d = call.daemon;
     let now = d.config.requests.now().unix_ms();
-    let Some(reach) = acts::session_state(d, session, now)? else {
-        return Ok("refused: session missing".to_owned());
-    };
+    let reach = acts::session_state(d, session, now)?;
     match channel(act, reach.state, &reach.probe(&d.acts, session)) {
         Ok(way) => describe(&reach.facts, way),
+        Err(refusal) if refusal.reason == RefusalReason::SessionMissing => {
+            Ok("refused: session missing".to_owned())
+        }
         Err(reason) => Ok(format!(
             "refused: {}: {}",
             reason.reason.as_str(),

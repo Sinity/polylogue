@@ -45,12 +45,9 @@ pub(crate) fn send_channel(
     hosted_before: Option<polylogue_model::Timestamp>,
 ) -> Result<(Option<String>, Result<Channel, NotSentReason>), Failure> {
     let reach = session_state(d, session, now(d))?;
-    let chosen = match (hosted_before, &reach) {
-        (Some(before), reach) => {
-            check_hosted_send(d, session, reach.as_ref(), before).map(|()| Channel::Protocol)
-        }
-        (None, None) => Err(NotSentReason::SessionMissing),
-        (None, Some(reach)) => match channel(
+    let chosen = match hosted_before {
+        Some(before) => check_hosted_send(d, session, &reach, before).map(|()| Channel::Protocol),
+        None => match channel(
             SessionAct::Send { live },
             reach.state,
             &reach.probe(&d.acts, session),
@@ -64,7 +61,7 @@ pub(crate) fn send_channel(
             Err(refusal) => Err(refused(&refusal, reach.state)),
         },
     };
-    Ok((reach.and_then(|reach| reach.cwd), chosen))
+    Ok((reach.cwd, chosen))
 }
 
 /// How the recipient reaches the sender with a reply. A subagent is

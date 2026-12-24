@@ -6,20 +6,22 @@ use crate::daemon::service::{Daemon, Failure};
 use crate::hosting::SendFailure;
 use crate::protocol::acts::NotSentReason;
 use polylogue_model::authored::DeliveryFacts;
-use polylogue_model::live::channel::Channel;
+use polylogue_model::live::channel::{Channel, Running};
 use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, SessionId};
 use polylogue_reading::operation::Invocation;
 
 pub(super) fn check_hosted_send(
     d: &Daemon,
     session: &SessionId,
-    reach: Option<&Reach>,
+    reach: &Reach,
     before: polylogue_model::Timestamp,
 ) -> Result<(), NotSentReason> {
     check_send_deadline(d, before).map_err(|error| NotSentReason::Failed {
         message: error.to_string(),
     })?;
-    let reach = reach.ok_or(NotSentReason::SessionMissing)?;
+    if reach.found.running == Running::Absent && !reach.subagent {
+        return Err(NotSentReason::SessionMissing);
+    }
     if !reach.settled || reach.state == polylogue_model::live::LiveState::Unknown {
         return Err(NotSentReason::SessionUnsettled);
     }
@@ -72,7 +74,7 @@ pub(super) fn protocol_send(
             .map_err(|failure| NotSentReason::Failed {
                 message: failure.error.message,
             })
-            .and_then(|reach| check_hosted_send(d, session, reach.as_ref(), before));
+            .and_then(|reach| check_hosted_send(d, session, &reach, before));
         // The delivery is already accepted, but no transport has taken
         // it. Even a cancelled eligibility read has a known outcome.
         if let Err(reason) = eligible {

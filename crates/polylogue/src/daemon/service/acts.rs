@@ -48,7 +48,7 @@ pub(crate) use observer::Observation;
 pub(crate) use recipients::{RoleInstance, instance_starting, role, role_cwd, role_instance};
 #[cfg(test)]
 pub(super) use record::author;
-pub(crate) use running::{may_wake, refuse_running_resume, session_state};
+pub(crate) use running::{Found, may_wake, refuse_running_resume, session_state};
 pub(crate) use send::{Message, send_channel, send_message};
 #[cfg(test)]
 pub(crate) use tests::send;
