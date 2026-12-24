@@ -1190,9 +1190,9 @@ macro_rules! polylogue_field_declarations {
             SessionLinksCopiesPrefix = f(SessionLinks, "copies_prefix", Bool, "the child holds a copy of the parent's prefix")
                 => Rule::NONE.sql("{r}.copies_prefix"),
             SessionLinksParent = sp(SessionLinks, "parent", "the parent session").reference(Sessions)
-                => Rule::NONE.custom(custom::link_parent).sql("{r}.parent_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.parent_id"),
             SessionLinksChild = sp(SessionLinks, "child", "the child session").reference(Sessions)
-                => Rule::NONE.custom(custom::link_child).sql("{r}.child_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.child_id"),
             SessionLinksPending = f(SessionLinks, "pending", Bool, "the parent is not in the archive")
                 => Rule::NONE.sql("(NOT EXISTS (SELECT 1 FROM session lp WHERE lp.id = {r}.parent_id))"),
             SessionLinksEvidence = f(
@@ -1311,7 +1311,7 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.custom(custom::until),
             DeliveriesId = f(Deliveries, "id", Prefix, "").reference(Deliveries) => Rule::NONE.sql("{r}.id"),
             DeliveriesRecipient = sp(Deliveries, "recipient", "the receiving session").reference(Sessions)
-                => Rule::NONE.custom(custom::recipient).sql("{r}.recipient_id"),
+                => Rule::NONE.custom(custom::session_id).sql("{r}.recipient_id"),
             DeliveriesEvent = v(
                     Deliveries,
                     "event",
@@ -1357,7 +1357,7 @@ macro_rules! polylogue_field_declarations {
                     "session",
                     "the session the interval belongs to",
                 )
-                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+                => Rule::NONE.custom(custom::session_id).sql("{s}.id"),
             LiveIntervalsAspect = v(
                     LiveIntervals,
                     "aspect",
@@ -1395,7 +1395,7 @@ macro_rules! polylogue_field_declarations {
                     "session",
                     "the session whose process tree it is in",
                 )
-                => Rule::NONE.custom(custom::live_session).sql("{s}.id"),
+                => Rule::NONE.custom(custom::session_id).sql("{s}.id"),
             ProcessesBootId = f(Processes, "boot_id", Match, "the boot it ran in")
                 => Rule::NONE.sql("{r}.boot_id"),
             ProcessesPid = f(Processes, "pid", Number, "") => Rule::NONE.sql("{r}.pid"),

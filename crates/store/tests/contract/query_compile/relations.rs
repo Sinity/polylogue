@@ -1267,7 +1267,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         let mut first_position = None;
         let mut targets = Vec::new();
         reader
-            .visit_selection::<StoreError>(&prepared, VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&prepared, VisitFrom::First, |row| {
                 targets.push(row.target.unwrap().to_string());
                 first_position = Some(row.position);
                 Ok(ControlFlow::Break(()))
@@ -1278,7 +1278,6 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
             .visit_selection::<StoreError>(
                 &prepared,
                 VisitFrom::After(first_position.as_ref().unwrap()),
-                None,
                 |row| {
                     targets.push(row.target.unwrap().to_string());
                     Ok(ControlFlow::Continue(()))
@@ -1339,7 +1338,6 @@ fn grouped_references_keep_metadata_not_row_targets() {
             .visit_selection::<StoreError>(
                 &prepared,
                 polylogue_store::read::VisitFrom::First,
-                None,
                 |row| {
                     assert!(row.target.is_none(), "{text}");
                     assert!(

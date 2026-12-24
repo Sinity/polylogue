@@ -143,7 +143,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
     let pool = ReadPool::open(&w.archive).unwrap();
     assert_eq!(pool.reader().unwrap().document(&original.id).unwrap(), None);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }

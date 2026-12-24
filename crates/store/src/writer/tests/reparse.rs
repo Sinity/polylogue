@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixture::arrivals::text_storage;
 use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow};
 use serde_json::json;
 
@@ -1517,33 +1518,6 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
     }
     w.writer.summarize().unwrap();
     assert_totals(&w, &[("no_parser", 2), ("parsing", 2)], 0);
-}
-
-/// Texts that have no owner or whose stored count disagrees with the parses.
-pub(super) fn text_storage(w: &TestArchive) -> Json {
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let r = pool.reader().unwrap();
-    json!(
-        r.query(
-            // A text stays while a displayed block names it or a retained
-            // statement lists it. Each statement owns one hold per text.
-            "WITH owners AS (
-               SELECT DISTINCT p.input_pk,p.chain,p.message_id,p.session_id,0 AS kind,k.value AS id
-               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
-               UNION ALL
-               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',1,k.value
-               FROM document_parse p CROSS JOIN json_each(p.text_keys) k
-             ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
-             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
-                         AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
-                    ((SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
-                         WHERE t.parse_holds IS NOT coalesce(held.n,0))
-                     + (SELECT count(*) FROM held WHERE NOT EXISTS(SELECT 1 FROM text WHERE id=held.id))
-                    ) AS wrong_owner_counts",
-            &[]
-        )
-        .unwrap()
-    )
 }
 
 #[test]

@@ -20,15 +20,21 @@ pub(crate) fn query_outcome(
 ) -> Answer<crate::protocol::query::Answer> {
     let crate::daemon::query::QueryAnswer {
         value,
-        outcome,
-        notes,
+        measure_notes,
         ..
     } = answer;
     let (gaps, missing_notes) = polylogue_model::missing::sentences(missing);
-    let mut notes = notes;
+    let (empty, incomplete) = (value.is_empty(), value.is_incomplete());
+    // As under the rows: first what is missing from them, then what explains them.
+    let mut notes = match &value {
+        crate::protocol::query::Answer::Rows(rows) => {
+            [&rows.incomplete[..], &rows.notes[..]].concat()
+        }
+        _ => measure_notes,
+    };
     // While the index is rebuilt an empty answer covers only what it holds
     // so far; the rebuild's own sentence says how far that reaches.
-    if outcome == crate::daemon::query::Outcome::Empty
+    if empty
         && missing
             .iter()
             .any(|item| item.kind == polylogue_model::missing::MissingKind::IndexBuilding)
@@ -38,10 +44,10 @@ pub(crate) fn query_outcome(
     let degraded = !gaps.is_empty();
     notes.extend(gaps);
     notes.extend(missing_notes);
-    if degraded || outcome == crate::daemon::query::Outcome::Incomplete {
+    if degraded || incomplete {
         return Answer::degraded(value, notes);
     }
-    let mut answer = if outcome == crate::daemon::query::Outcome::Empty {
+    let mut answer = if empty {
         Answer::empty(value)
     } else {
         Answer::ok(value)

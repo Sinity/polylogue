@@ -84,7 +84,7 @@ fn waiting_on_run_history_records_once_and_wakes_for_an_independent_run() {
         let reader = daemon.reads.reader().unwrap();
         let mut count = 0;
         reader
-            .visit_query_values::<StoreError>(&program, None, |_| {
+            .visit_query_values::<StoreError>(&program, |_| {
                 count += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })

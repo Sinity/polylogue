@@ -2557,14 +2557,17 @@ dependencies = [
  "blake3",
  "clap",
  "command-surface",
+ "crossbeam-channel",
  "libc",
  "polylogue-engine",
  "polylogue-model",
  "polylogue-sandbox",
  "polylogue-store",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "workspace-hack",
+ "zstd",
 ]
 
 [[package]]

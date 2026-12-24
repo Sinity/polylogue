@@ -34,6 +34,14 @@ For a Claude Code sidechain whose first record has no UUID, give its session or 
 - Examples with unit tests set `test = true` in their Cargo manifest. Test commands select runnable test targets by default; examples without tests are compiled by Clippy.
 - Helpers that need a crate's private items stay in that crate behind its test feature. CLI and MCP behaviour is tested through the public commands.
 
+**Cases.** A test of what a reader is shown is a case: an input and the answer, written by hand. The checker of its door brings the input to the archive in several ways, requires the same index rows of each and asks the reader every time, so a case says nothing about order, restarts or rebuilds. Several promises over one input are one case.
+
+- `polylogue_store::fixture::arrivals::check` takes what parsers said (a `World` of inputs, their earlier contents and parses) and delivers it in a few orders, each built twice (`Orders::Every` for all orders of a small world; `Case::after` states what is shown when only some have arrived). For the rules of composition.
+- `polylogue_testkit::check` takes tools' files (`FileCase`) and gives them to the real engine whole, in pieces with restarts, by any extra `Schedule`, and again from an empty index with the files there and gone. A path that occurs again is the file saved with other contents. For parsers and capture.
+- `check` in the daemon's `query/tests/table.rs` takes an archive, built from files or a shared fixture, and query lines with the rows or the failure each gives, and reads every answer whole, in pages of every size and as a kept result.
+
+What a case cannot say stays a test of its own: how much work a step does, a transaction that fails, what a cursor held across a write reads.
+
 **Waiting, never timing.** No test asserts elapsed time. A test that bounds work compares the SQLite steps at a small and a large size, from `store::fixture::steps` or a request's `ReadLimit::sqlite_steps`, and pins no exact count. A test of a deadline makes the peer stay silent until the client gives up, so only the deadline can end the wait; other tests wait for an event (a reply, a file, a closed connection). An import's reply means its rows are readable. A test that reads what the daemon found itself (at its start, or in a file the test wrote) first waits with `status --wait` until the daemon has caught up, and with `--after-changes` for a change it has not seen yet. Where the product offers no event to wait for (a background worker's progress, a file time that must advance), a test checks the observable condition repeatedly with a short sleep between checks; it still asserts no elapsed time. nextest's slow timeout ends a hung test.
 
 ## Properties

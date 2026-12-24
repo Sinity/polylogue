@@ -12,14 +12,17 @@ publish.workspace = true
 blake3.workspace = true
 clap = { workspace = true, features = ["derive"] }
 command-surface.workspace = true
+crossbeam-channel.workspace = true
 libc.workspace = true
 polylogue-engine = { workspace = true, features = ["faults", "fixture"] }
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-sandbox.workspace = true
 polylogue-store = { workspace = true, features = ["faults", "fixture"] }
+rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
+zstd.workspace = true
 
 [lints]
 workspace = true
