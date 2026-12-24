@@ -17,7 +17,7 @@ pub const RATE_OVER: Duration = Duration::from_secs(5 * 60);
 pub const ESTIMATE_AFTER: Duration = Duration::from_secs(60);
 /// How far apart rates may be, as a share of the slower, for one figure
 /// rather than a range.
-pub(super) const STEADY_WITHIN: f64 = 0.2;
+const STEADY_WITHIN: f64 = 0.2;
 
 /// Work done at an instant and, for work drained from a queue counted in
 /// another unit, how long that queue was.

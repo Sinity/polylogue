@@ -660,7 +660,7 @@ open path does only that work:
 
 | Group | Holds | Depends on |
 |---|---|---|
-| `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
+| `base` | the index's meta, the key of each input | — |
 | `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `places` | what each directory was over time, composed from the statements about it | `parse` |

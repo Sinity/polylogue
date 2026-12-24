@@ -1,16 +1,14 @@
 //! One record per piece of long work: a stage with a name, a unit, work
 //! done of a total, when it started, its rate and its time left, and the
-//! stages inside it. The same record gives `status.work`, the log lines and
-//! the rates kept in the index table `stage_run` for later estimates.
+//! stages inside it. The same record gives `status.work` and the log lines.
 //!
 //! A stage is shared by the threads that advance it ([`StageHandle`] is
 //! cheap to clone). It ends when [`StageHandle::finish`] is called or the
 //! last clone is dropped. Its time, count and rate go to the log for long
 //! work, and remain available through status for routine checks.
 //! Its rate and time left are measured by [`Pace`] from samples taken as
-//! work is added; without enough of them, the time left is judged by
-//! earlier runs of the stage.
-use super::pace::{Count, Pace, RATE_OVER, Rate, STEADY_WITHIN};
+//! work is added; without enough of them there is a count and no time.
+use super::pace::{Count, Pace, RATE_OVER, Rate};
 use polylogue_model::{LockExt as _, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -26,8 +24,6 @@ pub const STALLED_AFTER: f64 = 600.;
 const SHOWN_AFTER_END: Duration = Duration::from_secs(60);
 /// How often a running top-level stage logs its progress to the journal.
 const LOG_EVERY: Duration = Duration::from_secs(60);
-/// Earlier runs an estimate is taken from.
-const EARLIER_RUNS: usize = 5;
 
 polylogue_model::stored_names! {
     word, from_name;
@@ -40,17 +36,6 @@ polylogue_model::stored_names! {
         Texts => "texts",
         Records => "records",
         Indexes => "indexes",
-    }
-}
-
-polylogue_model::stored_names! {
-    /// Where a time left comes from.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum EstimateFrom {
-        /// The stage's own rate over the last five minutes.
-        Recent => "recent",
-        /// The rates of earlier finished runs of the same stage.
-        EarlierRuns => "earlier_runs",
     }
 }
 
@@ -88,8 +73,6 @@ pub struct Stage {
     /// Seconds left, soonest and latest; equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_seconds: Option<[u64; 2]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate_from: Option<EstimateFrom>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<Stage>,
 }
@@ -104,19 +87,7 @@ impl Stage {
     }
 }
 
-/// One finished stage's rate, kept in the index table `stage_run`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StageRun {
-    pub name: String,
-    pub unit: Unit,
-    pub done: u64,
-    pub seconds: f64,
-    pub ended_at: i64,
-}
-
 static TOP: Mutex<Vec<Arc<Cell>>> = Mutex::new(Vec::new());
-static FINISHED: Mutex<Vec<StageRun>> = Mutex::new(Vec::new());
-static EARLIER: Mutex<Vec<StageRun>> = Mutex::new(Vec::new());
 
 /// The running top-level stages and those that ended in the last minute.
 pub fn stages() -> Vec<Stage> {
@@ -131,23 +102,7 @@ pub fn stages() -> Vec<Stage> {
         });
         top.clone()
     };
-    let earlier = EARLIER.locked().clone();
-    cells
-        .iter()
-        .map(|cell| cell.report(now, &earlier))
-        .collect()
-}
-
-/// Finished stages with a unit and some work done that are not stored yet;
-/// the caller sends them to the index writer for `stage_run`.
-pub fn take_finished_runs() -> Vec<StageRun> {
-    std::mem::take(&mut *FINISHED.locked())
-}
-
-/// Earlier runs read from the index at open, for estimates of stages
-/// without a recent rate.
-pub fn set_earlier_runs(runs: Vec<StageRun>) {
-    *EARLIER.locked() = runs;
+    cells.iter().map(|cell| cell.report(now)).collect()
 }
 
 struct Cell {
@@ -345,15 +300,6 @@ impl Cell {
         let elapsed = now.saturating_duration_since(state.started_at);
         let seconds = elapsed.as_secs_f64();
         let counted = state.unit.filter(|_| state.done > 0);
-        if let Some(unit) = counted {
-            FINISHED.locked().push(StageRun {
-                name: state.name.to_string(),
-                unit,
-                done: state.done,
-                seconds,
-                ended_at: at.unix_ms(),
-            });
-        }
         let log_completion = !self.recurring || (self.top && elapsed >= LOG_EVERY);
         if !log_completion && !crate::log::performance_enabled() {
             return;
@@ -378,7 +324,7 @@ impl Cell {
         }
     }
 
-    fn report(&self, now: Instant, earlier: &[StageRun]) -> Stage {
+    fn report(&self, now: Instant) -> Stage {
         let state = self.state.locked();
         let until = state.ended.map_or(now, |(_, at)| at);
         let mut stage = Stage {
@@ -395,7 +341,6 @@ impl Cell {
             per_second: None,
             rate_seconds: None,
             left_seconds: None,
-            estimate_from: None,
             children: Vec::new(),
         };
         if state.ended.is_none() {
@@ -403,31 +348,15 @@ impl Cell {
             stage.per_second = rate.map(|rate| rate.per_second);
             stage.rate_seconds = rate.map(|rate| rate.seconds);
             let left = stage.total.map(|total| total.saturating_sub(state.done));
-            if let Some(left) = left.filter(|left| *left > 0) {
-                if let Some(range) = rate.and_then(|rate| rate.time_left(left as f64, None)) {
-                    stage.left_seconds = Some(range);
-                    stage.estimate_from = Some(EstimateFrom::Recent);
-                } else if let Some(range) = earlier_estimate(&stage.name, earlier, Some(left)) {
-                    stage.left_seconds = Some(range);
-                    stage.estimate_from = Some(EstimateFrom::EarlierRuns);
-                }
-            }
+            stage.left_seconds = left
+                .filter(|left| *left > 0)
+                .and_then(|left| rate?.time_left(left as f64, None));
         }
         let children: Vec<Arc<Cell>> = state.children.clone();
         let plan = state.plan.clone();
         drop(state);
-        stage.children = children
-            .iter()
-            .map(|child| child.report(now, earlier))
-            .collect();
-        stage.children.extend(plan.into_iter().map(|name| {
-            let left_seconds = earlier_estimate(&name, earlier, None);
-            Stage {
-                estimate_from: left_seconds.map(|_| EstimateFrom::EarlierRuns),
-                left_seconds,
-                ..Stage::to_come(name)
-            }
-        }));
+        stage.children = children.iter().map(|child| child.report(now)).collect();
+        stage.children.extend(plan.into_iter().map(Stage::to_come));
         stage
     }
 }
@@ -448,37 +377,9 @@ impl Stage {
             per_second: None,
             rate_seconds: None,
             left_seconds: None,
-            estimate_from: None,
             children: Vec::new(),
         }
     }
-}
-
-/// Seconds left judging by the last earlier runs of `name`: from their
-/// rates when `left` is known, from their durations for a stage to come.
-/// One figure when they agree within a fifth.
-fn earlier_estimate(name: &str, earlier: &[StageRun], left: Option<u64>) -> Option<[u64; 2]> {
-    let mut runs: Vec<&StageRun> = earlier
-        .iter()
-        .filter(|run| run.name == name && run.seconds > 0. && run.done > 0)
-        .collect();
-    runs.sort_by_key(|run| std::cmp::Reverse(run.ended_at));
-    runs.truncate(EARLIER_RUNS);
-    let mut seconds: Vec<f64> = runs
-        .iter()
-        .map(|run| match left {
-            Some(left) => left as f64 * run.seconds / run.done as f64,
-            None => run.seconds,
-        })
-        .collect();
-    seconds.sort_by(f64::total_cmp);
-    let (soonest, latest) = (*seconds.first()?, *seconds.last()?);
-    let median = seconds[seconds.len() / 2];
-    Some(if latest <= soonest * (1. + STEADY_WITHIN) {
-        [median.ceil() as u64; 2]
-    } else {
-        [soonest.ceil() as u64, latest.ceil() as u64]
-    })
 }
 
 fn progress_words(state: &State, rate: Option<f64>) -> String {

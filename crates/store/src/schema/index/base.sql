@@ -24,17 +24,3 @@ CREATE TABLE input_key (
   origin        TEXT NOT NULL DEFAULT '',    -- the parser declaration used for this input
   route         TEXT NOT NULL DEFAULT 'live'
 ) STRICT;
-
--- One finished run of a named stage of long work (catch-up, a rebuild stage,
--- search filling): how much it did in how long, for estimates of the next
--- run. The last 20 per name are kept; a whole rebuild copies the rows from
--- the installed index into the new one before install.
-CREATE TABLE stage_run (
-  id                INTEGER PRIMARY KEY,
-  name              TEXT NOT NULL,
-  unit              TEXT NOT NULL,           -- files | bytes | sessions | texts | records | indexes
-  done              INTEGER NOT NULL CHECK (done >= 0),
-  seconds           REAL NOT NULL CHECK (seconds >= 0),
-  ended_at          INTEGER NOT NULL
-) STRICT;
-CREATE INDEX stage_run_name ON stage_run(name, ended_at DESC);

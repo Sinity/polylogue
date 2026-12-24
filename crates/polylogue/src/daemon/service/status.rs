@@ -32,7 +32,7 @@ struct Snapshot {
     /// The writer's commit count loaded before its reader opened: the
     /// snapshot shows at least those commits.
     commits_read: u64,
-    missing_context: Option<crate::protocol::status::MissingContext>,
+    missing_context: Result<crate::protocol::status::MissingContext, String>,
     store: Result<polylogue_store::Status, String>,
     notices: Result<crate::protocol::status::Notices, String>,
     running: Result<polylogue_store::RunningCandidates, String>,
@@ -86,7 +86,8 @@ impl Snapshot {
         };
         let files = reader.file_counts(&contracts).map_err(text);
         restart();
-        let missing_context = crate::hook::missing_context(reader).ok();
+        let missing_context =
+            crate::hook::missing_context(reader).map_err(|error| error.to_string());
         restart();
         let store = reader.status().map_err(text);
         restart();
@@ -219,8 +220,7 @@ impl Default for StatusSnapshot {
 impl StatusSnapshot {
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap. The finished stages go to `stage_run`, and the stored runs come back for
-    /// estimates.
+    /// the swap.
     pub(crate) fn refresh(
         &self,
         d: &Daemon,
@@ -229,13 +229,6 @@ impl StatusSnapshot {
     ) {
         let started = std::time::Instant::now();
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
-        let runs = polylogue_store::activity::take_finished_runs();
-        if !runs.is_empty() {
-            d.writer().record_stage_runs(runs);
-        }
-        if let Ok(runs) = reader.stage_runs() {
-            polylogue_store::activity::set_earlier_runs(runs);
-        }
         {
             let store = snapshot.store.as_ref().ok();
             let mut progress = self.progress.locked();
@@ -573,7 +566,13 @@ fn compose(
             ));
         }
     }
-    let index = d.archive.index_status(&d.writer()).ok();
+    let index = match d.archive.index_status(&d.writer()) {
+        Ok(index) => Some(index),
+        Err(error) => {
+            problems.push(format!("the installed index: {error}"));
+            None
+        }
+    };
     if let Some(error) = &vectors_error {
         problems.push(format!("vector counts: {error}"));
     }
@@ -790,7 +789,10 @@ fn fill_from_snapshot(
             }
         }
     });
-    status.session_starts_without_context = snapshot.missing_context.clone();
+    match &snapshot.missing_context {
+        Ok(missing) => status.session_starts_without_context = Some(missing.clone()),
+        Err(error) => problems.push(format!("sessions started without context: {error}")),
+    }
 }
 
 /// Adds the threads, slow reads and slow statements to `status`, with each worker's

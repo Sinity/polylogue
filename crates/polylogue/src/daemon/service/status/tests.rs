@@ -960,7 +960,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
         panic!("expected an unavailable source observation: {reply:?}");
     };
     assert_eq!(value["caught_up"], true, "{value}");
-    assert_eq!(value["store"]["inputs"], 0);
+    assert_eq!(value["store"]["stored_bytes"], 0);
     assert!(value.get("totals_error").is_none());
     assert_eq!(value["sources"]["walks"]["state"], "unavailable");
     assert!(
@@ -1186,7 +1186,6 @@ fn stage(name: &str, ended: bool) -> polylogue_store::activity::Stage {
         per_second: None,
         rate_seconds: None,
         left_seconds: None,
-        estimate_from: None,
         children: Vec::new(),
     }
 }

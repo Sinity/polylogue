@@ -11,7 +11,7 @@ use command_surface::TextStyle;
 use polylogue_model::missing::{stages, time_left};
 use polylogue_render::terminal::escape as clean;
 use polylogue_render::{count_words, duration};
-use polylogue_store::activity::{EstimateFrom, Stage, Unit};
+use polylogue_store::activity::{Stage, Unit};
 use polylogue_store::log::Priority;
 use polylogue_store::read::FileState;
 
@@ -349,13 +349,10 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
         if let Some(rate) = stage.per_second.filter(|rate| *rate > 0.) {
             parts.push(rate_words(rate, unit));
         }
-        parts.push(match (stage.left_seconds, stage.estimate_from) {
-            (Some(left), Some(EstimateFrom::EarlierRuns)) => {
-                format!("{}, judging by earlier runs", time_left(left))
-            }
-            (Some(left), _) => view.bold(&time_left(left)),
-            (None, _) if stage.total.is_none() => "total not known yet".into(),
-            (None, _) if stage.rate_seconds.is_none_or(|seconds| seconds < 60.) => {
+        parts.push(match stage.left_seconds {
+            Some(left) => view.bold(&time_left(left)),
+            None if stage.total.is_none() => "total not known yet".into(),
+            None if stage.rate_seconds.is_none_or(|seconds| seconds < 60.) => {
                 let started = stage
                     .started
                     .map_or(0, |at| view.now_ms.saturating_sub(at.unix_ms()));
@@ -367,7 +364,7 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
                     )
                 )
             }
-            (None, _) => "rate varying, no estimate".into(),
+            None => "rate varying, no estimate".into(),
         });
     }
     let counts = parts.join(" · ");
@@ -382,8 +379,7 @@ fn progress_line(stage: &Stage, view: &View<'_>, bar: bool) -> Option<String> {
 }
 
 /// The stages inside one: finished with their time and count, the running
-/// one with its count and time left, those to come with an estimate from
-/// earlier runs; then the whole when every part has an estimate.
+/// one with its count and time left, those to come by name.
 fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
     if stage.children.is_empty() {
         return Vec::new();
@@ -395,7 +391,6 @@ fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
         .max()
         .unwrap_or(0);
     let mut lines = Vec::new();
-    let mut whole = Some([0_u64, 0]);
     for child in &stage.children {
         let name = format!("{:<width$}", clean(&child.name));
         if child.ended.is_some() {
@@ -406,16 +401,8 @@ fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
             ));
             continue;
         }
-        match (whole, child.left_seconds) {
-            (Some([soonest, latest]), Some([s, l])) => whole = Some([soonest + s, latest + l]),
-            _ => whole = None,
-        }
         if child.started.is_none() {
-            let estimate = child
-                .left_seconds
-                .map(|left| format!("  {}, judging by earlier runs", about(left)))
-                .unwrap_or_default();
-            lines.push(view.dim(&format!("· {name}{estimate}")));
+            lines.push(view.dim(&format!("· {name}")));
         } else {
             let since = child
                 .started
@@ -437,15 +424,7 @@ fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
             ));
         }
     }
-    if let Some(left) = whole.filter(|[_, latest]| *latest > 0) {
-        lines.push(format!("whole: {}", time_left(left)));
-    }
     lines
-}
-
-/// A duration as an estimate without "left": `about 6 min`, `5 to 9 min`.
-fn about(left: [u64; 2]) -> String {
-    time_left(left).trim_end_matches(" left").to_owned()
 }
 
 fn rate_words(rate: f64, unit: Unit) -> String {
@@ -671,7 +650,11 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
     let mut lines = Vec::new();
     let mut first = format!("{} stored", count_words(stored));
     if let Some(store) = &status.store {
-        first.push_str(&format!(" ({})", bytes(store.stored_bytes)));
+        first.push_str(&format!(
+            " ({}, {} on disk)",
+            bytes(store.stored_bytes),
+            bytes(store.disk_bytes)
+        ));
     }
     if files.counting {
         first.push_str(&view.dim(" · still being counted"));

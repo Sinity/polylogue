@@ -6,7 +6,7 @@ use crate::protocol::status::{
 };
 use polylogue_model::Timestamp;
 use polylogue_model::missing::{Missing, MissingKind};
-use polylogue_store::activity::{EstimateFrom, Stage, Unit};
+use polylogue_store::activity::{Stage, Unit};
 use polylogue_store::log::Record;
 use polylogue_store::read::{FileCount, FileCounts, FileState, SideFiles};
 
@@ -120,7 +120,7 @@ fn answer() -> Answer {
     }
 }
 
-/// Archive figures with `sessions` sessions and 41.2 GiB stored.
+/// Archive figures with `sessions` sessions and 41.2 GiB stored in 8.6 GiB.
 fn store(
     sessions: u64,
     messages: u64,
@@ -135,6 +135,7 @@ fn store(
             tool_calls,
             documents,
             stored_bytes: 44_234_567_890,
+            disk_bytes: 9_234_567_890,
             ..Default::default()
         },
         ..Default::default()
@@ -172,7 +173,6 @@ fn stage(name: &str, unit: Unit, done: u64, total: u64, minutes: i64) -> Stage {
         per_second: None,
         rate_seconds: None,
         left_seconds: None,
-        estimate_from: None,
         children: Vec::new(),
     }
 }
@@ -182,7 +182,6 @@ fn rated(mut stage: Stage, per_second: f64, left: [u64; 2]) -> Stage {
     stage.per_second = Some(per_second);
     stage.rate_seconds = Some(300.);
     stage.left_seconds = Some(left);
-    stage.estimate_from = Some(EstimateFrom::Recent);
     stage
 }
 
@@ -316,7 +315,7 @@ polylogue  ✓ up to date · checked 13:58, nothing new
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
            search ready
 
-FILES      147,391 stored (41.2 GiB)
+FILES      147,391 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 112,592 files parsed
            1 partly read, waiting for a trailing record
            34,100 side files, kept beside their sessions (30,402 linked to one):
@@ -408,7 +407,7 @@ ARCHIVE    11,980 sessions so far · 1.24M messages · 270,114 tool calls · 2,0
            titles and counts pending for 9,400 sessions
            search filling · 210,000 entries pending
 
-FILES      147,392 stored (41.2 GiB)
+FILES      147,392 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 147,392 files parsed · 34,800 pending
 "
     );
@@ -525,8 +524,7 @@ PROBLEMS   ⚠ parsing stored files: no progress for 14 min
 }
 
 /// Before a snapshot is read the headline says since when; the stages to
-/// come of a running one carry estimates from earlier runs, and the count
-/// from before the restart is a note.
+/// come of a running one are named.
 #[test]
 fn a_reply_without_figures_and_stages_to_come() {
     let mut status = answer();
@@ -545,8 +543,6 @@ fn a_reply_without_figures_and_stages_to_come() {
     to_come.unit = None;
     to_come.total = None;
     to_come.started = None;
-    to_come.left_seconds = Some([60, 60]);
-    to_come.estimate_from = Some(EstimateFrom::EarlierRuns);
     opening.children = vec![done, to_come];
     status.work = vec![opening];
     assert_eq!(
@@ -557,8 +553,7 @@ polylogue  ◐ figures not read yet since the daemon started
 
 NOW        opening
            ✓ opening the index    in 2s
-           · starting the writer  about 1 min, judging by earlier runs
-           whole: about 1 min left
+           · starting the writer
 "
     );
 }
