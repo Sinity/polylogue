@@ -473,6 +473,35 @@ fn event_session(
     event_session::session_for(purpose, harness, root, payload["agent_id"].as_str())
 }
 
+/// Who composed a prompt no person typed. A harness hands its hooks such
+/// messages as prompts too, and says nowhere but in the text whose they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposedBy {
+    /// A notice of the harness: a background task ended.
+    Harness,
+    /// Another agent's message.
+    Agent,
+}
+
+/// Who composed `prompt`, by how it opens; `None` for a person's.
+fn composed_by(prompt: &str) -> Option<ComposedBy> {
+    const OPENINGS: [(&str, ComposedBy); 5] = [
+        ("<task-notification>", ComposedBy::Harness),
+        ("<cross-session-message", ComposedBy::Agent),
+        ("<agent-message", ComposedBy::Agent),
+        ("<teammate-message", ComposedBy::Agent),
+        ("Another Claude session sent a message", ComposedBy::Agent),
+    ];
+    let prompt = prompt.trim_start();
+    if let Some(author) = handed_over::author(prompt) {
+        return (author != "operator").then_some(ComposedBy::Agent);
+    }
+    OPENINGS
+        .iter()
+        .find(|(opening, _)| prompt.starts_with(opening))
+        .map(|(_, by)| *by)
+}
+
 /// Session references and prefixes pasted into a prompt, in given order.
 fn pasted_sessions(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -955,7 +984,13 @@ fn prompt_context(
     startup: &Startup,
     until: Instant,
 ) -> Option<Context> {
-    let sessions = pasted_sessions(prompt);
+    // The IDs in a composed message are its envelope's: the sender, the
+    // task, a file of output. Nobody pasted them to have them briefed.
+    let sessions = match composed_by(prompt) {
+        Some(ComposedBy::Harness) => return None,
+        Some(ComposedBy::Agent) => Vec::new(),
+        None => pasted_sessions(prompt),
+    };
     if !sessions.is_empty() {
         return context(
             startup,
