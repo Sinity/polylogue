@@ -316,6 +316,21 @@ pub(crate) fn refilling(conn: &Connection) -> Result<bool> {
     )
 }
 
+/// Whether a waiting text is the first of its session, which no search
+/// finds until it is taken in. For a queue of bounded length.
+pub(crate) fn new_session_waits(conn: &Connection) -> Result<bool> {
+    conn.scalar(
+        "SELECT EXISTS (SELECT 1 FROM main.prose_pending p
+             JOIN main.block b ON b.pk = p.owner / 2
+             JOIN main.message m ON m.pk = b.message_pk
+             WHERE p.owner % 2 = 0 AND NOT EXISTS (
+                 SELECT 1 FROM main.message o JOIN main.block e ON e.message_pk = o.pk
+                 WHERE o.session_pk = m.session_pk AND o.session_order < m.session_order
+                   AND e.text_id IS NOT NULL))",
+        [],
+    )
+}
+
 /// The caller holds the directory exclusively, before the writer pins it.
 /// Keep the selected files and retire only superseded search sets.
 pub(crate) fn sweep(index: &Connection, directory: &Path) -> Result<()> {

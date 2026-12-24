@@ -473,8 +473,8 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
     let command_surface::Outcome::Degraded { value, missing } = combined.outcome else {
         panic!("{combined:?}");
     };
-    // The headline counts what was added to the reply after it was
-    // composed: its reasons, then its notes.
+    // The headline counts the reasons added to the reply after it was
+    // composed. A note is no problem.
     assert_eq!(
         value.headline,
         crate::protocol::status::Headline {
@@ -483,9 +483,8 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
             problems: vec![
                 "awaiting source confirmation".into(),
                 "synthetic storage problem".into(),
-                "synthetic runtime note".into(),
             ],
-            line: "awaiting source confirmation (+2 more)".into(),
+            line: "awaiting source confirmation (+1 more)".into(),
         }
     );
     assert_eq!(

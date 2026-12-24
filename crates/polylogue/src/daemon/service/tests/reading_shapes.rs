@@ -369,7 +369,9 @@ fn the_last_page_follows_what_the_session_appends() {
         .write_all(user("c2", "cont", "2026-03-01T11:00:05Z", "appended question").as_bytes())
         .unwrap();
 
-    // Another input's commit can advance status before this message is indexed.
+    // Another input's commit can advance status before this message is
+    // indexed, and a wait that began before the line was stored does not
+    // wait for it.
     let session = polylogue_model::SessionId::parse("claude-code:cont").unwrap();
     let message = polylogue_model::MessageId::parse("claude-code:c2").unwrap();
     loop {
@@ -378,10 +380,7 @@ fn the_last_page_follows_what_the_session_appends() {
             after_changes: Some(changes),
             ..StatusArguments::default()
         });
-        assert!(
-            current.caught_up && current.changes > changes,
-            "{current:?}"
-        );
+        assert!(current.changes > changes, "{current:?}");
         changes = current.changes;
 
         let reader = d.daemon.reads.reader().unwrap();

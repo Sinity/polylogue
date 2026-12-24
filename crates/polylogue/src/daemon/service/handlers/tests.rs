@@ -51,7 +51,7 @@ fn drive_that_was_never_set_up_is_not_mentioned() {
     let answer = crate::test_daemon::call(&daemon.daemon, "status", json!({}));
     assert!(answer.envelope.notes.is_empty(), "{answer:?}");
     let status = crate::test_answers::ok(answer);
-    assert_eq!(status["headline"]["problems"], json!([]), "{status}");
+    assert!(status["headline"].get("problems").is_none(), "{status}");
     assert!(daemon.daemon.status.get().last_report.errors.is_empty());
 }
 

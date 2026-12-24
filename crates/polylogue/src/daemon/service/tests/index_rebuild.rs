@@ -230,7 +230,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     fill_ended(&d);
     fault::clear();
     let done = status(&d);
-    assert_eq!(done["headline"]["state"], "problem", "{done}");
+    assert_eq!(done["headline"]["state"], "up_to_date", "{done}");
     assert!(
         !done["headline"]["words"]
             .as_str()

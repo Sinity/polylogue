@@ -183,8 +183,12 @@ impl Reader<'_> {
             [],
         )?;
         if texts > 0 {
+            // A queue past the bound is not looked through in every reply.
+            let gap = more
+                || crate::search::files::refilling(conn)?
+                || crate::search::files::new_session_waits(conn)?;
             missing.push(Missing {
-                only_new_lines: !crate::search::files::refilling(conn)?,
+                only_new_lines: !gap,
                 ..Missing::counted(MissingKind::SearchText, texts, more)
             });
         }

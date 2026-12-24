@@ -1160,8 +1160,17 @@ fn figures_due_for_a_new_line_leave_the_listing_ok_with_a_note() {
         .unwrap()
         .write_all(grown.as_bytes())
         .unwrap();
-    // The thread takes a session only once it has been quiet, as a reply does.
     pause.wait().unwrap();
+    // A reply counts the figures as due once the session has been quiet.
+    let due = || {
+        let reader = d.daemon.reads.reader().unwrap();
+        let missing = reader.missing(&polylogue_engine::parser_contracts(), None);
+        let kind = polylogue_model::missing::MissingKind::SessionDetails;
+        missing.unwrap().iter().any(|item| item.kind == kind)
+    };
+    while !due() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let listed = line(&d, "grown", json!({"selection":"sessions"}));
     let notes: Vec<_> = crate::protocol::notes(&listed).cloned().collect();
     crate::test_answers::ok(listed);
