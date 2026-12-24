@@ -361,8 +361,8 @@ fn path_under_agrees_in_every_read() {
     assert_eq!(
         counts,
         [
-            (Some("b".into()), 3),
             (None, 1),
+            (Some("b".into()), 3),
             (Some("root:root".into()), 1)
         ]
     );

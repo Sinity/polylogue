@@ -526,28 +526,10 @@ impl Reader<'_> {
             Err(error) => return Err(error),
         };
         let mut row = None;
-        if fields == SESSION_RESPONSE_FIELDS {
-            // Use the same reference population as individual fields,
-            // including sessions that only have recorded events.
-            let keys = self.query_keys(prepared.program())?;
-            if let Some(&pk) = keys.first() {
-                row = self
-                    .query(
-                        &crate::query::fields::session_responses(),
-                        &[SqlValue::Int(pk)],
-                    )?
-                    .pop();
-                if let Some(row) = &mut row {
-                    crate::query::execute::present(prepared.program(), row)?;
-                }
-            }
-            prepared.scope.check()?;
-        } else {
-            self.visit_query_values(prepared.program(), |value| {
-                row = Some(value);
-                Ok::<_, StoreError>(ControlFlow::Break(()))
-            })?;
-        }
+        self.visit_query_values(prepared.program(), |value| {
+            row = Some(value);
+            Ok::<_, StoreError>(ControlFlow::Break(()))
+        })?;
         let Some(row) = row else {
             return Ok(Vec::new());
         };

@@ -147,6 +147,16 @@
       ]
     }
   ],
+  "directories": [
+    {
+      "path": "/home/op/morrow",
+      "at": "2026-10-01T07:00:00Z",
+      "until": "2026-10-01T07:42:00Z",
+      "was": {
+        "inside": {}
+      }
+    }
+  ],
   "counts": {
     "records": 13,
     "used": {

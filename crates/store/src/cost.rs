@@ -50,7 +50,8 @@ pub(crate) use cost_sql;
 pub(crate) const COST: &str = cost_sql!();
 
 /// The cost in pico-USD of the message row aliased `m`, exact: a sum of
-/// them is rounded once, by `pl_nusd`.
+/// them is rounded once, by `pl_nusd`. A sum above 9 million dollars does
+/// not fit and is refused.
 pub(crate) const EXACT_COST: &str = "pl_cost_pico(m.model,m.at,m.input_tokens,m.output_tokens,m.cache_read_tokens,\
      m.cache_write_tokens,m.reasoning_tokens,m.cache_write_long_tokens,m.service_tier,m.speed,NULL)";
 

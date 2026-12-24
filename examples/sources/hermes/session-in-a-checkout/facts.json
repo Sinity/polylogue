@@ -6,7 +6,7 @@
       "title": "Native title",
       "messages": [
         {
-          "id": "hermes:s@profile-test:1",
+          "id": "hermes:s@profile-test:~bb7d8f22919a5656d7e9c0ac6d233de3af3720d5fa4af07c200d120048d39672-0",
           "role": "user",
           "at": "2026-03-01T10:00:01Z",
           "parent": null,

@@ -843,6 +843,7 @@ mod tests {
             "occurrences withdrawn by their copy declaration",
         ),
         ("document_block", "a shown document's blocks"),
+        ("session_tokens", "`input` counts input tokens"),
         (
             "side_file",
             "a file beside an origin's sessions, by the input observed at its path",

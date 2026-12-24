@@ -75,7 +75,8 @@ fn figures(w: &WriterArchive) -> Json {
     };
     let program = crate::query::compile("sessions", &options).unwrap();
     let pool = w.reads().unwrap();
-    let rows = pool.reader().unwrap().query_rows(&program).unwrap();
+    let mut rows = pool.reader().unwrap().query_rows(&program).unwrap();
+    crate::query::execute::present(&program, &mut rows[0]).unwrap();
     json!({
         "cost": rows[0]["cost"],
         "unpriced": rows[0]["unpriced_responses"],
