@@ -1437,6 +1437,46 @@ fn both_plans_of_a_ranked_selection_give_the_same_pages() {
     }
 }
 
+/// A session ranks by the best text of its whole family, so its page too
+/// can be read from the best texts: families of three, a child and the
+/// child's own child, whose best text may be anywhere in them.
+#[test]
+fn both_plans_rank_sessions_by_the_best_text_of_their_family() {
+    let mut f = equivalence_archive(60);
+    let id = |n: usize| format!("claude-code:many-{n}");
+    let links = (0..60)
+        .filter(|n| n % 3 != 0)
+        .map(|n| crate::fixture::writer::link(polylogue_model::LinkKind::Spawn, &id(n - 1), &id(n)))
+        .collect();
+    f.write_output(
+        "input-links",
+        "claude-code",
+        "/p/links",
+        polylogue_model::Output {
+            links,
+            ..Default::default()
+        },
+        1,
+    );
+    for (text, answered) in [
+        ("sessions where similar:\"near\"", 20),
+        ("sessions where similar:\"near\" | first 11", 11),
+    ] {
+        let (whole, scored) = every_page(&f, text, 1 << 40);
+        assert!(!scored, "{text}");
+        assert_eq!(whole.len(), answered, "{text}: {whole:?}");
+        for from in [0, 179] {
+            let (best, by_texts) = every_page(&f, text, from);
+            assert!(by_texts, "{text} from {from}");
+            assert_eq!(best, whole, "{text} from {from}");
+        }
+        // The size that decides is that of the families' messages.
+        let (at_size, by_texts) = every_page(&f, text, 180);
+        assert!(!by_texts, "{text}");
+        assert_eq!(at_size, whole, "{text}");
+    }
+}
+
 /// A page read from the best texts answers only once its last row ranks
 /// above every text not taken: here the texts it took first, re-scored in
 /// f32, rank below texts it left out.
