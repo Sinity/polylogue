@@ -21,6 +21,8 @@
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
 //!   percentiles of the known values; a `p` outside 0 to 100 is refused;
+//! - `pl_median(x)`: the median of the known values, the mean of the middle
+//!   two of an even number, also over a moving window;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);

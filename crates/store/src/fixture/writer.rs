@@ -3,14 +3,16 @@
 //! parser's output and reads back the rows. Its synthetic record bytes use
 //! the production source store; no provider file or parser is involved.
 
+use crate::blobs::Change;
 use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
-use crate::writer::{Batch, InputKey, Observation, ParsePart};
-use crate::{Archive, ReadPool, Writer};
+use crate::writer::{Batch, InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
+use crate::{Archive, ReadPool, StoreError, Writer};
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
-    Output, PromptKind, RecordCounts, RecordOutcome, Role, Session, SessionId, SessionKind,
+    Output, PromptKind, RecordCounts, RecordOutcome, Role, Route, Session, SessionId, SessionKind,
     Timestamp, ToolAction, ToolOutcome, Usage,
 };
+use std::sync::mpsc::sync_channel;
 
 /// An archive in a temporary directory with its writer running.
 pub struct WriterArchive {
@@ -78,6 +80,118 @@ pub fn message_in(session: &str, id: &str, role: Role, at: i64, blocks: Vec<Bloc
         duration_ms: None,
         production: Default::default(),
         attrs: Default::default(),
+    }
+}
+
+/// A message of `claude-code:<session>` holding one text, at one second.
+pub fn text_message(
+    id: &str,
+    session: &str,
+    role: Role,
+    text: &str,
+    stop: Option<&str>,
+) -> Message {
+    Message {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        id: MessageId::parse(&format!("claude-code:{id}")).unwrap(),
+        session: sid(session),
+        parent: None,
+        role,
+        at: Timestamp::from_unix_ms(1_000),
+        model: None,
+        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+        blocks: vec![Block::Text { text: text.into() }],
+        usage: Usage::default(),
+        stop_reason: stop.map(Into::into),
+        reported_cost_usd: None,
+        duration_ms: None,
+        production: Default::default(),
+        attrs: Default::default(),
+    }
+}
+
+/// The counts of `n` user records, all used.
+pub fn counts(n: u64) -> RecordCounts {
+    let mut a = RecordCounts {
+        records: n,
+        ..RecordCounts::default()
+    };
+    for _ in 0..n {
+        a.add("user", &RecordOutcome::Used);
+    }
+    a
+}
+
+/// One parse step of `input`: the 100 bytes from `start` on, stating `rows`
+/// and these sessions.
+pub fn batch(
+    input: &str,
+    route: Route,
+    start: u64,
+    rows: Vec<MessageRow>,
+    sessions: &[&str],
+) -> Batch {
+    let n = rows.len() as u64;
+    Batch {
+        input: InputKey {
+            id: input.into(),
+            format: "claude-code".into(),
+            route,
+        },
+        change: if start == 0 {
+            Change::First
+        } else {
+            Change::Appended { from: start }
+        },
+        observation: Some(Observation {
+            machine: "m".into(),
+            host: "h".into(),
+            path: format!("/p/{input}"),
+            path_bytes: format!("/p/{input}").into_bytes(),
+            facts: None,
+            seen_at_ms: 1,
+            import: None,
+            container: None,
+            database: None,
+        }),
+        continues: false,
+        new_blob: None,
+        blobs: vec![],
+        length: start + 100,
+        parse: vec![{
+            let mut step = ParsePart::new(
+                Output {
+                    sessions: sessions
+                        .iter()
+                        .map(|s| Session::new(sid(s), SessionKind::Main))
+                        .collect(),
+                    messages: rows,
+                    ..Output::default()
+                },
+                counts(n),
+                start..start + 100,
+                true,
+            );
+            step.parse_version = "synthetic=1".into();
+            step
+        }],
+        capture_read: None,
+        release: InFlight::default(),
+    }
+}
+
+/// `message` as the record at `offset` states it.
+pub fn row(offset: u64, message: Message) -> MessageRow {
+    MessageRow {
+        response: None,
+        page_text: false,
+        id_kind: polylogue_model::IdKind::Native,
+        offset,
+        end: offset,
+        message,
+        attributes: Default::default(),
     }
 }
 
@@ -376,7 +490,6 @@ impl WriterArchive {
     }
 
     /// An archive whose empty index nobody reads until its fill ends.
-    #[cfg(test)]
     pub(crate) fn preparing() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
@@ -387,7 +500,6 @@ impl WriterArchive {
     }
 
     /// Stops the writer and goes on filling an index nobody reads.
-    #[cfg(test)]
     pub(crate) fn restart_preparing(&mut self) {
         self.writer.stop();
         self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
@@ -450,9 +562,40 @@ impl WriterArchive {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (Writer, Archive, crate::ArchiveLock, tempfile::TempDir) {
         (self.writer, self.archive, self._lock, self._dir)
+    }
+
+    /// Close every handle before changing the index, then take a fresh lock.
+    pub(crate) fn reopen_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
+        let (mut writer, archive, lock, dir) = self.into_parts();
+        writer.stop();
+        drop(writer);
+        let root = archive.root.clone();
+        let index = archive.paths.index_db();
+        let summary_work = archive.summary_work_kib();
+        let log = archive.index_log_limit();
+        let catalog = archive.state.prices.catalog.clone();
+        drop(archive);
+        drop(lock);
+        change(&index);
+        // Another test spawning a process can briefly inherit the lock
+        // until exec closes the descriptor.
+        let (archive, lock, _) = loop {
+            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
+                Err(StoreError::Locked { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                opened => break opened.unwrap(),
+            }
+        };
+        Self::start(
+            dir,
+            archive
+                .with_summary_work_kib(summary_work)
+                .with_index_log_limit(log),
+            lock,
+        )
     }
 
     fn source_reader(&self) -> crate::read::Reader<'_> {
@@ -699,6 +842,47 @@ impl WriterArchive {
                 Ok((stored, parse))
             })
             .collect()
+    }
+
+    pub(crate) fn commit_reading(
+        &self,
+        batch: Batch,
+        bytes: &[u8],
+    ) -> crate::Result<(StoredInput, Batch)> {
+        self.commit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
+            .pop()
+            .ok_or_else(|| StoreError::internal("no source receipt"))
+    }
+
+    /// Wait for this reading's own result. No implicit summary or search flush.
+    pub(crate) fn store_reading(
+        &self,
+        mut batch: Batch,
+        bytes: Option<&[u8]>,
+    ) -> crate::Result<StoredInput> {
+        let original = if let Some(bytes) = bytes {
+            let (stored, parse) = self.commit_reading(batch, bytes)?;
+            if parse.parse.is_empty() {
+                return Ok(stored);
+            }
+            batch = parse;
+            Some(stored)
+        } else {
+            assert!(matches!(batch.change, Change::Reparse { .. }));
+            batch.observation = None;
+            None
+        };
+        let committed = self
+            .writer
+            .store_group(vec![PreparedBatch::new(batch, vec![])])?
+            .pop()
+            .expect("one reading")?;
+        Ok(original.unwrap_or(committed.stored))
+    }
+
+    /// Return the parse at the raw acknowledgment boundary, before queueing it.
+    pub(crate) fn commit_source(&self, batch: Batch, bytes: &[u8]) -> crate::Result<Batch> {
+        self.commit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 
     fn commit_inputs(&self, batches: impl IntoIterator<Item = Batch>, derive: bool) {
@@ -1278,5 +1462,22 @@ pub fn hook_event(session: &str, kind: &str, at: i64) -> polylogue_model::Event 
         after: None,
         range: None,
         data: serde_json::json!({}),
+    }
+}
+
+impl WriterSender {
+    /// Replaces one chain's parsed rows in one index transaction and waits
+    /// for its commit, as a replacement's `end` does.
+    pub(crate) fn replace_chain(
+        &self,
+        input: InputKey,
+        chain: i64,
+        length: u64,
+        parse: Replacement,
+    ) -> crate::Result<u64> {
+        let (reply, wait) = sync_channel(1);
+        self.send_chain(input, chain, length, parse, reply)?;
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
     }
 }

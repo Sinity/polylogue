@@ -36,7 +36,7 @@ fn measures_on_a_fresh_reader_see_current_tags_without_a_preceding_query() {
         let reader = pool.reader().unwrap();
         let selection = reader.prepare_query_selection(query, &options).unwrap();
         reader
-            .with_selection(&selection, None, |program| {
+            .with_selection(&selection, |program| {
                 run(&reader, program, Default::default())
             })
             .unwrap()

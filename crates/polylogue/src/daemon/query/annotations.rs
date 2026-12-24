@@ -68,7 +68,7 @@ pub(crate) fn ids(
     (|| -> Result<(), crate::daemon::Failure> {
         let options = super::execution_options(reader, &ask, 0)?;
         let prepared = reader.prepare_query_selection(&text, &options)?;
-        reader.visit_query_values(prepared.program(), None, |row| {
+        reader.visit_query_values(prepared.program(), |row| {
             if let (Some(root), Some(id)) = (row["root"].as_str(), row["id"].as_str()) {
                 ids.push(RevisionReference::exact(root.to_owned(), id.to_owned()));
             }

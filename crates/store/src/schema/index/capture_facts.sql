@@ -15,7 +15,7 @@ CREATE TABLE catch_up_order (
   format            TEXT NOT NULL,
   observed_at       INTEGER
 ) STRICT, WITHOUT ROWID;
--- The sweep's order (layout/ENGINE-LOOP.md): newest activity first, then input.
+-- The sweep's order: newest activity first, then input.
 CREATE INDEX catch_up_order_by_activity ON catch_up_order(observed_at DESC, input);
 
 -- One side file linked to the session it belongs to: a file of an origin read

@@ -220,7 +220,8 @@ fn fields_choose_the_columns() {
     )
     .unwrap();
     let names: Vec<&str> = p.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["id", "cost", "repo"]);
+    // A cost brings along how many responses it leaves out.
+    assert_eq!(names, ["id", "cost", "repo", "unpriced_responses"]);
 }
 
 #[test]

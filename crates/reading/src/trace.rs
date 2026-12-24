@@ -77,16 +77,12 @@ fn trace_header(
     request: &ReadRequest,
     compiled: &CompiledTarget<'_>,
     mut header: ReadHeader,
-    near: Option<&NearFn<'_>>,
 ) -> Result<ReadHeader, Error> {
     let target = compiled
         .selection
         .direct_target()
         .ok_or_else(|| Error::internal("trace has no concrete message selection"))?;
-    if !compiled
-        .selection
-        .contains(reader, &target.reference(), near)?
-    {
+    if !compiled.selection.contains(reader, &target.reference())? {
         return Err(Error::not_found(&request.target));
     }
     header.target = request.target.clone();
@@ -109,9 +105,9 @@ pub(super) fn page(
         services,
         operation,
         &reading,
-        |compiled, mut snapshot, header, near| {
+        |compiled, mut snapshot, header| {
             snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header, near)?;
+            let header = trace_header(reader, request, compiled, header)?;
             let page = rows_page(
                 reader,
                 services,
@@ -122,7 +118,6 @@ pub(super) fn page(
                 snapshot,
                 header,
                 digest,
-                None,
                 None,
                 ReadFooter::default(),
             )?;
@@ -149,9 +144,9 @@ pub(super) fn stream(
         services,
         operation,
         &reading,
-        |compiled, mut snapshot, header, near| {
+        |compiled, mut snapshot, header| {
             snapshot.selector.clone_from(&request.target);
-            let header = trace_header(reader, request, compiled, header, near)?;
+            let header = trace_header(reader, request, compiled, header)?;
             rows_stream(
                 operation,
                 reader,
@@ -161,7 +156,6 @@ pub(super) fn stream(
                 &rows::Rows::Object(&record, ReadRecordKind::Presentation),
                 snapshot,
                 header,
-                None,
                 None,
                 ReadFooter::default(),
                 output,

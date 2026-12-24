@@ -8,21 +8,28 @@ use shared_signals::{
 };
 use std::collections::BTreeSet;
 
+/// The rule that reads the daemon's own state instead of the archive.
+pub(super) const CAPTURE_STALLED: &str = "capture stalled";
+
 pub(super) fn defaults() -> Vec<ActiveRule> {
     [
         (
             "agent waiting on you",
             "sessions where waiting:true",
             300_000,
+            false,
         ),
         (
             "brief lost",
             "deliveries where (event:session_brief OR event:search_brief) outcome:not_sent",
             0,
+            false,
         ),
+        // The check that finds a stall has waited its ten minutes.
+        (CAPTURE_STALLED, "status", 0, true),
     ]
     .into_iter()
-    .map(|(name, query, delay)| ActiveRule {
+    .map(|(name, query, delay, interrupt)| ActiveRule {
         version: RuleVersion {
             product: "polylogue".into(),
             id: format!("builtin:{name}"),
@@ -37,7 +44,7 @@ pub(super) fn defaults() -> Vec<ActiveRule> {
             deliver: Default::default(),
             target: None,
             command: None,
-            interrupt: false,
+            interrupt,
             quiet_hours: None,
             rate_limit: None,
             scope: None,
@@ -91,6 +98,64 @@ fn confirmed(
     })
 }
 
+/// The stall under way, or the last one's end: each is one occurrence, so
+/// each is told once.
+#[derive(Default)]
+pub(super) struct Stall {
+    running: Option<polylogue_model::Timestamp>,
+    ended: Option<(polylogue_model::Timestamp, polylogue_model::Timestamp)>,
+}
+
+impl Stall {
+    fn look(&mut self, d: &Daemon, now: polylogue_model::Timestamp) {
+        let running = d.status.get().capture_stalled.map(|stall| stall.since);
+        if running.is_none()
+            && let Some(since) = self.running
+        {
+            self.ended = Some((since, now));
+        }
+        if running.is_some() {
+            self.ended = None;
+        }
+        self.running = running;
+    }
+
+    fn evaluation(&self, evaluator: &Evaluator, active: &ActiveRule, at: i64) -> Evaluation {
+        let told = match (self.running, self.ended) {
+            (Some(since), _) => Some(format!("since {since}")),
+            (None, Some((since, until))) => Some(format!("ended: from {since} to {until}")),
+            (None, None) => None,
+        };
+        let rows = told
+            .into_iter()
+            .map(|words| {
+                let occurrence = Occurrence {
+                    id: format!("capture:{words}"),
+                    period: String::new(),
+                };
+                Row {
+                    observed: evaluator
+                        .observed_row(&active.version, &occurrence)
+                        .map_or(at, |old| old.observed),
+                    occurrence,
+                    reference: words,
+                    start: None,
+                    end: None,
+                    origin: Origin::Source,
+                    evidence: serde_json::Value::Null,
+                }
+            })
+            .collect();
+        Evaluation {
+            rule: active.version.clone(),
+            at,
+            complete: true,
+            rows,
+            value: None,
+        }
+    }
+}
+
 fn observe(
     reader: &Reader<'_>,
     context: &Arc<Context>,
@@ -108,69 +173,64 @@ fn observe(
     let mut seen = BTreeSet::new();
     let mut rows = Vec::new();
     let mut value = None;
-    reader.visit_occurrences(
-        &selection,
-        None,
-        true,
-        |_, row| -> Result<_, HeldNoticeBody> {
-            use std::ops::ControlFlow::Continue;
-            let target = row
-                .hit
-                .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
-            let reference = match target {
-                Some(Reference::Session(session)) => {
-                    Reference::Session(reader.logical_root(&session)?).to_string()
-                }
-                Some(Reference::Delivery(id)) => {
-                    if active.author != Author::Shipped
-                        || reader.delivery(&id)?.is_none_or(|(record, _)| {
-                            record.sender == polylogue_model::DeliverySender::Signal
-                        })
-                    {
-                        return Ok(Continue(()));
-                    }
-                    Reference::Delivery(id).to_string()
-                }
-                Some(reference) => reference.to_string(),
-                None => canonical_json::canonical_hash(
-                    "notice-row",
-                    row.identity
-                        .as_ref()
-                        .ok_or("notice result has no stable identity")?,
-                )
-                .map_err(|e| e.to_string())?
-                .to_hex()
-                .to_string(),
-            };
-            if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
-                || !seen.insert(reference.clone())
-            {
-                return Ok(Continue(()));
+    reader.visit_occurrences(&selection, true, |_, row| -> Result<_, HeldNoticeBody> {
+        use std::ops::ControlFlow::Continue;
+        let target = row
+            .hit
+            .or_else(|| polylogue_store::selection::row_reference(program, &row.values));
+        let reference = match target {
+            Some(Reference::Session(session)) => {
+                Reference::Session(reader.logical_root(&session)?).to_string()
             }
-            if rows.is_empty() && row.aggregates.len() == 1 {
-                value = row.aggregates.values().next().copied().flatten()
-            } else {
-                value = None
+            Some(Reference::Delivery(id)) => {
+                if active.author != Author::Shipped
+                    || reader.delivery(&id)?.is_none_or(|(record, _)| {
+                        record.sender == polylogue_model::DeliverySender::Signal
+                    })
+                {
+                    return Ok(Continue(()));
+                }
+                Reference::Delivery(id).to_string()
             }
-            let occurrence = Occurrence {
-                id: reference.clone(),
-                period: String::new(),
-            };
-            let observed = evaluator
-                .observed_row(&active.version, &occurrence)
-                .map_or(at, |old| old.observed);
-            rows.push(Row {
-                occurrence,
-                reference,
-                observed,
-                start: None,
-                end: None,
-                origin: Origin::Source,
-                evidence: row.values,
-            });
-            Ok(Continue(()))
-        },
-    )?;
+            Some(reference) => reference.to_string(),
+            None => canonical_json::canonical_hash(
+                "notice-row",
+                row.identity
+                    .as_ref()
+                    .ok_or("notice result has no stable identity")?,
+            )
+            .map_err(|e| e.to_string())?
+            .to_hex()
+            .to_string(),
+        };
+        if row.values.get("kind").and_then(|v| v.as_str()) == Some("injected_context")
+            || !seen.insert(reference.clone())
+        {
+            return Ok(Continue(()));
+        }
+        if rows.is_empty() && row.aggregates.len() == 1 {
+            value = row.aggregates.values().next().copied().flatten()
+        } else {
+            value = None
+        }
+        let occurrence = Occurrence {
+            id: reference.clone(),
+            period: String::new(),
+        };
+        let observed = evaluator
+            .observed_row(&active.version, &occurrence)
+            .map_or(at, |old| old.observed);
+        rows.push(Row {
+            occurrence,
+            reference,
+            observed,
+            start: None,
+            end: None,
+            origin: Origin::Source,
+            evidence: row.values,
+        });
+        Ok(Continue(()))
+    })?;
     Ok(Evaluation {
         rule: active.version.clone(),
         at,
@@ -219,6 +279,7 @@ pub(super) fn advance(
 pub(super) struct Worker {
     last: Option<polylogue_model::BlobHash>,
     empty: Option<Evaluator>,
+    stall: Stall,
 }
 
 fn next_due(checkpoint: &Checkpoint) -> Option<i64> {
@@ -343,7 +404,12 @@ impl Worker {
             shared_signals::effective_rules(&defaults, &authored).map_err(|e| e.to_string())?;
         let mut observations = vec![];
         let filling = reader.index_filling()?;
+        self.stall.look(d, context.clock.now.into());
         for active in effective.iter().filter(|r| r.rule.enabled) {
+            if active.author == Author::Shipped && active.rule.name == CAPTURE_STALLED {
+                observations.push(self.stall.evaluation(&checkpoint.evaluator, active, now));
+                continue;
+            }
             if filling {
                 held.push(held_rule(&active.version.id));
                 continue;

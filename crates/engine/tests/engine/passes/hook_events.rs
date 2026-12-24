@@ -7,7 +7,7 @@ use super::*;
 use polylogue_model::{
     BlobHash, Block, MessageId, Reference, Route,
     bundle::{
-        Counts, Flags, Format, Manifest, MessageRecord, ReadSnapshot, Record, SelectionProof,
+        BundleSelection, Counts, Flags, Format, Manifest, MessageRecord, ReadSnapshot, Record,
         SessionRecord, ShownBlocks,
     },
     injection::{InjectionEvidence, StatedHookField},
@@ -281,7 +281,7 @@ fn bundle_hook_fields_keep_sparse_ordinals_and_local_storage_across_replay() {
         let (mut engine, _lock) = home.engine(64 << 20);
         let manifest = Manifest::from_snapshot(
             ReadSnapshot {
-                selection: SelectionProof::fixed(vec![reference.clone()]).unwrap(),
+                selection: BundleSelection::fixed(vec![reference.clone()]).unwrap(),
                 selector: reference.to_string(),
                 execution: None,
                 ran_at: polylogue_model::Timestamp::from_unix_ms(1_767_225_600_000).unwrap(),

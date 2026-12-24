@@ -117,7 +117,6 @@ pub(crate) fn visit_rows(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
             ),
-            rendering.near,
             |row| {
                 current = Some(row);
                 Ok(ControlFlow::Break(()))
@@ -140,7 +139,6 @@ pub(crate) fn visit_rows(
         selection.visit(
             reader,
             polylogue_store::read::VisitFrom::Before(&row_position),
-            rendering.near,
             |row| {
                 ordinal = ordinal
                     .checked_add(1)
@@ -167,7 +165,6 @@ pub(crate) fn visit_rows(
                 polylogue_store::read::VisitFrom::First,
                 polylogue_store::read::VisitFrom::At,
             ),
-            rendering.near,
             |row| {
                 if first
                     && start
@@ -441,7 +438,6 @@ impl Walk<'_, '_, '_, '_> {
                     selection,
                     Some(&target),
                     options,
-                    rendering.near,
                     &session_messages,
                     source,
                 )

@@ -1267,7 +1267,7 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
         let mut first_position = None;
         let mut targets = Vec::new();
         reader
-            .visit_selection::<StoreError>(&prepared, VisitFrom::First, None, |row| {
+            .visit_selection::<StoreError>(&prepared, VisitFrom::First, |row| {
                 targets.push(row.target.unwrap().to_string());
                 first_position = Some(row.position);
                 Ok(ControlFlow::Break(()))
@@ -1278,7 +1278,6 @@ fn direct_and_projected_cwd_prefixes_match_path_components() {
             .visit_selection::<StoreError>(
                 &prepared,
                 VisitFrom::After(first_position.as_ref().unwrap()),
-                None,
                 |row| {
                     targets.push(row.target.unwrap().to_string());
                     Ok(ControlFlow::Continue(()))
@@ -1339,7 +1338,6 @@ fn grouped_references_keep_metadata_not_row_targets() {
             .visit_selection::<StoreError>(
                 &prepared,
                 polylogue_store::read::VisitFrom::First,
-                None,
                 |row| {
                     assert!(row.target.is_none(), "{text}");
                     assert!(
@@ -1401,17 +1399,17 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
     let fixture = written(vec![(session_of(session), messages)]);
     assert_eq!(
         rows(&fixture, "sessions | agg count(), sum(cost) as total"),
-        [json!({"count":1, "total":2, "unknown_cost":0, "partial_cost":1})]
+        [json!({"count":1, "total":2, "unknown_cost":0, "partial_cost":1, "unpriced_cost":1})]
     );
     for projection in ["", "| fields cost", "| fields cost as n | fields n as cost"] {
         assert_eq!(
             rows(&fixture, &format!("sessions {projection} | agg sum(cost)")),
-            [json!({"sum_cost":2, "unknown_cost":0, "partial_cost":1})]
+            [json!({"sum_cost":2, "unknown_cost":0, "partial_cost":1, "unpriced_cost":1})]
         );
     }
     assert_eq!(
         rows(&fixture, "sessions | fields cost as n | agg avg(n)"),
-        [json!({"avg_n":2, "unknown_n":0, "partial_n":1})]
+        [json!({"avg_n":2, "unknown_n":0, "partial_n":1, "unpriced_n":1})]
     );
     assert_eq!(
         rows(&fixture, "sessions | fields 3usd as cost | agg sum(cost)"),
@@ -1422,7 +1420,7 @@ fn unit_aggregates_keep_child_rows_and_unknowns() {
             &fixture,
             "messages where role:assistant | agg count(), sum(cost) as total"
         ),
-        [json!({"count":2, "total":2, "unknown_cost":1})]
+        [json!({"count":2, "total":2, "unknown_cost":1, "unpriced_cost":1})]
     );
     assert_eq!(
         rows(

@@ -448,7 +448,7 @@ enum Stale {
     SkipRow,
 }
 
-/// The caller owns the transaction. Insert each witnessed fact before
+/// The caller owns the transaction. Insert each fact before
 /// resolving the next statement, so skipped ordinals have no presence.
 fn accept(
     conn: &Connection,

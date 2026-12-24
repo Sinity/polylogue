@@ -21,7 +21,7 @@ fn all(reader: &Reader<'_>, selection: &str, options: &str) -> (Vec<Value>, Summ
         Some("SELECT pk AS _pk FROM session WHERE kind='main' AND has_transcript=1".into());
     let page = Page::default();
     reader
-        .with_query_context(&program, None, || {
+        .with_query_context(&program, || {
             reader.with_measure(
                 &program,
                 Grain::Sessions,

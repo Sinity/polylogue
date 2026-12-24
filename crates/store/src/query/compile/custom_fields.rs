@@ -289,9 +289,6 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         c.measure_bound("since", &t);
     }
-    let window = units::spec(x.unit)
-        .since
-        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, true, &x.scope.a) {
         if x.unit != Unit::ToolCalls {
             return Ok(c.time_test(
@@ -349,10 +346,8 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             )
         });
     }
-    Ok(x.scope
-        .a
-        .expand(window)
-        .replace("{v}", &t.start_ms().to_string()))
+    let at = main_time(c, x)?;
+    Ok(format!("{at} >= {}", t.start_ms()))
 }
 
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
@@ -360,9 +355,6 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         c.measure_bound("until", &t);
     }
-    let window = units::spec(x.unit)
-        .until
-        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, false, &x.scope.a) {
         return Ok(c.time_test(
             &stored,
@@ -373,8 +365,22 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             x.cx.requires_match(),
         ));
     }
-    let bound = time::ceil_ms(t.until_bound());
-    Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
+    let at = main_time(c, x)?;
+    Ok(format!("{at} < {}", time::ceil_ms(t.until_bound())))
+}
+
+/// The unit's main time, which `since:` and `until:` compare.
+fn main_time(c: &Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    polylogue_query::units::spec(x.unit)
+        .main_time
+        .and_then(|name| declared(x, name))
+        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))
+}
+
+/// The value the row's unit declares for `field`.
+fn declared(x: &Call<'_, '_, '_>, field: &str) -> Option<String> {
+    let id = fields::lookup(x.unit, field)?;
+    fields::rule(id).expr(&x.scope.a, 0)
 }
 
 impl Compiler<'_> {
@@ -1037,36 +1043,10 @@ pub(crate) fn adjacent_call(
     })
 }
 
-/// A field naming a session by ID or unique prefix in a column of the row.
-fn session_id_in(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-    column: &str,
-) -> Result<String, QueryError> {
-    let column = x.scope.a.expand(column);
-    Ok(c.session_reference(&column, "id", &x.value()?, false))
-}
-
-pub(crate) fn live_session(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-) -> Result<String, QueryError> {
-    session_id_in(c, x, "{s}.id")
-}
-
-pub(crate) fn link_parent(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}.parent_id")
-}
-
-pub(crate) fn link_child(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}c.id")
-}
-
-pub(crate) fn recipient(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}.recipient_id")
+/// The session the field's declared value names.
+pub(crate) fn session_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let id = declared(x, x.name).expect("a session reference declares its value");
+    Ok(c.session_reference(&id, "id", &x.value()?, false))
 }
 
 /// A note about the reference; a bare session ID is a `session:` reference.

@@ -52,7 +52,10 @@ fn unreadable_event_coordinates_are_stored_value_failures() {
         // An event the writer stored with its byte range and the archive
         // extent its commit is read from; the change below corrupts it.
         let mut fixture = WriterArchive::new();
-        fixture.events = vec![event("claude-code:events", "marker", 1000, None)];
+        fixture.events = vec![polylogue_model::Event {
+            range: Some((0, 1)),
+            ..event("claude-code:events", "marker", 1000, None)
+        }];
         fixture.write("events", prose("events", 1, 500, "start"));
         let id = fixture.rows("SELECT id FROM event")[0]["id"]
             .as_str()

@@ -133,9 +133,13 @@ impl Compiler<'_> {
             let count = units::spec(unit).identity.len();
             for index in 0..count {
                 let slot = format!("_kept_identity{index}");
-                select.push(format!(
-                    "pl_saved_identity(j.identity_json, {index}, {count}) AS {slot}"
-                ));
+                let mut part = format!("pl_saved_identity(j.identity_json, {index}, {count})");
+                if units::none_identifies(unit, index) {
+                    part = format!(
+                        "iif(json_type(j.identity_json, '$[{index}]') = 'null', NULL, {part})"
+                    );
+                }
+                select.push(format!("{part} AS {slot}"));
                 identity.push(slot);
             }
             RowKind::UnitRows {

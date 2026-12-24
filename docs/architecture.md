@@ -100,6 +100,9 @@ words keep their ordinary sense and are explained where they are used.
 - **Unit**: what a query's rows are (`sessions`, `messages`, `tool_calls`, ...) ([query](query.md)).
 - **Saved query** and **saved result**: a query kept under a name and re-run on use; the rows of one run kept as they were (`result:<id>`) ([saved queries](saved-queries.md)).
 - **Annotation**: anything a person or agent wrote about the archive: notes, tags, judgments, settings ([annotations](annotations.md)).
+- **Receipt**: the record that something was accepted, kept with what it did, so a repeated request gets the same answer: an authored step's, a browser capture's, a hook delivery's ([annotations](annotations.md), [browser host](capture.md#browser-host), [agent context](agent-context.md)).
+- **Settled**: with nothing left to compute: a settled index has taken in every stored input and written its summaries and search entries; a session's settled live state follows its last stored event.
+- **Resident set**: the sessions the daemon keeps decoded in memory because they are likely to be read next ([the daemon's cache](operations.md#the-daemons-cache)).
 - **Page** and **slot**: a named arrangement of the archive, and one placed item on it ([pages](pages.md)).
 - **Brief**: context packaged under a token budget for an agent ([agent context](agent-context.md)).
 
@@ -653,7 +656,7 @@ open path does only that work:
 | Group | Holds | Depends on |
 |---|---|---|
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
-| `parse` | each chain's state and what its parse states, texts and content groups, field shapes, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
+| `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
