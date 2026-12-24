@@ -93,67 +93,88 @@ fn sized<'a>(text: &'a str, size: u64, cursor: Option<&'a str>) -> QueryRequest<
     }
 }
 
+/// Tries every line, and fails once with those that gave something else.
 fn check(archive: &impl Asked, lines: &[(&str, Gives)]) {
+    let wrong: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter(|(n, (text, gives))| {
+            let line = std::panic::AssertUnwindSafe(|| check_line(archive, *n, text, gives));
+            std::panic::catch_unwind(line).is_err()
+        })
+        .map(|(_, (text, _))| *text)
+        .collect();
+    assert!(wrong.is_empty(), "wrong, each shown above: {wrong:#?}");
+}
+
+fn check_line(archive: &impl Asked, n: usize, text: &str, gives: &Gives) {
     let read = |request: QueryRequest<'_>| run(&archive.pool().reader().unwrap(), request);
-    for (n, (text, gives)) in lines.iter().enumerate() {
-        let whole = read(sized(text, 1000, None));
-        if let Fails(code) = gives {
-            match whole {
-                Ok(answer) => panic!("{text} answered {answer}"),
-                Err(failure) => assert_eq!(failure.code(), *code, "{text}"),
-            }
-            continue;
+    let whole = read(sized(text, 1000, None));
+    if let Fails(code) = gives {
+        match whole {
+            Ok(answer) => panic!("{text} answered {answer}"),
+            Err(failure) => assert_eq!(failure.code(), *code, "{text}"),
         }
-        let whole = whole.unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
-        let rows = whole["rows"].as_array().unwrap();
-        let mut found: Vec<String> = rows
-            .iter()
-            .map(|row| short(row["id"].as_str().unwrap_or_default()))
-            .collect();
-        match gives {
-            Ids(ids) => assert_eq!(found, *ids, "{text}"),
-            AnyOrder(ids) => {
-                let mut ids = ids.to_vec();
-                ids.sort_unstable();
-                found.sort_unstable();
-                assert_eq!(found, ids, "{text}");
-            }
-            Cells(expected) => {
-                let expected = expected.as_array().unwrap();
-                assert_eq!(rows.len(), expected.len(), "{text}: {whole}");
-                for (row, cells) in rows.iter().zip(expected) {
-                    for (name, cell) in cells.as_object().unwrap() {
-                        assert_eq!(&row[name], cell, "{text}: {name}");
-                    }
-                }
-            }
-            Fails(_) => unreachable!(),
-        }
-        assert_eq!(whole["count"], rows.len(), "{text}");
-        for size in 1..=rows.len() as u64 + 1 {
-            let mut paged = Vec::new();
-            let mut cursor: Option<String> = None;
-            loop {
-                let page = read(sized(text, size, cursor.as_deref()))
-                    .unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
-                assert_eq!(page["count"], whole["count"], "{text}, pages of {size}");
-                paged.extend(page["rows"].as_array().unwrap().iter().cloned());
-                cursor = page["next"].as_str().map(str::to_owned);
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            assert_eq!(&paged, rows, "{text}, pages of {size}");
-        }
-        let id = format!("kept-{n}");
-        let kept = save_rows(&archive.pool().reader().unwrap(), ask(text)).unwrap();
-        archive.keep(&id, text, &kept);
-        let kept = format!("result:{id}");
-        let kept = read(sized(&kept, 1000, None))
-            .unwrap_or_else(|f| panic!("{text}, kept: {} {}", f.code(), f.message));
-        assert_eq!(kept["count"], whole["count"], "{text}, kept");
-        assert_eq!(&kept["rows"], &whole["rows"], "{text}, kept");
+        return;
     }
+    let whole = whole.unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
+    let rows = whole["rows"].as_array().unwrap();
+    let mut found: Vec<String> = rows
+        .iter()
+        .map(|row| short(row["id"].as_str().unwrap_or_default()))
+        .collect();
+    match gives {
+        Ids(ids) => assert_eq!(found, *ids, "{text}"),
+        AnyOrder(ids) => {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable();
+            found.sort_unstable();
+            assert_eq!(found, ids, "{text}");
+        }
+        Cells(expected) => {
+            let expected = expected.as_array().unwrap();
+            assert_eq!(rows.len(), expected.len(), "{text}: {whole}");
+            for (row, cells) in rows.iter().zip(expected) {
+                for (name, cell) in cells.as_object().unwrap() {
+                    assert_eq!(&row[name], cell, "{text}: {name}");
+                }
+            }
+        }
+        Fails(_) => unreachable!(),
+    }
+    assert_eq!(whole["count"], rows.len(), "{text}");
+    for size in 1..=rows.len() as u64 + 1 {
+        let mut paged = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = read(sized(text, size, cursor.as_deref()))
+                .unwrap_or_else(|f| panic!("{text}: {} {}", f.code(), f.message));
+            assert_eq!(page["count"], whole["count"], "{text}, pages of {size}");
+            paged.extend(page["rows"].as_array().unwrap().iter().cloned());
+            cursor = page["next"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(&paged, rows, "{text}, pages of {size}");
+    }
+    let id = format!("kept-{n}");
+    let kept = save_rows(&archive.pool().reader().unwrap(), ask(text)).unwrap();
+    archive.keep(&id, text, &kept);
+    let kept = format!("result:{id}");
+    let kept = read(sized(&kept, 1000, None))
+        .unwrap_or_else(|f| panic!("{text}, kept: {} {}", f.code(), f.message));
+    assert_eq!(kept["count"], whole["count"], "{text}, kept");
+    // A reply leaves out the snippet of a row that has none; a kept one has
+    // it as an empty cell of its column.
+    let mut kept = kept["rows"].as_array().unwrap().clone();
+    for (row, live) in kept.iter_mut().zip(rows) {
+        let cells = row.as_object_mut().unwrap();
+        cells.retain(|name, cell| {
+            !(name == "snippet" && cell.is_null() && live.get(name).is_none())
+        });
+    }
+    assert_eq!(&kept, rows, "{text}, kept");
 }
 
 /// Two sessions: `work` asks about a parser and runs a test that fails,
@@ -204,8 +225,9 @@ fn files_answer_whichever_way_they_are_read() {
                 Ids(&["claude-code:talk", "claude-code:work"]),
             ),
             (
+                // The record of a tool's result has the user role.
                 "messages where role:user | sort by id",
-                Ids(&["claude-code:t1", "claude-code:w1"]),
+                Ids(&["claude-code:t1", "claude-code:w1", "claude-code:w3"]),
             ),
             (
                 "messages where parser | union (messages where chrono) | sort by id",
@@ -240,8 +262,12 @@ fn queries_inside_queries_give_their_rows() {
     check(
         &w,
         &[
-            // The sessions: #3 is a subagent, #4 goes on from #2, #6 from #5.
-            ("kind:*", AnyOrder(&["#1", "#2", "#3", "#5", "#7", "#8"])),
+            // #3 is a subagent, #4 goes on from #2 and #6 from #5. A kind
+            // lists the sessions as they are stored.
+            (
+                "kind:*",
+                AnyOrder(&["#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"]),
+            ),
             (
                 "sessions | sort by cost desc",
                 AnyOrder(&["#1", "#2", "#5", "#7", "#8"]),
@@ -296,6 +322,7 @@ fn queries_inside_queries_give_their_rows() {
                     "claude-code:m1p2",
                     "claude-code:m2p0",
                     "claude-code:m2a0",
+                    "claude-code:m3a0",
                     "claude-ai:m8p0",
                 ]),
             ),
@@ -307,6 +334,7 @@ fn queries_inside_queries_give_their_rows() {
                     "claude-code:m1p2",
                     "claude-code:m2p0",
                     "claude-code:m2a0",
+                    "claude-code:m3a0",
                     "claude-ai:m8p0",
                     "claude-code:m4p0",
                     "claude-code:m4p1",
