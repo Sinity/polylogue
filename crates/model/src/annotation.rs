@@ -59,6 +59,7 @@ pub enum ValueShape {
     Field,
     FieldValue,
     Study,
+    Run,
     Method,
     SavedQuery,
     Signal,
@@ -81,6 +82,8 @@ pub enum About {
     SessionOrReply,
     ExactAnnotation,
     Several,
+    /// The rows of one saved result or query.
+    Population,
     None,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +131,7 @@ annotation_kinds! {
     Value => ("value",FieldValue,VALUE,One,Required),
     Memory => ("memory",Text,MEMORY,None,Required),
     Study => ("study",Study,ONE_PER_NAME,None,Required),
+    Run => ("run",Run,MANY,Population,None),
     Method => ("method",Method,ONE_PER_NAME,None,Required),
     SavedQuery => ("saved_query",SavedQuery,ONE_PER_NAME,None,Required),
     Signal => ("notice_rule",Signal,ONE_PER_NAME,None,Required),

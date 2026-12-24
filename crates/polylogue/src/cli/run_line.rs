@@ -207,6 +207,30 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
         },
     })
 }
+/// `--program FILE` of an outside table: the daemon gets the file's name and
+/// the hash of its content, never the file.
+fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
+    for step in &mut parsed.steps {
+        let Some(given) = step.step.get("program").and_then(Value::as_str) else {
+            continue;
+        };
+        if given
+            .parse::<polylogue_model::saved_result::Program>()
+            .is_ok()
+        {
+            continue;
+        }
+        let path = std::path::Path::new(given);
+        let content = std::fs::read(path)
+            .map_err(|error| io::Error::new(error.kind(), format!("--program {given}: {error}")))?;
+        let name = path
+            .file_name()
+            .map_or_else(|| given.into(), |name| name.to_string_lossy());
+        let named = format!("{name}@{}", polylogue_model::BlobHash::of(&content));
+        step.step["program"] = named.into();
+    }
+    Ok(())
+}
 /// Consume only the input the parser marked, and clear that intent after reading.
 pub(crate) fn read_stdin(parsed: &mut ParsedLine, input: &mut impl Read) -> io::Result<()> {
     if !matches!(parsed.selection, Some(SelectionWord::Stdin))
@@ -288,7 +312,9 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
     {
         return refusal(error, client, json);
     }
-    if let Err(error) = read_stdin(&mut parsed, &mut io::stdin().lock()) {
+    if let Err(error) =
+        name_programs(&mut parsed).and_then(|()| read_stdin(&mut parsed, &mut io::stdin().lock()))
+    {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
     let mut request = match request(&parsed) {

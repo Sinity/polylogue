@@ -22,3 +22,41 @@ impl OutputMetadata {
         }
     }
 }
+
+/// Where a table came from that a program outside Polylogue made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub program: Program,
+    /// What the program read: saved results, queries or runs of them.
+    pub inputs: Vec<crate::Reference>,
+}
+
+/// A program named by its content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Program {
+    pub name: String,
+    /// BLAKE3 of the program's file, 64 hex digits.
+    pub blake3: String,
+}
+
+impl std::str::FromStr for Program {
+    type Err = String;
+    /// `NAME@HASH`.
+    fn from_str(text: &str) -> Result<Self, String> {
+        text.rsplit_once('@')
+            .filter(|(name, hash)| {
+                !name.is_empty()
+                    && hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+            .map(|(name, hash)| Self {
+                name: name.to_owned(),
+                blake3: hash.to_owned(),
+            })
+            .ok_or_else(|| format!("{text:?} is not NAME@BLAKE3, the hash as b3sum prints it"))
+    }
+}

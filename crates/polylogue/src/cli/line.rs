@@ -720,7 +720,7 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
         for word in &split.argument_words {
             if !word.literal
                 && args[word.index] == "-"
-                && (word.positional || word.field == "parts")
+                && (word.positional || matches!(word.field.as_str(), "parts" | "table"))
             {
                 stdin_count += 1;
                 stdin = Some(word.field.clone());
@@ -751,6 +751,10 @@ pub(crate) fn parse(args: &[String], terminal: bool) -> Result<ParsedLine, Refus
             parsed.steps.first().map(|step| step.verb),
             Some("read" | "resume" | "brief" | "import-lines" | "fill" | "field")
         )
+        && parsed
+            .steps
+            .first()
+            .is_none_or(|step| step.step.get("table").is_none())
     {
         let verb = parsed.steps.first().unwrap().verb;
         let mut corrected = args.to_vec();
