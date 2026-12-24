@@ -51,6 +51,12 @@ impl Plan {
         let produced = self.output_schema()?;
         crate::compile::schema::relation_scope(&self.expanded, &produced)
     }
+    /// This plan with the asked fields its reader wants as columns: the
+    /// query, and so its identity, stay the same.
+    pub fn with_columns(mut self, asked: crate::asked::AskedFields) -> Result<Self, QueryError> {
+        crate::asked::merge(&mut self.bindings.asked, asked)?;
+        Ok(self)
+    }
     pub fn bindings(&self) -> &Bindings {
         &self.bindings
     }
@@ -230,7 +236,16 @@ fn prepare_inner(
                 }
                 Ok(())
             },
-            &mut |_, _| Ok(()),
+            &mut |condition, _| {
+                if let ConditionKind::Reference { reference } = &mut condition.kind
+                    && let Some(id) = reference
+                        .strip_prefix(crate::filter::IN_RESULT)
+                        .and_then(|name| options.saved_result_names.get(name))
+                {
+                    *reference = format!("{}{id}", crate::filter::IN_RESULT);
+                }
+                Ok(())
+            },
         )?;
         let mut definitions = Vec::new();
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =

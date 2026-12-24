@@ -799,7 +799,11 @@ impl<'a> Compiler<'a> {
         )
     }
 
-    fn output_field(&mut self, scope: &RowContext, field: &str) -> Result<RowColumn, QueryError> {
+    pub(super) fn output_field(
+        &mut self,
+        scope: &RowContext,
+        field: &str,
+    ) -> Result<RowColumn, QueryError> {
         let (expression, kind) = self.expr(field, scope, 0)?;
         Ok(RowColumn {
             column: Column {
@@ -1228,8 +1232,10 @@ pub(crate) fn native_projection(
     paths: &[String],
     columns: &[Column],
     options: &Options,
+    asked: polylogue_query::asked::AskedFields,
 ) -> Result<(String, Vec<Param>), QueryError> {
-    let bindings = options.bindings();
+    let mut bindings = options.bindings();
+    bindings.asked = asked;
     let mut compiler = Compiler::new("", options, &bindings);
     let scope = RowContext::plain(unit);
     let (pk, mut cols) = row_columns(unit, &scope.a, options.clock.now.as_millisecond());

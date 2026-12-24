@@ -112,7 +112,14 @@ pub fn referenced_saved_results(query: &Query) -> Vec<String> {
             }
             Ok(())
         },
-        &mut |_, _| Ok(()),
+        &mut |condition, _| {
+            if let ConditionKind::Reference { reference } = &condition.kind
+                && let Some(result) = reference.strip_prefix(crate::filter::IN_RESULT)
+            {
+                ids.borrow_mut().insert(result.to_owned());
+            }
+            Ok(())
+        },
     )
     .expect("collecting typed saved result references is infallible");
     ids.into_inner().into_iter().collect()

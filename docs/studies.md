@@ -43,11 +43,11 @@ A link names an exact revision (`annotation:ROOT@REVISION`, as listings and undo
 
 `polylogue study:NAME read` shows the question, what counts as an answer, and the records in four parts: answers, open questions, answered questions, and other records. A record is followed by what was said about it, with the relation in words (“challenges the claim …”) and its standing when it does not simply stand. The figures at the top count the records, the open questions and the records that no longer stand.
 
-The outline takes the reading formats and destinations of any read ([reading.md](reading.md)). Views, ranges and past positions of an outline are not built.
+Within a part the records are in the order they were written. `polylogue study:NAME read --to FILE.md` writes the whole study to a file; without a file it comes in pages, and the next page stays readable until a record of the study changes. The formats are those of any read ([reading.md](reading.md)). Views, ranges, past positions and bundles of an outline are not built.
 
 ## Continuing a study
 
-`polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
+`polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. All open questions are together there, wherever they were asked. Every record is first named on one line with how it stands; what room is left goes to their relations and texts. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
 
 ## Fields and values
 
@@ -92,3 +92,77 @@ A saved query keeps the type and units of the fields it names. If a field gets a
 `measure agreement` compares answers with a reference judge ([measures.md](measures.md#rankings-and-agreement)).
 
 The table `value_cell` in `authored.db` holds the current answers by field and row. It is the lookup queries read, derived from the annotations and written in the same transaction.
+
+## Runs
+
+A run is one time that work was done over a set of rows: which rows, and which fields it answers. Several agents and days can go into one run.
+
+```bash
+polylogue 'orders where repo:morrow | sample 300 seed 7' save order-sample --all
+polylogue study:morrow/orders note 'Read each order to its last message' --as run --population result:order-sample --fields order/end,order/landed
+polylogue result:order-sample sheet --fields order/end,order/landed --part 1/3
+```
+
+- **`--population`** is one saved result, which stays the same, or a saved query, which follows its rows.
+- **`--fields`** are the fields the run answers. A run without fields records work of another kind, such as a measurement.
+- **`--derived-from`** links the method it follows, a `method` annotation.
+- **Coverage** is computed when the study is read or briefed: how many of the rows are answered for each field, and by whom, with what they could not say. A half-finished run says so. When the rows cannot be read, the outline gives the reason instead of a figure.
+
+A run is an annotation of kind `run`, about its population and in the scope of its study.
+
+## Work done outside
+
+A Python script or a notebook reads a kept result and gives values or a table back. The archive is never copied.
+
+```bash
+polylogue result:order-sample read --format jsonl
+polylogue save order-clusters --table - --program ./cluster.py --input result:order-sample
+polylogue 'orders | join (result:order-clusters) on id = id | group by match.cluster | agg count(), sum(cost)'
+```
+
+- **Values** about rows go through `fill`.
+- **A table** goes through `save NAME --table -`: JSON lines from standard input, one object per row. A column holds one type; the line that breaks this is named and nothing is kept.
+- **`target`** in every line names the session, message, document, block or tool call the line is about. The table is then also a set of those rows: `in:result:order-clusters` selects them, and `id` is added for joining when the lines have none.
+- **`--program`** names the program by its file name and the BLAKE3 hash of its content. The command line computes the hash; over MCP give `NAME@HASH`. The file itself is not stored.
+- **`--input`** are the results, queries or query runs it read.
+
+`polylogue 'results where program:cluster.py' --fields id,program_hash,inputs,read_position` traces a table to the program, its input and the position of the archive it was kept at. The same fields of the input give the position its rows were read at. Whether the program gives the same table again is not known to Polylogue.
+
+## A report over sessions
+
+What a set of sessions cost, how long it took and what failed in it is a study over a saved set, with the measures saved beside it:
+
+```bash
+polylogue 'sessions where repo:morrow' save morrow-sessions --all
+polylogue study:morrow/work note 'What did the work cost, and what failed on the way?' --as study
+polylogue study:morrow/work note 'Measure the sessions of the repository' --as run --population result:morrow-sessions
+polylogue 'in:result:morrow-sessions | measure reruns' save morrow-reruns --denominator 'in:result:morrow-sessions'
+polylogue study:morrow/work note 'One test run failed and passed when run again' --as finding --replies-to study:morrow/work --evidence result:morrow-reruns
+```
+
+`measure failing`, `outcomes`, `reruns`, `time` and `usage` ([measures.md](measures.md)) give the failures, the repeated commands, the time and the cost, each with what it could not cover. `--denominator` is the query for the rows a figure is out of. The outline names what every record rests on, and `polylogue result:ID read` shows the figures.
+
+A link to a result holds its ID, so a finding keeps the result it was made from when the name goes to a newer one. A result that does not exist is refused.
+
+## Comparing results
+
+Save the same question twice and compare the two:
+
+```bash
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-monday --all
+polylogue 'orders where repo:morrow' --fields id,cost,order/end save orders-friday --all
+polylogue 'result:orders-friday | diff (result:orders-monday)'
+```
+
+Every row that differs says how, in `change`:
+
+| `change` | The row |
+|---|---|
+| `joined` | is only in the first result |
+| `left` | is only in the second one |
+| `changed` | is in both with other values; `changed_fields` names the columns in alphabetical order |
+| `moved` | is in both with the same values, at another rank |
+
+Rows are matched by the session, message or other record they are; groups by the values that name them; a summary with the other summary. A table from outside whose lines have no `target` has nothing that names its rows, so it is refused.
+
+Above the rows stands what the two results were computed under differently: the prices, the wording of a field, or the version of a derivation. A program's table records the hash of its program there. A result kept before this was recorded says that it does not have it.

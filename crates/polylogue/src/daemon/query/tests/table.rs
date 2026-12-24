@@ -65,6 +65,7 @@ impl Asked for Ingested {
 
     fn keep(&self, id: &str, query: &str, rows: &Value) {
         let save = polylogue_model::user::Save {
+            origin: None,
             name: None,
             query: query.into(),
             denominator: None,

@@ -137,6 +137,33 @@ pub(crate) fn explain(parsed: &Line) -> String {
 pub(crate) fn terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
+/// `--program FILE` of an outside table: the daemon gets the file's name and
+/// the hash of its content, never the file.
+pub(crate) fn name_programs(parsed: &mut Line) -> io::Result<()> {
+    let steps = &mut parsed.request.arguments.steps;
+    for (step, written) in steps.iter_mut().zip(&mut parsed.written) {
+        let Step::Save(save) = step else { continue };
+        let Some(given) = save.program.as_deref() else {
+            continue;
+        };
+        if given
+            .parse::<polylogue_model::saved_result::Program>()
+            .is_ok()
+        {
+            continue;
+        }
+        let path = std::path::Path::new(given);
+        let content = std::fs::read(path)
+            .map_err(|error| io::Error::new(error.kind(), format!("--program {given}: {error}")))?;
+        let name = path
+            .file_name()
+            .map_or_else(|| given.into(), |name| name.to_string_lossy());
+        let named = format!("{name}@{}", polylogue_model::BlobHash::of(&content));
+        written.step["program"] = named.clone().into();
+        save.program = Some(named);
+    }
+    Ok(())
+}
 /// Reads standard input where the parser marked it, once.
 pub(crate) fn read_stdin(parsed: &mut Line, input: &mut impl Read) -> io::Result<()> {
     let Some(stdin) = parsed.stdin.take() else {
@@ -247,7 +274,9 @@ pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode 
     {
         return refusal(error, client, json);
     }
-    if let Err(error) = read_stdin(&mut parsed, &mut io::stdin().lock()) {
+    if let Err(error) =
+        name_programs(&mut parsed).and_then(|()| read_stdin(&mut parsed, &mut io::stdin().lock()))
+    {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
     let mut request = match parsed.sent() {

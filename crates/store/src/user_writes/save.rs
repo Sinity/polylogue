@@ -99,13 +99,16 @@ pub(super) fn apply(
     {
         return Err(Reason::WatchDuration { text: hold.clone() }.into());
     }
+    if save.origin.is_some() && (save.watch.is_some() || save.denominator.is_some()) {
+        return Err(StoreError::internal("an outside table has no question"));
+    }
     let mut statements = Vec::new();
     let mut saved_part = None;
     let mut watch_part = None;
     let mut saved_position = None;
     let mut resolved = None;
     let mut watch_position = None;
-    if let Some(name) = &save.name {
+    if let Some(name) = save.name.as_ref().filter(|_| save.origin.is_none()) {
         if !polylogue_model::annotation::policy::valid_saved_name(name) {
             return Err(Reason::BadSavedName { name: name.clone() }.into());
         }
@@ -256,6 +259,7 @@ pub(super) fn apply(
             .expect("a stored millisecond timestamp remains representable"),
         read_position: save.read_position.clone(),
         rows_json: save.rows_json.clone(),
+        origin: save.origin.clone(),
     };
     let rows = crate::authored_records::insert_saved_result(conn, &kept, counter)?;
     Ok((

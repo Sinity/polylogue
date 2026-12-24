@@ -52,8 +52,14 @@ impl DocumentParser for Lookup {
         };
         // An empty list means no root commits were found, so a value that is
         // not a list of strings is unreadable rather than empty.
+        // The first documents name one root, as `root_commit`.
         let roots = match v.get("root_commits") {
-            None | Some(Json::Null) => Some(Vec::new()),
+            None | Some(Json::Null) => Some(
+                v.text("root_commit")
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+            ),
             Some(Json::Array(roots)) => roots
                 .iter()
                 .map(|root| root.as_str().map(str::to_owned))

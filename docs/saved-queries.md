@@ -68,6 +68,8 @@ Over MCP the same step is `polylogue_write {"arguments": {"selection": "tool_cal
 
 **`save` with no name** stores the rows only and prints `result:<id>`; this is how a set of rows is fixed for later use, for blind judging ([judging.md](judging.md#blind)) or a pass's population. `--watch` without a name is refused: `a watch needs a name: polylogue 'QUERY' save NAME --watch`.
 
+**`save NAME --table -`** keeps a table that a program outside made, with the program's hash and what it read ([studies.md](studies.md#work-done-outside)). It has no query and saves none; `NAME` only labels the result.
+
 **Saving a saved query by its own name.** When the selection is `query:NAME` (or `NAME` as the first word) and the name given is the same `NAME`, the query is the saved query's current definition, so no revision is written and only a new saved result is: `polylogue failing save failing` records today's rows under the same name. Saving `query:NAME` under another name saves a query that uses `NAME`, fixed to the revision it resolved to ([Saved definitions](#saved-definitions)).
 
 **What later references mean.**
@@ -151,7 +153,7 @@ A saved result stores a reply as it is now under `result:<uuidv7>`. It records:
 Rules:
 
 - **The ranking is stored whole, or `save` is refused.** Saving a ranked reply whose ranking is incomplete is `refused` before anything is written, naming the missing list; removing the ranking term saves the unranked membership.
-- **Reading back** `result:<id>` (or `#<row>`, `.matches`) reads the stored rows. A listing over those rows records its own run and can apply transforms (`polylogue 'result:01JD7Q4M | group by origin | count'`). Running the original query again is running `query:<hash>`. Where a derivation version changed since, the read says so ("computed under prices `<hash>`, now `<hash>`").
+- **Reading back** `result:<id>` (or `#<row>`, `.matches`) reads the stored rows. A listing over those rows records its own run and can apply transforms (`polylogue 'result:01JD7Q4M | group by origin | count'`). Running the original query again is running `query:<hash>`. To see what a later run changed, save it too and compare the two ([studies.md](studies.md#comparing-results)).
 - A saved result stores the producer's bound logical declarations alongside its physical columns, so same-name `text(id) as id` and `text(cwd) as cwd` go on matching as text. Declarations do not grant access to source fields, periods or positions. Normalized queries and their saved definitions record each source declaration, and reading a saved query checks its recorded declaration against the immutable result it names.
 - Transforms over a saved result use its captured shape, columns and values, including a shaped result with no unit rows. Missing fields and source times or positions are not fetched from current rows. Captured row identity is used when present (a session link without a reason, branch point or spawning call is identified by having none); otherwise each stored item has an identity from the result, part and stored ordinal, so equal values remain distinct when paged.
 - **Membership:** `in:result:<id>` restricts any query of the result's unit to its rows; a write over a reviewed population uses it, and a saved result as the selection needs no `--all`, because its rows are a set the user named.

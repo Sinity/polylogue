@@ -324,6 +324,7 @@ fn a_receipt_sent_while_the_writer_queue_is_full_commits_once_later() {
         let keep = invocation.request(
             polylogue_store::user_writes::new_request_id(),
             UserWrite::Save(Box::new(polylogue_model::user::Save {
+                origin: None,
                 name: None,
                 query: "sessions".into(),
                 rows_json: "{\"unit\":\"sessions\",\"columns\":[],\"rows\":[]}".into(),

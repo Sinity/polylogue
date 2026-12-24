@@ -61,6 +61,16 @@ pub(crate) fn slot_text<'a>(
     }
 }
 
+/// Whether this is a line of a study's outline, which no one placed: the
+/// record stands for itself, and a heading for the study.
+fn is_outline_line(slot: &SlotItem) -> bool {
+    match &slot.shows {
+        SlotContent::Text { annotation, .. } => *annotation == slot.slot,
+        SlotContent::Heading { .. } => slot.slot.starts_with("study:"),
+        _ => false,
+    }
+}
+
 /// The slot's own line: its annotation, who placed it, and what the linear
 /// layout does not draw (a fixed revision, its place on the board).
 fn slot_line(slot: &SlotItem) -> String {
@@ -201,7 +211,9 @@ impl<W: Write> Encoder<'_, W> {
             return self.working_copy_block(item, slot);
         }
         self.slot_shows(item, slot)?;
-        self.line(&slot_line(slot))?;
+        if !is_outline_line(slot) {
+            self.line(&slot_line(slot))?;
+        }
         writeln!(self.out)
     }
 

@@ -21,6 +21,8 @@ use std::ops::ControlFlow;
 
 pub(crate) mod current_revisions;
 pub(crate) mod fields;
+pub(crate) use fields::wording;
+pub use fields::{AuthorCoverage, FieldCoverage};
 mod forecasts;
 mod methods;
 mod saved;

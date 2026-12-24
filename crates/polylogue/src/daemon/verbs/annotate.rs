@@ -29,6 +29,21 @@ impl Verb for Note {
         if step.kind.as_deref() == Some("study") {
             return study(&step, selection, call);
         }
+        if step.kind.as_deref() == Some("run") {
+            let annotation = run_of(&step, selection)?;
+            return write_once(call, |reader| {
+                for name in &step.fields {
+                    if reader.field(name)?.is_none() {
+                        return Err(Failure::refusal(
+                            polylogue_model::Reason::UnknownAnswerField { name: name.clone() },
+                        ));
+                    }
+                }
+                Ok(UserWrite::Assert {
+                    annotations: vec![annotation.clone()],
+                })
+            });
+        }
         match on_page(&step, selection)? {
             OnPage::Record(page) => super::page::write_record(&step, page, call),
             OnPage::Heading(page) => super::page::write_heading(&step, page, call),
@@ -42,6 +57,10 @@ impl Verb for Note {
         if step.kind.as_deref() == Some("study") {
             study_named(selection)?;
             return Ok(format!("would ask {}", selection.described()));
+        }
+        if step.kind.as_deref() == Some("run") {
+            run_of(step, selection)?;
+            return Ok(format!("would open a run in {}", selection.described()));
         }
         Ok(match on_page(step, selection)? {
             OnPage::Record(_) => format!("would write the page record {}", selection.described()),
@@ -74,6 +93,38 @@ fn study_named(selection: &Selection) -> Result<&str, Failure> {
                 "a study is written by its name: study:NAME note 'QUESTION' --as study",
             )
         })
+}
+
+/// A run in the selected study: what is done, over which rows, answering
+/// which fields.
+fn run_of(step: &NoteStep, selection: &Selection) -> Result<NewAnnotation, Failure> {
+    let usage = || {
+        Failure::bad_request(
+            "a run is opened in a study: study:NAME note 'WHAT IS DONE' --as run --population result:ID --fields GROUP/NAME",
+        )
+    };
+    let study = super::study::selected(selection)
+        .filter(|study| study.revision.is_none())
+        .ok_or_else(usage)?;
+    let population = step.population.as_deref().ok_or_else(usage)?;
+    let mut run = note(step)?;
+    run.value = Some(serde_json::json!({"text": step.text, "fields": step.fields}));
+    for (role, reference) in [
+        (
+            LinkRole::About,
+            Reference::parse(population).map_err(Failure::bad_value)?,
+        ),
+        (LinkRole::Scope, Reference::Study(study.clone())),
+    ] {
+        if !run
+            .links
+            .iter()
+            .any(|link| link.role == role && link.reference == reference)
+        {
+            run.links.push(NewAnnotationLink { role, reference });
+        }
+    }
+    Ok(run)
 }
 
 /// Asks a study's question, or words it anew: the record keeps its root, so
@@ -144,6 +195,9 @@ fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a
             "pages.md#writing",
         )
         .into()),
+        _ if step.population.is_some() || !step.fields.is_empty() => Err(Failure::bad_request(
+            "--population and --fields belong to note --as run",
+        )),
         _ if step.answer_shape.is_some() => Err(Failure::bad_request(
             "--answer-shape belongs to note --as study",
         )),
@@ -179,6 +233,8 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         layout: _,
         brief: _,
         answer_shape,
+        population: _,
+        fields: _,
     } = step;
     let kind = match kind.as_deref() {
         None => AnnotationKind::Note,
@@ -566,6 +622,7 @@ pub(super) fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, F
                 ValueShape::Claim
                 | ValueShape::Finding
                 | ValueShape::Question
+                | ValueShape::Run
                 | ValueShape::Message => "text",
                 ValueShape::Decision if fields.contains_key("text") => "text",
                 ValueShape::Judgment => "reason",

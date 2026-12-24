@@ -52,6 +52,89 @@ pub(crate) struct Entry {
     /// The entry it was placed under and the role that placed it there.
     pub under: Option<(LinkRole, usize)>,
     pub depth: usize,
+    /// Of a run: how far its rows are answered.
+    pub coverage: Option<Coverage>,
+}
+
+/// How far a run's rows are answered, or why that is not known.
+pub(crate) enum Coverage {
+    Rows {
+        population: String,
+        rows: usize,
+        fields: Vec<polylogue_store::annotations::FieldCoverage>,
+    },
+    Unknown(String),
+}
+
+impl Coverage {
+    fn of(
+        reader: &Reader<'_>,
+        annotation: &Annotation,
+        context: &Context,
+    ) -> Result<Option<Self>, StoreError> {
+        let values::Value::Run(run) = annotation
+            .fact
+            .validate()
+            .map_err(StoreError::stored_data)?
+        else {
+            return Ok(None);
+        };
+        let population = annotation
+            .fact
+            .links
+            .iter()
+            .find(|link| link.role == LinkRole::About)
+            .map(|link| link.reference.to_string())
+            .ok_or_else(|| StoreError::stored_data("a run names no rows"))?;
+        Ok(Some(
+            match annotations::rows_of(reader, &population, context) {
+                Ok(rows) => Self::Rows {
+                    population,
+                    rows: rows.len(),
+                    fields: reader.coverage(&run.fields, &rows)?,
+                },
+                Err(failure) => Self::Unknown(format!("{population}: {}", failure.message)),
+            },
+        ))
+    }
+
+    /// One line for the rows and one for each field.
+    pub fn lines(&self) -> Vec<String> {
+        match self {
+            Self::Unknown(why) => vec![format!("coverage not known: {why}")],
+            Self::Rows {
+                population,
+                rows,
+                fields,
+            } => std::iter::once(format!("over the {rows} rows of {population}"))
+                .chain(fields.iter().map(|field| {
+                    let authors = field
+                        .authors
+                        .iter()
+                        .map(|author| {
+                            let mut said = format!("{} by {}", author.answered, author.author);
+                            for (count, what) in [
+                                (author.cannot_say, "cannot say"),
+                                (author.earlier, "under an earlier wording"),
+                            ] {
+                                if count > 0 {
+                                    said.push_str(&format!(", {count} {what}"));
+                                }
+                            }
+                            said
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    format!(
+                        "{}: {} of {rows} answered{}{authors}",
+                        field.field,
+                        field.rows,
+                        if authors.is_empty() { "" } else { " · " },
+                    )
+                }))
+                .collect(),
+        }
+    }
 }
 
 /// The roles that place a record under another, strongest first.
@@ -103,10 +186,23 @@ impl Study {
                 .ok_or_else(|| StoreError::NotFound(revision.to_string()))?;
             records.push((annotation, standing, open));
         }
-        records.sort_by_key(|(annotation, _, _)| annotation.commit_number);
+        // Records of one request are numbered in the order they were written.
+        records.sort_by_cached_key(|(annotation, _, _)| {
+            let root = &annotation.fact.root;
+            let number = root
+                .rsplit_once('.')
+                .and_then(|(_, number)| number.parse::<u64>().ok());
+            (annotation.commit_number, number, root.clone())
+        });
+        let mut entries = arranged(&root, records);
+        for entry in &mut entries {
+            if entry.annotation.fact.kind == AnnotationKind::Run {
+                entry.coverage = Coverage::of(reader, &entry.annotation, context)?;
+            }
+        }
         Ok(Some(Self {
             name,
-            entries: arranged(&root, records),
+            entries,
             root,
             record,
             question: study.question,
@@ -143,6 +239,26 @@ impl Study {
                 }
                 standing => standing.to_owned(),
             });
+        }
+        let rests_on: Vec<String> = entry
+            .annotation
+            .fact
+            .links
+            .iter()
+            .filter(|link| matches!(link.role, LinkRole::Evidence | LinkRole::DerivedFrom))
+            .filter(|link| {
+                entry.under.is_none_or(|(role, under)| {
+                    role != link.role
+                        || self.entries[under].annotation.fact.reference() != link.reference
+                })
+            })
+            .map(|link| link.reference.to_string())
+            .collect();
+        if !rests_on.is_empty() {
+            said.push(format!("rests on {}", rests_on.join(", ")));
+        }
+        if let Some(coverage) = &entry.coverage {
+            said.extend(coverage.lines());
         }
         (!said.is_empty()).then(|| said.join(" · "))
     }
@@ -246,6 +362,7 @@ fn arranged(study: &str, records: Vec<(Annotation, String, bool)>) -> Vec<Entry>
                 open,
                 under: under[index].map(|(role, parent)| (role, place[&parent])),
                 depth,
+                coverage: None,
             }
         })
         .collect()

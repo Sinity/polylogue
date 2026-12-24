@@ -692,7 +692,8 @@ macro_rules! polylogue_unit_declarations {
                 columns: [
                     ("id", Text, T("'result:'||{r}.id")),
                     ("name", Text, T("{r}.name")),
-                    ("query", Text, T("{r}.query")),
+                    ("query", Text, T("nullif({r}.query,'')")),
+                    ("program", Text, T("{r}.origin_json->>'$.program.name'")),
                     ("ran_at", Time, T("{r}.ran_at")),
                     ("rows", Number, T("{r}.row_count")),
                 ],
