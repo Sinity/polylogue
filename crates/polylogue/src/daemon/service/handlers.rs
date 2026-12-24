@@ -730,14 +730,14 @@ pub(crate) fn save_selection(
     let selected_scope = reader.scope_token();
     let mut save = polylogue_model::user::Save {
         origin: None,
-        name: step.name,
+        name: step.name.clone(),
         query,
-        denominator: step.denominator,
+        denominator: step.denominator.clone(),
         rows_json: String::new(),
         read_position: String::new(),
         outcomes: None,
         watch: step.watch.then_some(polylogue_model::user::SaveWatch {
-            hold: step.hold,
+            hold: step.hold.clone(),
             notify: step.notify,
         }),
     };
@@ -763,6 +763,7 @@ pub(crate) fn save_selection(
         }
         kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
     }
+    crate::daemon::verbs::save::arms::deal(&step, &mut kept)?;
     drop(reader);
     let read_position =
         serde_json::json!({ "now": kept["now"], "position":kept["read_position"] }).to_string();

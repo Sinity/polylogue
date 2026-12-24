@@ -495,7 +495,7 @@ pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
         Unit::ToolCalls => "pl_reference('block', {m}.id, {cb}.position)",
         Unit::Blocks => "pl_reference('block', {m}.id, {b}.position)",
         Unit::Documents => "pl_reference('document', {r}.id)",
-        Unit::Annotations => "pl_reference('annotation', {r}.root, {r}.id)",
+        Unit::Annotations => "pl_reference('annotation', {r}.root)",
         Unit::Deliveries => "pl_reference('delivery', {r}.id)",
         _ => return None,
     });

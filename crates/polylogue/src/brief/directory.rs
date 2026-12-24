@@ -418,6 +418,11 @@ pub(super) fn failed_calls(calls: Vec<(Reference, String)>) -> Vec<Item<'static>
         .collect()
 }
 
+/// How many of the latest calls the command durations are read from. A
+/// repository's sessions can hold hundreds of thousands, and reading them
+/// all left no time for the sections after this one.
+const TIMED_CALLS: usize = 2_000;
+
 /// What an agent starting work in `cwd` needs.
 pub(super) fn session_start<'a>(
     brief: &BriefContext<'a, '_>,
@@ -634,10 +639,12 @@ pub(super) fn session_start<'a>(
         &here_line(""),
     );
     if let Some(commands) = fit.read(reader, "command durations", || {
-        polylogue_store::measure::time::command_times(reader, &ids)
+        polylogue_store::measure::time::command_times(reader, &ids, Some(TIMED_CALLS))
     }) {
         fit.section(
-            "Recorded command durations in those sessions (call to its result):",
+            &format!(
+                "Recorded command durations in those sessions' latest calls, {TIMED_CALLS} at most (call to its result):"
+            ),
             commands
                 .iter()
                 .map(|c| Item::new(command_time_line(c), Vec::new())),

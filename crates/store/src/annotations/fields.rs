@@ -543,8 +543,20 @@ impl crate::Reader<'_> {
     }
 
     /// The row a reference names, as answers name it: a tool call by the
-    /// block that made it.
+    /// block that made it, and an annotation without its revision, since an
+    /// answer about it stays when it is worded anew.
     pub fn answered_row(&self, reference: Reference) -> Result<Reference> {
+        if let Reference::Annotation(named) = &reference {
+            let root: Option<String> = self
+                .conn()?
+                .prepare_cached("SELECT root FROM authored.annotation WHERE id=?1")?
+                .query_row([&named.root], |row| row.get(0))
+                .optional()?;
+            return Ok(Reference::Annotation(polylogue_model::RevisionReference {
+                root: root.unwrap_or_else(|| named.root.clone()),
+                revision: None,
+            }));
+        }
         let Reference::ToolCall(session, call) = &reference else {
             return Ok(reference);
         };

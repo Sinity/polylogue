@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+pub(crate) mod arms;
 pub(crate) mod current_revisions;
 pub(crate) mod fields;
 pub(crate) use fields::wording;

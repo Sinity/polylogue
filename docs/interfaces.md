@@ -123,7 +123,7 @@ Each verb takes a fixed number of words after it, then its options; only `save`'
 | `edit` | 0 or 1: `TEXT` | `--key` |
 | `withdraw` | 0 | `--reason` |
 | `judge` | 1: `accept`, `reject`, `defer`; on several rows the preferred row (a reference, a row number, or a blind label `A`, `B`, …), an order (`'B>A>C'`), `tie`, `incomparable`, `abstain` or `insufficient-evidence` | `--reason`, `--on DIMENSION`, `--seed` |
-| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; on a page: `--section`, `--fixed`, `--live`, `--as FORM` (`card`, `excerpt`, `text`, `table`), `--x`, `--y`, `--w`, `--h` (the slot's place in the board layout) |
+| `save` | 0 or 1: `NAME` or `page:NAME` | `--watch`, `--hold`, `--notify`, `--denominator`; `--arms`, `--seed`, `--within` deal the rows to the arms of an experiment ([studies.md](studies.md#experiments)); on a page: `--section`, `--fixed`, `--live`, `--as FORM` (`card`, `excerpt`, `text`, `table`), `--x`, `--y`, `--w`, `--h` (the slot's place in the board layout) |
 | `send` | 1: `TEXT` | `--about`, `--attach`, `--hosted-before TIME` (submit at once to one exact hosted session before that RFC 3339 instant) |
 | `answer` | 1: `allow`, `deny`, or quoted text | `--reason`, `--standing` |
 | `interrupt` | 0 | — |
