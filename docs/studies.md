@@ -63,7 +63,7 @@ polylogue 'orders where order/end:known | group by order/end | agg count(), sum(
 
 - **The name** is `GROUP/NAME`. The slash keeps it apart from every built-in field and from `relation.field`.
 - **The type** is `bool`, `integer`, `number`, `enum`, `set` (several of the listed values), `text`, `time`, `money` (dollars) or `ref`. Numbers can have a `--minimum` and `--maximum`.
-- **`--on`** names the units whose rows it is asked of: sessions, messages, orders, blocks, tool_calls, documents, deliveries or annotations. An order is named by the message that gave it.
+- **`--on`** names the units whose rows it is asked of: sessions, messages, orders, blocks, tool_calls, documents, deliveries or annotations. An order is named by the message that gave it. An answer about an annotation stays with it when it is worded anew.
 - **`--needs-evidence`** refuses an answer that links nothing it rests on.
 - **New words.** `polylogue field order/end 'NEW INSTRUCTION' --meaning same` words the field anew and keeps its answers. With `--meaning changed` the earlier answers stay readable and no longer count. The program refuses new words that do not say which, and refuses `same` when the type changes or a listed answer goes. What the command does not name stays as it was.
 - **Shipped fields.** The classifications of the earlier program come as fields: `delegation/…`, `activity/primary`, `goal/…`, `outcome/…`, `knowledge/…` and `reuse/…`. The first answer to one records its definition in the archive.
@@ -109,6 +109,32 @@ polylogue result:order-sample sheet --fields order/end,order/landed --part 1/3
 - **Coverage** is computed when the study is read or briefed: how many of the rows are answered for each field, and by whom, with what they could not say. A half-finished run says so. When the rows cannot be read, the outline gives the reason instead of a figure.
 
 A run is an annotation of kind `run`, about its population and in the scope of its study.
+
+## Experiments
+
+An experiment is a study in which a rule put the rows into arms, so that nobody chose which got what. `save --arms` deals the rows of a selection and keeps them with a column `arm`:
+
+```bash
+polylogue study:morrow/briefs note 'Does the history in a brief help?' --as study
+polylogue study:morrow/briefs note 'Fix the tide parser' --as question
+polylogue 'annotations where scope:study:morrow/briefs kind:question' --fields id,text save briefs-dealt --arms brief,history --seed 7 --all
+polylogue field trial/session 'Which session did the task?' --type ref --on annotations
+polylogue field trial/landed 'Did the change land?' --type bool --on annotations
+polylogue study:morrow/briefs note 'Do each task with the brief of its arm' --as run --population result:briefs-dealt --fields trial/session,trial/landed
+polylogue study:morrow/briefs read
+```
+
+- **Dealing.** The rows stand in the order of a hash of the seed and each row's identity, and the arms are dealt along them in turn. The same rows and seed give the same arms. `--within COLUMN` deals inside each value of a kept column, and the arms still differ by one row at most in the whole.
+- **The assignment** is the kept result, which nothing changes. It says when it was made and by which seed, and `diff` names another seed as a difference.
+- **Tasks that nobody has done yet** can be questions of the study, as above, and a field of type `ref` names the session that did each.
+
+The outline of the run then gives:
+
+- **Units per arm.**
+- **The order of assignment and work:** how many units were assigned before their work began, after it, or in unknown order. The work begins when the session named by a `ref` field of the run starts. Without such a field, the row is itself the work, a session or a message. Polylogue reports this and refuses nothing.
+- **The share of each answer** to a field of type `bool` or `enum`, in each arm: `trial/landed=true: brief 1 to 2 of 3 (33 to 67%)`. A unit with no settled answer stays in the total and widens the range.
+
+A study whose runs answer rows nobody dealt says `observational: no rows were dealt to arms`: its groups can differ in more than what is compared. To judge results without knowing the arm, use `read --view compare --blind`, which hides it.
 
 ## Work done outside
 

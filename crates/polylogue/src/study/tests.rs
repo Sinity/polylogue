@@ -3,6 +3,8 @@
 use crate::test_daemon::{self, Call, TestDaemon};
 use serde_json::{Value, json};
 
+mod experiments;
+
 fn act(d: &TestDaemon, id: &str, selection: &str, step: Value) -> Value {
     let answer = Call::new("rows", json!({"selection": selection, "steps": [step]}))
         .id(id)

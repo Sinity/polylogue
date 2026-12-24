@@ -2,6 +2,11 @@
 use query_language::catalog::OutputSchema;
 use serde::{Deserialize, Serialize};
 
+/// The column that names the arm a row was dealt to.
+pub const ARM: &str = "arm";
+/// Where a result's basis says that its rows were dealt to arms, and how.
+pub const ASSIGNMENT: &str = "the assignment to arms";
+
 /// The declared shape of a saved result's rows and, when it has them, its matches.
 /// A part without a declaration reads with the types of its physical columns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -55,13 +55,16 @@ pub(super) fn study(
         );
     }
     let closing = format!(
-        "{} records, {} open questions, {} no longer standing. Continue it by writing into it; \
+        "{}{} records, {} open questions, {} no longer standing. Continue it by writing into it; \
          a note about one of its records belongs to it too. \
          The whole study in reading order: `polylogue {name} read --to FILE.md`\n\
          `polylogue {name} note 'TEXT' --as question` (or claim, finding, decision)\n\
          `polylogue annotation:ID note 'TEXT' --as finding --challenges annotation:ID@REVISION --evidence REF` (or --supports, --corrects, --derived-from)\n\
          `polylogue import-lines - < FILE.jsonl` writes many at once; in it `line:N` links to the record of an earlier line\n\
          `polylogue {name} note 'TEXT' --as finding --replies-to {name}` states an answer; `--replies-to annotation:ID@REVISION` answers a question",
+        study
+            .design()
+            .map_or_else(String::new, |design| format!("Design: {design}. ")),
         study.entries.len(),
         study.count(|entry| entry.open),
         study.count(|entry| entry.standing != "stands"),

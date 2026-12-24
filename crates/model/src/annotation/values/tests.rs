@@ -527,7 +527,7 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
     ));
 }
 #[test]
-fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
+fn checked_claims_keep_their_declared_shapes() {
     use super::super::AnnotationKind as K;
     let check = Check {
         query: "messages".into(),
@@ -626,26 +626,6 @@ fn checked_claims_and_experiment_assignments_keep_their_declared_shapes() {
         assert_eq!(check(control).validate(), Ok(()));
         assert_eq!(check(expect).validate(), Err(reason.into()), "{expect}");
     }
-    let assignment = serde_json::json!({"units":"result:population","arms":["baseline","changed"],"method":"seeded:sample-a","assignment":{"message:codex:m":"baseline"}});
-    assert_eq!(
-        decode(K::Decision, None, Some(&assignment)),
-        Ok(Value::Decision(Box::new(DecisionValue::Assignment(
-            Assignment {
-                units: Reference::parse("result:population").unwrap(),
-                arms: vec!["baseline".into(), "changed".into()],
-                method: "seeded:sample-a".into(),
-                assignment: BTreeMap::from([("message:codex:m".into(), "baseline".into())]),
-            }
-        ))))
-    );
-    let mut invalid = assignment;
-    invalid["assignment"]["message:codex:m"] = serde_json::json!("undeclared");
-    assert_eq!(
-        decode(K::Decision, None, Some(&invalid))
-            .unwrap_err()
-            .message,
-        "assignment names an undeclared arm"
-    );
     let setting: Setting = serde_json::from_value(
         serde_json::json!({"value":{"type":"nonnegative_number","value":0.125}}),
     )

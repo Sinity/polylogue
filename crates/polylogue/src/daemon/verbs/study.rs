@@ -82,6 +82,9 @@ impl Outline {
                 study.count(|entry| entry.standing != "stands").into(),
             ),
         ];
+        if let Some(design) = study.design() {
+            figures.push(figure("design", design.into()));
+        }
         if let Some(shape) = &study.answer_shape {
             figures.push(figure("an answer is", shape.clone().into()));
         }

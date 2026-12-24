@@ -276,7 +276,6 @@ Labelled samples are private judgment notes and saved results in the operator's 
 | Repeated instructions | repeated sentences | read | exact |
 | Rework | re-edits, re-reads | read | parameterized |
 | Related sessions | `related:REF` | read | judged |
-| Experiment intervals | `measure experiment` | read | exact |
 | Command class | `command_class` | row | extracted |
 | Failure-rate bounds | `agg failure_rate` | read | exact |
 | Cache economics | cache shares and costs | read | exact |
@@ -330,10 +329,6 @@ An origin that records no tool calls shows "no tool data", never 0.
 | Report | Query |
 |---|---|
 | two selections | `\| measure contrast (QUERY)` |
-
-### Experiment
-
-`polylogue 'slots where page:exp-1 | measure experiment'` reads the page's assignment and the outcomes of its units ([experiments](#experiments)). For each arm, with n the units assigned to it, satisfied the units whose current outcome meets the declared outcome, and unresolved the units with no current outcome, an abstention or a conflict, the result is the interval `[satisfied/n, (satisfied+unresolved)/n]`. Unresolved units stay in the denominator: there is no point estimate that drops them. An arm with n = 0 is unmeasured. Units whose recorded exposure differs from their assignment are counted per arm. Causal words ("caused", "because of the arm") appear only for a page whose assignment was written before any exposure and never revised after it; otherwise the reply speaks of association.
 
 ## Operations
 
@@ -509,7 +504,7 @@ Each law is a property with a test on the Morrow archive through the real daemon
 
 ## Page templates and built-in pages
 
-A template gives a new page its sections and query cells; built-in pages are the pages every archive starts with. Experiments are pages from their template. The page model is [pages.md](pages.md).
+A template gives a new page its sections and query cells; built-in pages are the pages every archive starts with. The page model is [pages.md](pages.md).
 
 ### Templates
 
@@ -530,7 +525,6 @@ Built-in pages and templates are built into the binary and resolved by name, wit
 | `reading-list` | Items (cards, each `unread` until the reader's seen mark passes it), Notes (t) |
 | `day`, `week` | parameter `day` or `week`: Sessions (q, by repository and harness), Decisions (q), Findings (q), Failing checks with no later pass (q), Cost (q, unknown costs hatched), Notices (q), Account (t, cited prose) |
 | `project-story`, `feature-story` | `$repo` or `$feature`: per logical week, sessions, what happened (cited lines), decisions, outcomes from operator-sampled passes |
-| `experiment` | Hypothesis, Units, Arms, Assignment, Exposure, Outcomes, Analysis, Decision |
 | `workspace` | the web's saved tabs and columns ([web.md](#workspaces)) |
 | `bundle` | a context bundle: the slots a recipient should read, with the page's title as its purpose and the manifest the brief prints |
 
@@ -542,14 +536,6 @@ Built-in pages and templates are built into the binary and resolved by name, wit
 | `page:cost` | the Cost view as a page ([web-views.md](web-views.md#cost)) |
 
 Adding a section to a built-in page is an ordinary write that makes the page the operator's: `polylogue questions save page:home --live --section 'Open questions'`.
-
-### Experiments
-
-An experiment is a page from the `experiment` template, for real comparisons only.
-
-- Its assignment is a `decision` on the page with value `{units: result:<id>, arms, method: list|seeded:<seed>, assignment: {unit: arm}}`, written before any exposure. A revision of the assignment after any assigned unit's exposure is refused.
-- Outcomes are `outcome` annotations or judgments per unit. `polylogue 'slots where page:exp-1 | measure experiment'` reports, per arm, the interval `[satisfied/n, (satisfied+unresolved)/n]`, never a point estimate that drops unresolved units ([measures.md](#experiment)).
-- Polylogue's own output uses causal words only about a page with a fixed assignment.
 
 ### Pages in use
 
@@ -569,7 +555,6 @@ Each of these is a page from a built-in template, built with the ordinary verbs 
 | Law | Property |
 |---|---|
 | template-params | `project-story` with `--param repo=morrow` and with `--param repo=other` gives two pages whose live slots answer different populations; editing the template changes neither |
-| experiment-interval | an arm with 1 satisfied, 1 unsatisfied and 2 unresolved of 4 reports [1/4, 3/4]; revising the assignment after an exposure is refused |
 
 ## Page working copy
 

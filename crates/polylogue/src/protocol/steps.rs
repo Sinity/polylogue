@@ -303,7 +303,7 @@ pub struct JudgeStep {
     pub reason: Option<String>,
 }
 
-/// `save [NAME]`: name the question as query:NAME and keep this line's rows as result:ID; watch tells you when rows start matching; page:NAME places each row on that page as a slot.
+/// `save [NAME]`: keep this line's rows as result:ID and name the question query:NAME; page:NAME places each row on that page as a slot.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SaveStep {
@@ -326,12 +326,21 @@ pub struct SaveStep {
     /// Keep a table made outside instead of rows: JSON lines, or - for standard input; a `target` in every line names the row it is about
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
-    /// With table: the program that made it, a file or NAME@BLAKE3
+    /// With table: its program, a file or NAME@BLAKE3
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// With table: the results or queries the program read
+    /// With table: the results or queries it read
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub input: Vec<String>,
+    /// Deal the rows to arms A,B of an experiment, in a column `arm`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arms: Vec<String>,
+    /// With arms: decides who gets which (default 1)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// With arms: deal inside each value of this column
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
     /// With page:NAME: the section the slots go under; a title no heading has makes the section
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<String>,
