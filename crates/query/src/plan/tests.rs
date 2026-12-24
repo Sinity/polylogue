@@ -641,3 +641,18 @@ fn preparing_a_query_reads_it_this_often() {
         "re-run: {reads:?}"
     );
 }
+
+/// Conditions straight after a saved source belong to that source, also when
+/// its stored text has to group them.
+#[test]
+fn conditions_on_a_saved_source_are_stored_and_run_again() {
+    for conditions in [
+        "origin:codex",
+        "origin:codex title:parser",
+        "(origin:codex OR title:parser)",
+    ] {
+        let text = format!("query:project() {conditions}");
+        let plan = prepare(&text, &bindings()).unwrap();
+        assert_eq!(stored_again(&plan).query_id(), plan.query_id(), "{text}");
+    }
+}
