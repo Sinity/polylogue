@@ -151,7 +151,7 @@ impl Reader<'_> {
         self.validate_selection(program)?;
         let mut seen = std::collections::HashSet::new();
         let mut found = Some(Vec::new());
-        self.with_query_context(program, None, || {
+        self.with_query_context(program, || {
             self.visit_page(program, None, None, false, -1, |row| {
                 let Some(reference) = crate::selection::row_reference(program, &row) else {
                     found = None;
