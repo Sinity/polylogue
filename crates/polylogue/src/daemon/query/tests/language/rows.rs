@@ -164,6 +164,27 @@ fn text_search_ranks_and_cuts_snippets() {
     assert_eq!(q(&w, "tool_calls where command:\"go te\"")["count"], 2);
 }
 
+/// A column of `id` holds what names each row, so it can be cited, and the
+/// same text as a condition finds that row again.
+#[test]
+fn tool_calls_and_blocks_are_named_by_their_own_references() {
+    let w = morrow();
+    for (unit, kind) in [("tool_calls", "tool:"), ("blocks", "block:")] {
+        let v = q(&w, &format!("{unit} | fields id, session | limit 5"));
+        let rows = v["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{v}");
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            assert!(id.starts_with(kind), "{row}");
+            assert!(seen.insert(id.to_owned()), "{id} names two rows");
+            let found = q(&w, &format!("{unit} where id:\"{id}\" | fields id"));
+            assert_eq!(found["count"], 1, "{found}");
+            assert_eq!(found["rows"][0]["id"], id);
+        }
+    }
+}
+
 #[test]
 fn id_condition_finds_subagent_or_names_filter() {
     let w = morrow();

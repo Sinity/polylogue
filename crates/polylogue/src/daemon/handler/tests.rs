@@ -55,18 +55,10 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     use polylogue_store::fault::{self, Action};
     use std::time::Duration;
 
-    let daemon = crate::test_daemon::start("optional count fixture");
+    // More sessions than the page holds, so only the count statement knows
+    // how many there are.
+    let daemon = crate::test_daemon::start_over_morrow(&|_| {});
     let socket = daemon.daemon.address().socket;
-    let mut exact = request(
-        "rows",
-        json!({"selection":"session:claude-code:s1", "page_size":1}),
-        "exact-count-control",
-    );
-    exact.deadline = command_surface::Deadline::Milliseconds(10_000);
-    let control = crate::client::call(&socket, &exact).unwrap();
-    let control = &control.value().expect("exact session listing")["reply"];
-    assert_eq!(control["count"], 1);
-    assert_eq!(control["rows"].as_array().unwrap().len(), 1);
 
     // The count of the population is held until the time left for it (the
     // deadline less the reply's fifth) has passed.
@@ -93,7 +85,7 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     let reply = &answer
         .value()
         .unwrap_or_else(|| panic!("the late count hid the completed page: {answer:?}"))["reply"];
-    assert_eq!(reply["rows"], control["rows"]);
+    assert_eq!(reply["rows"].as_array().unwrap().len(), 1);
     assert!(reply["count"].is_null());
     assert!(reply["notes"].as_array().unwrap().contains(&json!(
         "count deferred; run the exact count without a deadline: polylogue 'sessions | count' --deadline none"
@@ -102,8 +94,8 @@ fn a_page_whose_count_runs_past_the_deadline_answers_rows_and_count_deferred() {
     listing.deadline = command_surface::Deadline::None;
     let retry = crate::client::call(&socket, &listing).unwrap();
     let counted = &retry.value().expect("listing with an exact count")["reply"];
-    assert_eq!(counted["rows"], control["rows"]);
-    assert_eq!(counted["count"], 1);
+    assert_eq!(counted["rows"], reply["rows"]);
+    assert!(counted["count"].as_u64().unwrap() > 1, "{counted}");
 }
 
 /// Under the default deadline a ready page leaves inside its class: the
@@ -113,7 +105,9 @@ fn a_ready_page_under_the_default_deadline_is_not_held_for_its_count() {
     use polylogue_store::fault::{self, Action};
     use std::time::Duration;
 
-    let daemon = crate::test_daemon::start("class budget count fixture");
+    // More sessions than the page holds, so only the count statement knows
+    // how many there are.
+    let daemon = crate::test_daemon::start_over_morrow(&|_| {});
     let socket = daemon.daemon.address().socket;
     let mut listing = request(
         "rows",

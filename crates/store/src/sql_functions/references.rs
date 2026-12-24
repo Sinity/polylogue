@@ -3,8 +3,9 @@
 //! apart or escapes an ID itself (docs/references.md#escapes):
 //!
 //! - `pl_reference(kind, id[, revision])`: the printed reference of a
-//!   `message` ID, or of an `annotation`, `alternate` or `page` root and
-//!   optional revision;
+//!   `message` ID, of an `annotation`, `alternate` or `page` root and
+//!   optional revision, of a `tool` call in a session by its call ID (NULL
+//!   without one), or of a `block` in a message by its number;
 //! - `pl_reference_page(reference)`: the root or name a `page:` reference
 //!   without a revision holds; NULL otherwise;
 //! - `pl_reference_message(reference)`: the message a reference names or
@@ -16,7 +17,7 @@
 //! Text that has no valid reference reads as NULL in the extractors.
 
 use super::FLAGS;
-use polylogue_model::{Reference, ReferenceKind, RevisionReference};
+use polylogue_model::{MessageId, Reference, ReferenceKind, RevisionReference, SessionId};
 use rusqlite::Connection;
 use rusqlite::functions::Context;
 
@@ -26,6 +27,31 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
         let Some(id) = ctx.get::<Option<String>>(1)? else {
             return Ok(None);
         };
+        // Within a session or message: the call's or block's own part.
+        match ReferenceKind::from_name(&kind) {
+            Some(ReferenceKind::Tool) => {
+                let Some(call) = ctx.get::<Option<String>>(2)? else {
+                    return Ok(None);
+                };
+                let session = SessionId::parse(&id).map_err(|error| {
+                    rusqlite::Error::UserFunctionError(error.to_string().into())
+                })?;
+                return Ok(Some(Reference::ToolCall(session, call).to_string()));
+            }
+            Some(ReferenceKind::Block) => {
+                let message = MessageId::parse(&id).map_err(|error| {
+                    rusqlite::Error::UserFunctionError(error.to_string().into())
+                })?;
+                return Ok(Some(
+                    Reference::Block {
+                        message,
+                        n: ctx.get(2)?,
+                    }
+                    .to_string(),
+                ));
+            }
+            _ => {}
+        }
         let revision = if ctx.len() > 2 { ctx.get(2)? } else { None };
         let reference = match ReferenceKind::from_name(&kind) {
             Some(ReferenceKind::Message) => {
