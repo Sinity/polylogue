@@ -56,7 +56,7 @@ impl Table {
         text: &str,
         reader: &polylogue_store::Reader<'_>,
     ) -> Result<Self, Failure> {
-        if step.watch || step.denominator.is_some() || step.places() {
+        if step.watch || step.denominator.is_some() || !step.arms.is_empty() || step.places() {
             return Err(bad(
                 "a table takes a name, --program and --input, no other option",
             ));

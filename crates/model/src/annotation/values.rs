@@ -405,13 +405,11 @@ impl Setting {
     }
 }
 
-record!(Assignment {units:Reference,arms:Vec<String>,method:String,assignment:BTreeMap<String,String>});
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DecisionValue {
     Text(String),
     Detail(Decision),
-    Assignment(Assignment),
 }
 
 impl PartialEq for DecisionValue {
@@ -434,8 +432,6 @@ impl PartialEq for DecisionValue {
                         == b.constraints.as_deref().unwrap_or(&[])
                     && a.reverse_if == b.reverse_if
             }
-            (Self::Assignment(a), Self::Assignment(b)) => a == b,
-            _ => false,
         }
     }
 }
@@ -563,36 +559,6 @@ pub fn decode(
             }
             ValueShape::Decision => {
                 let decision: DecisionValue = parse(required()?)?;
-                if let DecisionValue::Assignment(value) = &decision {
-                    let assignment = &value;
-                    if !matches!(assignment.units, Reference::Result { row: None, .. }) {
-                        return Err("assignment units must name a saved result".into());
-                    }
-                    let arms: BTreeSet<_> = assignment.arms.iter().map(String::as_str).collect();
-                    if arms.len() < 2
-                        || arms.len() != assignment.arms.len()
-                        || arms.iter().any(|arm| arm.is_empty())
-                    {
-                        return Err(
-                            "assignment needs at least two distinct nonempty arm names".into()
-                        );
-                    }
-                    if assignment.method != "list"
-                        && !assignment
-                            .method
-                            .strip_prefix("seeded:")
-                            .is_some_and(|seed| !seed.is_empty())
-                    {
-                        return Err("assignment method must be list or seeded:<seed>".into());
-                    }
-                    if assignment
-                        .assignment
-                        .values()
-                        .any(|arm| !arms.contains(arm.as_str()))
-                    {
-                        return Err("assignment names an undeclared arm".into());
-                    }
-                }
                 Value::Decision(Box::new(decision))
             }
             ValueShape::Forecast => {

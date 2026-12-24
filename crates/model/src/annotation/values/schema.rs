@@ -38,7 +38,7 @@ pub(super) fn value_shape(kind: AnnotationKind) -> Json {
             either(shape::<String>(), detail)
         }
         ValueShape::Decision => {
-            serde_json::json!({"anyOf":[shape::<String>(),shape::<Decision>(),shape::<Assignment>()]})
+            serde_json::json!({"anyOf":[shape::<String>(),shape::<Decision>()]})
         }
         ValueShape::Forecast => shape::<Forecast>(),
         ValueShape::Judgment => nullable(either(shape::<String>(), shape::<Judgment>())),
