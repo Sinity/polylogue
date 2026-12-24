@@ -14,6 +14,7 @@ pub(super) fn study(
         .ok_or_else(|| StoreError::NotFound(Reference::Study(asked.clone()).to_string()))?;
     let name = study.reference();
     let mut fit = Fitter::new(budget, first_line("study brief", brief.delivery_id));
+    fit.names_first = true;
     let mut question = Item::new(
         format!("{name}, asked by {}", study.record.fact.author),
         vec![name.clone(), study.record.fact.reference().to_string()],
@@ -72,7 +73,7 @@ pub(super) fn study(
 /// as many as it can before it says more about any.
 struct Record {
     line: String,
-    /// Its relation, once there is room for more than how it stands.
+    /// Its author, if another than the study's, and its relation, once there is room for more than how it stands.
     relation: Option<String>,
     standing: Option<String>,
     title: usize,
@@ -81,7 +82,7 @@ struct Record {
 }
 
 /// Bytes of a record's first line in its shortest form.
-const TITLE: usize = 100;
+const TITLE: usize = 60;
 
 impl Record {
     fn new(study: &Study, entry: &Entry) -> Self {
@@ -93,20 +94,20 @@ impl Record {
             .find(|line| !line.is_empty())
             .unwrap_or_default();
         let title = prefix(first, TITLE);
-        let by = if fact.author == study.record.fact.author {
-            String::new()
-        } else {
-            format!(" by {}", fact.author)
+        let by = (fact.author != study.record.fact.author).then(|| format!("by {}", fact.author));
+        let relation = match (by, study.relation(entry)) {
+            (Some(by), Some(relation)) => Some(format!("{by} · {relation}")),
+            (by, relation) => by.or(relation),
         };
         let indent = "  ".repeat(entry.depth.min(4));
         let more = if title.len() < first.len() { "…" } else { "" };
         Self {
             line: format!(
-                "- {indent}[{}] {title}{more}  annotation:{}{by}",
+                "- {indent}[{}] {title}{more}  annotation:{}",
                 fact.kind.as_str(),
                 fact.root
             ),
-            relation: study.relation(entry),
+            relation,
             standing: (entry.standing != "stands").then(|| entry.standing.clone()),
             title: if title.len() < first.len() {
                 0
