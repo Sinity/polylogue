@@ -703,6 +703,7 @@ impl<'a> Compiler<'a> {
                             &mut relation,
                             Some(keys),
                             aggregates,
+                            shares(&bound.stages[stage.transforms.start + 1]),
                             then.span.start,
                             "count(*)",
                         )?,
@@ -977,11 +978,16 @@ impl<'a> Compiler<'a> {
             TransformKind::Distinct => self.relation_distinct(relation),
             // `| group by K` alone is one row per group with its count.
             TransformKind::Group { keys } => {
-                self.relation_aggregate(relation, Some(keys), &[], at, "count(*)")?
+                self.relation_aggregate(relation, Some(keys), &[], &[], at, "count(*)")?
             }
-            TransformKind::Aggregate { aggregates } => {
-                self.relation_aggregate(relation, None, aggregates, at, "count(*)")?
-            }
+            TransformKind::Aggregate { aggregates } => self.relation_aggregate(
+                relation,
+                None,
+                aggregates,
+                shares(binding),
+                at,
+                "count(*)",
+            )?,
             TransformKind::Join { on, .. } => {
                 let inner = self.other_query(other()?, at, None)?;
                 self.rel_join_pair(relation, inner, on, at)?;
@@ -1456,11 +1462,23 @@ impl Compiler<'_> {
         relation: &mut Relation,
         group: Option<&[query_language::ast::Column]>,
         aggregates: &[Aggregate],
+        shares: &[Option<RelationCondition>],
         at: usize,
         rows_count: &str,
     ) -> Result<(), QueryError> {
-        let step = self.input(relation);
+        let mut step = self.input(relation);
         let input = &*relation;
+        // Each condition reads the rows entering the aggregate, aliased `r`
+        // there as in a `| where`.
+        let mut tests = Vec::with_capacity(aggregates.len());
+        for index in 0..aggregates.len() {
+            tests.push(match shares.get(index) {
+                Some(Some(condition)) => {
+                    Some(self.relation_condition(input, &mut step, condition, &mut None)?)
+                }
+                _ => None,
+            });
+        }
         // Aggregates with field arguments may need values from the original
         // unit. A row count only needs the relation entering the grouping.
         let unit_rows = if aggregates
@@ -1526,7 +1544,16 @@ impl Compiler<'_> {
                 false,
             ));
         }
-        for aggregate in aggregates {
+        for (aggregate, test) in aggregates.iter().zip(&tests) {
+            if let Some(test) = test {
+                values.extend(
+                    share_columns(&aggregate.column(), test)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (name, sql))| (name, sql, ColKind::Number, None, index == 3)),
+                );
+                continue;
+            }
             let lineage = if matches!(
                 aggregate.function,
                 AggregateFunction::Min | AggregateFunction::Max
@@ -1994,4 +2021,31 @@ fn keeps_rows_and_names(transforms: &[Transform]) -> bool {
         }),
         _ => false,
     })
+}
+/// The conditions of an aggregate stage's shares.
+fn shares(binding: &TransformBinding) -> &[Option<RelationCondition>] {
+    match binding {
+        TransformBinding::Shares(shares) => shares,
+        _ => &[],
+    }
+}
+
+/// `share` as columns: its value over the rows whose `test` is known, its
+/// bounds over all rows and the rows whose `test` is unknown
+/// (`polylogue_query::compile::SHARE_EVIDENCE`).
+fn share_columns(column: &str, test: &str) -> [(String, String); 4] {
+    let yes = format!("sum(({test}) IS TRUE)");
+    let known = format!("count({test})");
+    [
+        (column.into(), format!("{yes} * 1.0 / nullif({known}, 0)")),
+        (
+            format!("{column}_low"),
+            format!("{yes} * 1.0 / nullif(count(*), 0)"),
+        ),
+        (
+            format!("{column}_high"),
+            format!("({yes} + count(*) - {known}) * 1.0 / nullif(count(*), 0)"),
+        ),
+        (format!("{column}_unknown"), format!("count(*) - {known}")),
+    ]
 }
