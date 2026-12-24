@@ -66,15 +66,21 @@ fn joint_export_shows_the_credited_header_but_exports_the_original_message() {
         ReadTarget::Message(body.id.clone()),
     ] {
         let mut originals = Vec::new();
-        crate::records::reference(&reader, &target, false, None, &mut |row, _, _| {
-            if let crate::records::SelectedRecord::Original(record) = row
-                && let Record::Message(original) = *record
-            {
-                original.validate().unwrap();
-                originals.push(original.message);
-            }
-            Ok(true)
-        })
+        crate::records::reference(
+            &reader,
+            &target,
+            &ReadOptions::default(),
+            None,
+            &mut |row, _, _| {
+                if let crate::records::SelectedRecord::Original(record) = row
+                    && let Record::Message(original) = *record
+                {
+                    original.validate().unwrap();
+                    originals.push(original.message);
+                }
+                Ok(true)
+            },
+        )
         .unwrap();
         assert_eq!(originals.as_slice(), std::slice::from_ref(&body));
     }

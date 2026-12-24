@@ -297,6 +297,16 @@ impl Walk<'_, '_, '_, '_> {
         let options = self.rendering.options;
         let mixed = self.selection.direct_target().is_none();
         let clock = self.selection.clock();
+        if options.view == View::Context
+            && !matches!(
+                target,
+                ReadTarget::Document(_) | ReadTarget::Annotation { .. } | ReadTarget::Delivery(_)
+            )
+        {
+            return Err(Error::invalid_query(
+                "--view context reads one session or one message, not the rows of a query",
+            ));
+        }
         if options.view == View::Live
             && let ReadTarget::Session(id) = &target
             && self.reader.session_commit(id)?.is_none()
@@ -462,25 +472,13 @@ impl Walk<'_, '_, '_, '_> {
             output::emit_record(reader, &record, at, &layout, *emit)
         };
         if !backwards {
-            let keep = records::reference(
-                reader,
-                &target,
-                options.inherited(),
-                start.as_ref(),
-                &mut render,
-            )?;
+            let keep = records::reference(reader, &target, options, start.as_ref(), &mut render)?;
             if pending.is_some() {
                 return Err(missing_row(rendering.target));
             }
             return Ok(keep);
         }
-        match records::backward(
-            reader,
-            &target,
-            options.inherited(),
-            start.as_ref(),
-            &mut render,
-        )? {
+        match records::backward(reader, &target, options, start.as_ref(), &mut render)? {
             Some(keep) => Ok(keep),
             None => Err(missing_row(rendering.target)),
         }

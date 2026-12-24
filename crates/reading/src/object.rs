@@ -47,10 +47,7 @@ fn execute<T>(
         polylogue_model::BlobHash,
     ) -> Result<(T, Option<ReadyCall>), Error>,
 ) -> Result<T, Error> {
-    let (reading, _) = reading(request)?;
-    let options = &reading.options;
-    let format = reading.format;
-    let budget = reading.budget;
+    let options = &request.options;
     let delivery = request.delivery;
     if matches!(&reference, Reference::Run(_)) {
         run_view(options.view, &reference)?;
@@ -69,8 +66,8 @@ fn execute<T>(
         presentation: ExecutionPresentation::Read {
             options: Box::new(options.clone()),
             delivery,
-            format,
-            page_budget: budget,
+            format: request.format,
+            page_budget: (delivery == ReadDelivery::Page).then(|| crate::page_budget(request)),
         },
         accepted_request: operation
             .invocation()
@@ -241,14 +238,11 @@ pub(super) fn page(
         operation,
         reference,
         |record, snapshot, header, footer, facts, content_hash| {
-            let (reading, _) = reading(request)?;
-            crate::require_page_delivery(&reading)?;
             let page = rows_page(
                 reader,
                 services,
                 request,
                 operation,
-                &reading,
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,
@@ -278,13 +272,11 @@ pub(super) fn stream(
         operation,
         reference,
         |record, snapshot, header, footer, facts, _| {
-            let (reading, _) = reading(request)?;
             let footer = rows_stream(
                 operation,
                 reader,
                 services,
                 request,
-                &reading,
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,

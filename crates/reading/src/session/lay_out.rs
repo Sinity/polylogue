@@ -1011,15 +1011,6 @@ fn project_layout(
     if options.annotations() {
         layout_facts::annotate(reader, &record, &mut facts, at, options.annotation_at())?;
     }
-    if options.view == View::Context {
-        facts.context = Some(ContextState {
-            selected: true,
-            complete: true,
-            reason: None,
-            evicted: Vec::new(),
-            not_recorded: Vec::new(),
-        });
-    }
     let Some(mut record) = output::project(
         SelectedRecord::Original(Box::new(record)),
         options,

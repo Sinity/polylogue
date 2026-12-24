@@ -3,7 +3,9 @@ use crate::Error;
 use polylogue_model::{
     SessionId,
     bundle::*,
-    read::{BranchState, LayoutFacts, ReadRecordKind, ReadRecordLocator, ReadTarget},
+    read::{
+        BranchState, LayoutFacts, ReadOptions, ReadRecordKind, ReadRecordLocator, ReadTarget, View,
+    },
 };
 use polylogue_store::{Reader, read::limit::ReadLimit};
 use std::ops::ControlFlow;
@@ -43,7 +45,7 @@ fn required_commit(commit: Option<u64>, reference: &str) -> Result<u64, Error> {
 pub(super) fn reference(
     reader: &Reader<'_>,
     target: &ReadTarget,
-    inherited: bool,
+    options: &ReadOptions,
     start: Option<&ReadRecordLocator>,
     visit: &mut Visit<'_>,
 ) -> Result<bool, Error> {
@@ -56,7 +58,7 @@ pub(super) fn reference(
         }
     };
     match target {
-        ReadTarget::Session(id) => session(reader, id, inherited, start, visit),
+        ReadTarget::Session(id) => session(reader, id, options, start, visit),
         ReadTarget::Message(id) => {
             let at = single(ReadRecordKind::Message)?;
             visit(
@@ -221,10 +223,21 @@ pub(super) fn session_record(reader: &Reader<'_>, id: &SessionId) -> Result<Reco
     }))
 }
 
+/// The families of a session's records `view` has a use for. An overview and
+/// a live reading show one card, so they cost the same for a session of any
+/// length; an exported overview still carries the session's links.
+fn uses(view: View, family: ReadRecordKind) -> bool {
+    match view {
+        View::Overview => !matches!(family, ReadRecordKind::Message | ReadRecordKind::Event),
+        View::Live => family == ReadRecordKind::Session,
+        _ => true,
+    }
+}
+
 fn session(
     reader: &Reader<'_>,
     id: &SessionId,
-    inherited: bool,
+    options: &ReadOptions,
     start: Option<&ReadRecordLocator>,
     visit: &mut Visit<'_>,
 ) -> Result<bool, Error> {
@@ -232,9 +245,12 @@ fn session(
     if start.is_some_and(|start| {
         !matches!(start.kind, Session | LinkIssue | Message | Event | Link)
             || (start.kind == Session && start.ordinal != 0)
+            || !uses(options.view, start.kind)
     }) {
         return Err(stale_record());
     }
+    let inherited = options.inherited();
+    let used = |family| uses(options.view, family);
     let selected = reader.select_messages(id, inherited).map_err(Error::from)?;
     if start.is_none_or(|start| start.kind == Session)
         && !visit(
@@ -252,7 +268,10 @@ fn session(
     {
         return Ok(false);
     }
-    if inherited && start.is_none_or(|start| matches!(start.kind, Session | LinkIssue)) {
+    if inherited
+        && used(LinkIssue)
+        && start.is_none_or(|start| matches!(start.kind, Session | LinkIssue))
+    {
         let from = start
             .filter(|start| start.kind == LinkIssue)
             .map_or(0, |start| start.ordinal);
@@ -284,7 +303,9 @@ fn session(
     } else if start.is_some_and(|start| start.kind == LinkIssue) {
         return Err(stale_record());
     }
-    if start.is_none_or(|start| matches!(start.kind, Session | LinkIssue | Message)) {
+    if used(Message)
+        && start.is_none_or(|start| matches!(start.kind, Session | LinkIssue | Message))
+    {
         let mut ordinal = start
             .filter(|start| start.kind == Message)
             .map_or(0, |s| s.ordinal);
@@ -350,7 +371,7 @@ fn session(
             return Ok(false);
         }
     }
-    if start.is_none_or(|start| start.kind != Link) {
+    if used(Event) && start.is_none_or(|start| start.kind != Link) {
         let mut ordinal = start
             .filter(|start| start.kind == Event)
             .map_or(0, |s| s.ordinal);
@@ -384,6 +405,9 @@ fn session(
         if !seen && start.is_some_and(|start| start.kind == Event) {
             return Err(stale_record());
         }
+    }
+    if !used(Link) {
+        return Ok(true);
     }
     let mut ordinal = start
         .filter(|start| start.kind == Link)
@@ -480,7 +504,7 @@ pub(super) struct Families(Vec<(ReadRecordKind, u64)>);
 pub(super) fn families(
     reader: &Reader<'_>,
     target: &ReadTarget,
-    inherited: bool,
+    options: &ReadOptions,
 ) -> Result<Option<Families>, Error> {
     use ReadRecordKind::{Authored, Document, Event, Link, LinkIssue, Message, Session};
     reader.check()?;
@@ -489,6 +513,7 @@ pub(super) fn families(
             let Some(physical) = reader.physical_record_counts(id)? else {
                 return Ok(None);
             };
+            let inherited = options.inherited();
             let selected = reader.select_messages(id, inherited)?;
             let issues = if inherited {
                 u64::try_from(selected.parents().issues.len()).map_err(|error| {
@@ -497,15 +522,23 @@ pub(super) fn families(
             } else {
                 0
             };
-            let messages = u64::try_from(selected.len()?)
-                .map_err(|error| Error::internal(format!("message count exceeds u64: {error}")))?;
-            vec![
+            let messages = if uses(options.view, Message) {
+                u64::try_from(selected.len()?).map_err(|error| {
+                    Error::internal(format!("message count exceeds u64: {error}"))
+                })?
+            } else {
+                0
+            };
+            [
                 (Session, 1),
                 (LinkIssue, issues),
                 (Message, messages),
                 (Event, physical.events),
                 (Link, physical.links),
             ]
+            .into_iter()
+            .filter(|(family, _)| uses(options.view, *family))
+            .collect()
         }
         ReadTarget::Message(_) | ReadTarget::Block { .. } => vec![(Message, 1)],
         ReadTarget::MessageRange { first, last } => {
@@ -575,12 +608,12 @@ impl Families {
 pub(super) fn backward(
     reader: &Reader<'_>,
     target: &ReadTarget,
-    inherited: bool,
+    options: &ReadOptions,
     start: Option<&ReadRecordLocator>,
     visit: &mut Visit<'_>,
 ) -> Result<Option<bool>, Error> {
     use ReadRecordKind::{Event, Link};
-    let Some(families) = families(reader, target, inherited)? else {
+    let Some(families) = families(reader, target, options)? else {
         return if start.is_some() {
             Ok(None)
         } else {
@@ -662,7 +695,7 @@ pub(super) fn backward(
                 reference(
                     reader,
                     target,
-                    inherited,
+                    options,
                     Some(&position),
                     &mut |record, facts, actual| {
                         if observed || actual != position {

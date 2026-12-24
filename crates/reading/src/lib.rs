@@ -320,7 +320,7 @@ pub(crate) fn still_wanted(reader: &Reader<'_>) -> Result<(), Error> {
 /// session or links page must match.
 fn page_terms(request: &ReadRequest) -> (Format, PageBudget, String) {
     let format = request.format;
-    let limits = PageBudget::default().with_tokens(request.budget);
+    let limits = page_budget(request);
     let digest = options_digest(&(&request.options, format));
     (format, limits, digest)
 }
@@ -355,56 +355,30 @@ struct RowKeys {
     keys: BTreeMap<u64, OrderPosition>,
 }
 
-/// The resolved reading of a row-path request.
-struct ResolvedRead {
-    options: ReadOptions,
-    alternates: Vec<String>,
-    format: Format,
-    budget: Option<PageBudget>,
-    target: String,
-    references: Option<Vec<polylogue_model::Reference>>,
-    accepted_question: Option<polylogue_model::query_objects::RerunBinding>,
-    fixed_identity: Option<query_language::identity::QueryId>,
-}
-
-fn reading(request: &ReadRequest) -> Result<(ResolvedRead, Option<&str>), Error> {
-    let ReadRequest {
-        target,
-        options,
-        delivery,
-        format,
-        budget,
-        cursor,
-        ..
-    } = request;
-    options.validate().map_err(Error::Layout)?;
-    if options.with_vectors && *delivery != ReadDelivery::Bundle {
+/// Refuse options its delivery cannot honour.
+fn validate_delivery(request: &ReadRequest) -> Result<(), Error> {
+    request.options.validate().map_err(Error::Layout)?;
+    if request.options.with_vectors
+        && (request.delivery != ReadDelivery::Bundle || composes_bundle(request))
+    {
         return Err(Error::invalid_query(
-            "--with-vectors needs a directory bundle",
+            "--with-vectors needs a directory of stored records, not a stream, a context or what is unread",
         ));
     }
-    let format = *format;
-    let budget = if *delivery == ReadDelivery::Page {
-        Some(PageBudget::default().with_tokens(*budget))
-    } else {
-        None
-    };
-    if cursor.is_some() && budget.is_none() {
+    if request.cursor.is_some() && request.delivery != ReadDelivery::Page {
         return Err(Reason::StreamHasNoContinuation {}.into());
     }
-    Ok((
-        ResolvedRead {
-            fixed_identity: request.fixed_run.as_ref().map(|run| run.identity),
-            references: request.references.clone(),
-            accepted_question: request.accepted_question.clone(),
-            options: options.clone(),
-            alternates: request.alternates.clone(),
-            format,
-            budget,
-            target: target.clone(),
-        },
-        cursor.as_deref(),
-    ))
+    Ok(())
+}
+
+/// A bundle holds the selection's records; a context, or a reading from the
+/// seen mark, is the composed session reading in a bundle too.
+fn composes_bundle(request: &ReadRequest) -> bool {
+    request.options.view == View::Context || request.start.uses_seen()
+}
+
+fn page_budget(request: &ReadRequest) -> PageBudget {
+    PageBudget::default().with_tokens(request.budget)
 }
 
 /// Exact accepted positions can be presented without an executable program.
@@ -540,35 +514,36 @@ fn prepared<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     operation: &Arc<Context>,
-    reading: &ResolvedRead,
+    request: &ReadRequest,
     run: impl FnOnce(&CompiledTarget<'_>, ReadSnapshot, ReadHeader) -> Result<T, Error>,
 ) -> Result<T, Error> {
     polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
-    if let (Some(identity), Some(references)) = (reading.fixed_identity, &reading.references) {
-        let selection = reader.prepare_bound_population(references, identity, &operation.clock)?;
+    if let (Some(fixed), Some(references)) = (&request.fixed_run, &request.references) {
+        let selection =
+            reader.prepare_bound_population(references, fixed.identity, &operation.clock)?;
         return present(
             reader,
             services,
             operation,
-            reading,
+            request,
             ReadSelection::Fixed(&selection),
             run,
         );
     }
-    services.compiled(reader, operation, &reading.target, |compile| {
-        let mut input = match reading.references.as_deref() {
+    services.compiled(reader, operation, &request.target, |compile| {
+        let mut input = match request.references.as_deref() {
             Some(references) if references.len() != 1 => {
                 ReadInput::Address(reader.prepare_fixed_selection(
-                    &reading.target,
+                    &request.target,
                     references,
                     &compile.options,
-                    reading.accepted_question.as_ref(),
+                    request.accepted_question.as_ref(),
                 )?)
             }
             Some([reference @ Reference::Result { .. }]) => ReadInput::Query(Box::new(
                 reader.prepare_query_selection(&reference.selection_text(), &compile.options)?,
             )),
-            _ => reader.prepare_read(&reading.target, &compile.options)?,
+            _ => reader.prepare_read(&request.target, &compile.options)?,
         };
         let selection = match &mut input {
             ReadInput::Address(fixed) => ReadSelection::Fixed(fixed),
@@ -581,7 +556,7 @@ fn prepared<T>(
                 }
             }
         };
-        present(reader, services, operation, reading, selection, run)
+        present(reader, services, operation, request, selection, run)
     })
 }
 
@@ -589,26 +564,26 @@ fn present<T>(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     operation: &Context,
-    reading: &ResolvedRead,
+    request: &ReadRequest,
     selection: ReadSelection<'_>,
     run: impl FnOnce(&CompiledTarget<'_>, ReadSnapshot, ReadHeader) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let program = selection.query().map(PreparedSelection::program);
-    let question = reading.target.clone();
+    let question = request.target.clone();
     let snapshot = ReadSnapshot {
-        selection: selection.bundled(reading.references.as_deref())?,
+        selection: selection.bundled(request.references.as_deref())?,
         selector: question.clone(),
         execution: None,
         ran_at: operation.invocation().at,
         read_position: reader.read_position()?,
         missing: services.missing(reader)?,
-        enabled_alternates: reading.alternates.clone(),
+        enabled_alternates: request.alternates.clone(),
         author: operation.invocation().authorship.author.clone(),
         notes: program.map_or_else(Vec::new, |program| program.notes.clone()),
         incomplete: program.map_or_else(Vec::new, |program| program.incomplete.clone()),
     };
     let figures = match selection.direct_target() {
-        Some(ReadTarget::Session(id)) => session::figures(reader, id, &reading.options, operation)?,
+        Some(ReadTarget::Session(id)) => session::figures(reader, id, &request.options, operation)?,
         Some(_) => Vec::new(),
         // A query's reading says how many rows the query has when a
         // listing has counted them at this position; it never counts.
@@ -662,7 +637,7 @@ fn present<T>(
     }
     let header = ReadHeader {
         target,
-        view: reading.options.view,
+        view: request.options.view,
         title,
         kind,
         figures,
@@ -734,21 +709,12 @@ struct Rendering<'a> {
     history_seed: Option<polylogue_model::BlobHash>,
 }
 
-/// A paged read has a budget; only page delivery sets one.
-fn require_page_delivery(reading: &ResolvedRead) -> Result<(), Error> {
-    if reading.budget.is_none() {
-        return Err(Reason::PagedReadNeedsPageDelivery {}.into());
-    }
-    Ok(())
-}
-
 /// Commit the traced query and its completed presentation together.
 fn record_compiled(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     operation: &Arc<crate::operation::Context>,
     request: &ReadRequest,
-    reading: &ResolvedRead,
     compiled: &CompiledTarget<'_>,
     history: Option<polylogue_store::writer::HistorySlot>,
 ) -> Result<(), Error> {
@@ -770,7 +736,7 @@ fn record_compiled(
             None,
         );
     }
-    let (objects, run) = compiled_run(reader, operation, request, reading, compiled)?;
+    let (objects, run) = compiled_run(reader, operation, request, compiled)?;
     let outcome = QueryRunOutcome {
         run: run.id.clone(),
         binding_hash: run.binding_hash().map_err(Error::internal)?,
@@ -788,7 +754,6 @@ fn compiled_run(
     reader: &Reader<'_>,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &ResolvedRead,
     compiled: &CompiledTarget<'_>,
 ) -> Result<
     (
@@ -818,10 +783,10 @@ fn compiled_run(
     let mut binding = selection.execution_binding(
         query_options,
         ExecutionPresentation::Read {
-            options: Box::new(reading.options.clone()),
+            options: Box::new(request.options.clone()),
             delivery: *delivery,
-            format: reading.format,
-            page_budget: reading.budget,
+            format: request.format,
+            page_budget: (*delivery == ReadDelivery::Page).then(|| page_budget(request)),
         },
         operation
             .invocation()
@@ -850,14 +815,13 @@ fn record_read<T>(
     services: &impl ReadServices,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &ResolvedRead,
     compiled: &CompiledTarget<'_>,
     execute: impl FnOnce() -> Result<execution::InvocationResult<T>, Error>,
 ) -> Result<T, Error> {
     let writer = services
         .writer()
         .ok_or_else(|| Error::not_yet_available("the read's run record is unavailable"))?;
-    let (objects, run) = compiled_run(reader, operation, request, reading, compiled)?;
+    let (objects, run) = compiled_run(reader, operation, request, compiled)?;
     let hash = run.binding_hash().map_err(Error::internal)?;
     execution::record(
         &writer,
@@ -875,27 +839,18 @@ fn record_stream(
     services: &impl ReadServices,
     operation: &Arc<Context>,
     request: &ReadRequest,
-    reading: &ResolvedRead,
     compiled: &CompiledTarget<'_>,
     execute: impl FnOnce() -> Result<ReadFooter, Error>,
 ) -> Result<ReadFooter, Error> {
-    record_read(
-        reader,
-        services,
-        operation,
-        request,
-        reading,
-        compiled,
-        || {
-            let footer = execute()?;
-            Ok(execution::InvocationResult {
-                next: footer.next.clone(),
-                value: footer,
-                count: None,
-                exact: false,
-            })
-        },
-    )
+    record_read(reader, services, operation, request, compiled, || {
+        let footer = execute()?;
+        Ok(execution::InvocationResult {
+            next: footer.next.clone(),
+            value: footer,
+            count: None,
+            exact: false,
+        })
+    })
 }
 
 fn addressed_source(scope: &session::Scope) -> polylogue_model::Reference {
@@ -1236,12 +1191,7 @@ fn reading_route(reader: &Reader<'_>, request: &ReadRequest) -> Result<Route, Er
     {
         return Ok(Route::Rows);
     }
-    // A bundle holds the selection's records; a context, or a reading from
-    // the seen mark, is the composed session reading in a bundle too.
-    if request.delivery == ReadDelivery::Bundle
-        && view != View::Context
-        && !request.start.uses_seen()
-    {
+    if request.delivery == ReadDelivery::Bundle && !composes_bundle(request) {
         return Ok(Route::Rows);
     }
     if (view.takes_message_range() || view == View::Tree)
@@ -1268,6 +1218,10 @@ pub fn page(
     let resolved = resolve_at(request, operation)?;
     let request = resolved.as_ref();
     validate_at(reader, request)?;
+    validate_delivery(request)?;
+    if request.delivery != ReadDelivery::Page {
+        return Err(Reason::PagedReadNeedsPageDelivery {}.into());
+    }
     let route = match route(reader, request)? {
         Route::Trace => {
             return trace::page(reader, services, request, operation, history)
@@ -1279,8 +1233,6 @@ pub fn page(
         }
         route => route,
     };
-    let (reading, cursor) = reading(request)?;
-    require_page_delivery(&reading)?;
     let page = match route {
         Route::Session(scope) => {
             let (page, seen, addressed) =
@@ -1299,7 +1251,7 @@ pub fn page(
                 reader,
                 services,
                 operation,
-                &reading,
+                request,
                 |compiled, snapshot, header| {
                     let executes_query =
                         matches!(snapshot.selection, BundleSelection::Query { .. });
@@ -1309,7 +1261,6 @@ pub fn page(
                             services,
                             request,
                             operation,
-                            &reading,
                             &match compiled.history {
                                 Some(history) => {
                                     rows::Rows::SavedQuery(compiled.selection, history)
@@ -1323,27 +1274,19 @@ pub fn page(
                             ReadFooter::default(),
                         )
                     };
-                    if cursor.is_none() && executes_query {
+                    if request.cursor.is_none() && executes_query {
                         // The beginning and outcome use the writer's ordinary
                         // acknowledged queue. Release the completed-read slot.
                         drop(history);
-                        record_read(
-                            reader,
-                            services,
-                            operation,
-                            request,
-                            &reading,
-                            compiled,
-                            || {
-                                let page = execute()?;
-                                Ok(execution::InvocationResult {
-                                    next: page.document.footer.next.clone(),
-                                    value: page,
-                                    count: None,
-                                    exact: false,
-                                })
-                            },
-                        )
+                        record_read(reader, services, operation, request, compiled, || {
+                            let page = execute()?;
+                            Ok(execution::InvocationResult {
+                                next: page.document.footer.next.clone(),
+                                value: page,
+                                count: None,
+                                exact: false,
+                            })
+                        })
                         .map(|page| (page, vec![]))
                     } else {
                         let page = execute()?;
@@ -1376,7 +1319,6 @@ fn rows_page(
     services: &impl ReadServices,
     request: &ReadRequest,
     operation: &Arc<Context>,
-    reading: &ResolvedRead,
     selected: &rows::Rows<'_>,
     snapshot: ReadSnapshot,
     header: ReadHeader,
@@ -1414,7 +1356,7 @@ fn rows_page(
             fixed_target = format!("fixed:{identity}");
             &fixed_target
         }
-        _ => &reading.target,
+        _ => &request.target,
     };
     let opened = request
         .cursor
@@ -1468,17 +1410,17 @@ fn rows_page(
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
-        alternates: &reading.alternates,
+        alternates: &request.alternates,
         at: operation.invocation().at,
-        target: &reading.target,
-        options: &reading.options,
+        target: &request.target,
+        options: &request.options,
         ready_attachment: &ready_attachment,
         page: true,
         object_facts,
         history_seed,
     };
     let scope = reader.scope_token();
-    let budget = reading.budget.expect("a paged reading has a budget");
+    let budget = page_budget(request);
     let direction = opened
         .as_ref()
         .map_or(ReadDirection::After, |(_, _, direction, _)| *direction);
@@ -1490,7 +1432,7 @@ fn rows_page(
         place
     });
     let frame = Frame {
-        format: reading.format,
+        format: request.format,
         snapshot: ReadPageSnapshot::from(&snapshot),
         header,
     };
@@ -1531,7 +1473,7 @@ fn rows_page(
             session_read: None,
             target: target.clone(),
             digest: digest.clone(),
-            alternates: reading.alternates.clone(),
+            alternates: request.alternates.clone(),
             versions,
             position: PagePosition::Record {
                 start_row: row,
@@ -1572,6 +1514,7 @@ pub fn stream(
     if !request.delivery.streams() {
         return Err(Reason::StreamNeedsStreamDelivery {}.into());
     }
+    validate_delivery(request)?;
     match route(reader, request)? {
         Route::Trace => return trace::stream(reader, services, request, operation, output),
         Route::Object(reference) => {
@@ -1585,12 +1528,11 @@ pub fn stream(
         }
         Route::Rows => (),
     }
-    let (reading, _) = reading(request)?;
     prepared(
         reader,
         services,
         operation,
-        &reading,
+        request,
         |compiled, snapshot, header| {
             let record = matches!(snapshot.selection, BundleSelection::Query { .. });
             let execute = || {
@@ -1599,7 +1541,6 @@ pub fn stream(
                     reader,
                     services,
                     request,
-                    &reading,
                     &match compiled.history {
                         Some(history) => rows::Rows::SavedQuery(compiled.selection, history),
                         None => rows::Rows::Selection(compiled.selection),
@@ -1613,9 +1554,8 @@ pub fn stream(
                 )
             };
             if record {
-                let footer = record_stream(
-                    reader, services, operation, request, &reading, compiled, execute,
-                )?;
+                let footer =
+                    record_stream(reader, services, operation, request, compiled, execute)?;
                 reader.check()?;
                 output::complete(output, &footer)?;
                 Ok(footer)
@@ -1659,7 +1599,6 @@ fn rows_stream(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     request: &ReadRequest,
-    reading: &ResolvedRead,
     selected: &rows::Rows<'_>,
     snapshot: ReadSnapshot,
     header: ReadHeader,
@@ -1672,10 +1611,10 @@ fn rows_stream(
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
-        alternates: &reading.alternates,
+        alternates: &request.alternates,
         at: snapshot.ran_at,
-        target: &reading.target,
-        options: &reading.options,
+        target: &request.target,
+        options: &request.options,
         ready_attachment: &ready_attachment,
         page: false,
         object_facts,
@@ -1684,13 +1623,13 @@ fn rows_stream(
     let check = || still_wanted(reader);
     let header = ReadHeader {
         snapshot: Some(Box::new(snapshot)),
-        options: Some(Box::new(reading.options.clone())),
+        options: Some(Box::new(request.options.clone())),
         ..header
     };
     let mut stream = output::Stream::begin(output, &check, &header)?;
-    if let Some(text) = layout_facts::annotation_notice(&reading.options) {
+    if let Some(text) = layout_facts::annotation_notice(&request.options) {
         stream.item(ReadItem {
-            source: Source::record(&reading.target),
+            source: Source::record(&request.target),
             kind: ItemKind::Text { text },
         })?;
     }
@@ -1698,7 +1637,7 @@ fn rows_stream(
         let mut blobs = blobs::Blobs::new(reader)?;
         // An entire kept result includes its original Save, even if no
         // occurrence selected a row. A row address never exports its peers.
-        if reading.options.annotations()
+        if request.options.annotations()
             && let Some(snapshot) = &header.snapshot
             && let BundleSelection::Fixed { references, .. } = &snapshot.selection
             && let [result @ Reference::Result { row: None, .. }] = references.as_slice()
@@ -1736,12 +1675,12 @@ fn rows_stream(
                     if let Some(blobs) = &mut blobs {
                         blobs.record(record, attachments, &mut stream, &check)?;
                         if let Some(original) = record.record() {
-                            if reading.options.with_vectors
+                            if request.options.with_vectors
                                 && let polylogue_model::bundle::Record::Message(message) = original
                             {
                                 blobs.vectors(message, &mut stream, &check)?;
                             }
-                            authored::related(reader, original, &reading.options, |related| {
+                            authored::related(reader, original, &request.options, |related| {
                                 if related.reference() == original.reference() {
                                     return Ok(());
                                 }
