@@ -2503,13 +2503,13 @@ dependencies = [
  "polylogue-model",
  "proptest",
  "query-language",
- "references",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "url",
  "workspace-hack",
 ]
 
