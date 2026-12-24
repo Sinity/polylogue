@@ -11,9 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read};
 
-/// What is wrong with a record is not said: it can quote the record.
 fn invalid() -> Error {
     Error::custom("invalid JSON record")
+}
+
+/// What is wrong with a record is not said: it can quote the record.
+fn unquoted(error: Error) -> Error {
+    if error.is_io() { error } else { invalid() }
 }
 
 type Decoder<R> = serde_json::Deserializer<serde_json::de::IoRead<BufReader<R>>>;
@@ -27,7 +31,7 @@ fn whole<R: Read, T>(
     decoder.disable_recursion_limit();
     decode(&mut decoder)
         .and_then(|value| decoder.end().map(|()| value))
-        .map_err(|error| if error.is_io() { error } else { invalid() })
+        .map_err(unquoted)
 }
 
 pub(super) fn read(reader: impl Read, names: &BTreeSet<String>) -> Result<Tree, Error> {
@@ -209,7 +213,7 @@ pub(super) fn row_dump(reader: impl Read, names: &BTreeSet<String>) -> Result<Ro
         .map(|(table, _)| (table, None))
         .collect();
     for (table, metadata) in line.table_metadata.into_iter().flatten() {
-        let metadata = metadata.reported().map_err(|_| invalid())?;
+        let metadata = metadata.reported().map_err(unquoted)?;
         tables.insert(table, Some(metadata));
     }
     Ok(RowDump {
