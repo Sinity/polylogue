@@ -2503,7 +2503,6 @@ dependencies = [
  "polylogue-model",
  "proptest",
  "query-language",
- "references",
  "schemars",
  "serde",
  "serde_json",
@@ -2511,6 +2510,7 @@ dependencies = [
  "stacker",
  "tempfile",
  "thiserror",
+ "url",
  "workspace-hack",
 ]
 
