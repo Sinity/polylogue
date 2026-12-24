@@ -1,6 +1,6 @@
 # Judging
 
-Judgments, comparisons, blind and sampled judging, rankings and agreement, forecasts, and rubrics and rubric runs. Judgments and comparisons are annotations ([annotations.md](annotations.md)), written through the one write path ([annotations.md](annotations.md#the-write-path)) by the `judge` verb; blind reading is the `compare` view ([reading.md](reading.md#compare-and-blind)); the computations behind rankings and agreement are measures ([measures.md](measures.md#rankings-and-agreement)).
+Judgments, comparisons, blind and sampled judging, rankings and agreement, and forecasts. Questions asked of many rows are fields ([studies.md](studies.md#fields-and-values)). Judgments and comparisons are annotations ([annotations.md](annotations.md)), written through the one write path ([annotations.md](annotations.md#the-write-path)) by the `judge` verb; blind reading is the `compare` view ([reading.md](reading.md#compare-and-blind)); the computations behind rankings and agreement are measures ([measures.md](measures.md#rankings-and-agreement)).
 
 Judgment is optional and never a gate: most agent annotations will never be seen by a person, and nothing waits for one.
 
@@ -46,7 +46,7 @@ $ polylogue result:01JD8A2K read --view compare --blind
 $ polylogue result:01JD8A2K judge 'C>A>B' --on correctness --seed 3
 ```
 
-The saved result records the query with its seed, so the sample can be drawn again and checked. A saved sample is also the population of a rubric run ([Rubrics and rubric runs](#rubrics-and-rubric-runs)).
+The saved result records the query with its seed, so the sample can be drawn again and checked. A saved sample can also be handed out for answering with `sheet` ([studies.md](studies.md#answering)).
 
 ## Rankings
 
@@ -54,24 +54,8 @@ Comparisons on one dimension give an order with `polylogue 'annotations where ki
 
 ## Agreement
 
-To compare a rubric run with a reference judge, use `polylogue 'annotations where rubric_run:01JD9B3C | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
+To compare answers to a field with a reference judge, use `polylogue 'annotations where kind:value key:order/end | measure agreement'`. The reference is the operator's judgments unless another judge is named. The reply gives the agreement with its denominator and the counts of excluded, incompatible and conflicting items, so a high figure over few comparable items reads as what it is ([measures.md](measures.md#rankings-and-agreement)). Labelled samples stay private annotations in the archive; only the figures leave it.
 
 ## Forecasts
 
 A `forecast` names an event, a probability, a horizon and what resolves it; the resolution is an annotation that `replies_to` it with the outcome. A forecast can use `note --as forecast --key EVENT --check query:HASH` with a JSON body giving `probability`, `horizon` and `resolves_by`. The reference becomes `check.query`. The resolution criterion stays in prose. A read reports the question’s [pre-registration](saved-queries.md#pre-registration) alongside the revision. A forecast names evidence that will resolve a prediction. It does not commit to the definition or expected result of a query, so the forecast alone never registers it. Register that question separately with a checked claim, finding or saved definition. Calibration uses only forecasts written before their event resolved (by the resolving record's time) and is reported with its count.
-
-## Rubrics and rubric runs
-
-Systematic agent annotation is a rubric run: annotation lines governed by a rubric, recording what was covered and where the annotator abstained:
-
-1. A `rubric` declares instructions, a unit query, and fields with types, enums or ranges, plus whether abstaining, a confidence and a rationale are allowed.
-2. A rubric run first saves its population as `result:<id>` (`save` with no name), then imports one `rubric_run` line, the `origin` of everything that follows, and one `rubric_value` per row and field, each `derived_from` the rubric's exact revision.
-3. A value the rubric does not allow is refused and returned, not stored. An abstention is a `rubric_value` keyed `abstain` with its reason.
-4. **Rubric progress** is the population's rows minus the rows with a value or abstention, computed at read.
-5. Withdrawing a rubric run's whole set is one withdrawal.
-6. A marker cannot open a rubric run; `::rubric_value` names a rubric revision and a rubric run the same author opened.
-7. **Built-in rubrics:** Python Polylogue's six annotation schemas (`delegation.discourse`, `seed.activity`, `seed.goal-event`, `seed.outcome-evidence`, `seed.knowledge-artifact`, `seed.reusability`) ship as rubric data, resolved by name like built-in saved queries; a rubric of one's own with the same name takes precedence.
-
-Start a run on an existing saved result with `polylogue result:ID note seed.activity --as rubric_run`. The run uses the current local rubric of that name. If the name is built in and has no local definition, starting the run adopts that definition and records the exact revision in the same write.
-
-For each answer, `import-lines` takes a `rubric_value` with the exact run as `origin`, the rubric revision as `derived_from` and the occurrence as `about` (`result:ID#0` for the first row). Two fields on one row count once. A reason for abstaining must contain text. Read the run for answered and remaining counts. Withdrawing the run withdraws its current answers in the same action.

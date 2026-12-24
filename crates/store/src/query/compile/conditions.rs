@@ -801,8 +801,7 @@ impl<'a> Compiler<'a> {
             };
             return compile(self, &call);
         }
-        let expr = rule
-            .expr(&a, self.opts.clock.now.as_millisecond())
+        let expr = fields::expr(t.field, &a, self.opts.clock.now.as_millisecond())
             .expect("non-special fields have SQL");
         if cx.answer().is_some() && t.test.is_comparison() {
             self.show(def.name, &expr, def.column_kind(), def.column_reference());

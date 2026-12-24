@@ -259,12 +259,19 @@ macro_rules! fields {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum FieldId {
             $($(#[$doc])* $id,)*
+            /// A field defined in the archive.
+            Asked(crate::asked::Asked),
         }
+        #[derive(Clone, Copy)]
+        enum DeclaredOrder { $($id,)* }
         impl FieldId {
             pub const ALL: &'static [FieldId] = &[$(FieldId::$id,)*];
             /// This field's one declaration.
             pub fn declaration(self) -> &'static Field {
-                &FIELDS[self as usize]
+                match self {
+                    $(FieldId::$id => &FIELDS[DeclaredOrder::$id as usize],)*
+                    FieldId::Asked(asked) => asked.declaration(),
+                }
             }
         }
         pub static FIELDS: &[Field] = &[$($declaration,)*];

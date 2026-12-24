@@ -196,6 +196,7 @@ fn values_outside_the_field_are_refused() {
     let clock = clock();
     let origins = origins();
     let binder = Binder {
+        asked: &Default::default(),
         text: "messages where role:robot",
         origins: &origins,
         clock: &clock,
@@ -297,6 +298,7 @@ fn declared_annotation_request_field_precedes_request_object_refusal() {
     assert_eq!(id, FieldId::AnnotationsRequest);
     let operation_clock = clock();
     let binder = Binder {
+        asked: &Default::default(),
         text: "request:write-root",
         origins: &[],
         clock: &operation_clock,

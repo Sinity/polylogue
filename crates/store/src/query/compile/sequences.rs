@@ -421,12 +421,12 @@ fn row_reference(scope: &RowContext) -> Result<String, QueryError> {
     Ok(match scope.unit {
         Unit::Sessions => format!("'session:' || {}.id", a.s),
         Unit::Messages => format!("pl_reference('message', {}.id)", a.m),
-        Unit::Blocks => format!("'block:' || {}.id || '#' || {}.position", a.m, a.b),
-        Unit::ToolCalls => format!("'block:' || {}.id || '#' || {}.position", a.m, a.cb),
-        Unit::Documents => format!("'document:' || {}.id", a.row),
+        Unit::Blocks => format!("pl_reference('block', {}.id, {}.position)", a.m, a.b),
+        Unit::ToolCalls => format!("pl_reference('block', {}.id, {}.position)", a.m, a.cb),
+        Unit::Documents => format!("pl_reference('document', {}.id)", a.row),
         Unit::Events => format!("'event:' || {}.id", a.row),
         Unit::Annotations => format!("pl_reference('annotation', {}.id)", a.row),
-        Unit::Deliveries => format!("'delivery:' || {}.id", a.row),
+        Unit::Deliveries => format!("pl_reference('delivery', {}.id)", a.row),
         _ => return Err(not_built("match references at this row grain")),
     })
 }

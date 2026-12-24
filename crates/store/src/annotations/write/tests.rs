@@ -293,58 +293,64 @@ fn sinex_fact_keeps_its_captured_source_and_hash() {
     assert_eq!(get(&conn, "waiting").unwrap().unwrap().fact, fact);
 }
 #[test]
-fn annotation_checks_rubric_and_pass_before_storing() {
+fn an_answer_is_checked_against_its_field_before_it_is_stored() {
     let conn = db();
-    let rubric = statement(
-        AnnotationKind::Rubric,
-        Some("quality"),
-        json!({"instructions":"classify","unit_query":"messages","fields":[{"name":"grade","value_type":"integer","minimum":1,"maximum":3}],"abstain":true,"confidence":false,"rationale":false}),
+    let field = statement(
+        AnnotationKind::Field,
+        Some("review/grade"),
+        json!({"type":"integer","minimum":1,"maximum":3,"on":["messages"],"instruction":"Grade it."}),
         None,
     );
-    write_one(&conn, "rubric", rubric, 1);
-    let rubric_run = statement(
-        AnnotationKind::RubricRun,
-        None,
-        json!({"rubric":"annotation:rubric@rubric","population":null,"counts":{}}),
-        None,
+    write_one(&conn, "field", field, 1);
+    let answer = |value: Json| {
+        statement(
+            AnnotationKind::Value,
+            Some("review/grade"),
+            json!({"value":value}),
+            Some("message:codex:subject"),
+        )
+    };
+    write_one(&conn, "allowed", answer(json!("2")), 2);
+    let stored = get(&conn, "allowed").unwrap().unwrap().fact;
+    assert_eq!(
+        stored.value,
+        Some(json!({"value":2})),
+        "a typed text is its value"
     );
-    write_one(&conn, "pass", rubric_run, 2);
-    let mut annotation = statement(
-        AnnotationKind::RubricValue,
-        Some("grade"),
-        json!({"value":2}),
-        Some("message:codex:subject"),
-    );
-    annotation.links.extend([
-        NewAnnotationLink {
-            role: LinkRole::DerivedFrom,
-            reference: reference("annotation:rubric@rubric"),
-        },
-        NewAnnotationLink {
-            role: LinkRole::Origin,
-            reference: reference("annotation:pass@pass"),
-        },
-    ]);
-    write_one(&conn, "allowed", annotation.clone(), 3);
-    annotation.value = Some(json!({"value":4}));
     assert!(
-        matches!(write(&conn,&request("refused"),&[annotation.clone()],4,&|_| Ok(None),SettingMode::Standalone),Err(StoreError::Refused(Reason::NotAllowedByRubric { key, part })) if key == "grade" && part == "this value")
+        stored
+            .links
+            .iter()
+            .any(|link| link.role == LinkRole::DerivedFrom
+                && link.reference == reference("annotation:field@field")),
+        "{stored:?}"
     );
-    annotation.value = Some(json!({"value":2,"confidence":0.5}));
+    let refuse = |statement: NewAnnotation| match write(
+        &conn,
+        &request("refused"),
+        &[statement],
+        3,
+        &|_| Ok(None),
+        SettingMode::Standalone,
+    ) {
+        Err(StoreError::Refused(reason)) => reason,
+        other => panic!("{other:?}"),
+    };
     assert!(matches!(
-        write(
-            &conn,
-            &request("confidence"),
-            &[annotation],
-            4,
-            &|_| Ok(None),
-            SettingMode::Standalone
-        ),
-        Err(StoreError::Refused(Reason::NotAllowedByRubric { key, part })) if key == "grade" && part == "a confidence"
+        refuse(answer(json!(4))),
+        Reason::AnswerDoesNotFit { .. }
     ));
+    let mut elsewhere = answer(json!(2));
+    elsewhere.links[0].reference = reference("session:codex:subject");
+    assert!(matches!(
+        refuse(elsewhere),
+        Reason::AnswerForOtherUnit { .. }
+    ));
+    let mut unknown = answer(json!(2));
+    unknown.key = Some("review/other".into());
+    assert!(matches!(refuse(unknown), Reason::UnknownAnswerField { .. }));
     assert!(get(&conn, "refused").unwrap().is_none());
 }
-
 #[test]
 fn bulk_tag_keeps_existing_target_and_writes_each_untagged_target() {
     let conn = db();
@@ -656,13 +662,13 @@ fn accepting_withdrawal_refuses_a_cycle_closed_by_an_imported_forward_link() {
 }
 
 #[test]
-fn normal_revision_of_an_undated_rubric_uses_its_own_request_time_and_slot() {
+fn normal_revision_of_an_undated_record_uses_its_own_request_time_and_slot() {
     let conn = db();
     let req = request("undated-source");
     let statement = statement(
-        AnnotationKind::Rubric,
-        Some("synthetic-rubric"),
-        json!({"instructions":"Classify", "unit_query":"sessions", "fields":[{"name":"category","value_type":"string"}], "abstain":false,"confidence":false,"rationale":false}),
+        AnnotationKind::Field,
+        Some("synthetic/category"),
+        json!({"instruction":"Classify","type":"text","on":["sessions"]}),
         None,
     );
     let mut original =
@@ -671,7 +677,7 @@ fn normal_revision_of_an_undated_rubric_uses_its_own_request_time_and_slot() {
     apply(&conn, std::slice::from_ref(&original), 1).unwrap();
     let patch = AnnotationPatch {
         value: Change::Set(
-            json!({"instructions":"Revised", "unit_query":"sessions", "fields":[{"name":"category","value_type":"string"}], "abstain":false,"confidence":false,"rationale":false}),
+            json!({"instruction":"Revised","type":"text","on":["sessions"],"meaning":"same"}),
         ),
         ..Default::default()
     };

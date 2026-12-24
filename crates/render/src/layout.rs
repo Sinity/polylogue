@@ -1278,9 +1278,6 @@ fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_js
                 .count()
         );
     }
-    if !facts.rubric_progress.is_empty() {
-        data["rubric_progress"] = json!(facts.rubric_progress);
-    }
     if !facts.registrations.is_empty() {
         data["registrations"] = json!(facts.registrations);
     }

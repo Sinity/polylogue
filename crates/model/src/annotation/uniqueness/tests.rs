@@ -26,12 +26,12 @@ fn input(
             .collect(),
     }
 }
-fn unique(input: &NewAnnotation, author: &Author, rubric: Option<&Reference>) -> Option<Unique> {
+fn unique(input: &NewAnnotation, author: &Author) -> Option<Unique> {
     let value = values::decode(input.kind, input.key.as_deref(), input.value.as_ref()).unwrap();
-    input.unique(&value, author, rubric).unwrap()
+    input.unique(&value, author).unwrap()
 }
-fn slots(input: &NewAnnotation, author: &Author, rubric: Option<&Reference>) -> Vec<UniqueSlot> {
-    unique(input, author, rubric).unwrap().slots
+fn slots(input: &NewAnnotation, author: &Author) -> Vec<UniqueSlot> {
+    unique(input, author).unwrap().slots
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn title_and_tag_slots_use_their_targets_and_ignore_tag_confidence() {
     );
     let mut revised = title.clone();
     revised.value = Some(serde_json::json!("second"));
-    let title_slots = unique(&title, &Author::Operator, None).unwrap();
+    let title_slots = unique(&title, &Author::Operator).unwrap();
     assert_eq!(title_slots.when_held, WhenHeld::Revise);
     assert_eq!(
         title_slots.slots,
@@ -53,10 +53,7 @@ fn title_and_tag_slots_use_their_targets_and_ignore_tag_confidence() {
             parts: vec![("about".into(), SlotValue::One("session:codex:s".into()))],
         }]
     );
-    assert_eq!(
-        title_slots.slots,
-        slots(&revised, &Author::Unattributed, None)
-    );
+    assert_eq!(title_slots.slots, slots(&revised, &Author::Unattributed));
     let tag = input(
         AnnotationKind::Tag,
         Some("score"),
@@ -69,60 +66,41 @@ fn title_and_tag_slots_use_their_targets_and_ignore_tag_confidence() {
     let mut repeated = tag.clone();
     repeated.value = Some(serde_json::from_str(r#"{"value":1.0,"confidence":0.9}"#).unwrap());
     repeated.links.reverse();
-    let original = unique(&tag, &Author::Operator, None).unwrap();
+    let original = unique(&tag, &Author::Operator).unwrap();
     assert_eq!(original.when_held, WhenHeld::Already);
     assert_eq!(original.slots.len(), 2);
-    assert_eq!(
-        original.slots,
-        slots(&repeated, &Author::Unattributed, None)
-    );
+    assert_eq!(original.slots, slots(&repeated, &Author::Unattributed));
     repeated.value = Some(serde_json::json!({"value":2}));
-    assert_ne!(original.slots, slots(&repeated, &Author::Operator, None));
+    assert_ne!(original.slots, slots(&repeated, &Author::Operator));
     let note = input(
         AnnotationKind::Note,
         None,
         serde_json::json!("free text"),
         &[(LinkRole::About, "message:codex:a")],
     );
-    assert_eq!(unique(&note, &Author::Operator, None), None);
+    assert_eq!(unique(&note, &Author::Operator), None);
 }
 
 #[test]
-fn annotation_slots_keep_the_rubric_revision_and_computed_author_distinct() {
-    let annotation = input(
-        AnnotationKind::RubricValue,
-        Some("clear"),
-        serde_json::json!({"value":true}),
-        &[
-            (LinkRole::About, "message:codex:a"),
-            (LinkRole::DerivedFrom, "annotation:rubric@first"),
-        ],
+fn an_author_holds_one_answer_per_field_and_row_whatever_its_wording() {
+    let answer = |wording: &str, value: bool| {
+        input(
+            AnnotationKind::Value,
+            Some("text/clear"),
+            serde_json::json!({"value":value}),
+            &[
+                (LinkRole::About, "message:codex:a"),
+                (LinkRole::DerivedFrom, wording),
+            ],
+        )
+    };
+    let first = answer("annotation:field@first", true);
+    let held = slots(&first, &Author::Operator);
+    assert_eq!(
+        held,
+        slots(&answer("annotation:field@second", false), &Author::Operator)
     );
-    let value = values::decode(
-        annotation.kind,
-        annotation.key.as_deref(),
-        annotation.value.as_ref(),
-    )
-    .unwrap();
-    assert!(matches!(
-        annotation.unique(&value, &Author::Operator, None),
-        Err(Error::Rubric)
-    ));
-    let first = r("annotation:rubric@first");
-    let second = r("annotation:rubric@second");
-    let operator = slots(&annotation, &Author::Operator, Some(&first));
-    assert_ne!(
-        operator,
-        slots(&annotation, &Author::Unattributed, Some(&first))
-    );
-    assert_ne!(
-        operator,
-        slots(&annotation, &Author::Operator, Some(&second))
-    );
-    assert!(matches!(
-        annotation.unique(&value, &Author::Operator, Some(&r("annotation:rubric"))),
-        Err(Error::Rubric)
-    ));
+    assert_ne!(held, slots(&first, &Author::Unattributed));
 }
 
 #[test]
@@ -146,11 +124,11 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
         ],
     };
     assert_eq!(
-        slots(&global, &Author::Operator, None),
+        slots(&global, &Author::Operator),
         vec![memory_slot(SlotValue::Absent)]
     );
     assert_eq!(
-        slots(&local, &Author::Operator, None),
+        slots(&local, &Author::Operator),
         vec![memory_slot(SlotValue::One("repo:project".into()))]
     );
     let setting = input(
@@ -162,7 +140,7 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
     let mut value =
         values::decode(setting.kind, setting.key.as_deref(), setting.value.as_ref()).unwrap();
     assert!(matches!(
-        setting.unique(&value, &Author::Operator, None),
+        setting.unique(&value, &Author::Operator),
         Err(Error::SettingTarget)
     ));
     let values::Value::Setting(raw) = value else {
@@ -176,18 +154,14 @@ fn memory_scope_and_setting_target_host_are_part_of_the_slot() {
         )
         .unwrap(),
     ));
-    let first = setting.unique(&value, &Author::Operator, None).unwrap();
+    let first = setting.unique(&value, &Author::Operator).unwrap();
     let values::Value::Setting(raw) = value else {
         unreachable!()
     };
     let mut other = *raw;
     other.machine = Some("second-host".into());
     let second = setting
-        .unique(
-            &values::Value::Setting(Box::new(other)),
-            &Author::Operator,
-            None,
-        )
+        .unique(&values::Value::Setting(Box::new(other)), &Author::Operator)
         .unwrap();
     let setting_slot = |machine: &str| {
         vec![UniqueSlot {
@@ -213,7 +187,7 @@ fn every_kind_declares_only_components_the_writer_supplies() {
                 assert!(
                     matches!(
                         *component,
-                        "about" | "scope" | "key" | "author" | "value" | "rubric" | "machine"
+                        "about" | "scope" | "key" | "author" | "value" | "machine"
                     ),
                     "{kind:?} declares {component}"
                 );
@@ -240,7 +214,7 @@ fn hidden_kind_name_resolves_and_occupies_one_slot_per_target() {
     );
     hidden.validate_links().unwrap();
     assert_eq!(
-        slots(&hidden, &Author::Operator, None),
+        slots(&hidden, &Author::Operator),
         vec![UniqueSlot {
             kind: "hidden".into(),
             parts: vec![("about".into(), SlotValue::One("session:codex:s".into()))],
@@ -284,7 +258,7 @@ fn a_human_annotation_target_keeps_the_stored_unique_slot() {
         &[(LinkRole::About, "annotation:target@revision")],
     );
     tag.links[0].reference = Reference::parse("annotation:target@revision").unwrap();
-    let slots = slots(&tag, &Author::Operator, None);
+    let slots = slots(&tag, &Author::Operator);
     assert_eq!(
         slots,
         vec![UniqueSlot {

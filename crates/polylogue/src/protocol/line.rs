@@ -185,6 +185,7 @@ pub enum StepAnswer {
         refused: Vec<LineRefusal>,
     },
     WroteEach(AssertQueryOutcome),
+    Sheet(Box<Sheet>),
     Revised(polylogue_model::user::ReviseOutcome),
     Saved(SaveReport),
     Sent(super::acts::SendReport),
@@ -198,6 +199,44 @@ pub enum StepAnswer {
 pub struct LineRefusal {
     pub line: usize,
     pub reason: String,
+}
+
+/// The rows its caller has not answered yet, with what answering takes.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct Sheet {
+    pub fields: Vec<SheetField>,
+    pub rows: Vec<SheetRow>,
+    /// Rows of the selection, or of the asked part, still without an answer,
+    /// these included.
+    pub left: usize,
+    pub selected: usize,
+    /// What the rows hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<Box<polylogue_model::read::ReadPage>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SheetField {
+    pub name: String,
+    pub instruction: String,
+    /// What an answer looks like.
+    pub takes: String,
+    /// An answer has to link what it rests on.
+    pub evidence: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SheetRow {
+    pub target: String,
+    /// The fields still without an answer.
+    pub fields: Vec<String>,
+    /// What others answered, when asked for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<OtherAnswer>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct OtherAnswer {
+    pub field: String,
+    pub author: String,
+    pub value: Value,
 }
 
 pub use polylogue_model::user::SaveReport;

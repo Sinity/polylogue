@@ -106,6 +106,7 @@ pub fn bind_execution(
         },
         access_fingerprint: None,
         original_text: plan.text().to_owned(),
+        asked: plan.bindings().asked.clone(),
     };
     Ok(ExecutionBinding {
         replay,

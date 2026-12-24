@@ -34,6 +34,7 @@ pub struct Binder<'a> {
     pub conversation_session: Option<fn(&str) -> Option<polylogue_model::SessionId>>,
     /// The saved definitions this query resolved, by name and by hash.
     pub saved: &'a std::collections::BTreeMap<String, Vec<crate::SavedQuery>>,
+    pub asked: &'a crate::asked::AskedFields,
     pub catalog: &'a query_language::catalog::Catalog,
     /// The saved queries whose bodies are being bound around this
     /// binding, outermost first.
@@ -436,7 +437,7 @@ impl Binder<'_> {
                     Expression::Value {
                         value: Value::Scalar { text, .. },
                     },
-            } if !matches!(op, Op::Contains | Op::Prefix) && compares_as_field(unit, name) => {
+            } if !matches!(op, Op::Contains | Op::Prefix) && self.compares_as_field(unit, name) => {
                 (name, Comparison::Compare(*op, text.clone()))
             }
             // The field's own condition is this comparison, and has an index.
@@ -826,7 +827,7 @@ impl Binder<'_> {
                 span,
             });
         }
-        let Some(id) = fields::lookup_with_session(unit, &lower) else {
+        let Some(id) = crate::asked::field_with_session(self.asked, unit, &lower) else {
             return Err(unknown_field(self.text, field, unit, span));
         };
         let def = id.declaration();
@@ -1043,34 +1044,37 @@ impl Binder<'_> {
     }
 }
 
-/// A comparison of a field with a literal compares as that field when the
-/// field is a number, amount, duration or time, or names a time through a
-/// relation; otherwise it is a computed comparison.
-fn compares_as_field(unit: Unit, name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let numeric = fields::lookup_with_session(unit, &lower).is_some_and(|id| {
-        matches!(
-            id.declaration().kind,
-            Kind::Number | Kind::Money | Kind::Duration | Kind::Time
-        )
-    });
-    numeric || names_time(unit, &lower)
-}
+impl Binder<'_> {
+    /// A comparison of a field with a literal compares as that field when the
+    /// field is a number, amount, duration or time, or names a time through a
+    /// relation; otherwise it is a computed comparison.
+    fn compares_as_field(&self, unit: Unit, name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        let numeric =
+            crate::asked::field_with_session(self.asked, unit, &lower).is_some_and(|id| {
+                matches!(
+                    id.declaration().kind,
+                    Kind::Number | Kind::Money | Kind::Duration | Kind::Time
+                )
+            });
+        numeric || self.names_time(unit, &lower)
+    }
 
-/// The field `name` reaches from `unit` is a time column.
-fn names_time(unit: Unit, name: &str) -> bool {
-    if name == "session" && fields::has_session(unit) {
-        return false;
+    /// The field `name` reaches from `unit` is a time column.
+    fn names_time(&self, unit: Unit, name: &str) -> bool {
+        if name == "session" && fields::has_session(unit) {
+            return false;
+        }
+        if let Some((prefix, rest)) = name.split_once('.')
+            && let Some(target) = fields::relation(unit, prefix)
+        {
+            return self.names_time(target, rest);
+        }
+        crate::asked::field_with_session(self.asked, unit, name).is_some_and(|id| {
+            let def = id.declaration();
+            def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
+        })
     }
-    if let Some((prefix, rest)) = name.split_once('.')
-        && let Some(target) = fields::relation(unit, prefix)
-    {
-        return names_time(target, rest);
-    }
-    fields::lookup_with_session(unit, name).is_some_and(|id| {
-        let def = id.declaration();
-        def.kind != Kind::Special && def.column_kind() == crate::ColKind::Time
-    })
 }
 
 fn search_word(text: &str, mode: TextMode) -> Result<String, QueryError> {

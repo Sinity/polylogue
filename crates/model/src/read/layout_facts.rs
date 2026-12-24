@@ -139,8 +139,6 @@ pub struct LayoutFacts {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub methods: BTreeMap<String, MethodAssessment>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub rubric_progress: BTreeMap<String, RubricProgress>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolutions: BTreeMap<String, ForecastResolution>,
     #[serde(default)]
     pub before: Vec<PreparedIndicator>,
@@ -198,13 +196,6 @@ pub enum ClaimCheck {
         rows: Vec<serde_json::Map<String, serde_json::Value>>,
         more: bool,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RubricProgress {
-    pub rows: u64,
-    pub answered: u64,
-    pub remaining: u64,
 }
 
 /// Calibration excludes unknown clocks, competing outcomes and observations

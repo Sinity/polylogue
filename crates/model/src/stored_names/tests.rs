@@ -82,7 +82,8 @@ fn declared_names_are_the_serde_form() {
 
 #[test]
 fn record_and_bundle_names_keep_their_wire_bytes() {
-    use crate::annotation::values::{FieldType, Layout, Outcome, SlotMode};
+    use crate::annotation::fields::FieldType;
+    use crate::annotation::values::{Layout, Outcome, SlotMode};
     use crate::block::{AttachmentDirection, UnknownReason};
     use crate::bundle::{Format, MemberKind};
 
@@ -96,7 +97,7 @@ fn record_and_bundle_names_keep_their_wire_bytes() {
 
     matches_wire(
         FieldType::ALL,
-        r#"["string","integer","number","boolean","enum"]"#,
+        r#"["bool","integer","number","enum","set","text","time","money","ref"]"#,
     );
     matches_wire(Layout::ALL, r#"["linear","board","table"]"#);
     matches_wire(SlotMode::ALL, r#"["current","fixed"]"#);

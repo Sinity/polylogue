@@ -232,6 +232,8 @@ pub struct Bindings {
     pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
     /// Names resolved in this snapshot, before the query is identified.
     pub saved_result_names: std::collections::BTreeMap<String, String>,
+    /// The archive's fields this query names, by name.
+    pub asked: crate::asked::AskedFields,
 }
 impl Bindings {
     /// Add an accepted query object under a saved annotation's name.

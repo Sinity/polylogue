@@ -239,22 +239,22 @@ fn relation_shapes_allow_query_evidence_but_pin_authored_revisions() {
     assert_eq!(check(AnnotationKind::Finding, None, &links), Ok(()));
     let links = [
         (LinkRole::About, "message:codex:m"),
-        (LinkRole::DerivedFrom, "annotation:rubric"),
+        (LinkRole::DerivedFrom, "annotation:field"),
     ];
     assert_eq!(
-        check(AnnotationKind::RubricValue, Some("clarity"), &links),
+        check(AnnotationKind::Value, Some("clarity"), &links),
         Err(InvalidAnnotation::Link {
             role: LinkRole::DerivedFrom,
-            reference: r("annotation:rubric"),
+            reference: r("annotation:field"),
         })
     );
     assert_eq!(
         check(
-            AnnotationKind::RubricValue,
+            AnnotationKind::Value,
             Some("clarity"),
             &[
                 (LinkRole::About, "message:codex:m"),
-                (LinkRole::DerivedFrom, "annotation:rubric@r1")
+                (LinkRole::DerivedFrom, "annotation:field@r1")
             ]
         ),
         Ok(())

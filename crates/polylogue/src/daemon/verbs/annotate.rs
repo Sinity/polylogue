@@ -16,8 +16,9 @@ use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
+mod fields;
 mod lines;
-mod rubric;
+pub(crate) use fields::{Field, Fill, Set, Sheet};
 pub(crate) use lines::ImportLines;
 
 pub(crate) struct Note;
@@ -25,9 +26,6 @@ impl Verb for Note {
     type Step = NoteStep;
     const ROWS: RowRule = RowRule::Things;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        if step.kind.as_deref() == Some("rubric_run") {
-            return rubric::start(&step, selection, call);
-        }
         if step.kind.as_deref() == Some("study") {
             return study(&step, selection, call);
         }
@@ -41,10 +39,6 @@ impl Verb for Note {
         }
     }
     fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        if step.kind.as_deref() == Some("rubric_run") {
-            let result = rubric::population(step, selection)?;
-            return Ok(format!("would start rubric {} on {result}", step.text));
-        }
         if step.kind.as_deref() == Some("study") {
             study_named(selection)?;
             return Ok(format!("would ask {}", selection.described()));
@@ -576,7 +570,8 @@ pub(super) fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, F
                 ValueShape::Decision if fields.contains_key("text") => "text",
                 ValueShape::Judgment => "reason",
                 ValueShape::Study => "question",
-                ValueShape::Rubric | ValueShape::Role => "instructions",
+                ValueShape::Field => "instruction",
+                ValueShape::Role => "instructions",
                 ValueShape::SavedQuery => {
                     return Err(Failure::bad_value("use save to change a saved query"));
                 }

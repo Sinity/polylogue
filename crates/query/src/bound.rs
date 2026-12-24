@@ -146,7 +146,7 @@ pub enum UnitLeaf {
     /// Unit rows and relation columns use the same scalar predicate.
     Scalar,
     /// Native-field binding, or its diagnostic if this unit cannot answer it.
-    Bound(Result<Filter, QueryError>),
+    Bound(Box<Result<Filter, QueryError>>),
 }
 
 impl RelationCondition {
@@ -180,7 +180,7 @@ impl RelationCondition {
             RelationTest::Leaf {
                 unit: UnitLeaf::Bound(filter),
                 ..
-            } => filter.clone(),
+            } => filter.as_ref().clone(),
             RelationTest::Leaf {
                 unit: UnitLeaf::Scalar,
                 ..
@@ -526,7 +526,7 @@ fn relation_condition(
                 .and_then(|unit| binder.bind(condition, unit, typing.clone()));
             RelationTest::Leaf {
                 leaf,
-                unit: UnitLeaf::Bound(unit),
+                unit: UnitLeaf::Bound(Box::new(unit)),
             }
         };
         let parts = |conditions: &[Condition]| {
@@ -588,8 +588,8 @@ fn relation_condition(
                     .and_then(|unit| binder.bind_native_scalar(condition, unit))
                 {
                     Ok(None) => UnitLeaf::Scalar,
-                    Ok(Some(filter)) => UnitLeaf::Bound(Ok(filter)),
-                    Err(error) => UnitLeaf::Bound(Err(error)),
+                    Ok(Some(filter)) => UnitLeaf::Bound(Box::new(Ok(filter))),
+                    Err(error) => UnitLeaf::Bound(Box::new(Err(error))),
                 };
                 RelationTest::Leaf {
                     leaf: RelationLeaf::Scalar(predicate),

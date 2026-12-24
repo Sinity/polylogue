@@ -1,5 +1,5 @@
 //! Structural authored policy shared by commands, markup and the Python Polylogue import.
-//! Existence, current revisions, quoted text and configured rubric checks belong to
+//! Existence, current revisions, quoted text and the checks of a field belong to
 //! the accepting store snapshot; this module never resolves a reference.
 use super::{About, AnnotationKind, KeyShape, LinkRole, NewAnnotation};
 use crate::{Reference, RevisionReference};

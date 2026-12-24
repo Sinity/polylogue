@@ -85,6 +85,10 @@ verbs! {
     Note(boxed) => annotate::Note;
     ImportLines => annotate::ImportLines;
     Tag => annotate::Tag;
+    Field(boxed) => annotate::Field;
+    Set => annotate::Set;
+    Sheet => annotate::Sheet;
+    Fill => annotate::Fill;
     Edit => annotate::Edit;
     Withdraw => annotate::Withdraw;
     Judge => annotate::Judge;

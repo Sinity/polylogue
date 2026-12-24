@@ -103,6 +103,7 @@ pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     },
                     access_fingerprint: None,
                     original_text: "sessions".into(),
+                    asked: Default::default(),
                 },
             }),
         },

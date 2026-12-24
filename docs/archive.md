@@ -36,7 +36,7 @@ Readers briefly lock `archive/` itself shared while opening a snapshot across fi
 | `request` | one authored request, with its outcome and effect |
 | `line_receipt_owner` | one accepted command line with the record of its acceptance that travels with it, saying whether this archive accepted it for execution |
 | `line_step_receipt` | one ordinal of that line and the digest of its exact authored request, outcome and effect |
-| `annotation` | one annotation revision: a note, tag, setting, saved query name, rubric value or any other kind ([annotations](annotations.md)) |
+| `annotation` | one annotation revision: a note, tag, setting, saved query name, answer to a field or any other kind ([annotations](annotations.md)) |
 | `annotation_link` | one reference an annotation revision makes, in one role |
 | `revision_standing` | an annotation or alternate revision's state in its own family (`current`, `superseded` or `withdrawn`), written with the links it follows from |
 | `annotation_key` | one key a revision holds, so the write path finds a key's current holders and a conflict check finds a revision's keys |

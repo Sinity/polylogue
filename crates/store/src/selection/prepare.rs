@@ -134,6 +134,7 @@ pub(crate) fn named_definitions(
 ) -> crate::Result<(polylogue_query::ast::Query, Bindings)> {
     let mut bindings = Bindings {
         origins: origins.to_vec(),
+        asked: crate::annotations::fields::named_in(authored, text)?,
         ..Default::default()
     };
     // Names are read from the syntax before any definition is loaded. Some
@@ -230,6 +231,23 @@ pub(crate) fn named_definitions(
                 }
             })?;
         keep_missing(&mut bindings.saved, saved_nodes);
+    }
+    for definition in bindings.saved.values().flatten() {
+        if let SavedQueryBody::Available {
+            object: Some(checked),
+            ..
+        } = &definition.body
+        {
+            let written = &checked.plan().bindings().asked;
+            for name in written.keys() {
+                if !bindings.asked.contains_key(name)
+                    && let Some(current) = crate::annotations::fields::shape(authored, name)?
+                {
+                    bindings.asked.insert(name.clone(), current);
+                }
+            }
+            polylogue_query::asked::merge(&mut bindings.asked, written.clone())?;
+        }
     }
     let mut saved_results: BTreeSet<String> =
         polylogue_query::plan::referenced_saved_results(&parsed)

@@ -65,6 +65,6 @@ Lines: `polylogue claude-code:7f3a2c10 read --view dialogue --show tools:full`, 
 
 - `/d/DOCUMENT`: the document's text with its `transcript` and `raw` views (`dialogue` does not fit a document, [reading.md](reading.md)), in pages.
 - `/m/MESSAGE`: the message alone, in the reader's form.
-- `/a/REFERENCE`: the annotation revision: kind, author, `via`, time, body, target links, and where it has them its checks, method, calibration and rubric progress; **Revisions of this note** (`annotations where root:X`); and the stored record under a disclosure.
+- `/a/REFERENCE`: the annotation revision: kind, author, `via`, time, body, target links, and where it has them its checks, method, and calibration; **Revisions of this note** (`annotations where root:X`); and the stored record under a disclosure.
 
 Lines: `polylogue annotation:01JB7Q2M read`, `polylogue annotation:01JB7Q2M edit 'honours Retry-After'`, `polylogue annotation:01JB7Q2M@2 judge accept`.

@@ -172,7 +172,7 @@ reasons! {
 
     /// A write of a single-valued kind over more than one row.
     SingleValuedBulk "single_valued_bulk" => BadRequest { kind: String, rows: usize }
-        "`{kind}` holds one value per target and is not written over {rows} rows; label rows with a rubric field (annotation) instead";
+        "`{kind}` holds one value per target and is not written over {rows} rows; label rows with a field instead";
     /// Text that does not parse as a reference.
     BadReference "bad_reference" => BadRequest { text: String, problem: String }
         "{text} is not a reference: {problem}";
@@ -335,18 +335,20 @@ reasons! {
     /// An annotation's links that break its kind's rules.
     BadAnnotationLinks "bad_annotation_links" => BadRequest { problem: String }
         "the annotation's links are refused: {problem}";
-    RubricValueNeedsRubric "rubric_value_needs_rubric" => BadRequest {}
-        "a rubric value needs its exact derived_from rubric";
-    /// A rubric value its rubric does not allow: the part is the field
-    /// value, an abstention, a confidence or a rationale.
-    NotAllowedByRubric "not_allowed_by_rubric" => BadRequest { key: String, part: String }
-        "the rubric does not allow {part} for `{key}`";
-    RubricRunNotByAuthor "rubric_run_not_by_author" => BadRequest {}
-        "a rubric value's origin must be a rubric run opened by its author";
-    RubricRunForAnotherRubric "rubric_run_for_another_rubric" => BadRequest {}
-        "the rubric value's rubric run names another rubric";
-    RubricRunRequired "rubric_run_required" => BadRequest {}
-        "a rubric value needs an exact rubric run origin";
+    UnknownAnswerField "unknown_answer_field" => NotFound { name: String }
+        "no field is named `{name}`; define it first, or list the fields with `annotations where kind:field`";
+    /// An answer its field does not take; the problem says what it takes.
+    AnswerDoesNotFit "answer_does_not_fit" => BadRequest { name: String, problem: String }
+        "`{name}`: {problem}";
+    /// `name` is asked of rows of `units`, and `target` is not one.
+    AnswerForOtherUnit "answer_for_other_unit" => BadRequest { name: String, units: String, target: String }
+        "`{name}` is asked of {units}, and {target} is none";
+    AnswerNeedsEvidence "answer_needs_evidence" => BadRequest { name: String }
+        "`{name}` takes an answer only with evidence: link the message or tool call it rests on";
+    FieldRevisionNeedsMeaning "field_revision_needs_meaning" => BadRequest { name: String }
+        "say whether the new wording of `{name}` still asks the same thing: meaning `same` keeps the earlier answers, `changed` keeps them readable and stops counting them";
+    FieldTypeChangesMeaning "field_type_changes_meaning" => BadRequest { name: String }
+        "`{name}` changes its type or drops one of its values, so its meaning is `changed`";
     BasesSpanFamilies "bases_span_families" => BadRequest {}
         "one revision must name bases of one annotation family, or of families holding one slot";
     /// A revision that would take a uniqueness slot other records hold.

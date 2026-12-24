@@ -32,8 +32,8 @@ and guide live with [the help renderer](../crates/polylogue/src/explain/).
 | [pages](pages.md) | pages: slots, sections, forms, writing and reading pages, query cells, authorship and proposals, names and renames, finding pages, members |
 | [page text](page-text.md) | Markdown with references; links and citations; cite by quote; when a source changes |
 | [page working copy](page-working-copy.md) | a page as one Markdown file: editing in your editor, the format, check-in, importing Markdown |
-| [studies](studies.md) | a question worked on over many sessions: its records, what rests on what, its outline and brief |
-| [judging](judging.md) | `judge`: verdicts, comparisons, blind judging, rankings, agreement, sampled judging, forecasts, rubrics and rubric runs |
+| [studies](studies.md) | a question worked on over many sessions: its records, what rests on what, its outline and brief; fields asked of rows and their answers |
+| [judging](judging.md) | `judge`: verdicts, comparisons, blind judging, rankings, agreement, sampled judging, forecasts |
 | [measures](measures.md) | session summaries and measures, and the catalog of derived products |
 | [agents](agents.md) | the agent contract, trust rendering, the skill file, the three MCP tools |
 | [live sessions](live-sessions.md) | live state, the process watcher, peers, tasks, control channels |

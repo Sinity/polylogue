@@ -158,7 +158,11 @@ Verbs act on the selected rows. Each row states why it exists.
 | `pick` | choose rows in the picker; the verbs after it act on the chosen ones | a person's choice cannot be written as a query | [terminal.md](terminal.md#the-picker) |
 | `brief` | packaged context: alone, for this directory; of a session, to take it over; of search words, what is already known; of a page, the page; of other rows, what matters in them | it packages under a budget, which no view does | [agent-context.md](agent-context.md#brief) |
 | `note TEXT` | write text about each row, of a kind (`--as decision`, `finding`, `page`, `heading`, …); on a page selection it writes discussion about the page unless `--section` places it on the page or it is `--as heading` or `--as page` | a write | [annotations.md](annotations.md#note), [pages.md](pages.md#writing) |
-| `import-lines LINES` | write annotation lines, the selection being the saved result or rubric run they belong to | a write of many annotations in one request | [annotations.md](annotations.md#annotation-lines) |
+| `import-lines LINES` | write annotation lines | a write of many annotations in one request | [annotations.md](annotations.md#annotation-lines) |
+| `field NAME [INSTRUCTION]` | define a question asked of rows, or word it anew | a write | [studies.md](studies.md#fields-and-values) |
+| `set FIELD=VALUE` | answer a field for each row | a write per row | [studies.md](studies.md#answering) |
+| `sheet --fields F` | the rows you have not answered, with the instruction and what they hold | a read | [studies.md](studies.md#answering) |
+| `fill ANSWERS` | return many answers; good ones are kept and bad ones named | a write of many answers in one request | [studies.md](studies.md#answering) |
 | `tag NAME` | label each row (`NAME` or `NAME:VALUE`) | the most common write, with its own completion of tags in use | [annotations.md](annotations.md#tag) |
 | `edit [TEXT]` | write a new revision of each annotation; with no text on a terminal, open them, or a page, in your editor and check in what you save | a write on annotations | [annotations.md](annotations.md#edit), [page-working-copy.md](page-working-copy.md#editing-in-your-editor) |
 | `withdraw` | take each annotation back; nothing is deleted | a write on annotations | [annotations.md](annotations.md#withdraw) |

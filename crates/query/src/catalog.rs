@@ -73,6 +73,34 @@ pub fn catalog(origins: &[String]) -> Arc<Catalog> {
     catalog
 }
 
+/// `catalog` with the fields a query names from the archive.
+pub(crate) fn with_asked(catalog: &mut Catalog, asked: &crate::asked::AskedFields) {
+    let declare = |fields: &mut Vec<Field>, prefix: Option<&str>, unit: Unit| {
+        for defined in crate::asked::of_unit(asked, unit) {
+            let name = match prefix {
+                Some(prefix) => format!("{prefix}.{}", defined.name),
+                None => defined.name.to_owned(),
+            };
+            if !fields.iter().any(|field| field.name == name) {
+                fields.push(field(defined, name, &[]));
+            }
+        }
+    };
+    for unit in Unit::all() {
+        let spec = units::spec(unit);
+        let Some(declared) = catalog.units.iter_mut().find(|u| u.name == spec.name) else {
+            continue;
+        };
+        declare(&mut declared.fields, None, unit);
+        if fields::has_session(unit) {
+            declare(&mut declared.fields, None, Unit::Sessions);
+        }
+        for relation in spec.relations {
+            declare(&mut declared.fields, Some(relation.prefix), relation.target);
+        }
+    }
+}
+
 fn build(origins: &[String]) -> Catalog {
     let mut catalog = Catalog::new("sessions");
     catalog.namespace = Some("pl".into());

@@ -17,86 +17,110 @@ fn statement(text: &str) -> Result<NewAnnotation, String> {
     Ok(statement)
 }
 
-fn parse(input: &str, call: &Call<'_>) -> Result<Batch, Failure> {
+pub(super) type Read = (usize, Result<NewAnnotation, String>);
+
+fn read(input: &str) -> Vec<Read> {
+    input
+        .lines()
+        .enumerate()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(index, text)| (index + 1, statement(text)))
+        .collect()
+}
+
+/// Sorts the statements that can be written from the ones that cannot.
+fn check(read: Vec<Read>, call: &Call<'_>) -> Result<Batch, Failure> {
     let reader = call.reader()?;
     let mut batch = Batch::default();
-    for (index, text) in input.lines().enumerate() {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let line = index + 1;
-        match statement(text) {
-            Ok(row) => {
-                if row.kind == AnnotationKind::RubricValue
-                    && let Err(error) =
-                        reader.check_rubric_answer(&row, &call.invocation.authorship.author)
-                {
-                    match error {
-                        polylogue_store::StoreError::Refused(reason) => {
-                            batch.refused.push(LineRefusal {
-                                line,
-                                reason: reason.to_string(),
-                            });
-                            continue;
-                        }
-                        // A run can be opened earlier in this same batch.
-                        polylogue_store::StoreError::NotFound(_)
-                            if batch
-                                .annotations
-                                .iter()
-                                .any(|a| a.kind == AnnotationKind::RubricRun) => {}
-                        other => return Err(other.into()),
-                    }
-                }
-                batch.accepted.push(line);
-                batch.annotations.push(row);
+    for (line, statement) in read {
+        let statement = match statement {
+            Ok(statement) => statement,
+            Err(reason) => {
+                batch.refused.push(LineRefusal { line, reason });
+                continue;
             }
-            Err(reason) => batch.refused.push(LineRefusal { line, reason }),
+        };
+        // A field can be defined earlier in this same batch; its answers
+        // are then checked when the batch is written.
+        let defined_here = batch
+            .annotations
+            .iter()
+            .any(|earlier| earlier.kind == AnnotationKind::Field && earlier.key == statement.key);
+        if statement.kind == AnnotationKind::Value
+            && !defined_here
+            && let Err(error) = reader.check_answer(&statement)
+        {
+            match error {
+                polylogue_store::StoreError::Refused(reason) => {
+                    batch.refused.push(LineRefusal {
+                        line,
+                        reason: reason.to_string(),
+                    });
+                    continue;
+                }
+                other => return Err(other.into()),
+            }
         }
+        batch.accepted.push(line);
+        batch.annotations.push(statement);
     }
     Ok(batch)
+}
+
+/// Writes the good statements in one request and names the bad ones.
+pub(super) fn write_checked(read: Vec<Read>, call: &Call<'_>) -> Result<StepDone, Failure> {
+    let Batch {
+        annotations,
+        accepted,
+        refused,
+    } = check(read, call)?;
+    if annotations.is_empty() {
+        return Ok(command_surface::Answer::empty(StepAnswer::Annotated {
+            outcome: None,
+            accepted,
+            refused,
+        })
+        .into());
+    }
+    let mut done = write_once(call, |_| {
+        Ok(UserWrite::Assert {
+            annotations: annotations.clone(),
+        })
+    })?;
+    done.answer = done.answer.map(|answer| {
+        let StepAnswer::Wrote(outcome) = answer else {
+            unreachable!("an assertion produces one write receipt")
+        };
+        StepAnswer::Annotated {
+            outcome: Some(outcome),
+            accepted,
+            refused,
+        }
+    });
+    Ok(done)
+}
+
+/// What [`write_checked`] would do with these `things`.
+pub(super) fn would_write(
+    read: Vec<Read>,
+    things: &str,
+    call: &Call<'_>,
+) -> Result<String, Failure> {
+    let batch = check(read, call)?;
+    Ok(format!(
+        "would submit {} {things} in one request, refusing {} invalid lines",
+        batch.accepted.len(),
+        batch.refused.len()
+    ))
 }
 
 impl Verb for ImportLines {
     type Step = ImportLinesStep;
     const ROWS: RowRule = RowRule::Any;
     fn run(step: ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        let Batch {
-            annotations,
-            accepted,
-            refused,
-        } = parse(&step.lines, call)?;
-        if annotations.is_empty() {
-            return Ok(command_surface::Answer::empty(StepAnswer::Annotated {
-                outcome: None,
-                accepted,
-                refused,
-            })
-            .into());
-        }
-        let mut done = write_once(call, |_| {
-            Ok(UserWrite::Assert {
-                annotations: annotations.clone(),
-            })
-        })?;
-        done.answer = done.answer.map(|answer| {
-            let StepAnswer::Wrote(outcome) = answer else {
-                unreachable!("an assertion produces one write receipt")
-            };
-            StepAnswer::Annotated {
-                outcome: Some(outcome),
-                accepted,
-                refused,
-            }
-        });
-        Ok(done)
+        write_checked(read(&step.lines), call)
     }
     fn would(step: &ImportLinesStep, _: &Selection, call: &Call<'_>) -> Result<String, Failure> {
-        let batch = parse(&step.lines, call)?;
-        Ok(format!(
-            "would submit {} annotation lines in one request, refusing {} invalid lines",
-            batch.accepted.len(),
-            batch.refused.len()
-        ))
+        would_write(read(&step.lines), "annotation lines", call)
     }
 }

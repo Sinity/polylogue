@@ -5,7 +5,7 @@ use crate::{
     markdown::{MarkerLine, marker_lines},
     page::{Append, Destination, Display, Items},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::BTreeMap;
 
 pub struct Marker {
@@ -190,11 +190,11 @@ fn parse(line: MarkerLine<'_>, message: &Message) -> Result<MarkerBody, String> 
                             | Handoff
                             | Correction
                             | Forecast
-                            | RubricValue
+                            | Value
                     )
                 })
                 .ok_or_else(|| format!("unsupported marker {name}"))?;
-            let key = args.remove("key");
+            let mut key = args.remove("key");
             if kind == Highlight
                 && let Some(span) = args.remove("span")
             {
@@ -217,22 +217,26 @@ fn parse(line: MarkerLine<'_>, message: &Message) -> Result<MarkerBody, String> 
                 Tag | Highlight if body.is_empty() => None,
                 Tag => Some(json!({"value":body})),
                 Forecast => Some(serde_json::from_str(&body).map_err(|e| e.to_string())?),
-                RubricValue => {
-                    for (field, role) in [
-                        ("rubric", LinkRole::DerivedFrom),
-                        ("pass", LinkRole::Origin),
-                    ] {
-                        let target = args
-                            .remove(field)
-                            .ok_or_else(|| format!("missing {field} argument"))?;
-                        links.push(NewAnnotationLink {
-                            role,
-                            reference: Reference::parse(&target).map_err(|e| e.to_string())?,
-                        });
+                AnnotationKind::Value => {
+                    let field = args.remove("field").ok_or("missing field argument")?;
+                    key = Some(field);
+                    for (argument, role) in
+                        [("about", LinkRole::About), ("evidence", LinkRole::Evidence)]
+                    {
+                        if let Some(target) = args.remove(argument) {
+                            links.retain(|link| link.role != role);
+                            links.push(NewAnnotationLink {
+                                role,
+                                reference: Reference::parse(&target).map_err(|e| e.to_string())?,
+                            });
+                        }
                     }
-                    Some(json!({"value":body}))
+                    Some(match body.strip_prefix('?') {
+                        Some(reason) => json!({"abstain":reason.trim()}),
+                        None => json!({"value":body}),
+                    })
                 }
-                _ => Some(Value::String(body)),
+                _ => Some(serde_json::Value::String(body)),
             };
             let note = NewAnnotation {
                 kind,

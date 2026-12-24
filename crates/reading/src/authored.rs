@@ -139,11 +139,6 @@ pub(super) fn observations(
                 .insert(note.id.clone(), (rendering.assess_method)(&method)?);
             continue;
         }
-        if note.kind == AnnotationKind::RubricRun
-            && let Some(progress) = reader.rubric_progress(note)?
-        {
-            facts.rubric_progress.insert(note.id.clone(), progress);
-        }
         if note.kind == AnnotationKind::Forecast {
             facts
                 .resolutions

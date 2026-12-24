@@ -91,7 +91,7 @@ pub static MEASURES: &[Measure] = &[
     },
     Measure {
         name: "agreement",
-        help: "Agreement of current rubric values with a reference judge, by field and overall",
+        help: "Agreement of answers with a reference judge, by field and overall",
         whole_archive: false,
         grain: Grain::Annotations,
         argument: Some("judge"),

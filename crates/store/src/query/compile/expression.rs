@@ -1,10 +1,11 @@
 //! One typed field-expression selector for lowering and per-session facets.
 use super::*;
 use polylogue_query::predicate::{ScalarComparison, ScalarPredicate};
-struct Expressions<'a> {
-    text: &'a str,
-    now: i64,
-    aliases: &'a mut usize,
+pub(super) struct Expressions<'a> {
+    pub text: &'a str,
+    pub now: i64,
+    pub asked: &'a polylogue_query::asked::AskedFields,
+    pub aliases: &'a mut usize,
 }
 /// True when any part holds; an empty list holds nothing.
 fn any_part(parts: &[String]) -> String {
@@ -20,7 +21,7 @@ impl Expressions<'_> {
         *self.aliases += 1;
         Aliases::suffixed(*self.aliases)
     }
-    fn expr(
+    pub(super) fn expr(
         &mut self,
         field: &str,
         scope: &RowContext,
@@ -75,17 +76,13 @@ impl Expressions<'_> {
                 };
                 return self.expr(rest, &sub, at);
             }
-            let id = if let Some(id) = fields::lookup(scope.unit, &lower) {
-                id
-            } else if fields::has_session(scope.unit)
-                && let Some(id) = fields::lookup(Unit::Sessions, &lower)
-            {
-                id
-            } else {
+            let Some(id) =
+                polylogue_query::asked::field_with_session(self.asked, scope.unit, &lower)
+            else {
                 return Err(unknown_field(self.text, field, scope.unit, span));
             };
             let def = id.declaration();
-            let Some(expr) = fields::rule(id).expr(a, self.now) else {
+            let Some(expr) = fields::expr(id, a, self.now) else {
                 scalar(def.column_kind(), def.name, at)?;
                 return Err(QueryError::Invalid {
                     message: format!("{} cannot be grouped or sorted by", def.name),
@@ -102,22 +99,6 @@ impl Expressions<'_> {
             Ok((expr, def.column_kind()))
         })
     }
-}
-pub(super) fn expression(
-    text: &str,
-    unit: Unit,
-    aliases: Aliases,
-    field: &str,
-    now: i64,
-    at: usize,
-    next: &mut usize,
-) -> Result<(String, ColKind), QueryError> {
-    Expressions {
-        text,
-        now,
-        aliases: next,
-    }
-    .expr(field, &RowContext { unit, a: aliases }, at)
 }
 
 impl Compiler<'_> {

@@ -1,6 +1,6 @@
 # Studies
 
-A study is a question worked on over many sessions: the claims, findings, questions and decisions recorded while answering it, and the answers so far. Its outline and its brief are computed from those records when they are read, so there is no summary to keep up to date, and another agent can continue from the brief alone. The records are ordinary annotations ([annotations.md](annotations.md)).
+A study is a question worked on over many sessions: the claims, findings, questions and decisions recorded while answering it, and the answers so far. This page also owns fields, the questions asked of many rows and answered once per row ([Fields and values](#fields-and-values)). A study's outline and its brief are computed from those records when they are read, so there is no summary to keep up to date, and another agent can continue from the brief alone. The records are ordinary annotations ([annotations.md](annotations.md)).
 
 ## A study and its records
 
@@ -48,3 +48,47 @@ The outline takes the reading formats and destinations of any read ([reading.md]
 ## Continuing a study
 
 `polylogue study:NAME brief` gives another agent the question, the same four parts within a budget, and the lines that continue the study. What does not fit is named with the line that reads it ([agent-context.md](agent-context.md)).
+
+## Fields and values
+
+A field is a question asked of rows, such as “How did this order end?”, with the answers it takes. A value is one author's answer for one row. A field works in every query beside the built-in ones.
+
+```bash
+polylogue field order/end 'How did the order end? Read to its last message.' --type enum --values report,stopped,none --on orders
+polylogue 'orders where repo:morrow since:7d' sheet --fields order/end
+polylogue message:codex:01a20000-0005:msg_01a20000a11 set order/end=report --why 'the last message is the report'
+polylogue fill '{"target":"message:codex:01a20000-0005:msg_01a20000a11","field":"order/end","value":"report"}'
+polylogue 'orders where order/end:known | group by order/end | agg count(), sum(cost)'
+```
+
+- **The name** is `GROUP/NAME`. The slash keeps it apart from every built-in field and from `relation.field`.
+- **The type** is `bool`, `integer`, `number`, `enum`, `set` (several of the listed values), `text`, `time`, `money` (dollars) or `ref`. Numbers can have a `--minimum` and `--maximum`.
+- **`--on`** names the units whose rows it is asked of: sessions, messages, orders, blocks, tool_calls, documents, deliveries or annotations. An order is named by the message that gave it.
+- **`--needs-evidence`** refuses an answer that links nothing it rests on.
+- **New words.** `polylogue field order/end 'NEW INSTRUCTION' --meaning same` words the field anew and keeps its answers. With `--meaning changed` the earlier answers stay readable and no longer count. The program refuses new words that do not say which, and refuses `same` when the type changes or a listed answer goes. What the command does not name stays as it was.
+- **Shipped fields.** The classifications of the earlier program come as fields: `delegation/…`, `activity/primary`, `goal/…`, `outcome/…`, `knowledge/…` and `reuse/…`. The first answer to one records its definition in the archive.
+
+### Answering
+
+- **`set`** answers one field for the selected rows: `polylogue REF set order/end=report --why 'the last message is the report'`. `--cannot-say REASON` records that you looked and there is no answer.
+- **`sheet`** gives the rows of a selection that you have not answered: the instruction, what the rows hold, and one line to complete for each answer. It never shows what others answered unless asked with `--with-answers`. The answers are themselves the record of progress, so the same call continues after a pause or a compaction, and rows that join the selection later are the only ones offered then.
+- **`--part 2/5`** gives one of five disjoint parts, the same for everyone who asks, so five agents can share the rows without arranging anything. Two agents who take the same part give a second opinion.
+- **`fill`** takes many answers, as JSON lines or over MCP as a list. Each has `target`, `field` and `value`, or `cannot_say` with the reason; `why` and `evidence` are optional. Good answers are kept, and each bad one is named by its number with what is wrong.
+
+An answer is an annotation of kind `value`: it has an author, can be cited, judged, challenged and withdrawn, and links the exact wording it was made under. Answering again revises your own answer.
+
+### Fields in queries
+
+A field is written like a built-in one: in conditions, `group by`, totals, sorting and columns, also through a relation (`session.outcome/type`) and on the messages of a session it is asked of. Its value for a row is the settled answer:
+
+1. the operator's answer, if there is one;
+2. otherwise the answer all authors who answered share;
+3. otherwise unknown.
+
+`GROUP/NAME.why` says which: `answered`, `not_asked`, `cannot_say`, `disagree` or `earlier_wording`. `polylogue 'orders where order/end.why:disagree'` lists what the operator could settle. An unknown answer matches neither a condition nor its opposite, and groups under no value.
+
+A saved query keeps the type and units of the fields it names. If a field gets another type or other units, the saved query is refused with the field's name until it is saved again; more values to choose from change nothing.
+
+`measure agreement` compares answers with a reference judge ([measures.md](measures.md#rankings-and-agreement)).
+
+The table `value_cell` in `authored.db` holds the current answers by field and row. It is the lookup queries read, derived from the annotations and written in the same transaction.

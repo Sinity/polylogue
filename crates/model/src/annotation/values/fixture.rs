@@ -29,22 +29,15 @@ pub fn examples() -> Vec<(K, Option<&'static str>, Option<Json>)> {
             Some(serde_json::json!({"verdict":"tie"})),
         ),
         (
-            K::Rubric,
-            Some("clarity"),
+            K::Field,
+            Some("text/clear"),
             Some(
-                serde_json::json!({"instructions":"Assess clarity","unit_query":"messages","fields":[{"name":"clear","value_type":"boolean"}],"abstain":true,"confidence":false}),
+                serde_json::json!({"type":"bool","on":["messages"],"instruction":"Assess clarity"}),
             ),
         ),
         (
-            K::RubricRun,
-            None,
-            Some(
-                serde_json::json!({"rubric":"annotation:rubric@revision","population":"result:population","counts":{"covered":2}}),
-            ),
-        ),
-        (
-            K::RubricValue,
-            Some("clear"),
+            K::Value,
+            Some("text/clear"),
             Some(serde_json::json!({"value":true})),
         ),
         (

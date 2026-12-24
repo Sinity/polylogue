@@ -37,7 +37,6 @@ impl Reader<'_> {
                 &value,
                 [(LinkRole::About, target)],
                 author,
-                None,
             )
             .map_err(|error| StoreError::stored_data(error.to_string()))?
             .ok_or_else(|| StoreError::stored_data("a tag has no uniqueness slots"))?;
