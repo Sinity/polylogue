@@ -510,6 +510,26 @@ pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
     })
 }
 
+/// The rows of `unit` that have an answer to the archive's field `name`, as
+/// a condition an index of the row's table serves. None for a unit whose
+/// rows are few or have no such index.
+pub(crate) fn answered(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
+    let base = name
+        .strip_suffix(polylogue_query::asked::WHY)
+        .unwrap_or(name);
+    let answers = |read: &str| {
+        format!("SELECT {read}(ac.target) FROM authored.value_cell ac WHERE ac.field='{base}'")
+    };
+    let messages = answers("pl_reference_message");
+    Some(a.expand(&match unit {
+        Unit::Sessions => format!("{{s}}.id IN ({})", answers("pl_reference_session")),
+        Unit::Messages => format!("{{m}}.id IN ({messages})"),
+        Unit::Orders => format!("{{r}}.id IN ({messages})"),
+        Unit::Blocks | Unit::ToolCalls => format!("{{m}}.id IN ({messages})"),
+        _ => return None,
+    }))
+}
+
 /// SQL over the aliases a unit's row is read through.
 #[derive(Debug, Clone)]
 pub struct Aliases {

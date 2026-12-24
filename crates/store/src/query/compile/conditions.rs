@@ -772,8 +772,39 @@ impl<'a> Compiler<'a> {
         Ok(format!("{key} IN ({members})"))
     }
 
-    /// A condition on one declared field.
+    /// A condition on one declared field. Where only matches count, one on
+    /// a field of the archive reads the rows that have an answer first: few
+    /// rows of a unit do.
     fn field(
+        &mut self,
+        t: &FieldTest,
+        scope: &RowContext,
+        cx: LoweringContext<'_>,
+    ) -> Result<String, QueryError> {
+        let condition = self.field_condition(t, scope, cx)?;
+        let def = t.field.declaration();
+        let of_answers = match &t.test {
+            Test::Any | Test::Unknown => false,
+            Test::OneOf { values, unknown } => {
+                !unknown && !values.iter().any(|value| value == "not_asked")
+            }
+            // Every row has a reason, so any other test of `.why` can hold
+            // for a row without an answer.
+            _ => !def.name.ends_with(polylogue_query::asked::WHY),
+        };
+        let answered = match t.field {
+            polylogue_query::fields::FieldId::Asked(_) if of_answers && cx.requires_match() => {
+                fields::answered(def.unit, def.name, &scope.a)
+            }
+            _ => None,
+        };
+        Ok(match answered {
+            Some(answered) => format!("({answered} AND {condition})"),
+            None => condition,
+        })
+    }
+
+    fn field_condition(
         &mut self,
         t: &FieldTest,
         scope: &RowContext,
