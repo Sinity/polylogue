@@ -3,7 +3,7 @@
 //! not commit leaves.
 use super::*;
 use crate::fault::{self, Action};
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -83,8 +83,10 @@ fn archive_commit_returns_while_the_index_commit_is_held() {
         .unwrap();
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     let (sent, received) = std::sync::mpsc::sync_channel(1);
-    let ready =
-        std::thread::spawn(move || sent.send(sender.archive().commit_group(original)).unwrap());
+    let ready = std::thread::spawn(move || {
+        sent.send(sender.archive().commit_batches(original))
+            .unwrap()
+    });
     let result = received.recv_timeout(Duration::from_secs(5));
     let index_was_held = fault::held();
     drop(release);
@@ -327,7 +329,18 @@ fn atomic_members_share_one_commit_and_rollback() {
             .map(|(stored, batch)| {
                 (
                     Ok(stored.clone()),
-                    ParsedBatch::prepare(&sender, batch.clone(), &[]).unwrap(),
+                    ParsedBatch::prepare(
+                        &sender,
+                        ParsedChain {
+                            input: batch.input.clone(),
+                            chain: stored.chain,
+                            length: stored.length,
+                        },
+                        batch.parse.clone(),
+                        InFlight::default(),
+                        &[],
+                    )
+                    .unwrap(),
                 )
             })
             .unzip();

@@ -129,14 +129,18 @@ fn another_index_follows_the_existing_archive_writer() {
         .unwrap();
     let wrong = fixture
         .writer
-        .enqueue_parse(parsed.clone(), Vec::new(), Waits::Reader, base.clone())
+        .enqueue_parse(
+            parsed.clone().parsed(base.clone()),
+            Vec::new(),
+            Waits::Reader,
+        )
         .unwrap();
     assert!(matches!(
         wrong.recv().unwrap(),
         Err(StoreError::SourceChanged(_))
     ));
     writer
-        .enqueue_parse(parsed, Vec::new(), Waits::Reader, base)
+        .enqueue_parse(parsed.parsed(base), Vec::new(), Waits::Reader)
         .unwrap()
         .recv()
         .unwrap()
@@ -205,7 +209,7 @@ fn checkpoint(w: &TestArchive, reading: &Batch) -> ParseCheckpoint {
 
 fn commit_part(w: &TestArchive, reading: Batch, base: ParseCheckpoint) -> Result<ParseCheckpoint> {
     w.writer
-        .enqueue_parse(reading, vec![], Waits::Nobody, base)?
+        .enqueue_parse(reading.parsed(base), vec![], Waits::Nobody)?
         .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap()
 }
@@ -326,7 +330,11 @@ fn publication_lost_reply_and_equal_cursor_replacement_cannot_reapply_old_work()
     let initial = checkpoint(&w, &reading);
     drop(
         w.writer
-            .enqueue_parse(reading.clone(), vec![], Waits::Reader, initial.clone())
+            .enqueue_parse(
+                reading.clone().parsed(initial.clone()),
+                vec![],
+                Waits::Reader,
+            )
             .unwrap(),
     );
     let written = w.writer.flush_rows().unwrap();

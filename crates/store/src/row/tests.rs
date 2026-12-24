@@ -49,7 +49,6 @@ fn every_declared_statement_prepares_and_names_its_struct_fields() {
     crate::documents::declared_rows(&mut check);
     crate::commit_positions::declared_rows(&mut check);
     crate::text_rows::declared_rows(&mut check);
-    crate::archive::writer::agreement::declared_rows(&mut check);
     crate::summary::lines::declared_rows(&mut check);
     crate::archive::writer::captured::declared_rows(&mut check);
     crate::blobs::declared_rows(&mut check);

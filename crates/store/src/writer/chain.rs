@@ -462,17 +462,10 @@ impl IndexWriterThread {
                     checkpoint.check_source(archive)?;
                 }
                 changes.observed(super::activity_time(tx, archive, &input.id)?);
-                let batch = Batch {
+                let batch = ParsedChain {
                     input: input.clone(),
-                    change: Change::Reparse { chain },
+                    chain,
                     length,
-                    observation: None,
-                    continues: false,
-                    new_blob: None,
-                    blobs: Vec::new(),
-                    parse: Vec::new(),
-                    capture_read: None,
-                    release: Default::default(),
                 };
                 let mut committed = None;
                 replacement.read_parts(|step| {

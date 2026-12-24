@@ -2,6 +2,7 @@
 //! parsed rows, and how blocks and events are packed for storage.
 
 use super::*;
+use crate::blobs::FileFacts;
 
 /// The input a batch belongs to, as `archive.db` names it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -216,31 +217,23 @@ impl ParsePart {
     }
 }
 
-/// What the writer stores for one input in one step. `new blob` holds the new
-/// bytes (already saved when they are a file); `parse` holds the rows
-/// parsed from them, if the origin is parsed.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Batch {
+/// The chain a parse read, through the stored length the parse was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedChain {
     pub input: InputKey,
-    pub change: Change,
-    /// Present on the first batch of a change; absent on the later chunks
-    /// of a large file stored in several batches (`continues`).
-    pub observation: Option<Observation>,
-    /// This batch extends the revision the previous batch of this input
-    /// started, instead of starting a new one.
-    pub continues: bool,
-    pub new_blob: Option<NewBlob>,
-    /// Bytes records carried inline (base64 images), prepared like new blobs;
-    /// blocks name them by hash.
-    pub blobs: Vec<NewBlob>,
-    /// The chain's stored length after this batch.
+    pub chain: i64,
     pub length: u64,
-    pub parse: Vec<ParsePart>,
-    /// Releases payload memory after commit or refusal, or when dropped unsent.
+}
+
+/// Rows parsed from stored bytes, for the index writer. The checkpoint
+/// names the input, the chain and the stored length they were read from,
+/// and the state they go on from.
+#[derive(Debug)]
+pub struct Parsed {
+    pub parts: Vec<ParsePart>,
+    pub checkpoint: ParseCheckpoint,
+    /// Releases the parts' memory after commit or refusal, or when dropped.
     pub release: InFlight,
-    /// The receiver's record of the capture read that produced the body; not
-    /// parsed payload data.
-    pub capture_read: Option<crate::source_read::SourceRead>,
 }
 
 /// A callback that runs once, when the value holding it is dropped. The
@@ -432,6 +425,14 @@ pub(super) struct CheckpointState {
 }
 
 impl ParseCheckpoint {
+    pub(super) fn read_from(&self) -> ParsedChain {
+        ParsedChain {
+            input: self.input.clone(),
+            chain: self.chain,
+            length: self.length,
+        }
+    }
+
     pub fn receipt(&self) -> Option<&CommitResult> {
         self.receipt.as_ref()
     }

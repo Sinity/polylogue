@@ -177,76 +177,29 @@ fn read_with(
     Some(lookup)
 }
 
-/// Repository lookups taken on a thread of their own. A working directory
-/// on a slow filesystem (an automount waiting for an absent device answers
-/// its first look after a long timeout) or a slow repository never holds
-/// the loop: its files are captured after they are written.
-#[derive(Default)]
-pub struct Background {
-    running: Option<std::thread::JoinHandle<(Cache, io::Result<usize>)>>,
-    cache: Cache,
-}
-
-impl Background {
-    /// Starts writing the lookups of the working directories the index's
-    /// sessions name into `dir`, unless the last refresh is still running.
-    /// The sessions are read on the refresh's thread too: over a large index
-    /// that read takes seconds, and the loop never waits for it.
-    /// `Ok(false)`: nothing started. An error is the finished refresh's; a
-    /// new one has started regardless.
-    pub fn start(
-        &mut self,
-        reads: std::sync::Arc<polylogue_store::ReadPool>,
-        dir: PathBuf,
-        read_at: String,
-    ) -> io::Result<bool> {
-        let finished = match self.running.take() {
-            Some(running) if !running.is_finished() => {
-                self.running = Some(running);
-                return Ok(false);
-            }
-            Some(running) => match running.join() {
-                Ok((cache, outcome)) => {
-                    self.cache = cache;
-                    outcome.map(|_| ())
-                }
-                Err(_) => Err(io::Error::other("the repository lookup thread panicked")),
-            },
-            None => Ok(()),
-        };
-        let mut cache = std::mem::take(&mut self.cache);
-        self.running = Some(
-            std::thread::Builder::new()
-                .name("polylogue-repos".into())
-                .spawn(move || {
-                    let outcome = polylogue_store::fault::check("repo_lookup.refresh", "")
-                        .map_err(io::Error::other)
-                        .and_then(|()| {
-                            reads
-                                .reader()
-                                .and_then(|reader| reader.session_working_directories())
-                                .map_err(io::Error::other)
-                        })
-                        .and_then(|named| {
-                            refresh(working_directories(named), &dir, &mut cache, &read_at)
-                        });
-                    (cache, outcome)
-                })?,
-        );
-        finished.map(|()| true)
-    }
-
-    /// Whether a refresh is still running.
-    pub fn running(&self) -> bool {
-        self.running
-            .as_ref()
-            .is_some_and(|running| !running.is_finished())
-    }
-
-    /// Forgets the cached repository results; a running refresh finishes.
-    pub fn forget(&mut self) {
-        self.cache = Cache::default();
-    }
+/// Writes the lookups of the working directories the index's sessions name
+/// into `dir`. It runs beside the loop: over a large index the sessions take
+/// seconds to read, and a working directory on a slow filesystem (an
+/// automount waiting for an absent device) answers its first look after a
+/// long timeout. A later look at the spool collects the files.
+pub(crate) fn refresh_named(
+    reads: &polylogue_store::ReadPool,
+    dir: &Path,
+    cache: &std::sync::Mutex<Cache>,
+    read_at: &str,
+) -> io::Result<usize> {
+    use polylogue_model::LockExt as _;
+    polylogue_store::fault::check("repo_lookup.refresh", "").map_err(io::Error::other)?;
+    let named = reads
+        .reader()
+        .and_then(|reader| reader.session_working_directories())
+        .map_err(io::Error::other)?;
+    refresh(
+        working_directories(named),
+        dir,
+        &mut cache.locked(),
+        read_at,
+    )
 }
 
 /// Writes what `cwds` are into `dir`, one file per checkout or directory

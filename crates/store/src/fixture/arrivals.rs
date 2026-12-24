@@ -9,10 +9,9 @@
 //! [`states`]) or, where the generator of worlds draws them, as [`Turn`]s,
 //! [`StatedEvent`]s and the like.
 
+use super::changes::{Batch, Change, PreparedBatch};
 use super::writer::{WriterArchive as TestArchive, batch, counts, row, sid, text_message};
-use crate::blobs::Change;
-use crate::staging::PreparedBatch;
-use crate::writer::{Batch, ParsePart, Replacement};
+use crate::writer::{ParsePart, Replacement};
 use crate::{ReadPool, Reader};
 use polylogue_model::bundle::ShownBlocks;
 use polylogue_model::read::TraceStep;

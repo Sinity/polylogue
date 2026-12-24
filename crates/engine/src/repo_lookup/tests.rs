@@ -542,6 +542,18 @@ fn a_failed_repository_lookup_keeps_the_previous_lookup() {
 fn a_pass_does_not_wait_for_repository_lookups() {
     use polylogue_store::fault::{self, Action};
     fault::clear();
+    let lookups_ended = |engine: &mut crate::Engine| {
+        let mut report = crate::Report::default();
+        while engine
+            .capture
+            .background
+            .running(crate::capture::REPOSITORY_LOOKUPS)
+        {
+            engine.capture.take_results(&mut report);
+            std::thread::yield_now();
+        }
+        assert!(report.errors.is_empty(), "{report:?}");
+    };
     let home = polylogue_testkit::ClaudeHome::new();
     let repo = home.dir.path().join("project");
     repository(&repo);
@@ -559,15 +571,13 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     let (mut engine, _lock) = crate::import::tests::engine(&home, 1 << 20);
     let first = engine.run_until_idle().unwrap();
     assert!(first.errors.is_empty(), "{first:?}");
-    while engine.capture.lookups.running() {
-        std::thread::yield_now();
-    }
+    lookups_ended(&mut engine);
     let spool = engine
         .config
         .spool_dir(polylogue_sources::repo_lookup::ORIGIN);
     let lookup_files = || fs::read_dir(&spool).map_or(0, |files| files.count());
     assert_eq!(lookup_files(), 0, "no session named the repository yet");
-    engine.capture.lookups_at = None;
+    engine.capture.collected_at = None;
     fault::arm("repo_lookup.refresh", "", Action::Hold, 0, 1);
     home.append("inrepo.jsonl", &record("u2", "second"));
     let pass = engine.run_until_idle().unwrap();
@@ -579,12 +589,9 @@ fn a_pass_does_not_wait_for_repository_lookups() {
     assert_eq!(home.texts("inrepo"), ["first", "second"]);
     assert_eq!(lookup_files(), 0, "the pass returned before the lookup");
     fault::release();
-    while engine.capture.lookups.running() {
-        std::thread::yield_now();
-    }
+    lookups_ended(&mut engine);
     fault::clear();
     assert_eq!(lookup_files(), 1);
-    engine.capture.lookups_at = None;
     engine.capture.collected_at = None;
     let collected = engine.run_until_idle().unwrap();
     assert!(collected.errors.is_empty(), "{collected:?}");

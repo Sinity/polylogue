@@ -59,10 +59,9 @@ use crate::OptionExt as _;
 use crate::archive::index_build::{IndexFiles, ReadyIndex, Selection, same_cut};
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
-#[cfg(any(test, feature = "fixture"))]
-pub use crate::archive::writer::{DispatchPause, DispatchStage};
 use crate::archive::{Archive, bump_counter};
-use crate::blobs::{Change, FileFacts, NewBlob};
+#[cfg(test)]
+use crate::fixture::changes::{Batch, Change};
 use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -94,7 +93,7 @@ pub(crate) mod rows;
 mod search;
 pub(crate) mod session_rows;
 pub(crate) mod statements;
-pub(crate) use batch::{EventFacts, MessageFacts, PreparedPart};
+pub(crate) use batch::{EventFacts, MessageFacts, ParsedChain, PreparedPart};
 pub use chain::Replacement;
 pub(crate) use recompute::queue_recompute;
 pub use recompute::{Again, RecomputeProgress};
@@ -107,8 +106,8 @@ use crate::archive::writer::captured::stored_parse_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
-    ArchiveWriteWork, Batch, CommitResult, ContainerDirectory, DatabaseLog, ImportMember,
-    InContainer, InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, PublicationOutcome,
+    ArchiveWriteWork, CommitResult, ContainerDirectory, DatabaseLog, ImportMember, InContainer,
+    InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, Parsed, PublicationOutcome,
     WriteReport,
 };
 use capture::ParsedBatch;
@@ -217,8 +216,6 @@ struct WriterQueue {
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
-    #[cfg(any(test, feature = "fixture"))]
-    dispatch: crate::archive::writer::DispatchPauses,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -644,8 +641,6 @@ impl IndexWriter {
             files: Arc::downgrade(&files),
             commits: commits.clone(),
             published: Arc::default(),
-            #[cfg(any(test, feature = "fixture"))]
-            dispatch: Default::default(),
         });
         let follow = {
             let wake = queue.wake.clone();
@@ -2751,26 +2746,13 @@ impl IndexWriterThread {
     ) -> Result<()> {
         let mut chains = Vec::with_capacity(batches.len());
         for b in batches {
-            if crate::container_members::container_of(&b.source).is_some() {
-                return Err(StoreError::Invalid(
-                    "a container member is stored with its container's group".into(),
-                ));
-            }
             crate::fault::check("write.input", &b.source.input.id)?;
-            if !matches!(b.source.change, Change::Reparse { .. })
-                || b.source.new_blob.is_some()
-                || b.source.observation.is_some()
-            {
-                return Err(StoreError::internal(
-                    "the index writer takes parsed rows of bytes the archive has committed",
-                ));
-            }
-            if let (Some(checkpoint), Change::Reparse { chain }) = (checkpoint, &b.source.change) {
+            if let Some(checkpoint) = checkpoint {
                 for step in &b.parts {
                     checkpoint.check(
                         self,
                         &b.source.input,
-                        *chain,
+                        b.source.chain,
                         b.source.length,
                         &step.parse_version,
                     )?;
@@ -3136,11 +3118,11 @@ fn activity_time(index: &Connection, inputs: &Connection, input: &str) -> Result
         .query_row([input], |row| row.get(0))?)
 }
 
-/// The input bytes a batch was parsed from (or stored, when unparsed).
+/// The input bytes a batch was parsed from.
 fn input_bytes(b: &ParsedBatch) -> u64 {
     match (b.parts.first(), b.parts.last()) {
         (Some(first), Some(last)) => last.parsed_upto.saturating_sub(first.start),
-        _ => b.source.new_blob.as_ref().map_or(0, |p| p.size),
+        _ => 0,
     }
 }
 
@@ -3158,15 +3140,6 @@ fn part_weight(part: &PreparedPart) -> usize {
 
 #[cfg(test)]
 mod tests;
-
-/// Whether a batch only parses bytes stored before: no new bytes and no
-/// new observation, so its rows can be made again from stored bytes.
-#[cfg(any(test, feature = "fixture"))]
-fn caught_up_input(batch: &Batch) -> bool {
-    matches!(batch.change, Change::Reparse { .. })
-        && batch.new_blob.is_none()
-        && batch.observation.is_none()
-}
 
 /// Whether a stop may drop the batch's rows. Every batch the index writer
 /// takes parses stored bytes ([`IndexWriterThread::write_uninterrupted`] refuses any

@@ -233,7 +233,7 @@ fn answering(candidates: Vec<(u64, String, Vec<u16>)>, stop: &AtomicBool) -> Vec
 
 pub(crate) const COLLECTOR: super::Collector = super::Collector {
     advance: None,
-    sync: |paths, stop| sync(paths.home, paths.spool, stop),
+    sync: |paths, stop| sync(&paths.home, &paths.spool, stop),
 };
 
 /// Each data folder's conversations go to a server of that folder: a

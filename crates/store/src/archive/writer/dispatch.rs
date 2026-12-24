@@ -55,115 +55,12 @@ impl WriterThread {
         id: &str,
         parent: Option<&ParentLifetime>,
     ) -> Result<()> {
-        #[cfg(any(test, feature = "fixture"))]
-        self.shared
-            .dispatch
-            .reach(id, DispatchStage::BeforeParentCheck)?;
+        crate::fault::check("write.user_queued", id)?;
         if let Some(parent) = parent {
             parent.check()?;
         }
         // This successful dispatch check transfers ownership to the writer.
         // Expiry after this point must not suppress effects or their ACK cleanup.
-        #[cfg(any(test, feature = "fixture"))]
-        self.shared.dispatch.reach(id, DispatchStage::Owned)?;
-        let _ = id;
-        Ok(())
+        crate::fault::check("write.user_owned", id)
     }
 }
-
-#[cfg(any(test, feature = "fixture"))]
-mod fixture {
-    use super::*;
-    use std::sync::mpsc::Receiver;
-    use std::time::Duration;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub enum DispatchStage {
-        BeforeParentCheck,
-        Owned,
-    }
-
-    struct DispatchPauseEntry {
-        id: String,
-        phase: DispatchStage,
-        reached: SyncSender<()>,
-        release: Receiver<()>,
-    }
-
-    #[derive(Clone, Default)]
-    pub(crate) struct DispatchPauses(Arc<Mutex<Vec<DispatchPauseEntry>>>);
-
-    /// One writer dispatch pause. Dropping it releases the worker thread.
-    pub struct DispatchPause {
-        reached: Receiver<()>,
-        release: Option<SyncSender<()>>,
-    }
-    impl DispatchPause {
-        pub fn wait(&self) -> std::result::Result<(), std::sync::mpsc::RecvTimeoutError> {
-            self.reached.recv_timeout(Duration::from_secs(5))
-        }
-        pub fn release(mut self) {
-            if let Some(sender) = self.release.take() {
-                // The paused writer may already have exited.
-                sender.send(()).ok();
-            }
-        }
-    }
-    impl Drop for DispatchPause {
-        fn drop(&mut self) {
-            // A disconnected release channel also lets the writer finish.
-            self.release.take();
-        }
-    }
-    impl DispatchPauses {
-        pub(crate) fn reach(&self, id: &str, phase: DispatchStage) -> Result<()> {
-            let pause = {
-                let mut pauses = self
-                    .0
-                    .lock()
-                    .map_err(|error| StoreError::internal(format!("dispatch pauses: {error}")))?;
-                pauses
-                    .iter()
-                    .position(|pause| pause.id == id && pause.phase == phase)
-                    .map(|at| pauses.remove(at))
-            };
-            if let Some(pause) = pause {
-                if pause.reached.send(()).is_err() {
-                    return Ok(());
-                }
-                // No registry lock is held while the writer is paused.
-                // Dropping the pause releases it just like an explicit send.
-                pause.release.recv().ok();
-            }
-            Ok(())
-        }
-        pub(crate) fn pause(&self, id: &str, phase: DispatchStage) -> DispatchPause {
-            let (reached, wait) = sync_channel(1);
-            let (release, resume) = sync_channel(1);
-            self.0.lock().unwrap().push(DispatchPauseEntry {
-                id: id.into(),
-                phase,
-                reached,
-                release: resume,
-            });
-            DispatchPause {
-                reached: wait,
-                release: Some(release),
-            }
-        }
-    }
-
-    impl ArchiveSender {
-        pub fn pause_user_dispatch_for_test(
-            &self,
-            id: &str,
-            phase: DispatchStage,
-        ) -> DispatchPause {
-            self.0.dispatch.pause(id, phase)
-        }
-    }
-}
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) use fixture::DispatchPauses;
-#[cfg(any(test, feature = "fixture"))]
-pub use fixture::{DispatchPause, DispatchStage};

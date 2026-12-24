@@ -213,13 +213,8 @@ fn brief(d: &test_daemon::TestDaemon, request_id: &str, source: StartSource) -> 
 fn hold_writer(
     d: &test_daemon::TestDaemon,
     id: &'static str,
-) -> (
-    polylogue_store::writer::DispatchPause,
-    std::thread::JoinHandle<()>,
-) {
-    let writer = &d.daemon.writer();
-    let pause =
-        writer.pause_user_dispatch_for_test(id, polylogue_store::writer::DispatchStage::Owned);
+) -> (polylogue_store::fault::Pause, std::thread::JoinHandle<()>) {
+    let pause = polylogue_store::fault::pause("write.user_owned", id);
     let daemon = std::sync::Arc::clone(&d.daemon);
     let held = std::thread::spawn(move || {
         crate::test_answers::ok(
@@ -533,7 +528,7 @@ fn undelivered_brief_does_not_move_the_changes_since_point() {
 #[test]
 fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    use polylogue_store::writer::{DispatchStage, SubmitOutcome};
+    use polylogue_store::writer::SubmitOutcome;
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
     let brief = |request_id: &str, source: StartSource| {
@@ -574,7 +569,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     };
     // The receipt is written under the delivery's own ID.
     let delivery_pause =
-        writer.pause_user_dispatch_for_test("brief-before-note-commit-1", DispatchStage::Owned);
+        polylogue_store::fault::pause("write.user_owned", "brief-before-note-commit-1");
     let startup = brief("brief-before-note-commit", StartSource::Startup);
     assert!(
         !startup["prepared"]["text"]
@@ -625,7 +620,7 @@ fn a_pending_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
 #[test]
 fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
     use polylogue_model::annotation::{AnnotationKind, LinkRole, NewAnnotation, NewAnnotationLink};
-    use polylogue_store::writer::{DispatchStage, SubmitOutcome};
+    use polylogue_store::writer::SubmitOutcome;
     let d = daemon_with_a_project();
     let at = polylogue_model::Timestamp::from_unix_ms(1_800_000_000_000).unwrap();
     let brief = |request_id: &str, source: StartSource| {
@@ -665,7 +660,7 @@ fn a_committed_brief_does_not_hide_a_note_committed_after_it_was_prepared() {
         panic!("the note fits in the writer queue");
     };
     let delivery_pause =
-        writer.pause_user_dispatch_for_test("brief-before-committed-note-1", DispatchStage::Owned);
+        polylogue_store::fault::pause("write.user_owned", "brief-before-committed-note-1");
     let startup = brief("brief-before-committed-note", StartSource::Startup);
     let delivery = startup["delivery"].as_str().unwrap().to_owned();
     assert!(

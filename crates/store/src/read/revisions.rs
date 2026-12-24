@@ -6,6 +6,32 @@ pub struct RevisionPoint {
     pub chain: i64,
     pub length: u64,
 }
+
+row! {
+    struct LatestRevision {
+        number: i64,
+        chain: i64,
+        length: u64,
+    }
+    statements {
+        const OF_INPUT = "SELECT number, chain, length FROM inputs.revision
+            WHERE input = ?1 ORDER BY number DESC LIMIT 1";
+    }
+}
+
+impl RevisionPoint {
+    /// The newest revision of an input, including returns to an earlier
+    /// chain.
+    pub(crate) fn latest(conn: &Connection, input: &str) -> Result<Option<Self>> {
+        let latest = conn.maybe(&LatestRevision::OF_INPUT, [input])?;
+        Ok(latest.map(|row| Self {
+            number: row.number,
+            chain: row.chain,
+            length: row.length,
+        }))
+    }
+}
+
 row! {
     /// A chain's latest revision at a given length.
     struct ChainAtLength {
@@ -39,16 +65,18 @@ impl Reader<'_> {
     pub fn unchanged_watched_alias(
         &self,
         input: &str,
-        source: &crate::source_read::SourceSelector,
+        origin: &str,
+        machine: &str,
+        path: &[u8],
         facts: FileFacts,
     ) -> Result<Option<RevisionPoint>> {
         let point = self.conn()?.maybe(
             &ChainAtLength::WATCHED_ALIAS,
             params![
                 input,
-                source.origin,
-                source.machine,
-                source.path_bytes,
+                origin,
+                machine,
+                path,
                 facts.device as i64,
                 facts.inode as i64,
                 facts.size as i64,
@@ -99,5 +127,6 @@ impl Reader<'_> {
 /// The rows this module declares statements for, for the every-statement test.
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
+    check.row::<LatestRevision>();
     check.row::<ChainAtLength>();
 }

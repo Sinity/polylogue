@@ -6,7 +6,8 @@
 //! encoded straight into their staged file, and the segment writer places
 //! that file's blocks in the segment by reference where the file system
 //! shares extents, so a large original is written once.
-use crate::{Batch, Change, NewBlob, Result, StoreError};
+use crate::read::RevisionPoint;
+use crate::{InFlight, InputKey, Observation, OptionExt as _, Result, StoreError};
 use polylogue_model::BlobHash;
 use rusqlite::Connection;
 use std::path::Path;
@@ -14,144 +15,153 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// One source body. Only the chunker can produce a multi-blob layout.
-/// Repeated chunks have several positions but share a single encoding.
-pub struct PreparedBody {
-    layout: NewBlob,
-    files: Vec<PreparedBytes>,
-}
+/// The bytes one step brings, as the blobs that hold them in order. A
+/// repeated chunk is there at each of its places and shares one encoding.
+#[derive(Clone, Default)]
+pub struct PreparedBody(Vec<PreparedBytes>);
 
 impl From<PreparedBytes> for PreparedBody {
-    fn from(file: PreparedBytes) -> Self {
-        Self {
-            layout: file.whole(),
-            files: vec![file],
-        }
+    fn from(whole: PreparedBytes) -> Self {
+        Self(vec![whole])
     }
 }
 
 impl PreparedBody {
-    pub fn hash(&self) -> BlobHash {
-        self.layout.hash
+    pub fn push(&mut self, next: PreparedBytes) {
+        self.0.push(next);
     }
 
-    pub fn place(self, mut batch: Batch) -> PreparedBatch {
-        batch.new_blob = Some(self.layout);
-        batch.blobs.clear();
-        PreparedBatch {
-            batch,
-            files: self.files,
-            head: Head::Unspecified,
-        }
+    pub fn len(&self) -> u64 {
+        self.0.iter().map(PreparedBytes::len).sum()
     }
-}
 
-enum Head {
-    Unspecified,
-    Missing,
-    Present(i64, i64, u64),
-}
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
-/// Prepared source or parsed attachments. The producer never supplies a
-/// parallel list of blob identities. Layouts come from the actual encodings.
-pub struct PreparedBatch {
-    batch: Batch,
-    files: Vec<PreparedBytes>,
-    head: Head,
-}
+    pub(crate) fn parts(&self) -> &[PreparedBytes] {
+        &self.0
+    }
 
-impl PreparedBatch {
-    /// A new extent takes one body. A decoded sighting keeps the whole
-    /// received blob without adding an extent. Replays can carry any number
-    /// of independently decoded attachments.
-    pub fn new(mut batch: Batch, files: Vec<PreparedBytes>) -> Self {
-        batch.new_blob = None;
-        batch.blobs.clear();
-        match batch.change {
-            Change::Observed { .. } | Change::Unchanged | Change::Reparse { .. } => {
-                batch.blobs.extend(files.iter().map(PreparedBytes::whole));
+    /// Whether `stored`, as long as this, holds the same bytes. One blob is
+    /// open at a time, so a body of any size is compared.
+    pub(crate) fn equals(&self, mut stored: impl std::io::Read) -> Result<bool> {
+        for part in &self.0 {
+            if !same_bytes(part.reader()?, &mut stored, part.len())? {
+                return Ok(false);
             }
-            _ => batch.new_blob = files.first().map(PreparedBytes::whole),
         }
+        Ok(true)
+    }
+}
+
+/// Whether both readers go on with the same `length` bytes.
+fn same_bytes(
+    mut a: impl std::io::Read,
+    mut b: impl std::io::Read,
+    mut length: u64,
+) -> Result<bool> {
+    let (mut left, mut right) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+    while length > 0 {
+        let next = length.min(left.len() as u64) as usize;
+        a.read_exact(&mut left[..next])?;
+        b.read_exact(&mut right[..next])?;
+        if left[..next] != right[..next] {
+            return Ok(false);
+        }
+        length -= next as u64;
+    }
+    Ok(true)
+}
+
+/// One step of one input for the archive: what happened to its bytes and
+/// the look that found it.
+pub struct Store {
+    pub input: InputKey,
+    pub op: Op,
+    pub seen: Option<Observation>,
+    /// Releases the producer's memory charge after commit or refusal, or
+    /// when dropped unsent.
+    pub release: InFlight,
+}
+
+/// What a step does to its input. Every step names the newest revision the
+/// input was compared with, and is refused when that is no longer the newest:
+/// the latest observation says what a location holds now, so a look made
+/// before that revision must not be recorded after it.
+pub enum Op {
+    /// Bytes after the end of the newest revision. Without an observation
+    /// they are a later range of the read that stored it, and it grows.
+    Append {
+        to: RevisionPoint,
+        body: PreparedBody,
+    },
+    /// Everything the input holds. An import is named by its bytes, so one
+    /// stored before is only seen again, whatever `over` says. `first` says
+    /// that the location was not there when last looked at, or never seen.
+    Replace {
+        over: Option<RevisionPoint>,
+        first: bool,
+        body: PreparedBody,
+    },
+    /// Found holding exactly the stored revision `point`, the newest or an
+    /// earlier one.
+    Seen {
+        over: RevisionPoint,
+        point: RevisionPoint,
+    },
+    /// Found holding only the first `length` bytes of the newest revision.
+    Prefix { over: RevisionPoint, length: u64 },
+    /// Gone from its location.
+    Gone { over: RevisionPoint },
+}
+
+impl Op {
+    pub(crate) fn body(&self) -> Option<&PreparedBody> {
+        match self {
+            Self::Append { body, .. } | Self::Replace { body, .. } => Some(body),
+            Self::Seen { .. } | Self::Prefix { .. } | Self::Gone { .. } => None,
+        }
+    }
+}
+
+impl Store {
+    pub fn new(input: InputKey, op: Op, seen: Option<Observation>) -> Self {
         Self {
-            batch,
-            files,
-            head: Head::Unspecified,
+            input,
+            op,
+            seen,
+            release: InFlight::default(),
         }
-    }
-
-    pub fn with_expected_head(mut self, revision: i64, chain: i64, end: u64) -> Self {
-        self.head = Head::Present(revision, chain, end);
-        self
-    }
-
-    pub fn expect_missing(mut self) -> Self {
-        self.head = Head::Missing;
-        self
-    }
-
-    pub(crate) fn expected_head(&self) -> Option<(i64, i64, u64)> {
-        match self.head {
-            Head::Present(revision, chain, end) => Some((revision, chain, end)),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn expects_missing(&self) -> bool {
-        matches!(self.head, Head::Missing)
-    }
-
-    pub(crate) fn batch(&self) -> &Batch {
-        &self.batch
-    }
-
-    pub(crate) fn batch_mut(&mut self) -> &mut Batch {
-        &mut self.batch
-    }
-
-    #[cfg(test)]
-    pub(crate) fn into_batch(self) -> Batch {
-        self.batch
     }
 
     pub(crate) fn files(&self) -> &[PreparedBytes] {
-        &self.files
+        self.op.body().map_or(&[], |body| &body.0)
     }
 
-    pub(crate) fn validate(&self, root: &Path) -> Result<()> {
-        if self.files.iter().any(|file| file.owner != root) {
-            return Err(StoreError::Invalid(
-                "a private file belongs to another archive".into(),
-            ));
+    /// What must hold before any of its bytes reach a segment.
+    pub(crate) fn check(&self, root: &Path) -> Result<()> {
+        if self.input.id.is_empty() {
+            return Err(StoreError::invalid("stored bytes need an input"));
         }
-        let batch = &self.batch;
-        if matches!(batch.change, Change::Reparse { .. }) {
-            return Ok(());
-        }
-        let Some(body) = batch.new_blob.as_ref().or_else(|| batch.blobs.first()) else {
-            if batch.capture_read.is_some() {
-                return Err(StoreError::Invalid(
-                    "a capture read needs its prepared bytes".into(),
-                ));
-            }
-            return Ok(());
+        let Some(body) = self.op.body() else {
+            return self
+                .seen
+                .is_some()
+                .then_some(())
+                .or_invalid("a step without bytes needs its observation");
         };
-        if (body.chunks.is_empty() && self.files.len() != 1)
-            || (batch.input.route.is_imported() && !body.chunks.is_empty())
-            || matches!(batch.change, Change::Disappeared | Change::Shorter { .. })
-        {
-            return Err(StoreError::Invalid(
-                "unexpected prepared source bytes".into(),
+        if body.0.iter().any(|part| part.owner != root) {
+            return Err(StoreError::invalid(
+                "a private file belongs to another archive",
             ));
         }
-        if let Some(read) = &batch.capture_read
-            && (read.hash != body.hash
-                || read.range.length()? != body.size
-                || read.range.end != batch.length
-                || !read.chunks.is_empty())
+        if self.input.route.is_imported()
+            && !matches!((&self.op, &body.0[..]), (Op::Replace { .. }, [whole])
+                if self.input.id == whole.hash().to_string())
         {
-            return Err(StoreError::Invalid(
-                "capture read differs from prepared source bytes".into(),
+            return Err(StoreError::invalid(
+                "an import must be named by its complete bytes",
             ));
         }
         Ok(())
@@ -264,10 +274,6 @@ impl PreparedBytes {
         }
     }
 
-    fn whole(&self) -> NewBlob {
-        NewBlob::whole(self.hash(), self.len())
-    }
-
     pub fn hash(&self) -> BlobHash {
         BlobHash(self.descriptor.hash.0)
     }
@@ -343,34 +349,21 @@ impl crate::Archive {
     /// removed before they are stored. Bytes that are one chunk are one blob.
     pub fn prepare_chunked(&self, reader: impl std::io::Read) -> Result<PreparedBody> {
         let chunker = hashed_blobs::Chunker::plain(hashed_blobs::ChunkSizes::default());
-        let mut whole = blake3::Hasher::new();
-        let mut chunks = Vec::new();
-        let mut files: Vec<PreparedBytes> = Vec::new();
-        let mut prepared = std::collections::HashSet::new();
+        let mut prepared = std::collections::HashMap::<BlobHash, PreparedBytes>::new();
+        let mut body = PreparedBody::default();
+        // The chunker emits one chunk even for an empty stream: an empty
+        // document keeps its encoded frame, though it has no extent.
         for chunk in chunker.chunks(reader) {
             let chunk = chunk?;
-            whole.update(&chunk);
             let hash = BlobHash::of(&chunk);
-            if prepared.insert(hash) {
-                files.push(self.prepare_bytes(chunk.as_slice())?);
-            }
-            chunks.push(crate::Chunk {
-                hash,
-                size: chunk.len() as u64,
-            });
+            let part = match prepared.get(&hash) {
+                Some(part) => part.clone(),
+                None => self.prepare_bytes(chunk.as_slice())?,
+            };
+            prepared.insert(hash, part.clone());
+            body.push(part);
         }
-        // The chunker emits one chunk even for an empty stream. Keep
-        // its encoded frame although an empty revision has no extent.
-        let layout = if chunks.len() == 1 {
-            files[0].whole()
-        } else {
-            NewBlob {
-                hash: BlobHash(*whole.finalize().as_bytes()),
-                size: chunks.iter().map(|part| part.size).sum(),
-                chunks,
-            }
-        };
-        Ok(PreparedBody { layout, files })
+        Ok(body)
     }
 
     /// Encodes bytes for the writer to append.
@@ -450,9 +443,9 @@ pub fn prepare_write<T>(
 #[derive(Debug, Clone)]
 pub struct StoredInput {
     pub input: String,
-    /// A capture that starts or extends a revision can condition the next
-    /// range on this exact revision. A prefix or parse has no such point.
-    pub revision: Option<i64>,
+    /// The revision the step stored or names; for one that names none, the
+    /// newest.
+    pub revision: i64,
     pub chain: i64,
     pub length: u64,
     pub already_stored: bool,

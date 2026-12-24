@@ -10,6 +10,10 @@ fn codex_references(engine: &Engine) -> ReferenceCapture {
     )
     .unwrap()
 }
+fn waiting(engine: &Engine) -> std::sync::MutexGuard<'_, Retries<Reference>> {
+    engine.capture.references.lock().unwrap()
+}
+
 #[test]
 fn recorded_directory_captures_original_assets_and_reports_missing_and_unresolved_references() {
     let w = ClaudeHome::new();
@@ -121,7 +125,7 @@ fn commit_rollout(engine: &mut Engine, path: &Path) -> String {
             .latest_stored_chain(&input)
             .unwrap()
             .unwrap()
-            .stored,
+            .length,
         facts.size
     );
     input
@@ -736,13 +740,12 @@ fn an_unreadable_local_file_is_collected_when_the_same_file_becomes_readable() {
     assert_eq!(first[0]["status"], "unreadable");
     // The reason depends on the kind of failure only.
     assert_eq!(first[0]["reason"], "I/O error: permission denied");
-    assert_eq!(engine.capture.references.len(), 1);
-    assert_eq!(engine.capture.references.failures().len(), 1);
+    assert_eq!(waiting(&engine).failures().count(), 1);
     // Not yet due: nothing is read again.
     make_readable(&path);
     scan_bytes(&engine, b"");
     assert_eq!(statuses(&engine), [("unreadable".to_owned(), None)]);
-    engine.capture.references.due_now();
+    waiting(&engine).due_now();
     scan_bytes(&engine, b"");
     assert_eq!(
         statuses(&engine),
@@ -761,7 +764,7 @@ fn an_unreadable_local_file_is_collected_when_the_same_file_becomes_readable() {
             .unwrap()
             .is_some()
     );
-    assert_eq!(engine.capture.references.len(), 0);
+    assert_eq!(waiting(&engine).failures().count(), 0);
 }
 
 #[test]
@@ -779,7 +782,7 @@ fn another_file_at_the_path_or_none_is_never_taken_for_the_unreadable_one() {
     std::fs::write(&other, b"another object").unwrap();
     std::fs::rename(&other, &reused).unwrap();
     std::fs::remove_file(&gone).unwrap();
-    engine.capture.references.due_now();
+    waiting(&engine).due_now();
     scan_bytes(&engine, b"");
     assert_eq!(
         statuses(&engine),
@@ -800,7 +803,7 @@ fn another_file_at_the_path_or_none_is_never_taken_for_the_unreadable_one() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(engine.capture.references.len(), 0);
+    assert_eq!(waiting(&engine).failures().count(), 0);
 }
 
 #[test]
@@ -812,16 +815,17 @@ fn a_file_that_stays_unreadable_is_given_up_after_its_attempts() {
     };
     scan_line(&engine, &path);
     for _ in 0..ATTEMPTS {
-        assert_eq!(engine.capture.references.len(), 1);
-        engine.capture.references.due_now();
+        assert_eq!(waiting(&engine).failures().count(), 1);
+        waiting(&engine).due_now();
         scan_bytes(&engine, b"");
     }
-    assert_eq!(engine.capture.references.len(), 0);
-    let given_up = engine.capture.references.take_given_up();
-    assert_eq!(given_up.len(), 1);
+    assert_eq!(waiting(&engine).failures().count(), 0);
+    let logged = polylogue_store::log::recent(usize::MAX);
     assert!(
-        given_up[0].message.contains("permission denied"),
-        "{given_up:?}"
+        logged.iter().any(|line| {
+            line.text.contains("in 4 further attempts") && line.text.contains("permission denied")
+        }),
+        "the last failure is logged"
     );
     // Only the first record: an attempt that fails again states nothing new.
     assert_eq!(statuses(&engine), [("unreadable".to_owned(), None)]);
@@ -834,12 +838,12 @@ fn an_absent_file_is_missing_and_not_looked_for_again_even_across_a_restart() {
     {
         let (engine, _lock) = engine(&w, 64);
         scan_line(&engine, &path);
-        assert_eq!(engine.capture.references.len(), 0);
+        assert_eq!(waiting(&engine).failures().count(), 0);
     }
     // A file appearing later at the path is another one.
     std::fs::write(&path, b"later object").unwrap();
     let (engine, _lock) = engine(&w, 64);
-    engine.capture.references.due_now();
+    waiting(&engine).due_now();
     scan_bytes(&engine, b"");
     assert_eq!(statuses(&engine), [("missing".to_owned(), None)]);
     let id = blake3::hash(b"later object").to_hex().to_string();

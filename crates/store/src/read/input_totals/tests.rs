@@ -1,6 +1,7 @@
 use super::{InputTotals, Reader};
+use crate::fixture::changes::PreparedBatch;
 use crate::fixture::writer::{WriterArchive, step};
-use crate::staging::{PreparedBatch, StoredInput};
+use crate::staging::StoredInput;
 use crate::{Change, ConnExt as _, ReadPool, Result, StoreError};
 
 fn store(archive: &WriterArchive, input: &str, from: u64, bytes: &[u8]) -> StoredInput {
@@ -258,7 +259,7 @@ fn stored_input_total_deltas_touch_only_new_rows() {
             body.len() as u64 - 1,
         );
         continuation.parse.clear();
-        continuation.continues = true;
+        continuation.change = Change::Continued;
         continuation.observation = None;
         // The prepared-batch path accepts a continuation with no new
         // observation; store_bytes requires an observed private file.

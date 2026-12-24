@@ -9,7 +9,7 @@ use std::io::Read;
 /// Advances the Drive collector whose spool is the paths' spool.
 static HANDOFF: Collector = Collector {
     advance: Some(|paths, accepted| {
-        spooled(paths.spool)
+        spooled(&paths.spool)
             .advance(accepted)
             .map_err(|e| e.to_string())
     }),
@@ -39,9 +39,9 @@ fn hand_off(engine: &mut crate::Engine, spool: &Path) {
     let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{pass:?}");
     let paths = CollectorPaths {
-        home: &engine.config.roots.home.clone(),
-        state: spool,
-        spool,
+        home: engine.config.roots.home.clone(),
+        state: spool.to_path_buf(),
+        spool: spool.to_path_buf(),
     };
     engine
         .capture

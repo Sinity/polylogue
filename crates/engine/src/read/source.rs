@@ -2,7 +2,7 @@
 //! the archive and stored: a private clone of them, or the open file whose
 //! facts are checked after every read.
 
-use super::{File, FileFacts, FileSnapshot, check_source, file_snapshot, open_source};
+use super::{File, FileFacts, check_source, open_source};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Source {
     file: File,
     path: PathBuf,
-    /// The provider file's identity and times when this version was opened.
-    pub(crate) observed: FileSnapshot,
     /// How many of its bytes are read: the file may have grown past them.
     pub(crate) length: u64,
     /// The facts the file must keep while it is read; `None` for a clone,
@@ -42,7 +40,6 @@ impl Source {
         if facts != expected && !grown {
             return Err(super::source_changed("source file changed before reading"));
         }
-        let observed = file_snapshot(&metadata)?;
         let clone = clone_in
             .filter(|_| !compressed)
             .and_then(|directory| reflink(&file, directory, expected.size));
@@ -59,7 +56,6 @@ impl Source {
             live: clone.is_none().then_some(facts),
             file: clone.unwrap_or(file),
             path: path.to_path_buf(),
-            observed,
             length: expected.size,
             compressed,
         })

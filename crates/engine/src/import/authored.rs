@@ -2,7 +2,7 @@
 //! never resolved or run again.
 use polylogue_model::bundle::{AuthoredRecord, Record};
 use polylogue_model::user::UserOutcome;
-use polylogue_store::archive::writer::{ArchiveSender, Committed, Group, Outcome};
+use polylogue_store::archive::writer::{ArchiveSender, Committed, Group};
 use polylogue_store::{Result, StoreError};
 
 pub(super) enum ImportedRecord {
@@ -38,16 +38,7 @@ impl ImportedRecord {
                 import: None,
             },
         };
-        let committed = writer.commit(group)?;
-        let Outcome::Restored(outcome) = committed.outcome else {
-            return Err(StoreError::internal(
-                "a restoration did not store authored rows",
-            ));
-        };
-        Ok(Some(Committed {
-            position: committed.position,
-            outcome,
-        }))
+        writer.restored(group).map(Some)
     }
 }
 
