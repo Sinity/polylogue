@@ -239,7 +239,7 @@ A run of a search command that exits with 1 found nothing and is not a decided r
 Two parts are joined when a query reads, because one change would otherwise rewrite many rows, or rows it does not reach:
 
 - **Annotations** (a partial outcome, an unanswered handoff, corrections, open questions and problems, the `triaged` tag) are written to `authored.db`, apart from the index. A query finds them from the session's reference, or counts them once for all sessions, starting from the annotations.
-- **`outlier`** is true when the session's cost or wall span is at least three times the median of its repository's sessions last active in the 30 days before it. The repository is its root commit; a session without one is compared with every session of the same repository name. A query computes the set of outliers once, in one pass over the sessions in time order, and prices each session's own responses once for it, as the field `cost` does. Stored, each session's change would rewrite the answer of every session in the next 30 days.
+- **`outlier`** is true when the session's cost or wall span is at least three times the median of its repository's sessions last active in the 30 days before it. The repositories are those the session worked in (the remote, or the root commit where there is none); in several, one is enough. A query computes the set of outliers once, in one pass over the sessions in time order, and prices each session's own responses once for it, as the field `cost` does. Stored, each session's change would rewrite the answer of every session in the next 30 days.
 
 ## Cost and usage
 
