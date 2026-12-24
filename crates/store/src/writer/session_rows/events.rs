@@ -698,8 +698,8 @@ fn event_statement(
             .repeats_whole_conversations
             .then_some(step.start as i64))
         .unwrap_or(-1);
-    // An event whose reader states no range cites none: the part it was read
-    // in depends on how the input was divided.
+    // The readers' shared code gives every event a range. One without cites
+    // none, for the part it was read in depends on how the input was divided.
     let range = if imported.is_some() {
         Some((step.start, step.parsed_upto))
     } else {
