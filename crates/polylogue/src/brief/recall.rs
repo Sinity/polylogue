@@ -358,6 +358,7 @@ impl fit::Entry for Hit<'_> {
             refs,
             // The message may be whole before its neighbours are shown.
             whole: whole && form >= Form::Neighbours,
+            failed: false,
         }))
     }
 }

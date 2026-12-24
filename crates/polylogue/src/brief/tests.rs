@@ -1205,6 +1205,37 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     );
 }
 
+/// A section longer than the budget leaves room for the first entries of
+/// the section after it. Entries a deadline kept from growing are counted in
+/// the entry map, once.
+#[test]
+fn a_long_section_leaves_room_for_the_next() {
+    let lines = |name: &'static str| {
+        (0..500).map(move |n| {
+            Item::new(format!("{name} {n:03}"), vec![format!("{name}:{n}")])
+                .reading(|| Err(StoreError::ReadDeadlineExceeded))
+        })
+    };
+    let mut fit = Fitter::new(600, "Brief\n".into());
+    fit.section("Long:", lines("long"), "long", "polylogue long");
+    fit.section("Short:", lines("short").take(3), "short", "polylogue short");
+    let text = fit.finish(DeliveryEvent::SessionBrief, "").unwrap().text;
+    assert!(text.len() <= 600 * 4);
+    let shown = section_text(&text, "Short:");
+    assert!(
+        shown.contains("- short 000\n- short 001\n- short 002\n"),
+        "{text}"
+    );
+    assert!(text.contains("- long 000\n- long 001\n"), "{text}");
+    assert_eq!(text.matches("not available").count(), 2, "{text}");
+    assert!(
+        text.contains(
+            "- short: 0 whole / 3 shortened / 0 omitted; details not available (deadline): 3;"
+        ),
+        "{text}"
+    );
+}
+
 fn fixture_context(now: Timestamp) -> std::sync::Arc<polylogue_reading::operation::Context> {
     let day = query_language::time::DaySetting::new(
         jiff::tz::TimeZone::UTC,
