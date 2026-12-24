@@ -357,21 +357,23 @@ impl ReplacedChain {
         compared: Option<Restated>,
         touched: &mut ChangedNames,
     ) -> Result<()> {
+        // Only a parse's first part starts it again, and a unit holds one
+        // parse of a chain. A second start would lose the owners the first
+        // one read.
+        if touched.replaced.contains_key(&(input_pk, chain)) {
+            return Err(crate::StoreError::internal(
+                "a chain's parse starts twice in one unit",
+            ));
+        }
         let rows = match compared {
             Some(rows) => rows,
             None => Restated::of(tx, input_pk, chain)?,
         };
         Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
         let owners = Owners::read(tx, input_pk, chain)?;
-        let earlier = touched
+        touched
             .replaced
             .insert((input_pk, chain), Self { rows, owners });
-        // Only a parse's first part starts it again, and a unit holds one
-        // parse of a chain.
-        debug_assert!(
-            earlier.is_none(),
-            "a chain's parse replaced twice in a unit"
-        );
         Ok(())
     }
 
