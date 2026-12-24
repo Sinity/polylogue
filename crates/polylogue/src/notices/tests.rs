@@ -901,3 +901,49 @@ async fn polylogue_action_rule_runs_command_with_deadline() {
     assert!(!events.is_empty());
     assert!(events.iter().all(|e|matches!(e,Event::Outlet{receipt} if receipt.outcome==shared_signals::AttemptResult::Unknown)));
 }
+
+/// A stall is told once when it is found and once when it is over, however
+/// often the rules run meanwhile and though its count of files changes.
+#[test]
+fn stalled_capture_is_told_once_and_its_end_once() {
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let mut worker = evaluate::Worker::default();
+    let stall = |files| {
+        let since = polylogue_model::Timestamp::from_unix_ms(1_792_332_000_000).unwrap();
+        fixture.daemon.status.update(|status| {
+            status.capture_stalled = (files > 0).then(|| polylogue_engine::CaptureStall {
+                since,
+                files,
+                path: "/synthetic/session.jsonl".into(),
+            });
+        });
+    };
+    let mut told = |files| {
+        stall(files);
+        let context = operation(&fixture.daemon).unwrap();
+        let (_, pending) = worker.refresh(&fixture.daemon, context).unwrap();
+        pending
+            .into_iter()
+            .map(|pending| {
+                assert!(pending.record.refs.is_empty());
+                pending.record.text
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(told(0).is_empty());
+    let started = told(1);
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert!(
+        started[0].starts_with("capture stalled · since "),
+        "{started:?}"
+    );
+    assert!(told(3).is_empty());
+    let ended = told(0);
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert!(
+        ended[0].starts_with("capture stalled · ended: from "),
+        "{ended:?}"
+    );
+    assert!(told(0).is_empty());
+}

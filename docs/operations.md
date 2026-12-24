@@ -309,10 +309,11 @@ What is Polylogue's:
 
 **What interrupts.** A notice interrupts only when the operator would want to stop what he is doing for it; everything else is passive (status, briefs, the feed). "Agent waiting on you" is passive unless the operator makes it interrupting.
 
-**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are two; a stalled daemon or capture raises no notice yet ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
+**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are three; more are designed ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
 
 | Rule | Condition | Fires | Default channel |
 |---|---|---|---|
+| capture stalled | a watched file has grown and the archive has not committed it for 10 minutes, checked once a minute beside the capture loop; tool databases, which are copied by rows, are not checked. One notice when it starts and one when it ends, and `status` leads with it; a restart during a stall forgets it, so its end is not told | `on_new` | interrupting |
 | agent waiting on you | a session in live state `waiting` | `on_new`, `for: 5m` | passive |
 | brief lost | a prepared brief ended `not_sent` | `on_new` | passive, and to the session at its next hook |
 

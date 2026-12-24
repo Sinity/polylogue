@@ -88,7 +88,30 @@ pub(crate) fn of(
     headline
 }
 
+/// Capture that stands still, with how long it has.
+pub(super) fn capture_stalled(stall: &polylogue_engine::CaptureStall, now_ms: i64) -> String {
+    use polylogue_model::missing::{minutes, thousands};
+    let waited = now_ms.saturating_sub(stall.since.unix_ms()).max(0) as u64 / 1000;
+    let files = if stall.files == 1 {
+        "1 file has".to_owned()
+    } else {
+        format!("{} files have", thousands(stall.files))
+    };
+    format!(
+        "capture stalled since {} ({}): {files} grown and nothing of it is stored; the longest is {}",
+        stall.since,
+        minutes(waited),
+        stall.path.display()
+    )
+}
+
 fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
+    // Every other figure is older than the stall: it is said before them.
+    if status.loop_status.capture_stalled.is_some()
+        && let Some(first) = problems.first()
+    {
+        return (HeadlineState::Problem, first.clone());
+    }
     if let Some(words) = status.figures_from.words() {
         return (HeadlineState::NotReadYet, words.to_owned());
     }

@@ -21,6 +21,7 @@ mod capture;
 mod catch_up;
 pub mod collect;
 mod compressed;
+mod growth;
 mod local_files;
 mod new_index;
 mod parse;
@@ -45,6 +46,7 @@ use std::time::{Duration, Instant};
 
 mod assistant;
 pub use assistant::StoredAssistantEvent;
+pub use growth::{CaptureStall, STALLED_AFTER};
 
 mod chain_names;
 pub mod collectors;
@@ -552,6 +554,11 @@ pub struct LoopStatus {
     /// When `last_report` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_report_at: Option<polylogue_model::Timestamp>,
+    /// Files have grown and nothing of it was committed for
+    /// [`STALLED_AFTER`]. Judged beside the loop, so it is told while the
+    /// loop itself stands still.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_stalled: Option<CaptureStall>,
 }
 
 /// The running loop's [`LoopStatus`] and a count of the changes to what

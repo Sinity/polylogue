@@ -294,6 +294,9 @@ impl Capture {
     /// Refresh generation-bound reads and coverage. Database comparisons
     /// and in-flight captures belong to the archive across an index switch.
     pub(crate) fn serve(&mut self, writer: WriterSender, reads: Arc<ReadPool>) {
+        if let Some(watcher) = &self.watcher {
+            watcher.growth.serve(Arc::clone(&reads));
+        }
         self.writer = writer;
         self.reads = reads;
         self.lookups.forget();

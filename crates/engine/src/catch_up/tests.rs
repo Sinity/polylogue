@@ -70,6 +70,50 @@ fn a_walk_that_finds_nothing_leaves_capture_its_turn() {
     assert_eq!(reader.messages(&arrived, false).unwrap().len(), 1);
 }
 
+/// A step that fails once, as on a locked database, costs the walk no page
+/// it has read.
+#[cfg(feature = "faults")]
+#[test]
+fn a_failed_step_leaves_the_walk_where_it_was() {
+    use polylogue_store::fault::{self, Action};
+    fault::clear();
+    let home = ClaudeHome::new();
+    for n in 0..3 * PAGE_INPUTS_PER_WORKER {
+        let session = format!("stored-{n}");
+        home.append(
+            &format!("{session}.jsonl"),
+            &claude_user("stored", &session, "stored"),
+        );
+    }
+    let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
+    engine.run_until_idle().unwrap();
+    let mut report = Report::default();
+    let mut steps_to_walked = |engine: &mut Engine| {
+        let mut steps = 0;
+        while !engine.catch_up.walked() {
+            engine
+                .catch_up
+                .step(&engine.pool, false, false, &mut report, &mut engine.phases)
+                .unwrap();
+            steps += 1;
+        }
+        steps
+    };
+    engine.catch_up.walk_again();
+    let whole = steps_to_walked(&mut engine);
+    assert!(whole > 2, "the walk takes {whole} steps");
+
+    engine.catch_up.walk_again();
+    fault::arm("catch_up.walk_page", "", Action::Fail, 2, 1);
+    engine
+        .drive_catch_up(&mut Report::default(), None, |engine| {
+            Ok(engine.catch_up.walked())
+        })
+        .unwrap_err();
+    fault::clear();
+    assert_eq!(steps_to_walked(&mut engine), whole - 2);
+}
+
 #[cfg(feature = "faults")]
 #[test]
 fn a_capture_before_the_walk_opens_keeps_its_priority() {

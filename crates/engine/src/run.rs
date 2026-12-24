@@ -315,11 +315,12 @@ impl Engine {
         }
     }
 
-    /// A step failed part way: what it read and did not use is read again.
+    /// A step failed part way: capture compares the sources again with what
+    /// the archive holds. Catch-up keeps its place: each of its parts leaves
+    /// what it did not finish to the next step.
     fn step_failed(&mut self) {
         self.capture.reload();
         self.capture.walk();
-        self.catch_up.walk_again();
     }
 
     /// At a stop, however it was asked for: tasks no worker started are
@@ -492,6 +493,20 @@ impl Engine {
         } else {
             None
         };
+        let _comparing: Option<crate::growth::Comparing> = self
+            .capture
+            .watcher
+            .as_ref()
+            .map(|roots| {
+                crate::growth::Comparing::start(
+                    Arc::clone(&roots.growth),
+                    self.config.clone(),
+                    Arc::clone(&self.reads),
+                    Arc::clone(status),
+                    &stop,
+                )
+            })
+            .transpose()?;
         let summary =
             polylogue_store::cancellation::under(&stop, || self.serve(&tx, &rx, status, lifetime));
         self.new_index = None;

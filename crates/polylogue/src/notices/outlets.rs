@@ -19,16 +19,21 @@ fn prepare(
     delivery: Delivery,
 ) -> Result<PendingDelivery, HeldNoticeBody> {
     let fired = &delivery.fired;
-    let refs: Vec<_> = fired
+    let mut refs: Vec<_> = fired
         .basis
         .iter()
         .map(|row| row.reference.clone())
         .collect();
-    let reference = refs
+    let mut reference = refs
         .first()
         .cloned()
         .unwrap_or_else(|| format!("delivery:{}", delivery.id()));
     let summary = format!("{} · {reference}", fired.rule_name);
+    // Its row names a time, and `status` is where to look.
+    if fired.trigger.rule.id == format!("builtin:{}", evaluate::CAPTURE_STALLED) {
+        refs.clear();
+        reference = "status".into();
+    }
     let outlet = if delivery.decision == Decision::Run {
         let active = checkpoint
             .rules
