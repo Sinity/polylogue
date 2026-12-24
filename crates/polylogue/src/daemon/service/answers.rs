@@ -491,8 +491,7 @@ pub(crate) fn authored_preparation() -> user_writes::PreparationContext {
 }
 
 /// Submits one authored write; a write prepared from a read carries the
-/// selected generation through the writer queue to its commit. A write
-/// accepted locally but not yet confirmed by Sinex is a degraded answer.
+/// selected generation through the writer queue to its commit.
 pub(crate) fn submit<T: serde::Serialize>(
     d: &Daemon,
     invocation: &Invocation,
