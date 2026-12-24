@@ -237,11 +237,7 @@ fn an_imported_last_record_is_due_in_both_the_chain_counts_and_the_planner() {
         }]
     );
     let pending = reader
-        .pending_chains_for(
-            &[&input],
-            &[("claude-code".into(), "synthetic=1".into())],
-            fixture.writer.archive_position().inputs,
-        )
+        .pending_chains_for(&[&input], &[("claude-code".into(), "synthetic=1".into())])
         .unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].parse_from, 4);

@@ -4,19 +4,19 @@
 //! [`polylogue_model::chain::parse_need`]; nothing here records it, and a
 //! restart reads the difference again.
 //!
-//! Pending chains are found two ways: the inputs the archive committed
-//! after the commit number catch-up has looked through, and one walk of
-//! every input, newest activity first. Capture tells catch-up nothing but
+//! Inputs with pending chains are found two ways: those the archive committed
+//! after the commit number catch-up has looked through, and one list at the
+//! start of those that lag, newest activity first. Capture tells catch-up nothing but
 //! that the archive committed; a file that grew, a first start, a new
 //! parser version and an index being rebuilt differ only in what the
 //! comparison finds.
 //!
-//! Pending chains wait in worker rank order: new commits before the walk,
-//! newest activity first within each. Only one chain of an input is
+//! Pending chains wait in worker rank order: new commits before the
+//! list, newest activity first within each. Only one chain of an input is
 //! parsed at a time. Catch-up holds only what
 //! schedules that, all of it rebuildable: the chains read and not yet
 //! handed to a worker, the inputs with a parse in flight or not yet
-//! committed, where the walk stands, and the chains that failed for a
+//! committed, what is left of the list, and the chains that failed for a
 //! cause other than their bytes, with when they are tried again.
 
 use crate::parse::{End, Outcome, Parsed, Pending};
@@ -26,7 +26,6 @@ use crate::run::Phases;
 use crate::{EngineError, Report, parser_versions};
 use polylogue_model::Failure;
 use polylogue_store::archive::writer::Position;
-use polylogue_store::read::OrderKey;
 use polylogue_store::writer::PublicationOutcome;
 use polylogue_store::{ReadPool, WriterSender};
 use std::cmp::Reverse;
@@ -34,9 +33,8 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Inputs one page of the walk reads, per worker: the walk reads ahead of
-/// the workers by about this much.
-const PAGE_INPUTS_PER_WORKER: usize = 4;
+/// Listed inputs whose chains are read ahead of the workers, per worker.
+const READ_AHEAD_PER_WORKER: usize = 4;
 /// How long a chain whose parse failed for a cause other than its bytes
 /// waits before it is read again.
 use crate::retry::RETRY_AFTER;
@@ -62,7 +60,7 @@ fn place(chain: &Pending) -> Place {
 struct InputWork {
     plan: VecDeque<Pending>,
     lease: Lease,
-    /// True if only the walk requested a new plan.
+    /// True if only the list requested a new plan.
     after: Option<bool>,
 }
 
@@ -97,16 +95,13 @@ pub(crate) struct CatchUp {
 }
 
 enum Walk {
-    /// Waiting for the index to reach the archive position when the walk was
+    /// Waiting for the index to reach the archive position when the list was
     /// requested. Later captures take the commit path even if they reach the
-    /// index before the walk starts.
+    /// index before the list is read.
     Wanted(Position),
-    Reading {
-        /// Chains in existence at this inputs commit are the walk's.
-        through: u64,
-        after: Option<OrderKey>,
-        /// The last page has been read.
-        read: bool,
+    /// The listed inputs whose chains are not read yet, newest activity first.
+    Listed {
+        left: VecDeque<String>,
         stage: polylogue_store::activity::StageHandle,
     },
     Done,
@@ -143,7 +138,7 @@ impl CatchUp {
         self.writer = writer;
     }
 
-    /// Walks every input again: chain states were changed outside the
+    /// Lists the lagging inputs again: chain states were changed outside the
     /// loop (`dev reparse`, a test's fixture).
     pub(crate) fn walk_again(&mut self) {
         self.walk = Walk::Wanted(self.writer.archive().committed_position());
@@ -157,7 +152,7 @@ impl CatchUp {
         }
     }
 
-    /// Judges the chains of `input` at a later step, as the walk's when
+    /// Judges the chains of `input` at a later step, as the list's when
     /// `walked` and nothing else asked for it.
     fn read_later(&mut self, input: String, walked: bool) {
         let work = self.inputs.entry(input).or_default();
@@ -184,17 +179,23 @@ impl CatchUp {
     }
 
     /// Whether no chain is read as pending or being parsed, and every
-    /// archive commit has been looked at. The walk may still have pages to
-    /// read ([`Self::walked`]).
+    /// archive commit has been looked at. Listed inputs may still be left
+    /// ([`Self::walked`]).
     pub(crate) fn quiet(&self) -> bool {
         self.inputs.is_empty()
             && (matches!(self.walk, Walk::Wanted(_))
                 || self.looked_through >= self.writer.archive().committed_position().inputs)
     }
 
-    /// Whether the walk has reached the oldest input.
+    /// Whether every input listed at the start is parsed.
     pub(crate) fn walked(&self) -> bool {
         matches!(self.walk, Walk::Done)
+    }
+
+    /// Whether the list waits for the index's table of stored chains to be
+    /// filled again: that recompute comes before everything it lists.
+    pub(crate) fn waits_for_tables(&self) -> bool {
+        matches!(&self.walk, Walk::Wanted(through) if self.looked_through >= through.inputs)
     }
 
     /// Whether the index holds every chain the archive committed through
@@ -224,9 +225,9 @@ impl CatchUp {
 
     /// Takes the parses that ended, reads what is pending and hands it to
     /// free workers. Publication is observed without waiting on a writer.
-    /// With `hold_walk`, chains the walk found wait and the walk reads no
-    /// further: a new index is being built that will hold their parses, so
-    /// parsing them into this one would be work thrown away.
+    /// With `hold_walk`, listed inputs wait: a new index is being built that
+    /// will hold their parses, so parsing them into this one would be work
+    /// thrown away.
     pub(crate) fn step(
         &mut self,
         pool: &Pool,
@@ -245,18 +246,18 @@ impl CatchUp {
         }
         self.begin_walk()?;
         self.read_committed()?;
-        self.read_set_aside()?;
         if !hold_walk {
-            self.read_walk(pool.workers(), phases)?;
+            self.read_listed(pool.workers(), phases);
         }
+        self.read_set_aside()?;
         self.dispatch(pool, hold_walk)?;
         if finished && self.ready.is_empty() {
             self.finish_batch();
         }
-        if matches!(self.walk, Walk::Reading { read: true, .. }) && self.quiet() {
+        if matches!(&self.walk, Walk::Listed { left, .. } if left.is_empty()) && self.quiet() {
             self.walk = Walk::Done;
-            // Every input walked with nothing pending: an index filling
-            // from empty has finished its first fill.
+            // Every listed input is parsed: an index filling from empty has
+            // finished its first fill.
             self.writer.index_filled();
         }
         Ok(())
@@ -277,8 +278,9 @@ impl CatchUp {
         self.writer.parses_drained(resumes);
     }
 
-    /// Starts the walk once the index has taken in the commits through its
-    /// cutoff: the order it walks in is the index's.
+    /// Lists the lagging inputs once the index has taken in the commits
+    /// through the position the list was requested at: its table of stored
+    /// chains and its order of activity are the index's.
     fn begin_walk(&mut self) -> Result<(), EngineError> {
         let Walk::Wanted(through) = self.walk else {
             return Ok(());
@@ -286,17 +288,21 @@ impl CatchUp {
         if !self.writer.followed_position().index_covers(&through) {
             return Ok(());
         }
-        let through = through.inputs;
-        self.looked_through = self.looked_through.max(through);
-        self.walk = Walk::Reading {
-            through,
-            after: None,
-            read: false,
-            stage: polylogue_store::activity::StageHandle::start(
-                polylogue_model::missing::stages::PARSING,
-            )
-            .unit(polylogue_store::activity::Unit::Files)
-            .newest_first(),
+        polylogue_store::fault::check("catch_up.list", "")?;
+        let listed = self.reads.reader()?.pending_at_start(parser_versions())?;
+        self.looked_through = self.looked_through.max(through.inputs);
+        let Some(left) = listed else {
+            return Ok(());
+        };
+        let stage = polylogue_store::activity::StageHandle::start(
+            polylogue_model::missing::stages::PARSING,
+        )
+        .unit(polylogue_store::activity::Unit::Files)
+        .newest_first();
+        stage.total(left.len() as u64);
+        self.walk = Walk::Listed {
+            left: left.into(),
+            stage,
         };
         Ok(())
     }
@@ -310,7 +316,8 @@ impl CatchUp {
     /// The inputs the archive committed since the last look, once the
     /// index has taken those commits in.
     fn read_committed(&mut self) -> Result<(), EngineError> {
-        if matches!(self.walk, Walk::Wanted(_)) {
+        // The list covers the commits through the position it was requested at.
+        if matches!(&self.walk, Walk::Wanted(through) if self.looked_through < through.inputs) {
             return Ok(());
         }
         let committed = self.taken_in();
@@ -338,7 +345,7 @@ impl CatchUp {
         for ids in requested.chunks(128) {
             let reader = self.reads.reader()?;
             let keys: Vec<_> = ids.iter().map(String::as_str).collect();
-            let pending = reader.pending_chains_for(&keys, parser_versions(), i64::MAX as u64)?;
+            let pending = reader.pending_chains_for(&keys, parser_versions())?;
             let mut plans = HashMap::<String, VecDeque<Pending>>::new();
             let now = Instant::now();
             let mut due = HashSet::new();
@@ -347,6 +354,14 @@ impl CatchUp {
                 let waiting = self.retries.waits(&key, now);
                 due.insert(key);
                 let walked = self.inputs[&chain.input].after.expect("requested");
+                if walked
+                    && let Walk::Listed { stage, .. } = &self.walk
+                    && let Some(reached) = chain
+                        .observed_at
+                        .and_then(polylogue_model::Timestamp::from_unix_ms)
+                {
+                    stage.reached(reached);
+                }
                 if !waiting && let Some(mut chain) = Pending::of(chain, walked, self.chunk) {
                     chain.plan(&reader)?;
                     plans
@@ -387,79 +402,28 @@ impl CatchUp {
         }
     }
 
-    /// Reads the walk's next page when the workers could take more. A walk
-    /// that finds little pending is as long as the archive is large, so
-    /// each page is a step of its own and capture goes on in between.
-    fn read_walk(&mut self, workers: usize, phases: &mut Phases) -> Result<(), EngineError> {
-        let page = (workers * PAGE_INPUTS_PER_WORKER).max(PAGE_INPUTS_PER_WORKER);
-        if self.ready.len() < page {
-            let Walk::Reading {
-                through,
-                after,
-                read,
-                stage,
-            } = &mut self.walk
-            else {
-                return Ok(());
-            };
-            if *read {
-                return Ok(());
-            }
-            polylogue_store::activity::progressed();
-            phases.enter("parsing stored files");
-            polylogue_store::fault::check("catch_up.walk_page", "")?;
-            let reader = self.reads.reader()?;
-            let page = reader.pending_chains(parser_versions(), after.as_ref(), *through, page)?;
-            if let Some(reached) = page
-                .chains
-                .last()
-                .and_then(|chain| chain.observed_at)
-                .and_then(polylogue_model::Timestamp::from_unix_ms)
-            {
-                stage.reached(reached);
-            }
-            let mut plans = HashMap::<String, VecDeque<Pending>>::new();
-            let now = Instant::now();
-            for chain in page.chains {
-                if let Some(work) = self.inputs.get_mut(&chain.input) {
-                    // A live plan covers the entire history. A new walk
-                    // racing a lease must reconsider it once it publishes.
-                    if !matches!(work.lease, Lease::Idle) {
-                        work.after.get_or_insert(true);
-                    }
-                    continue;
-                }
-                if !self.retries.waits(
-                    &(chain.input.clone(), chain.chain, chain.sidecar.clone()),
-                    now,
-                ) && let Some(mut chain) = Pending::of(chain, true, self.chunk)
-                {
-                    chain.plan(&reader)?;
-                    plans
-                        .entry(chain.input.id.clone())
-                        .or_default()
-                        .push_back(chain);
-                }
-            }
-            for (input, plan) in plans {
-                stage.add(plan.len() as u64);
-                self.ready.insert(place(&plan[0]));
-                self.inputs.insert(
-                    input,
-                    InputWork {
-                        plan,
-                        ..Default::default()
-                    },
-                );
-            }
-            *read = page.next.is_none();
-            *after = page.next;
-            if !*read {
-                // One pending wake covers every page. A closed loop needs none.
-                self.wake.try_send(()).ok();
-            }
+    /// Has the next listed inputs planned when the workers could take more.
+    /// Planning reads each input's whole history, so each step plans a few
+    /// and capture goes on in between.
+    fn read_listed(&mut self, workers: usize, phases: &mut Phases) {
+        let ahead = workers.max(1) * READ_AHEAD_PER_WORKER;
+        if self.ready.len() >= ahead {
+            return;
         }
-        Ok(())
+        let Walk::Listed { left, stage } = &mut self.walk else {
+            return;
+        };
+        let next: Vec<String> = left.drain(..ahead.min(left.len())).collect();
+        if next.is_empty() {
+            return;
+        }
+        phases.enter("parsing stored files");
+        stage.add(next.len() as u64);
+        for input in next {
+            self.read_later(input, true);
+        }
+        // One pending wake covers every step. A closed loop needs none.
+        self.wake.try_send(()).ok();
     }
 
     fn dispatch(&mut self, pool: &Pool, hold_walk: bool) -> Result<(), EngineError> {
