@@ -591,7 +591,13 @@ impl Loaded {
                 row.matches = vec![matched];
             }
         }
-        for name in ["match.distance", "change", "old_rank", "new_rank"] {
+        for name in [
+            "match.distance",
+            "change",
+            "changed_fields",
+            "old_rank",
+            "new_rank",
+        ] {
             if plan.fields.contains(name) {
                 let value = value
                     .get(name)
@@ -639,7 +645,15 @@ impl compiler_cases::Executor<Plan> for Execution {
             .as_array()
             .ok_or_else(|| error("query omitted rows"))?
             .iter()
-            .map(|value| match plan.shape {
+            .enumerate()
+            .map(|(at, value)| match plan.shape {
+                // A projection without `id` leaves the identity to the
+                // row's reference.
+                Shape::Rows if value.get("id").is_none() && plan.unit == "sessions" => {
+                    let mut value = value.clone();
+                    value["id"] = answer["references"][at].clone();
+                    loaded.row(plan, &value)
+                }
                 Shape::Rows => loaded.row(plan, value),
                 Shape::Summary | Shape::Groups => {
                     let mut row = if plan.shape == Shape::Summary {
