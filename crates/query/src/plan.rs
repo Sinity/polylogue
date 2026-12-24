@@ -230,7 +230,16 @@ fn prepare_inner(
                 }
                 Ok(())
             },
-            &mut |_, _| Ok(()),
+            &mut |condition, _| {
+                if let ConditionKind::Reference { reference } = &mut condition.kind
+                    && let Some(id) = reference
+                        .strip_prefix(crate::filter::IN_RESULT)
+                        .and_then(|name| options.saved_result_names.get(name))
+                {
+                    *reference = format!("{}{id}", crate::filter::IN_RESULT);
+                }
+                Ok(())
+            },
         )?;
         let mut definitions = Vec::new();
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =

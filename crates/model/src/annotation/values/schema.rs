@@ -46,6 +46,7 @@ pub(super) fn value_shape(kind: AnnotationKind) -> Json {
         ValueShape::Field => shape::<Field>(),
         ValueShape::FieldValue => shape::<FieldValue>(),
         ValueShape::Study => shape::<Study>(),
+        ValueShape::Run => shape::<Run>(),
         ValueShape::Method => shape::<Method>(),
         ValueShape::SavedQuery => shape::<SavedQuery>(),
         ValueShape::Signal => shape::<shared_signals::Rule>(),
