@@ -68,6 +68,33 @@ fn appends_verify_the_prefix_and_a_partial_line_waits() {
     );
 }
 
+/// A file is one changed input and one stored revision however many parts
+/// its parse takes, and one more of each when it grows. While its last line
+/// is still being written it is no work, nor after a restart.
+#[test]
+fn a_waiting_line_costs_nothing_until_it_grows() {
+    let w = ClaudeHome::new();
+    let records: String = (0..40)
+        .map(|n| user(&format!("u{n}"), "s1", &format!("message {n}")))
+        .collect();
+    let (head, rest) = records.split_at(records.len() - 20);
+    let revisions = || w.count("SELECT count(*) AS n FROM inputs.revision");
+    w.append("s1.jsonl", head);
+    {
+        let (mut e, _lock) = w.engine(300);
+        assert_eq!(e.run_until_idle().unwrap().inputs_changed, 1);
+        assert_eq!((w.texts("s1").len(), revisions()), (39, 1));
+        let quiet = e.run_until_idle().unwrap();
+        assert_eq!((quiet.inputs_changed, quiet.bytes_read), (0, 0));
+    }
+    let (mut e, _lock) = w.engine(300);
+    let quiet = e.run_until_idle().unwrap();
+    assert_eq!((quiet.inputs_changed, quiet.bytes_read), (0, 0));
+    w.append("s1.jsonl", rest);
+    assert_eq!(e.run_until_idle().unwrap().inputs_changed, 1);
+    assert_eq!((w.texts("s1").len(), revisions()), (40, 2));
+}
+
 #[test]
 fn after_restart_only_the_changed_input_resumes() {
     let w = ClaudeHome::new();

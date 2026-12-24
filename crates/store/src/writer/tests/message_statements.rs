@@ -134,6 +134,80 @@ fn a_parse_replaced_by_the_same_statements_writes_no_message_row() {
     assert_eq!(rows(&w, "SELECT count(*) AS n FROM content_group"), groups);
 }
 
+/// A replacement writes the messages it changes and no other. Equal
+/// statements of two inputs are stored once, and when the one that lends a
+/// field leaves, the other's credit writes none of the message's blocks.
+#[test]
+fn a_replacement_writes_only_what_it_changes() {
+    let w = test_archive();
+    let lent = |input, model: Option<&str>| {
+        let mut message = said("kept", "kept", 1_000);
+        message.model = model.map(str::to_owned);
+        stating(input, Route::Capture, vec![message])
+    };
+    let chain = |others: Vec<Message>| {
+        let mut messages = vec![said("kept", "kept", 1_000)];
+        messages.extend(others);
+        stating("chain", Route::Live, messages)
+    };
+    let before = vec![
+        said("dropped", "dropped", 2_000),
+        said("changed", "before", 3_000),
+    ];
+    for read in [
+        chain(before),
+        lent("one", Some("lent")),
+        lent("two", Some("lent")),
+    ] {
+        w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+    }
+    record_row_writes(&w);
+    assert_eq!(
+        rows(
+            &w,
+            "SELECT count(DISTINCT content_group || ':' || content_start) AS n
+             FROM message_parse p JOIN input_key i ON i.pk=p.input_pk
+             WHERE i.id IN ('one','two')"
+        ),
+        [json!({"n": 1})]
+    );
+    let kept = rows(&w, "SELECT pk FROM message WHERE id='claude-code:kept'")[0]["pk"].clone();
+    replace(&w, chain(vec![said("changed", "after", 3_000)]));
+    assert_eq!(texts(&w), ["kept", "after"]);
+    let writes = row_writes(&w);
+    let kept = format!(" message {kept}");
+    assert!(writes.iter().any(|write| write.contains(" message ")));
+    assert!(
+        !writes.iter().any(|write| write.ends_with(&kept)),
+        "{writes:?}"
+    );
+
+    let lender = || {
+        let lender = rows(
+            &w,
+            "SELECT i.id FROM message_route r JOIN message_parse p ON p.pk=r.statement_pk
+             JOIN input_key i ON i.pk=p.input_pk WHERE r.field_group='model'",
+        );
+        lender[0]["id"].as_str().unwrap().to_owned()
+    };
+    let first = lender();
+    let blocks = || {
+        let writes = row_writes(&w);
+        writes
+            .iter()
+            .filter(|write| write.contains(" block "))
+            .count()
+    };
+    let so_far = blocks();
+    replace(&w, lent(if first == "one" { "one" } else { "two" }, None));
+    assert_ne!(lender(), first);
+    assert_eq!(
+        rows(&w, "SELECT model FROM message WHERE id='claude-code:kept'"),
+        [json!({"model": "lent"})]
+    );
+    assert_eq!(blocks(), so_far);
+}
+
 /// A capture log restating whole conversations, in two records: the first
 /// states `a` and `b`, the second states them again with `c` after them.
 fn restating_records() -> Batch {
