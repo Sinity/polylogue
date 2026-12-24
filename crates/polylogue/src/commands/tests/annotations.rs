@@ -63,7 +63,7 @@ fn authored_line_steps_keep_their_values_on_the_cli() {
         "same-id",
     ];
     let parsed = crate::cli::line::parse(&words.map(str::to_owned), false).unwrap();
-    let request = crate::cli::run_line::request(&parsed).unwrap();
+    let request = parsed.sent().unwrap();
     assert_eq!(request.request_id, "same-id");
     assert_eq!(request.arguments["selection"], "session:claude-code:s1");
     assert_eq!(
