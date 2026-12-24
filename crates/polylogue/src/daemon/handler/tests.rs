@@ -365,7 +365,7 @@ fn typed_import_uses_the_same_path_and_answer_schema() {
     );
     let schema = description("import").output_schema.to_string();
     assert!(schema.contains("ImportReport"));
-    assert!(schema.contains("user_state"));
+    assert!(schema.contains("authored"));
     assert!(
         policy(
             "import",

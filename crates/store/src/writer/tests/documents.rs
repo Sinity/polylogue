@@ -131,7 +131,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
         .store_group(
             [replacement, empty]
                 .into_iter()
-                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
+                .map(|batch| crate::fixture::steps::PreparedBatch::new(batch, Vec::new()))
                 .collect(),
         )
         .unwrap();
@@ -469,7 +469,7 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         gone.parse.clear();
         w.writer
             .archive()
-            .commit_group(vec![PreparedBatch::new(gone, vec![])])
+            .commit_batches(vec![PreparedBatch::new(gone, vec![])])
             .unwrap()
             .outcome
             .pop()

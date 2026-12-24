@@ -59,10 +59,9 @@ use crate::OptionExt as _;
 use crate::archive::index_build::{IndexFiles, ReadyIndex, Selection, same_cut};
 pub use crate::archive::writer::HistorySlot;
 pub use crate::archive::writer::{CheckedRequest, ParentLifetime, SubmitOutcome};
-#[cfg(any(test, feature = "fixture"))]
-pub use crate::archive::writer::{DispatchPause, DispatchStage};
 use crate::archive::{Archive, bump_counter};
-use crate::blobs::{Change, FileFacts, NewBlob};
+#[cfg(test)]
+use crate::fixture::steps::{Batch, Change};
 use crate::source::ArchiveSchema;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -106,9 +105,9 @@ use crate::archive::writer::captured::stored_parse_chain;
 use crate::encoding::{PreparedDocument, PreparedMessage, block_text};
 use crate::index::file::{AUTHORED_COMMIT, INPUTS_COMMIT, index_position};
 pub use batch::{
-    ArchiveWriteWork, Batch, CommitResult, ContainerDirectory, DatabaseLog, ImportMember,
-    InContainer, InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, Parsed,
-    PublicationOutcome, WriteReport,
+    ArchiveWriteWork, CommitResult, ContainerDirectory, DatabaseLog, ImportMember, InContainer,
+    InFlight, InputKey, Observation, ParseCheckpoint, ParsePart, Parsed, PublicationOutcome,
+    WriteReport,
 };
 use capture::ParsedBatch;
 pub use capture::Waits;
@@ -216,8 +215,6 @@ struct WriterQueue {
     commits: Arc<Mutex<crate::completion::CommitEvents>>,
     /// The archive position the index has taken in, for [`WriterSender::followed`].
     published: Arc<WriterPublication>,
-    #[cfg(any(test, feature = "fixture"))]
-    dispatch: crate::archive::writer::DispatchPauses,
 }
 
 /// How far the open writer has followed the archive, and whether it has
@@ -643,8 +640,6 @@ impl IndexWriter {
             files: Arc::downgrade(&files),
             commits: commits.clone(),
             published: Arc::default(),
-            #[cfg(any(test, feature = "fixture"))]
-            dispatch: Default::default(),
         });
         let follow = {
             let wake = queue.wake.clone();

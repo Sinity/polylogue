@@ -37,11 +37,13 @@ fn plan_for(
     let path = home.dir.path().join(file);
     fs::write(&path, bytes).unwrap();
     let (mut engine, lock) = engine(home, 16);
-    let captured =
-        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured = engine
+        .archive
+        .prepare_bytes(&mut fs::File::open(&path).unwrap())
+        .unwrap();
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
     let due = engine
-        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
     let chain = engine

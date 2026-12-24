@@ -69,7 +69,7 @@ fn writer_measurement_counts_rolled_back_units_as_work() {
         .map(|input| {
             let batch = reading(input);
             let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
-            crate::staging::PreparedBatch::new(batch, vec![file])
+            crate::fixture::steps::PreparedBatch::new(batch, vec![file])
         })
         .collect();
     let before = record();
@@ -218,12 +218,18 @@ fn measure(private: bool, inputs: u64, shared: bool, distinct: bool) {
         let mut bytes = part.clone();
         bytes.parse.clear();
         let file = w.archive.prepare_bytes(SOURCE_RECORD.as_slice()).unwrap();
-        originals.push(crate::staging::PreparedBatch::new(bytes, vec![file]));
+        originals.push(crate::fixture::steps::PreparedBatch::new(bytes, vec![file]));
         part.change = Change::Reparse { chain: 1 };
         part.observation = None;
         parts.push(part);
     }
-    for stored in w.writer.archive().commit_group(originals).unwrap().outcome {
+    for stored in w
+        .writer
+        .archive()
+        .commit_batches(originals)
+        .unwrap()
+        .outcome
+    {
         assert_eq!(stored.unwrap().chain, 1);
     }
     let building = private.then(|| w.writer.start_replacement().unwrap());

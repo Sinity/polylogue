@@ -51,16 +51,16 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
                     .map(|entry| entry.unwrap().path())
                     .find(|path| path.file_stem().is_some_and(|stem| stem == "input"))
                     .unwrap();
-                let captured =
-                    StagedImport::stream(&engine.archive, std::fs::File::open(input).unwrap())
-                        .unwrap();
+                let captured = engine
+                    .archive
+                    .prepare_bytes(std::fs::File::open(input).unwrap())
+                    .unwrap();
                 let mut report = ImportReport::default();
                 engine
                     .import_captured(
                         &Path::new("/recorded").join(recorded.trim().trim_start_matches('/')),
                         origin,
                         captured,
-                        None,
                         &mut report,
                     )
                     .unwrap();

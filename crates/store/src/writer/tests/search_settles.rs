@@ -245,7 +245,6 @@ fn stand_in_queue(w: &TestArchive) -> (Arc<WriterQueue>, Receiver<IndexWriterMes
         files: Weak::new(),
         commits: Arc::default(),
         published: Arc::default(),
-        dispatch: Default::default(),
     });
     (queue, requests)
 }

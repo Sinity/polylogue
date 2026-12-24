@@ -186,7 +186,7 @@ fn replace(w: &TestArchive, mut read: Batch) {
     let mut parse = Replacement::new().unwrap();
     parse.push(read.parse.remove(0)).unwrap();
     w.writer
-        .replace_chain(read.input, head.chain, head.stored, parse)
+        .replace_chain(read.input, head.chain, head.length, parse)
         .unwrap();
 }
 
@@ -1632,7 +1632,7 @@ fn successive_corrections_and_withdrawals_keep_only_the_last_claims() {
 #[test]
 fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
     use crate::fault::{self, Action};
-    use crate::staging::PreparedBatch;
+    use crate::fixture::steps::PreparedBatch;
 
     let competing = |messages| {
         let mut batch = stating("capture", Route::Capture, messages);
@@ -1699,7 +1699,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
                     .map(|mut batch| {
                         batch.change = Change::Reparse { chain: head.chain };
                         batch.observation = None;
-                        batch.length = head.stored;
+                        batch.length = head.length;
                         PreparedBatch::new(batch, Vec::new())
                     })
                     .collect(),
@@ -1840,7 +1840,7 @@ fn statement_holds_follow_successful_units_and_live_appends() {
         .unwrap();
     let group = [first, rejected, last]
         .into_iter()
-        .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
+        .map(|batch| crate::fixture::steps::PreparedBatch::new(batch, Vec::new()))
         .collect();
     // Only the middle unit is refused after writing its statements. It
     // rolls back the batch the first unit joined; the first is answered as
@@ -1859,7 +1859,10 @@ fn statement_holds_follow_successful_units_and_live_appends() {
     assert!(error.to_string().contains("injected refusal"), "{error}");
     answers.next().unwrap().unwrap();
     assert!(answers.next().is_none());
-    let again = vec![crate::staging::PreparedBatch::new(first_again, Vec::new())];
+    let again = vec![crate::fixture::steps::PreparedBatch::new(
+        first_again,
+        Vec::new(),
+    )];
     for answer in w.writer.store_group(again).unwrap() {
         answer.unwrap();
     }
@@ -2027,7 +2030,7 @@ fn a_failed_publication_preserves_statement_selection_and_text_holds() {
     );
     w.writer.send(next).unwrap();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    assert_eq!(w.head("a").unwrap().revision, head.revision);
+    assert_eq!(w.head("a").unwrap().number, head.number);
     assert_eq!(unselected(&w), before.len());
     assert!(rows(&w, SHOWN).iter().all(|row| row["input"] == "a"));
     assert_eq!(

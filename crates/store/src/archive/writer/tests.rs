@@ -1,6 +1,6 @@
 use super::*;
-use crate::blobs::Change;
 use crate::completion::CommittedParts;
+use crate::fixture::steps::{Batch, Change};
 use crate::{Archive, Writer};
 use crate::{InputKey, Observation};
 use polylogue_model::Timestamp;
@@ -227,9 +227,9 @@ fn commit_subscribers_wake_for_new_commits_and_skip_retries() {
     ));
 }
 
-fn imported(archive: &Archive, bytes: &[u8]) -> crate::staging::PreparedBatch {
+fn imported(archive: &Archive, bytes: &[u8]) -> crate::fixture::steps::PreparedBatch {
     let file = archive.prepare_bytes(bytes).unwrap();
-    crate::staging::PreparedBatch::new(
+    crate::fixture::steps::PreparedBatch::new(
         crate::Batch {
             // An import is named by its complete bytes.
             input: InputKey {
@@ -249,12 +249,8 @@ fn imported(archive: &Archive, bytes: &[u8]) -> crate::staging::PreparedBatch {
                 container: None,
                 database: None,
             }),
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
             length: bytes.len() as u64,
             parse: Vec::new(),
-            capture_read: None,
             release: Default::default(),
         },
         vec![file],

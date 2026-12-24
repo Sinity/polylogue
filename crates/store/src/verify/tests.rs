@@ -1,5 +1,5 @@
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::steps::PreparedBatch;
 use crate::{Archive, Batch, Change, InFlight, InputKey, Observation, Writer};
 
 struct Stored {
@@ -48,12 +48,8 @@ impl Stored {
                 container: None,
                 database: None,
             }),
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
             length: from + body.len() as u64,
             parse: Vec::new(),
-            capture_read: None,
             release: InFlight::default(),
         };
         self.writer

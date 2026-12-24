@@ -50,13 +50,9 @@ impl Stored {
                         container: None,
                         database: None,
                     }),
-                    continues: false,
-                    new_blob: None,
-                    blobs: vec![],
                     length: bytes.len() as u64,
                     parse: vec![],
                     release: Default::default(),
-                    capture_read: None,
                 },
             )
             .unwrap();

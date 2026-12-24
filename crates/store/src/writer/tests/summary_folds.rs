@@ -291,7 +291,7 @@ fn write(
 /// Parses the stored input again, whole, into the same records.
 fn reparse(w: &WriterArchive, records: &[Record], stored: &[(usize, u64)]) {
     let head = w.head(INPUT).unwrap();
-    let length = head.stored;
+    let length = head.length;
     let mut counts = RecordCounts {
         records: records.len() as u64,
         ..RecordCounts::default()

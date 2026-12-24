@@ -1,5 +1,6 @@
 use super::*;
-use crate::{Batch, Change, ReadPool, Writer, staging::PreparedBatch};
+use crate::fixture::steps::PreparedBatch;
+use crate::{Batch, Change, ReadPool, Writer};
 
 struct Test {
     dir: tempfile::TempDir,
@@ -84,12 +85,8 @@ impl Test {
                         Change::Unchanged
                     },
                     observation: Some(observation.clone()),
-                    continues: false,
-                    new_blob: None,
-                    blobs: vec![],
                     length,
                     parse: Vec::new(),
-                    capture_read: None,
                     release: Default::default(),
                 };
                 for done in writer.store_group(vec![PreparedBatch::new(batch, files)])? {
@@ -113,12 +110,8 @@ impl Test {
             input: self.input.clone(),
             change: Change::Appended { from },
             observation: None,
-            continues: false,
-            new_blob: None,
-            blobs: vec![],
             length: self.length,
             parse: Vec::new(),
-            capture_read: None,
             release: Default::default(),
         };
         for done in self

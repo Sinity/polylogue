@@ -2,7 +2,7 @@ use super::*;
 use polylogue_model::authorship::Authorship;
 use polylogue_sources::assistant::{EventKind, Frame, MAX_FRAME, ORIGIN, Original};
 use polylogue_store::archive::writer::Position;
-use polylogue_store::staging::PreparedBatch;
+use polylogue_store::staging::{Op, Store};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub struct StoredAssistantEvent {
@@ -120,41 +120,30 @@ impl Engine {
             }
         }
 
-        let head = self.archive.assistant_head(&input)?;
+        let head = self.archive.latest_revision(&input)?;
         let start = head.map_or(0, |point| point.length);
         let end = start
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| StoreError::Invalid("assistant stream offset overflow".into()))?;
-        let change = head.map_or(polylogue_store::Change::First, |point| {
-            polylogue_store::Change::Appended { from: point.length }
-        });
-        let prepared = self.archive.prepare_bytes(bytes.as_slice())?;
-        let mut batch = crate::capture::batch(
+        let body = self.archive.prepare_bytes(bytes.as_slice())?.into();
+        let step = Store::new(
             polylogue_store::InputKey {
                 id: input.clone(),
                 format: ORIGIN.into(),
                 route: polylogue_model::Route::Recorded,
             },
-            change,
-            end,
+            match head {
+                Some(to) => Op::Append { to, body },
+                None => Op::Replace { over: None, body },
+            },
+            Some(
+                self.config
+                    .observation(std::path::Path::new(&event_id), None),
+            ),
         );
-        batch.observation = Some(
-            self.config
-                .observation(std::path::Path::new(&event_id), None),
-        );
-        let item = PreparedBatch::new(batch, vec![prepared]);
-        let item = match head {
-            Some(point) => item.with_expected_head(point.number, point.chain, point.length),
-            None => item.expect_missing(),
-        };
-        let committed = self.writer.archive().commit_group(vec![item])?;
-        let stored = committed
-            .outcome
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::internal("assistant commit returned no result"))??;
+        let committed = self.writer.archive().commit_group(vec![step])?.one()?;
         Ok(receipt(
-            stored.chain,
+            committed.outcome.chain,
             start,
             end,
             committed.position.inputs,

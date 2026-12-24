@@ -33,9 +33,7 @@ mod watch;
 
 use polylogue_model::LockExt;
 use polylogue_sources::{ORIGINS, OriginSpec, Support};
-use polylogue_store::{
-    Archive, Change, FileFacts, InputKey, Observation, ReadPool, WriteReport, Writer,
-};
+use polylogue_store::{Archive, FileFacts, InputKey, Observation, ReadPool, WriteReport, Writer};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,7 +51,6 @@ mod file_capture;
 mod import;
 pub use import::{AcceptedImport, FileImport, ReceivedFiles};
 mod retry;
-mod source_read;
 
 /// An origin has a parse only when its declared parser or generic row-dump
 /// reader supplies one. Unparsed provider bytes have no parser version to invent.
@@ -724,8 +721,6 @@ pub struct ImportReport {
     pub imported: Vec<PathBuf>,
     /// Files whose bytes are already in the archive.
     pub already_stored: Vec<PathBuf>,
-    /// The user state Polylogue exports carried.
-    pub user_state: UserStateReport,
     /// What the import did.
     pub work: Report,
     /// When what the import stored can be read.
@@ -738,11 +733,6 @@ pub struct ImportReport {
     /// the accepted inputs as seen by a serving reader at or beyond this cut.
     #[serde(default)]
     pub position: polylogue_store::archive::writer::Position,
-    /// The most encoded bytes held in scratch at once while members were
-    /// handed on (`polylogue_store::staging::held_bytes`, sampled as each
-    /// member arrives and before each group is stored).
-    #[serde(skip)]
-    pub scratch_peak: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema)]
@@ -826,7 +816,6 @@ pub struct Engine {
     writer: Writer,
     /// The serving index's readers.
     reads: Arc<ReadPool>,
-    import_reads: ReadPool,
     blobs: Arc<polylogue_store::blobs::Blobs>,
     /// What the loop thread is doing since it was last idle.
     phases: run::Phases,
@@ -900,7 +889,6 @@ impl Engine {
                 writer.sender(),
                 Arc::clone(&reads),
             ),
-            import_reads: writer.read_pool(1, read_memory)?,
             config,
             archive,
             pool,

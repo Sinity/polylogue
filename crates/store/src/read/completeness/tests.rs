@@ -21,7 +21,7 @@ fn stored_bytes(stored: &WriterArchive, input: &str, from: u64, length: u64) -> 
 }
 
 fn append_unparsed(stored: &WriterArchive, input: &str, path: &str) -> crate::staging::StoredInput {
-    let from = stored.head(input).unwrap().stored;
+    let from = stored.head(input).unwrap().length;
     stored.store_step(SourceStep {
         input,
         format: "claude-code",

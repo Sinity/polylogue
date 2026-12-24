@@ -13,10 +13,7 @@ fn completed_history_acknowledges_one_committed_record() {
     );
     let completed = outcome(&expected, 3);
     let sender = archive.writer.sender();
-    let pause = sender.pause_user_dispatch_for_test(
-        expected.id.as_str(),
-        crate::writer::DispatchStage::BeforeParentCheck,
-    );
+    let pause = crate::fault::pause("write.user_queued", expected.id.as_str());
     let slot = sender.archive().reserve_history().unwrap();
     let limit = crate::read::limit::ReadLimit::without_deadline(Default::default());
     let recorded = std::thread::scope(|scope| {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::fixture::steps::PreparedBatch;
 use crate::{Archive, Batch, Change, InputKey, Observation, Writer};
 
 #[test]
@@ -70,12 +71,8 @@ fn writer_never_decodes_staged_input() {
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length: bytes.len() as u64,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     };
     let results = writer

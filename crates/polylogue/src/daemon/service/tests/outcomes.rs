@@ -124,9 +124,12 @@ fn a_query_over_an_index_that_is_behind_is_degraded_even_with_rows_or_none() {
 #[test]
 fn an_import_with_restored_user_state_is_ok_without_notes() {
     let report = polylogue_engine::ImportReport {
-        user_state: polylogue_engine::UserStateReport {
-            applied: 1,
-            present: 2,
+        work: polylogue_engine::Report {
+            authored: polylogue_engine::UserStateReport {
+                applied: 1,
+                present: 2,
+            },
+            ..Default::default()
         },
         ..Default::default()
     };

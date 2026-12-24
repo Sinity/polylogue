@@ -336,7 +336,7 @@ fn threads(archive: &Archive, slots: usize) -> FoldWorkers {
 
 /// `count` sessions of one message each, all pending: the summary thread
 /// is held until the returned pause is released.
-fn pending_sessions(fixture: &mut WriterArchive, count: i64) -> DispatchPause {
+fn pending_sessions(fixture: &mut WriterArchive, count: i64) -> crate::fault::Pause {
     let pause = fixture.writer.sender().pause_summary_for_test();
     for n in 0..count {
         let session = format!("s{n}");

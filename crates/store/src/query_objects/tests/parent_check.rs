@@ -1,5 +1,5 @@
 use super::*;
-use crate::writer::{DispatchStage, ParentLifetime};
+use crate::writer::ParentLifetime;
 use std::time::Instant;
 
 #[test]
@@ -10,8 +10,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
     let object = sample_object("sessions where title:guarded");
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
-    let pause = sender
-        .pause_user_dispatch_for_test(&object.id.to_string(), DispatchStage::BeforeParentCheck);
+    let pause = crate::fault::pause("write.user_queued", &object.id.to_string());
     let queued = sender.clone();
     let supplied = object.clone();
     let task = std::thread::spawn(move || queued.archive().query_object(supplied, Some(parent)));
@@ -37,8 +36,7 @@ fn a_parent_cancelled_after_queueing_cannot_store_the_question_or_begin() {
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
-    let pause =
-        sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::BeforeParentCheck);
+    let pause = crate::fault::pause("write.user_queued", expected.id.as_str());
     let queued = sender.clone();
     let supplied = expected.clone();
     let question = object.clone();
@@ -79,7 +77,7 @@ fn checked_begin_finishes_after_parent_cancellation() {
     );
     let cancellation = crate::cancellation::Cancellation::default();
     let parent = ParentLifetime::capture(None, cancellation.clone());
-    let pause = sender.pause_user_dispatch_for_test(expected.id.as_str(), DispatchStage::Owned);
+    let pause = crate::fault::pause("write.user_owned", expected.id.as_str());
     let queued = sender.clone();
     let supplied = expected.clone();
     let question = object.clone();

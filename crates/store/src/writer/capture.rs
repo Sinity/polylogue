@@ -8,8 +8,6 @@ use std::collections::BTreeMap;
 
 #[cfg(any(test, feature = "fixture"))]
 mod fixtures;
-#[cfg(test)]
-use fixtures::read_replay_results;
 #[cfg(any(test, feature = "fixture"))]
 pub(super) use fixtures::stored_answer;
 

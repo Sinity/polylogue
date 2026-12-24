@@ -163,26 +163,6 @@ fn source_range_binds_opened_file_and_rejects_swaps() {
     let facts = polylogue_store::FileFacts::of(&metadata);
     let source = Source::open(&path, facts, false, None).unwrap();
     assert_eq!(source.range(0, facts.size).unwrap(), b"original body");
-    {
-        use polylogue_store::source_read::{FileSnapshot, FileTime};
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(
-            source.observed,
-            FileSnapshot {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                size: 13,
-                modified: FileTime {
-                    seconds: metadata.mtime(),
-                    nanos: metadata.mtime_nsec() as u32,
-                },
-                changed: FileTime {
-                    seconds: metadata.ctime(),
-                    nanos: metadata.ctime_nsec() as u32,
-                },
-            }
-        );
-    }
     let replacement = dir.path().join("replacement");
     std::fs::write(&replacement, b"different body").unwrap();
     std::fs::rename(replacement, &path).unwrap();

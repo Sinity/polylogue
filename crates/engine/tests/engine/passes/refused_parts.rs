@@ -82,12 +82,8 @@ fn a_part_refused_at_the_daemons_start_leaves_nothing_failing() {
             },
             change: polylogue_store::Change::Reparse { chain },
             observation: None,
-            continues: false,
-            new_blob: None,
-            blobs: Vec::new(),
             length: full,
             parse: vec![part],
-            capture_read: None,
             release: Default::default(),
         })
         .unwrap();

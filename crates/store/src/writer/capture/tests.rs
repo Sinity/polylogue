@@ -1,5 +1,5 @@
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::steps::PreparedBatch;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,12 +23,8 @@ fn batch(id: &str, length: u64) -> Batch {
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     }
 }
@@ -282,11 +278,7 @@ fn prepared(input: &str, chain: i64, length: u64) -> PreparedBatch {
             change: Change::Reparse { chain },
             length,
             observation: None,
-            new_blob: None,
-            blobs: Vec::new(),
             parse: Vec::new(),
-            continues: false,
-            capture_read: None,
             release: Default::default(),
         },
         Vec::new(),
@@ -322,7 +314,7 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
     }))
     .unwrap();
     for (chain, length) in [(1, 0), (2, 0), (2, 100), (2, 200), (4, 10)] {
-        let stored = replay_result(&conn, prepared("input", chain, length).batch()).unwrap();
+        let stored = fixtures::replayed(&conn, prepared("input", chain, length).batch()).unwrap();
         assert_eq!(
             (
                 stored.chain,
@@ -342,18 +334,10 @@ fn stored_reading_validation_uses_logical_lengths_without_archive_writes() {
         prepared("input", 1, u64::MAX),
     ] {
         assert!(matches!(
-            replay_result(&conn, item.batch()),
+            fixtures::replayed(&conn, item.batch()),
             Err(StoreError::Invalid(_) | StoreError::Internal(_))
         ));
     }
-}
-
-fn replay_result(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
-    Ok(
-        crate::archive::writer::captured::replay_results(conn, std::iter::once(batch))?
-            .pop()
-            .expect("one replay group member"),
-    )
 }
 
 fn validation_steps(revisions: usize) -> usize {
@@ -379,7 +363,7 @@ fn validation_steps(revisions: usize) -> usize {
         }),
     )
     .unwrap();
-    let stored = replay_result(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
+    let stored = fixtures::replayed(&conn, prepared("input", 1, revisions as u64).batch()).unwrap();
     assert_eq!(stored.length, revisions as u64);
     conn.progress_handler(0, None::<fn() -> bool>).unwrap();
     count.load(Ordering::Relaxed)
@@ -396,7 +380,7 @@ fn replay_validation_does_not_walk_a_growing_current_revision_history() {
 }
 
 #[test]
-fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
+fn a_stored_replay_commits_nothing_to_the_archive() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let writer = Writer::start(&archive).unwrap();
@@ -415,12 +399,6 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
     original.observation = None;
     let replay = || PreparedBatch::new(original.clone(), Vec::new());
 
-    let reads = super::super::open_archive_reads(&archive).unwrap();
-    assert!(
-        read_replay_results(&reads, durable - 1, &[replay()])
-            .unwrap()
-            .is_none()
-    );
     crate::fault::arm(
         "capture.between_put_and_commit",
         "",
@@ -442,30 +420,7 @@ fn stored_replay_skips_durable_capture_but_a_mixed_group_keeps_it() {
     assert_eq!(answer.bytes_written, 0);
     assert_eq!(writer.archive().committed_position().inputs, durable);
 
-    let asset = archive
-        .prepare_bytes(b"synthetic decoded replay asset".as_slice())
-        .unwrap();
-    let with_asset = original.clone();
-    let mixed = || {
-        vec![
-            replay(),
-            PreparedBatch::new(with_asset.clone(), vec![asset.clone()]),
-        ]
-    };
-    let failed = writer.store_group(mixed()).unwrap();
-    assert!(failed.iter().all(Result::is_err));
-    assert_eq!(
-        crate::fault::recorded("capture.between_put_and_commit").len(),
-        1
-    );
-    let committed = writer
-        .store_group(mixed())
-        .unwrap()
-        .into_iter()
-        .collect::<Result<Vec<_>>>()
-        .unwrap();
-    assert_eq!(committed[0].stored.chain, stored.chain);
-    assert_eq!(committed[1].stored.chain, stored.chain);
-    let bytes = crate::blobs::read(&reads, &archive.blobs().unwrap(), &asset.hash()).unwrap();
-    assert_eq!(bytes, b"synthetic decoded replay asset");
+    // The armed fault still waits for the next original.
+    assert!(crate::fault::recorded("capture.between_put_and_commit").is_empty());
+    crate::fault::clear();
 }

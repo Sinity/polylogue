@@ -1,5 +1,6 @@
 use super::*;
-use crate::staging::{PreparedBatch, StoredInput};
+use crate::fixture::steps::PreparedBatch;
+use crate::staging::StoredInput;
 
 fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Result<StoredInput> {
     let file = archive.prepare_bytes(bytes)?;
@@ -21,12 +22,8 @@ fn append(archive: &Archive, writer: &Writer, input: &str, bytes: &[u8]) -> Resu
             container: None,
             database: None,
         }),
-        continues: false,
-        new_blob: None,
-        blobs: Vec::new(),
         length: bytes.len() as u64,
         parse: Vec::new(),
-        capture_read: None,
         release: Default::default(),
     };
     writer

@@ -859,7 +859,7 @@ impl Build<'_> {
             let group = again
                 .into_iter()
                 .rev()
-                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
+                .map(|batch| crate::fixture::steps::PreparedBatch::new(batch, Vec::new()))
                 .collect();
             let results = self.w.writer.store_group(group).unwrap();
             assert!(results.iter().all(Result::is_ok), "{results:?}");

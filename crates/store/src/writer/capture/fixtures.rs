@@ -3,78 +3,32 @@
 //! go to the archive. Bind prepared rows to the actual committed chains here.
 
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::steps::{Batch, Change, PreparedBatch};
 
 // A package or one consistent database read is one capture group. A pool
 // flush may contain several independent file samples.
 fn is_atomic_capture_group(items: &[PreparedBatch]) -> bool {
     items.iter().any(|item| {
-        crate::container_members::container_of(item.batch()).is_some()
-            || item
-                .batch()
-                .observation
-                .as_ref()
-                .is_some_and(|observation| observation.import.is_some())
-            || item
-                .batch()
-                .capture_read
-                .as_ref()
-                .is_some_and(|capture_read| {
-                    capture_read.route == crate::source_read::ReadRoute::ExplicitImport
-                        || matches!(
-                            capture_read.file_state,
-                            Some(crate::source_read::SourceFileState::Database { .. })
-                        )
-                })
+        item.batch().observation.as_ref().is_some_and(|seen| {
+            seen.import.is_some() || seen.container.is_some() || seen.database.is_some()
+        })
     })
-}
-
-impl Batch {
-    /// The parse this states of stored bytes, going on from `checkpoint`.
-    pub fn parsed(self, checkpoint: ParseCheckpoint) -> Parsed {
-        Parsed {
-            parts: self.parse,
-            checkpoint,
-            release: self.release,
-        }
-    }
-
-    /// It names stored bytes and brings none.
-    fn replays(&self) -> bool {
-        matches!(self.change, Change::Reparse { .. })
-            && self.new_blob.is_none()
-            && self.observation.is_none()
-    }
-
-    /// Bind synthetic parser output to the synced source result.
-    pub(crate) fn into_parsed(mut self, stored: &StoredInput) -> Self {
-        self.input.id.clone_from(&stored.input);
-        self.length = stored.length;
-        self.change = Change::Reparse {
-            chain: stored.chain,
-        };
-        self.capture_read = None;
-        self.continues = false;
-        self.new_blob = None;
-        self.observation = None;
-        self.blobs.clear();
-        self
-    }
 }
 
 impl WriterSender {
     /// Queue a synthetic parse or observation. Failures after submission
     /// are reported at the next flush.
     pub fn send(&self, mut batch: Batch) -> Result<()> {
-        if batch.new_blob.is_some() || !batch.blobs.is_empty() {
-            return Err(StoreError::invalid("source bytes require a prepared batch"));
-        }
-        if batch.replays() {
+        if let Change::Reparse { chain } = batch.change {
             let (parts, release) = (
                 std::mem::take(&mut batch.parse),
                 std::mem::take(&mut batch.release),
             );
-            let source = batch.parsed_chain()?;
+            let source = ParsedChain {
+                input: batch.input,
+                chain,
+                length: batch.length,
+            };
             return self.index.send(IndexWriterMessage::Batch(ParsedGroup {
                 batches: vec![ParsedBatch::prepare(self, source, parts, release, &[])?],
                 atomic: false,
@@ -117,7 +71,8 @@ impl WriterSender {
         reply: Option<SyncSender<Vec<Result<Committed>>>>,
     ) -> Result<()> {
         let atomic = is_atomic_capture_group(&group);
-        let replay = group.iter().all(|item| item.batch().replays());
+        let replays = |item: &PreparedBatch| matches!(item.batch().change, Change::Reparse { .. });
+        let replay = group.iter().all(replays);
         let mut snapshot = attachments::Snapshot::default();
         snapshot.pending(group.iter().flat_map(PreparedBatch::files));
         let mut readings = Vec::new();
@@ -134,23 +89,16 @@ impl WriterSender {
         }
         drop(snapshot);
         let position = self.archive.committed_position();
-        let receipts = if group
-            .iter()
-            .all(|item| item.files().is_empty() && item.batch().replays())
-        {
+        let (position, stored) = if replay {
             let conn = open_archive_reads(&self.index.location)?;
-            read_replay_results(&conn, position.inputs, &group)?
+            let stored = group.iter().map(|item| replayed(&conn, item.batch()));
+            (position, stored.collect())
         } else {
-            None
-        };
-        let (position, stored) = if let Some(stored) = receipts {
-            drop(group);
-            (position, stored.into_iter().map(Ok).collect())
-        } else {
+            let steps = self.archive.steps(group)?;
             let units = if atomic {
-                vec![group]
+                vec![steps]
             } else {
-                group.into_iter().map(|item| vec![item]).collect()
+                steps.into_iter().map(|step| vec![step]).collect()
             };
             let owners = self.archive.commit_groups(units)?;
             (owners.position, owners.outcome)
@@ -215,17 +163,6 @@ impl WriterSender {
     /// Stores one import's bytes: a batch with an observation and no parsed
     /// rows.
     pub fn store_bytes(&self, file: PreparedBytes, batch: Batch) -> Result<StoredInput> {
-        if file.owner != self.index.location.root
-            || batch.new_blob.is_some()
-            || !batch.blobs.is_empty()
-            || !batch.parse.is_empty()
-            || batch.observation.is_none()
-        {
-            return Err(StoreError::Invalid(
-                "storing bytes takes one private file of this archive and a batch without rows"
-                    .into(),
-            ));
-        }
         self.store_group(vec![PreparedBatch::new(batch, vec![file])])?
             .pop()
             .or_internal("a stored group answered nothing")?
@@ -240,24 +177,26 @@ impl WriterSender {
     }
 }
 
-/// A transaction can be visible in SQLite before the writer syncs its log.
-/// Validate every range in one read snapshot covered by the synced position.
-pub(super) fn read_replay_results(
-    conn: &Connection,
-    stored_inputs: u64,
-    group: &[PreparedBatch],
-) -> Result<Option<Vec<StoredInput>>> {
-    let snapshot = conn.unchecked_transaction()?;
-    if crate::source::commit_number(&snapshot, crate::source::ArchiveSchema::Inputs)?
-        > stored_inputs
-    {
-        return Ok(None);
-    }
-    crate::archive::writer::captured::replay_results(
-        &snapshot,
-        group.iter().map(|item| item.batch()),
-    )
-    .map(Some)
+/// Where a parse's bytes are stored.
+pub(super) fn replayed(conn: &Connection, batch: &Batch) -> Result<StoredInput> {
+    let Change::Reparse { chain } = batch.change else {
+        return Err(StoreError::invalid(
+            "a parse and new bytes are stored apart",
+        ));
+    };
+    let source = ParsedChain {
+        input: batch.input.clone(),
+        chain,
+        length: batch.length,
+    };
+    Ok(StoredInput {
+        chain: stored_parse_chain(conn, &source)?,
+        revision: 0,
+        input: source.input.id,
+        length: source.length,
+        already_stored: true,
+        bytes_written: 0,
+    })
 }
 
 /// Where each batch of a capture group is stored and what its parse

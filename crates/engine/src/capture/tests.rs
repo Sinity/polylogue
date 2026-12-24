@@ -43,7 +43,6 @@ fn engine_of(
 
 #[test]
 fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
-    use polylogue_store::source_read::SourceSelector;
     use std::{fs, io::Write as _};
 
     let home = polylogue_testkit::ClaudeHome::new();
@@ -61,11 +60,6 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     fs::write(&path, bytes).unwrap();
 
     let side = polylogue_sources::origin::TOOL_CONTEXT;
-    let selector = |origin: &str, path: &Path| SourceSelector {
-        origin: origin.into(),
-        machine: "test-machine".into(),
-        path_bytes: path.as_os_str().as_encoded_bytes().to_vec(),
-    };
     let original = {
         let (mut engine, _lock) = engine_of(&home);
         // Supply the predecessor's discovery verdict to the ordinary capture
@@ -85,7 +79,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         };
         let captured = file.run(&engine.worker_context(), engine.pool.shared());
         captured.result.unwrap();
-        home.read(|r| r.last_source_observation(selector(side, &path)))
+        home.read(|r| r.last_source_observation(side, "test-machine", &path))
             .unwrap()
     };
     let known = || {
@@ -109,7 +103,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         assert_eq!(known(), before);
         assert!(home.read(|r| r.session(&session)).is_none());
         assert!(
-            home.read(|r| r.last_source_observation(selector("gemini-cli", &path)))
+            home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &path))
                 .is_none()
         );
 
@@ -145,7 +139,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         std::slice::from_ref(&copy)
     );
 
-    let imported = home.read(|r| r.last_source_observation(selector("gemini-cli", &copy)));
+    let imported = home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &copy));
     assert_eq!(imported.as_ref().unwrap().0, digest.to_string());
     let repeated = engine.import(std::slice::from_ref(&copy)).unwrap();
     assert_eq!(
@@ -170,7 +164,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         "{conflict:?}"
     );
     assert_eq!(
-        home.read(|r| r.last_source_observation(selector("gemini-cli", &copy))),
+        home.read(|r| r.last_source_observation("gemini-cli", "test-machine", &copy)),
         imported
     );
 
@@ -198,7 +192,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
     assert_eq!(after.chain, Some(chain));
     assert_eq!(after.stored, length + suffix.len() as u64);
     assert_eq!(
-        home.read(|r| r.last_source_observation(selector(side, &path))),
+        home.read(|r| r.last_source_observation(side, "test-machine", &path)),
         Some(original.clone())
     );
     assert_eq!(
@@ -324,7 +318,6 @@ fn a_read_that_failed_for_a_passing_cause_is_tried_again() {
             origin,
         };
         let named = Named::Location {
-            seen: true,
             tail: false,
             document: false,
         };
@@ -408,7 +401,6 @@ fn a_capture_that_panicked_waits_for_its_file_to_change() {
         origin,
     };
     let named = Named::Location {
-        seen: true,
         tail: false,
         document: false,
     };

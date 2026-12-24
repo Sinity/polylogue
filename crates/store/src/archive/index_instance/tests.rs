@@ -142,17 +142,7 @@ fn transport_fixture_keeps_source_rows() {
     let (archive, _lock) = crate::Archive::open_or_create(root.path()).unwrap();
     let source =
         super::super::open_archive_writer(&archive, crate::source::ArchiveSchema::Inputs).unwrap();
-    crate::input_rows::InputRows {
-        capture_read: None,
-        input: "kept-source".into(),
-        origin: "synthetic".into(),
-        chain: None,
-        revision: None,
-        extents: Vec::new(),
-        observation: None,
-    }
-    .insert(&source, 1)
-    .unwrap();
+    crate::input_rows::input(&source, "kept-source", "synthetic").unwrap();
     let token = archive.scope_token().unwrap();
     let index = super::super::open_read(&archive.index_db()).unwrap();
     let old = value(&index, "index_instance");

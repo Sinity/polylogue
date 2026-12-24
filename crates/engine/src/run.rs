@@ -132,13 +132,14 @@ impl Engine {
     /// retries, the chains catch-up retries in the serving index and in
     /// one being built, and the loop's own last step.
     fn failing(&self) -> Vec<Failure> {
+        let waiting = self.capture.references.lock().expect("waiting references");
         self.capture
             .retries
             .failures()
             .chain(self.catch_up.retries.failures())
             .chain(&self.loop_failure)
             .cloned()
-            .chain(self.capture.references.failures())
+            .chain(waiting.failures().cloned())
             .chain(
                 self.new_index
                     .iter()

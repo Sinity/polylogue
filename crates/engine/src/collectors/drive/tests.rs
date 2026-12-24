@@ -552,9 +552,9 @@ fn a_token_beside_the_archive_does_not_authorize_the_collector_or_advance_pendin
     .unwrap()
     .body;
     let paths = crate::collectors::CollectorPaths {
-        home: dir.path(),
-        state: &state,
-        spool: &spool,
+        home: dir.path().to_path_buf(),
+        state: state.clone(),
+        spool: spool.clone(),
     };
     let messages = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
     assert!(
@@ -580,9 +580,9 @@ fn invalid_present_credentials_are_reported_instead_of_treated_as_unauthorized()
     std::fs::write(token_path(&state), b"not a credential record").unwrap();
     assert!(!needs_authorization(&state));
     let paths = crate::collectors::CollectorPaths {
-        home: dir.path(),
-        state: &state,
-        spool: &spool,
+        home: dir.path().to_path_buf(),
+        state: state.clone(),
+        spool: spool.clone(),
     };
     let errors = (COLLECTOR.sync)(&paths, &std::sync::atomic::AtomicBool::new(false));
     assert_eq!(errors.len(), 1);

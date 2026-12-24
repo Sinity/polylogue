@@ -27,7 +27,7 @@ use crate::source::ArchiveSchema;
 use crate::staging::PreparedBytes;
 use crate::staging::StoredInput;
 use crate::user_writes::{MailRequest, Taken};
-use crate::{Batch, Result, StoreError, WriteReport};
+use crate::{Result, StoreError, WriteReport};
 use polylogue_model::LockExt as _;
 use polylogue_model::user::{StepWrite, UserOutcome, UserRequest, UserWrite};
 use rusqlite::Connection;
@@ -35,20 +35,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-pub mod agreement;
 pub(crate) mod captured;
 pub use captured::StoredGroup;
 mod dispatch;
-#[cfg(any(test, feature = "fixture"))]
-pub(crate) use dispatch::DispatchPauses;
 mod query_objects;
 mod restore;
 mod saved;
 mod scoped;
 mod user_queue;
 pub use dispatch::ParentLifetime;
-#[cfg(any(test, feature = "fixture"))]
-pub use dispatch::{DispatchPause, DispatchStage};
 pub use query_objects::HistorySlot;
 
 /// The commit numbers of the archive files: every row carries the number of
@@ -252,8 +247,6 @@ struct WriterShared {
     /// Set when the writers are asked to stop: a thread that ends before
     /// it is a failure ([`crate::writer_exit`]).
     closed: std::sync::atomic::AtomicBool,
-    #[cfg(any(test, feature = "fixture"))]
-    dispatch: dispatch::DispatchPauses,
 }
 
 impl WriterShared {
@@ -377,8 +370,6 @@ impl ArchiveWriter {
             followed: Arc::new(Mutex::new(position)),
             commits,
             closed: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(any(test, feature = "fixture"))]
-            dispatch: Default::default(),
         });
         let inner = |conn, schema: ArchiveSchema| WriterThread {
             conn,
@@ -454,6 +445,11 @@ enum Queue {
 }
 
 impl ArchiveSender {
+    #[cfg(any(test, feature = "fixture"))]
+    pub(crate) fn location(&self) -> &Archive {
+        &self.0.location
+    }
+
     fn send_capture(&self, message: Capture) -> Result<()> {
         self.0
             .capture
