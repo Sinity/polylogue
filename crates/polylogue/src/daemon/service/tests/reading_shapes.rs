@@ -1340,19 +1340,14 @@ fn a_session_page_header_costs_the_same_at_any_length() {
         figure(&short, "cost_complete").value.value(),
         Some(&json!(true))
     );
-    // `model` and `subagent_cost` read every response too: the latter is
-    // zero for a session that spawned nothing only when its own cost is
-    // known.
-    assert_eq!(
-        deferred(&long),
-        ["model", "cost", "cost_complete", "subagent_cost"].map(str::to_owned)
-    );
+    // Only `model` reads every message; costs come from the token sums.
+    assert_eq!(deferred(&long), ["model"].map(str::to_owned));
     // The summary's figures are never deferred.
     assert_eq!(figure(&long, "messages").value.value(), Some(&json!(8001)));
     assert_eq!(
-        figure(&long, "cost").value,
+        figure(&long, "model").value,
         polylogue_model::read::ValueState::deferred(format!(
-            "polylogue session:claude-code:{LONG} --fields cost --deadline none"
+            "polylogue session:claude-code:{LONG} --fields model --deadline none"
         ))
     );
     // The terminal says what was deferred, as a listing says `count
@@ -1370,20 +1365,16 @@ fn a_session_page_header_costs_the_same_at_any_length() {
     .unwrap();
     let text = String::from_utf8(bytes).unwrap();
     let lines: Vec<&str> = text.lines().skip(3).take(2).collect();
+    let totals = "8001 messages · 1 prompt · 4000 tool calls · $";
+    assert!(lines[0].starts_with(totals), "{text}");
     assert_eq!(
-        lines,
-        [
-            "8001 messages · 1 prompt · 4000 tool calls · cost deferred (subagent cost deferred)",
-            &format!(
-                "deferred: polylogue session:claude-code:{LONG} --fields model,cost,cost_complete,subagent_cost --deadline none"
-            ),
-        ],
+        lines[1],
+        format!("deferred: polylogue session:claude-code:{LONG} --fields model --deadline none"),
         "{text}"
     );
-    // The first deferred figure spends its allowance and the rest nothing,
-    // whatever the session's length.
+    // The deferred figure spends its allowance, whatever the session's
+    // length.
     let (short_steps, long_steps) = (short_limit.sqlite_steps(), long_limit.sqlite_steps());
-    let allowances = 4 * polylogue_reading::FIGURE_STEPS;
     assert!(
         long_steps < 2 * short_steps + polylogue_reading::FIGURE_STEPS,
         "the first page of 8,001 messages took {long_steps} SQLite steps, of 81 took {short_steps}"
@@ -1391,9 +1382,10 @@ fn a_session_page_header_costs_the_same_at_any_length() {
 
     let lifted = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
     let whole = read(LONG, &lifted);
+    assert_eq!(figure(&long, "cost"), figure(&whole, "cost"));
     assert_eq!(deferred(&whole), Vec::<String>::new());
     assert!(
-        lifted.sqlite_steps() > long_steps + allowances,
+        lifted.sqlite_steps() > long_steps,
         "computing every figure took {} SQLite steps, the bounded page {long_steps}",
         lifted.sqlite_steps()
     );

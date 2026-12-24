@@ -658,9 +658,10 @@ open path does only that work:
 | `base` | the index's meta, the key of each input, earlier runs' stage rates | — |
 | `parse` | each chain's state and what its parse states, texts and content groups, unexpected fields, and the sessions, messages, blocks, tool calls, events, documents and links composed from the parses, including duplicate marks, active paths and their cross-session dependencies, transcript lines and cursor state | `base` |
 | `summary` | delayed session summaries and fold checkpoints | `parse` |
+| `places` | what each directory was over time, composed from the statements about it | `parse` |
 | `live` | live intervals and processes | `parse` |
 | `search` | search membership, the tool-call trigram index, alternate text, the prose index and the full-text files | `parse` |
-| `capture_facts` | inputs' activity order, side files and the sessions they belong to, repositories, import members | `base` |
+| `capture_facts` | inputs' activity order, side files and the sessions they belong to, import members | `base` |
 
 What a change costs:
 

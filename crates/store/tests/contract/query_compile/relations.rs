@@ -19,7 +19,7 @@ fn fixture() -> WriterArchive {
                     ..Default::default()
                 };
                 let placed = Session {
-                    repo: Some(repo.into()),
+                    cwd: vec![format!("/checkouts/{repo}")],
                     ..session_of(&session)
                 };
                 (placed, vec![response])
@@ -542,7 +542,7 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             ));
         }
         let placed = Session {
-            repo: Some(repo.into()),
+            cwd: vec![format!("/checkouts/{repo}")],
             ..session_of(&session)
         };
         fixture.write_session(placed, messages);
@@ -556,19 +556,19 @@ fn counts_of_failed_calls_agree_with_their_calls_in_every_spelling() {
             "tool_calls | where outcome:error | group by tool | agg count()",
         ),
         (
-            "tool_calls where outcome:error repo:east | group by tool | count",
-            "tool_calls where repo:east outcome:error | group by tool | agg count()",
+            "tool_calls where outcome:error session.repo:east | group by tool | count",
+            "tool_calls where session.repo:east outcome:error | group by tool | agg count()",
         ),
         (
-            "tool_calls where outcome:error | group by tool, repo | agg count() as n",
+            "tool_calls where outcome:error | group by tool, session.repo | agg count() as n",
             "tool_calls where (outcome:error) | group by tool, session.repo | agg count() as n",
         ),
         (
-            "tool_calls where outcome:error hidden:* | group by repo | count",
+            "tool_calls where outcome:error hidden:* | group by session.repo | count",
             "tool_calls where hidden:* outcome:error | group by session.repo | count",
         ),
         (
-            "tool_calls where outcome:error NOT repo:west | count",
+            "tool_calls where outcome:error NOT session.repo:west | count",
             "tool_calls where NOT session.repo:west outcome:error | agg count()",
         ),
         // Stages that keep every row and name fields as themselves do not

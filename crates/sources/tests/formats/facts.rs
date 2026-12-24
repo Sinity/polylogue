@@ -205,19 +205,8 @@ fn projection(output: &Output, origin: &str, with_events: bool, attributes: &[St
             .collect();
         facts.insert("events".into(), Value::Array(events));
     }
-    let lookups: Vec<Value> = output
-        .repo_lookups
-        .iter()
-        .map(|lookup| {
-            json!({
-                "path": lookup.path,
-                "remote": lookup.remote,
-                "root_commits": lookup.root_commits,
-            })
-        })
-        .collect();
-    if !lookups.is_empty() {
-        facts.insert("repo_lookups".into(), Value::Array(lookups));
+    if !output.directories.is_empty() {
+        facts.insert("directories".into(), json!(output.directories));
     }
     Value::Object(facts)
 }

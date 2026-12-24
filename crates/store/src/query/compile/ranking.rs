@@ -63,6 +63,11 @@ pub(super) enum FilterSite<'l> {
 }
 
 impl<'l> LoweringContext<'l> {
+    /// Whether the condition stands at the top of the selection answered.
+    pub fn is_answer(&self) -> bool {
+        matches!(self.site, FilterSite::Answer(_))
+    }
+
     pub fn plain(measured: bool) -> Self {
         Self {
             measured,

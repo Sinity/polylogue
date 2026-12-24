@@ -26,9 +26,10 @@ pub use shipped::shipped_bindings;
 mod keyed;
 use std::{collections::BTreeMap, ops::ControlFlow, sync::Arc};
 
-/// Fields a session reading can project together when its deadline is lifted,
-/// in the order it attempts them individually under a step allowance.
-pub const SESSION_RESPONSE_FIELDS: &[&str] = &["model", "cost", "subagent_cost", "cost_complete"];
+/// The session fields that depend on its responses.
+#[cfg(test)]
+pub(crate) const SESSION_RESPONSE_FIELDS: &[&str] =
+    &["model", "cost", "subagent_cost", "cost_complete"];
 
 /// One field of a session's row: its value as a listing shows it (null when
 /// unknown) and the unit its column kind gives it (dollars, milliseconds).
@@ -526,28 +527,10 @@ impl Reader<'_> {
             Err(error) => return Err(error),
         };
         let mut row = None;
-        if fields == SESSION_RESPONSE_FIELDS {
-            // Use the same reference population as individual fields,
-            // including sessions that only have recorded events.
-            let keys = self.query_keys(prepared.program())?;
-            if let Some(&pk) = keys.first() {
-                row = self
-                    .query(
-                        &crate::query::fields::session_responses(),
-                        &[SqlValue::Int(pk)],
-                    )?
-                    .pop();
-                if let Some(row) = &mut row {
-                    crate::query::execute::present(prepared.program(), row)?;
-                }
-            }
-            prepared.scope.check()?;
-        } else {
-            self.visit_query_values(prepared.program(), |value| {
-                row = Some(value);
-                Ok::<_, StoreError>(ControlFlow::Break(()))
-            })?;
-        }
+        self.visit_query_values(prepared.program(), |value| {
+            row = Some(value);
+            Ok::<_, StoreError>(ControlFlow::Break(()))
+        })?;
         let Some(row) = row else {
             return Ok(Vec::new());
         };

@@ -4,9 +4,13 @@
 //! the session hook name the same repository: the remote without credentials,
 //! the roots as every root reachable from `HEAD`, sorted, shallow-clone
 //! boundaries left out. The result is a small JSON input in the lookup spool,
-//! written again only when the remote or the roots change, so the loop stores
-//! and parses it like any input and a rebuild joins every session to the same
-//! repository. A read that fails, runs past its deadline or names no
+//! that the loop stores and parses like any input, so a rebuild gives every
+//! session the same repository. It states a period: from the reading that
+//! first found it (`read_at`) to the latest (`confirmed_at`, moved once in
+//! [`CONFIRMED_EVERY`]); a changed remote, root or main checkout starts a new
+//! one, and the earlier stays in the archive as the input's earlier chain.
+//! A working directory with no `.git` at or above it is written too, as
+//! `outside`: a checkout that moved away or was removed. A read that fails, runs past its deadline or names no
 //! remote and no root writes nothing, so the last good lookup stays.
 
 use std::collections::{BTreeSet, HashMap};
@@ -20,6 +24,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// enrichment, so the bound is generous; a repository that takes longer reads
 /// as unknown and is asked again at the next refresh.
 const ANSWER_WITHIN: Duration = Duration::from_secs(60);
+
+/// How often an unchanged statement is written again with the time it was
+/// last found so. Between two readings that agree nothing depends on it, so
+/// it bounds only how exactly the end of a repository's time in a directory
+/// is known.
+const CONFIRMED_EVERY: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// What a repository directory says about itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,30 +249,58 @@ impl Background {
     }
 }
 
-/// Writes the lookups for `cwds` into `dir`, one file per repository named
-/// by the hash of its path. Returns how many files changed. A repository
-/// whose file cannot be written does not stop the others; the first such
-/// failure is returned, naming its repository, after all were tried.
+/// Writes what `cwds` are into `dir`, one file per checkout or directory
+/// outside any, named by the hash of its path. Returns how many files
+/// changed. A directory whose file cannot be written does not stop the
+/// others; the first such failure is returned, naming it, after all were
+/// tried.
 pub fn refresh(
     cwds: impl IntoIterator<Item = PathBuf>,
     dir: &Path,
     cache: &mut Cache,
     read_at: &str,
 ) -> io::Result<usize> {
-    let repos: BTreeSet<PathBuf> = cwds
+    let mut repos = BTreeSet::new();
+    let mut outside = BTreeSet::new();
+    for cwd in cwds {
+        match repository_of(&cwd) {
+            Some(repo) => {
+                repos.insert(repo);
+            }
+            None if cwd
+                .to_str()
+                .is_some_and(polylogue_model::place::states_place) =>
+            {
+                outside.insert(cwd);
+            }
+            None => {}
+        }
+    }
+    // A directory outside any checkout says so of each one above it. In
+    // path order the first one below a directory follows it.
+    let mut deepest: Vec<PathBuf> = Vec::new();
+    for path in outside {
+        if deepest.last().is_some_and(|above| path.starts_with(above)) {
+            deepest.pop();
+        }
+        deepest.push(path);
+    }
+    let checkouts = repos.into_iter().map(|repo| {
+        let lookup = read(&repo, cache).map(|lookup| checkout_document(&repo, &lookup));
+        (repo, lookup)
+    });
+    let outside = deepest
         .into_iter()
-        .filter_map(|cwd| repository_of(&cwd))
-        .collect();
+        .map(|path| (path, Some(serde_json::json!({"outside": true}))));
     let mut changed = 0;
     let mut failure = None;
-    for repo in repos {
-        let lookup = read(&repo, cache);
-        match write_lookup(&repo, dir, lookup, read_at) {
+    for (path, document) in checkouts.chain(outside) {
+        match write_lookup(&path, dir, document, read_at) {
             Ok(true) => changed += 1,
             Ok(false) => {}
             Err(error) => {
                 failure.get_or_insert_with(|| {
-                    io::Error::new(error.kind(), format!("{}: {error}", repo.display()))
+                    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
                 });
             }
         }
@@ -273,38 +311,89 @@ pub fn refresh(
     }
 }
 
-/// Writes one repository's lookup file unless it already holds the same
-/// remote and roots, or the read gave no lookup; whether it wrote.
+/// What a checkout's file says apart from where and when.
+fn checkout_document(repo: &Path, lookup: &Lookup) -> serde_json::Value {
+    let mut document = serde_json::json!({
+        "remote": lookup.remote,
+        "root_commits": lookup.root_commits,
+    });
+    if let Some(main) = main_checkout(repo) {
+        document["main"] = main.display().to_string().into();
+    }
+    document
+}
+
+/// The main checkout of the linked worktree at `repo`; `None` for a main
+/// checkout, a submodule and a worktree of a bare repository.
+fn main_checkout(repo: &Path) -> Option<PathBuf> {
+    if !repo.join(".git").is_file() {
+        return None;
+    }
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = Path::new(common.trim_end_matches('\n'));
+    let main = common.parent().filter(|_| common.ends_with(".git"))?;
+    (main != repo).then(|| main.to_owned())
+}
+
+/// Writes one directory's file, unless the read gave nothing or the file
+/// says the same and was confirmed lately; whether it wrote.
 fn write_lookup(
-    repo: &Path,
+    path: &Path,
     dir: &Path,
-    lookup: Option<Lookup>,
+    document: Option<serde_json::Value>,
     read_at: &str,
 ) -> io::Result<bool> {
-    let Some(lookup) = lookup else {
+    use polylogue_model::Timestamp;
+    let Some(document) = document else {
         return Ok(false);
     };
-    let path = repo.display().to_string();
+    let path = path.display().to_string();
     let file = dir.join(format!(
         "{}.json",
         &blake3::hash(path.as_bytes()).to_hex()[..16]
     ));
-    if let Some(old) = fs::read(&file)
+    let old = fs::read(&file)
         .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        && old["remote"].as_str() == lookup.remote.as_deref()
-        && old["root_commits"] == serde_json::json!(lookup.root_commits)
-    {
-        return Ok(false);
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let same = |old: &serde_json::Value| {
+        ["remote", "root_commits", "main", "outside"]
+            .iter()
+            .all(|key| old[*key] == document[*key])
+    };
+    let mut since = read_at.to_owned();
+    let mut confirmed_at = None;
+    if let Some(old) = old.filter(same) {
+        let time = |key: &str| old[key].as_str().and_then(Timestamp::parse_rfc3339);
+        let confirmed = time("confirmed_at").or_else(|| time("read_at"));
+        let due = confirmed
+            .zip(Timestamp::parse_rfc3339(read_at))
+            .is_some_and(|(confirmed, now)| {
+                now.unix_ms() - confirmed.unix_ms() >= CONFIRMED_EVERY.as_millis() as i64
+            });
+        if !due {
+            return Ok(false);
+        }
+        if let Some(first) = old["read_at"].as_str() {
+            since = first.to_owned();
+        }
+        confirmed_at = Some(read_at);
     }
-    let doc = serde_json::json!({
-        "path": path,
-        "remote": lookup.remote,
-        "root_commits": lookup.root_commits,
-        "read_at": read_at,
-    });
+    // The parser knows the document by `path` coming first.
+    let mut written = serde_json::json!({ "path": path });
+    if let (Some(written), serde_json::Value::Object(document)) =
+        (written.as_object_mut(), document)
+    {
+        written.extend(document);
+    }
+    written["read_at"] = since.into();
+    if let Some(confirmed_at) = confirmed_at {
+        written["confirmed_at"] = confirmed_at.into();
+    }
     fs::create_dir_all(dir)?;
-    let bytes = serde_json::to_vec(&doc)?;
+    let bytes = serde_json::to_vec(&written)?;
     crate::atomic_write::write_atomic(&file, &bytes, None)?;
     Ok(true)
 }

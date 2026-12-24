@@ -90,7 +90,7 @@ Query and read preparation match provider conversation URLs through the shared `
 |---|---|
 | `latest` | the most recently active main session that meets the line's other session conditions, never the caller |
 | `self` | the calling session |
-| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and the repository names recorded there; also as a value, `repo:here` and `cwd:here` |
+| `here` | the caller's repository: its checkout, the worktrees sharing its Git directory, and every session that recorded a directory of a repository recorded there or worked in one; also as a value, `repo:here`, `project:here` and `cwd:here` |
 
 `latest` and `self` resolve when the line runs, so a saved query using them follows new sessions. A caller with no session of its own (a person's shell) has no `self`, and a line using it is refused `not_found` with that reason.
 

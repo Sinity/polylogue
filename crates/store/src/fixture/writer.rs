@@ -26,7 +26,7 @@ pub struct WriterArchive {
     /// Events sent with the next write.
     pub events: Vec<polylogue_model::Event>,
     /// Repository lookups sent with the next write.
-    pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
     /// The next write's parse stops short of its input's stored end, as a
@@ -216,6 +216,29 @@ fn message_rows(messages: Vec<Message>, start: u64) -> Vec<MessageRow> {
         .collect()
 }
 
+/// The directory of a synthetic checkout whose remote is `repo`. A session
+/// the fixture writes there comes with its source's statement of that
+/// repository, as a Codex header's.
+pub fn checkout_of(repo: &str) -> String {
+    format!("{CHECKOUTS}{repo}")
+}
+
+const CHECKOUTS: &str = "/checkouts/";
+
+/// What the source of `s` states about a directory of [`checkout_of`].
+pub fn checkout_statement(s: &Session) -> Option<polylogue_model::DirectoryStatement> {
+    let cwd = s.cwd.first()?;
+    let remote = cwd.strip_prefix(CHECKOUTS)?;
+    let at = s
+        .started
+        .filter(|_| s.started_quality == polylogue_model::TimeQuality::Intrinsic);
+    Some(polylogue_model::DirectoryStatement::inside(
+        cwd,
+        at,
+        polylogue_model::RepositoryIdentity::of_remote(remote),
+    ))
+}
+
 fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
     let rows = message_rows(messages, start);
     // This fixture writes one harness session file. Rows naming another
@@ -237,6 +260,7 @@ fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
         })
         .collect();
     Output {
+        directories: checkout_statement(&s).into_iter().collect(),
         sessions: vec![s],
         messages: rows,
         copies,
@@ -331,6 +355,26 @@ pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block 
         data: None,
         attachments: vec![],
         output_file: None,
+    }
+}
+
+/// An undated statement that `path` holds a checkout.
+pub fn checkout(
+    path: &str,
+    remote: Option<&str>,
+    roots: &[&str],
+) -> polylogue_model::DirectoryStatement {
+    polylogue_model::DirectoryStatement {
+        path: path.into(),
+        at: None,
+        until: None,
+        was: polylogue_model::DirectoryWas::Checkout {
+            repository: polylogue_model::RepositoryIdentity {
+                remote: remote.map(Into::into),
+                root_commits: roots.iter().map(|root| (*root).into()).collect(),
+            },
+            main: None,
+        },
     }
 }
 
@@ -557,7 +601,7 @@ impl WriterArchive {
             links: vec![],
             events: vec![],
             mid_parse: false,
-            repo_lookups: vec![],
+            directories: vec![],
             requests: Default::default(),
         }
     }
@@ -732,7 +776,7 @@ impl WriterArchive {
         let mut output = session_output(s, messages, start);
         output.links = std::mem::take(&mut self.links);
         output.events = self.events.drain(..).map(Into::into).collect();
-        output.repo_lookups = std::mem::take(&mut self.repo_lookups);
+        output.directories.append(&mut self.directories);
         let batch = step(input, "claude-code", &path, output, start, records);
         self.write_step(batch, snapshot_from, derive);
     }

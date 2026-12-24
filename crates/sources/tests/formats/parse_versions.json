@@ -40,15 +40,15 @@
     "1946be8cd9c3c29f3d16f27533bcd395800901b352cb4a0c4b10d52f2e6c51b4"
   ],
   "claude-code": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=9,inline-bytes=1",
-    "e63d307c6681dde9f937e4337cb5a8690fe70dbf522ac1603b061db8b5b86bae"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=10,inline-bytes=1",
+    "5b168ed504b83c7ac0636bec9ada8fdf0d5c53db785b33a720767a8596825261"
   ],
   "claude-code-history": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=9,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,claude-code=10,claude-code-side-files=3,inline-bytes=1",
     "635061702dddf8cb20ea4d17b9740b0c6dbe7dde3311b9ec6cd7c074d2474638"
   ],
   "claude-code-side": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,native-documents=1,claude-code=9,claude-code-side-files=3,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,native-documents=1,claude-code=10,claude-code-side-files=3,inline-bytes=1",
     "27ae0456023092a3d499b9990d3a91a86704b81e3cd6d9ba14a3a572bb2167a8"
   ],
   "claude-design": [
@@ -56,19 +56,19 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=8,hook-spool=2,inline-bytes=1",
-    "bb2fec68e10e8e8ad3ff5e11db7150592c7b2d0499ebc8f306384f41ce3e49d7"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=9,hook-spool=3,inline-bytes=1",
+    "2839415e0a630b6be9d22d9bae2c853e73bdca44aa6dcedfbdd4341482329b18"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex-cloud=1",
     "0f8b7e262191e47f1ffd1f06c4c241e755c4f2bef8539591453acb0d47546b5b"
   ],
   "codex-database": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-database=3,hook-spool=2,row-dump=1,inline-bytes=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-database=3,hook-spool=3,row-dump=1,inline-bytes=1",
     "c2d05836e3316db47e3da024edd708484e3222174f8ef50116683a115b399db5"
   ],
   "direct-llm-api": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=9,inline-bytes=1,openai-chat=3",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,direct-llm-api=5,claude-code=10,inline-bytes=1,openai-chat=3",
     "1bc40177acbebceab208cef1234fc7fc734f8f7828e2cc63739e7ad3fe1a032c"
   ],
   "gemini-app": [
@@ -88,16 +88,16 @@
     "ed531a33bca23c2c4857dd5d3738f21321cdd517c2215cb240f2c45978444b72"
   ],
   "hermes": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes=4,row-dump=1",
-    "adf41ae3151961aba65c72d1b8be02bcb50cb10552405bbd4c9ed15a19bcb346"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes=5,row-dump=1",
+    "e75b351351183bf0eccbe44f7a7f85ff8584530d88361e099a8951f2f92cd71c"
   ],
   "hermes-snapshot": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=4,row-dump=1",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hermes-snapshot=2,hermes=5,row-dump=1",
     "afd06f1dc33d0e435976cdac80dfbdf0b641728ebf2a7aceb7f62ad82de2faab"
   ],
   "hook-spool": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=2,hook-envelope=1",
-    "ef15240eee4b172258b289503617144b4adf7d5f7518825ef47e65cde5e0750b"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,hook-spool=3,hook-envelope=1",
+    "67a2e156c9860aa8d5d19a8e0ddd1b228d75ce41fedf9a4cdd04119319249b3d"
   ],
   "llm": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,datasette-llm=2,row-dump=1",
@@ -124,8 +124,8 @@
     "5bcdcf845f7970069a7a2b88b23d83cf460ad6b26210457cd7c4f08c63d1d012"
   ],
   "polylogue-repo-lookup": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,repo-lookup=1",
-    "8448c4cabe1dac0d91f9d82d170e3e996fb7b87968bb77b6fd9fcf64a9c2c632"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,repo-lookup=2",
+    "d79775481ab0318b38821f67df9cb88d9612086f8b327de3f9c9c9f5a83cf688"
   ],
   "shell-assistant": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,shell-assistant=1",

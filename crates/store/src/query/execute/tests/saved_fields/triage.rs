@@ -2,7 +2,8 @@
 //! built-in queries `unfinished` and `triage` cost as an archive grows.
 
 use super::*;
-use polylogue_model::{Catalog, RepoLookup};
+use crate::fixture::writer::{checkout, checkout_of};
+use polylogue_model::Catalog;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -16,11 +17,8 @@ fn session_in(f: &mut WriterArchive, id: &str, repo: &str, root: Option<&str>, a
     let mut session = session_of(&id);
     let directory = format!("/work/{repo}-{}", root.unwrap_or("rootless"));
     session.offer_cwd(&directory);
-    f.repo_lookups.push(RepoLookup {
-        path: directory,
-        remote: Some(repo.into()),
-        root_commits: root.map(Into::into).into_iter().collect(),
-    });
+    let roots: Vec<&str> = root.into_iter().collect();
+    f.directories.push(checkout(&directory, Some(repo), &roots));
     f.write_session(session, vec![priced(&id, &format!("{id}-m"), at, cost)]);
 }
 
@@ -49,18 +47,17 @@ fn an_outlier_is_three_times_its_repositorys_median_of_the_thirty_days_before() 
         ("a7-later", "a", Some("ra"), start + 64 * DAY, 900),
         // Another repository's sessions do not count.
         ("b1", "b", Some("rb"), start + 65 * DAY, 1),
-        // Without a root commit a session compares with every session of
-        // its repository's name, those with a root included.
+        // One remote is one repository, whether a lookup gave its root
+        // commit or not: b2 compares with b1, and b3 with both, whose
+        // median is 2.
         ("b2-rootless", "b", None, start + 66 * DAY, 3),
-        // With one, only with sessions of the same root: b1 alone.
-        ("b3-own-root", "b", Some("rb"), start + 67 * DAY, 3),
+        ("b3-under", "b", Some("rb"), start + 67 * DAY, 5),
     ];
     let expected = [
         "test:a4-at",
         "test:a5-tied",
         "test:a6-last-day",
         "test:b2-rootless",
-        "test:b3-own-root",
     ];
     let mut forward = WriterArchive::new();
     for &(id, repo, root, at, dollars) in sessions {
@@ -110,7 +107,7 @@ fn outliers_follow_the_readers_prices() {
     };
     let in_repo = |id: &str| {
         let mut session = session_of(id);
-        session.repo = Some("r".into());
+        session.offer_cwd(&checkout_of("r"));
         session
     };
     {
@@ -146,7 +143,7 @@ fn built_in_steps(sessions: i64, runs: u32) -> [u64; 2] {
             messages.extend(run(&id, r, at + 1 + i64::from(r), "cargo test", n % 8 != 0));
         }
         let mut session = session_of(&id);
-        session.repo = Some("r".into());
+        session.offer_cwd(&checkout_of("r"));
         batch.push((session, messages));
     }
     f.write_many(batch);

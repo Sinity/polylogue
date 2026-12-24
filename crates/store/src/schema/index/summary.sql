@@ -99,6 +99,29 @@ CREATE TABLE session_triage (
   failure_streak    INTEGER NOT NULL
 ) STRICT;
 
+-- The tokens of a session's own responses (summary/tokens.rs), summed over
+-- those one price row prices alike. Costs are priced from it at reading.
+CREATE TABLE session_tokens (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  state             INTEGER NOT NULL,        -- 0: measured; 1: size not reported, or inconsistent; 2: response boundary unknown
+  model             TEXT,
+  day               INTEGER,                 -- days since 1970-01-01 UTC; NULL: no time
+  service_tier      TEXT,
+  speed             TEXT,
+  prompt_band       INTEGER NOT NULL,        -- the largest price limit the prompts are above, or 0
+  reported          INTEGER NOT NULL,        -- which counts every response of the row states, as bits in column order
+  responses         INTEGER NOT NULL,
+  input             INTEGER,
+  output            INTEGER,
+  cache_read        INTEGER,
+  cache_write       INTEGER,
+  reasoning         INTEGER,
+  cache_write_long  INTEGER,                 -- part of cache_write
+  provider_cost_nusd INTEGER,
+  provider_costs    INTEGER NOT NULL         -- responses the provider gave a cost for
+) STRICT;
+CREATE INDEX session_tokens_session ON session_tokens(session_pk);
+
 -- The moments one session was active: its clustered intervals, sorted and
 -- disjoint, so a selection's time unions them across sessions.
 CREATE TABLE session_active (
@@ -159,3 +182,26 @@ CREATE TABLE issue_link (
   PRIMARY KEY (session_pk, repo, number)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX issue_link_block ON issue_link(evidence_block_pk);
+
+-- Where a session's model responses worked (summary/work.rs): one row
+-- where the answer changes, holding from the response at `from_order` to
+-- the next row's. Directories, not projects: which directories make up a
+-- project is decided at reading.
+CREATE TABLE work_span (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  from_order        BLOB NOT NULL,           -- message.session_order
+  places            TEXT NOT NULL,           -- JSON array of directories, sorted; [] with basis `start`
+  basis             TEXT NOT NULL,           -- stated | command | same_turn | carried | start
+  PRIMARY KEY (session_pk, from_order)
+) STRICT, WITHOUT ROWID;
+
+-- One directory a session's tool calls named, with how often.
+CREATE TABLE session_place (
+  session_pk        INTEGER NOT NULL REFERENCES session(pk) ON DELETE CASCADE,
+  directory         TEXT NOT NULL,
+  calls             INTEGER NOT NULL,        -- calls that ran in it or changed a file in it
+  mentions          INTEGER NOT NULL,        -- calls that only read, searched or named it
+  at                INTEGER,                 -- the first such call with a time
+  PRIMARY KEY (session_pk, directory)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX session_place_directory ON session_place(directory, session_pk);

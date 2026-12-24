@@ -2,7 +2,7 @@
 -- from the parses present (writer/compose.rs, writer/session_rows.rs).
 
 -- One session as readers see it. The columns after `harness_version` up to
--- `error_count` and `prompt_title`, `repo`, `repo_root`, `last_active_*`, `logical_active_*` are
+-- `error_count` and `prompt_title`, `last_active_*`, `logical_active_*` are
 -- written by session summaries; the `live_*` columns by the live group.
 CREATE TABLE session (
   pk                INTEGER PRIMARY KEY AUTOINCREMENT, -- never reused: threads keep a session's state in memory under it
@@ -26,10 +26,7 @@ CREATE TABLE session (
   logical_active_until INTEGER,              -- its own last_active on any other session (lineage.rs)
   logical_active_precision TEXT,
   cwd               TEXT,
-  repo              TEXT,
   mode              TEXT,
-  record_repo       TEXT,
-  repo_root         TEXT,
   branch            TEXT,
   git_commit        TEXT,
   model_provider    TEXT,
@@ -63,9 +60,7 @@ CREATE TABLE session (
 CREATE INDEX session_started ON session(started_at);
 CREATE INDEX session_commit_number ON session(commit_number);
 CREATE INDEX session_cwd ON session(cwd);
-CREATE INDEX session_repo ON session(repo) WHERE repo IS NOT NULL;
 CREATE INDEX session_live ON session(live_last_at) WHERE live_last_at IS NOT NULL;
-CREATE INDEX session_repo_root ON session(repo_root) WHERE repo_root IS NOT NULL;
 CREATE INDEX session_live_commit_number ON session(live_commit_number) WHERE live_commit_number IS NOT NULL;
 CREATE INDEX session_summary_commit_number ON session(summary_commit_number) WHERE summary_commit_number IS NOT NULL;
 CREATE INDEX session_last_active ON session(last_active_at, id);
@@ -326,6 +321,7 @@ CREATE TABLE tool_call (
   at                INTEGER,
   tool              TEXT,                    -- NULL when the source does not name the tool
   action            TEXT,
+  directory         TEXT,                    -- the working directory the call itself gives
   command           TEXT,
   command_norm      TEXT,                    -- written by session summaries
   path              TEXT,
