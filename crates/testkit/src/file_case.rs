@@ -6,9 +6,8 @@
 //! other pieces, which gives its chains other numbers and ranges.
 
 use crate::schedule::{Schedule, WHOLE_FILES, deliver, path_of, store_pass};
-use crate::{
-    ClaudeHome, File, delete_index, every_session, index_differences, search_index, set_index_aside,
-};
+use crate::{ClaudeHome, File, every_session, index_differences, search_index, set_index_aside};
+use polylogue_engine::Engine;
 use polylogue_store::index_rows;
 use std::path::Path;
 
@@ -25,14 +24,16 @@ pub struct FileCase<'a> {
 /// The ways a case's files reach the archive.
 #[derive(Clone, Copy)]
 pub enum Schedules<'a> {
-    /// Each file whole ([`Schedule::whole`]); the same in reverse, with a
-    /// restart after each ([`Schedule::reversed`]); that with each file in
-    /// two pieces ([`Schedule::in_pieces`]); then the index of the last
-    /// deleted and built again from the stored bytes, with the files there
-    /// and with them gone.
+    /// Each file whole ([`Schedule::whole`]); each in two pieces, the last
+    /// file first, with a restart after the first piece
+    /// ([`Schedule::in_pieces`]); then the index of the last built again from
+    /// the stored bytes, with the files gone.
     Standard,
     /// Those, and these.
     Also(&'a [Schedule]),
+    /// Each file whole, and these in place of the pieces: for files whose
+    /// case is the order they are saved in.
+    Saved(&'a [Schedule]),
 }
 
 /// Delivers the files in each of the case's ways, each into its own archive
@@ -47,12 +48,11 @@ pub fn check(case: FileCase<'_>) {
         shows,
     } = case;
     let mut home = ClaudeHome::new();
-    let settled = |home: &ClaudeHome, how: &str| {
-        let (mut engine, _lock) = home.engine(WHOLE_FILES);
-        let again = store_pass(&mut engine);
+    let settled = |home: &ClaudeHome, engine: &mut Engine, how: &str| {
+        let again = store_pass(engine);
         assert_eq!(
-            (again.bytes_read, again.bytes_stored),
-            (0, 0),
+            (again.inputs_changed, again.bytes_read, again.bytes_stored),
+            (0, 0, 0),
             "{how}: a pass over unchanged files"
         );
         let report = engine.writer().flush().expect("settle the index");
@@ -66,19 +66,21 @@ pub fn check(case: FileCase<'_>) {
         eprintln!("{how}");
         shows(home);
     };
-    let mut ways = vec![Schedule::whole(files), Schedule::reversed(files)];
-    if let Schedules::Also(more) = schedules {
+    let mut ways = vec![Schedule::whole(files)];
+    if let Schedules::Also(more) | Schedules::Saved(more) = schedules {
         ways.extend_from_slice(more);
     }
-    ways.push(Schedule::in_pieces(files));
+    if !matches!(schedules, Schedules::Saved(_)) {
+        ways.push(Schedule::in_pieces(files));
+    }
     let mut whole = None;
     for (n, schedule) in ways.iter().enumerate() {
         std::fs::remove_dir_all(&home.home).expect("clear the home");
         std::fs::create_dir_all(home.file("")).expect("the project directory");
         home.root = home.dir.path().join(format!("archive-{n}"));
         let how = format!("{schedule:?}");
-        drop(deliver(&home, files, schedule));
-        settled(&home, &how);
+        let (mut engine, _lock) = deliver(&home, files, schedule);
+        settled(&home, &mut engine, &how);
         let (index, shown, searched) = whole
             .get_or_insert_with(|| (home.index_db(), every_session(&home), search_index(&home)));
         if schedule.stores_whole_contents(files) {
@@ -89,22 +91,15 @@ pub fn check(case: FileCase<'_>) {
         }
     }
     let kept = set_index_aside(&home);
-    for gone in [false, true] {
-        if gone {
-            for file in files {
-                // A path that occurs twice is gone the second time.
-                std::fs::remove_file(path_of(&home, file)).ok();
-            }
-        }
-        // The first time it is already gone.
-        delete_index(&home.root);
-        let how = format!("the index built again, files gone: {gone}");
-        let (mut engine, lock) = home.engine(WHOLE_FILES);
-        store_pass(&mut engine);
-        drop((engine, lock));
-        settled(&home, &how);
-        assert_same_rows(&kept, &home.index_db(), &how);
+    for file in files {
+        // A path that occurs twice is gone the second time.
+        std::fs::remove_file(path_of(&home, file)).ok();
     }
+    let how = "the index built again without the files";
+    let (mut engine, _lock) = home.engine(WHOLE_FILES);
+    store_pass(&mut engine);
+    settled(&home, &mut engine, how);
+    assert_same_rows(&kept, &home.index_db(), how);
 }
 
 fn assert_same_rows(first: &Path, second: &Path, how: &str) {

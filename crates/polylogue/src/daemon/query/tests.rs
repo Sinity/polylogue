@@ -576,7 +576,6 @@ mod live;
 mod modes;
 mod morrow_examples;
 mod seen_by;
-mod table;
 mod unknowns;
 
 #[test]

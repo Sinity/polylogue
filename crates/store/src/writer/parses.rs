@@ -240,9 +240,7 @@ pub(crate) fn start_replacement(
 ) -> Result<()> {
     // A chain that has stated nothing has no parse to replace: what its
     // first parse states is appended.
-    if !touched.replaced.contains_key(&(input_pk, chain))
-        && !super::statements::states_anything(tx, input_pk, chain)?
-    {
+    if !super::statements::states_anything(tx, input_pk, chain)? {
         return Ok(());
     }
     super::statements::ReplacedChain::start(tx, changes, input_pk, chain, compared, touched)?;
