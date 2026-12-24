@@ -456,7 +456,12 @@ fn literal_deliveries_preserve_variant_reads_without_rebuilding_other_work() {
         );
     }
     // The same derivation routine stays live for the families that need it.
+    // The index writer may commit meanwhile, so take the write lock first.
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     crate::alternates::project(&conn).unwrap();
+    conn.execute_batch("COMMIT").unwrap();
     assert!(
         conn.query_row("SELECT n FROM test_variant_writes", [], |r| r
             .get::<_, i64>(0))
