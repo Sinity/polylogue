@@ -46,18 +46,12 @@ fn help_topic_pages_units() {
 }
 
 #[test]
-fn absent_drive_authorization_is_a_status_note_without_a_pass_fault() {
+fn drive_that_was_never_set_up_is_not_mentioned() {
     let daemon = crate::test_daemon::start("Unsigned Drive status specimen");
     let answer = crate::test_daemon::call(&daemon.daemon, "status", json!({}));
-    assert!(answer.value().is_some(), "{answer:?}");
-    assert!(
-        answer
-            .envelope
-            .notes
-            .iter()
-            .any(|note| note.contains("polylogue install drive")),
-        "{answer:?}"
-    );
+    assert!(answer.envelope.notes.is_empty(), "{answer:?}");
+    let status = crate::test_answers::ok(answer);
+    assert_eq!(status["headline"]["problems"], json!([]), "{status}");
     assert!(daemon.daemon.status.get().last_report.errors.is_empty());
 }
 

@@ -373,10 +373,6 @@ fn stdio_answers_initialize_tools_calls_and_errors() {
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("polylogue"), "{text}");
     assert!(serde_json::from_str::<Value>(text).is_err(), "{text}");
-    assert!(
-        text.contains("note: AI Studio through Drive is not authorized"),
-        "{text}"
-    );
     assert_eq!(reply(json!(4))["result"]["isError"], true);
     assert_eq!(reply(json!(5))["error"]["code"], -32601);
     assert_eq!(reply(json!(6))["error"]["code"], -32602);

@@ -27,6 +27,7 @@ use polylogue_store::{
     Archive, FileFacts, KnownInput, Observation, ReadPool, WriterSender, activity,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -241,6 +242,9 @@ pub(crate) struct Capture {
     dispatched: u64,
     /// The roots the last look at each found unreadable.
     pub(crate) unreadable: BTreeSet<PathBuf>,
+    /// The roots the last walk did not find. A file found under one asks for
+    /// another walk, so what is recorded of the root is what is there.
+    absent: Vec<PathBuf>,
     /// Captures of files that changed, ahead of those of files never read.
     waiting: WaitingCaptures,
     /// Inputs a capture is in flight for, one at a time each.
@@ -295,6 +299,7 @@ impl Capture {
             waiting: WaitingCaptures::default(),
             in_flight: HashMap::new(),
             unreadable: BTreeSet::new(),
+            absent: Vec::new(),
             dispatched: 0,
             captured: crossbeam_channel::unbounded(),
             sightings: Vec::new(),
@@ -672,6 +677,12 @@ impl Capture {
             let scan = collect::scan_with_known(&self.config, &self.locations);
             self.last_walk = Some(Instant::now());
             self.changed.clear();
+            self.absent = scan
+                .roots
+                .iter()
+                .filter(|root| root.status == polylogue_model::capture::Accessibility::Absent)
+                .map(|root| std::ffi::OsString::from_vec(root.path_bytes.clone()).into())
+                .collect();
             // Coverage reports the walk; a refused report is the walk's
             // failure and its files are still read.
             let observed_at =
@@ -708,6 +719,10 @@ impl Capture {
         };
         let changed = std::mem::take(&mut self.changed);
         self.end_failures_of_files_no_longer_there();
+        self.walk_wanted |= !walk
+            && found
+                .iter()
+                .any(|file| self.absent.iter().any(|root| file.path.starts_with(root)));
         // A root stays unreadable until a look at it finds it readable.
         if walk {
             self.unreadable = unreadable.into_iter().collect();

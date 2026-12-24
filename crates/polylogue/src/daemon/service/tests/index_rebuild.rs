@@ -110,14 +110,13 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
         serde_json::json!({"kind": "tables_changed"})
     );
     // The pending messages are estimated from the bytes per message of the
-    // file parsed so far; this home has no Drive authorization, a note
-    // that follows the rebuild.
+    // file parsed so far.
     assert_eq!(
         filling["headline"]["words"],
-        "rebuilding the index: 1 of about 3 messages (33%) · not enough yet to say how long · AI Studio through Drive is not authorized; run `polylogue install drive` to collect it",
+        "rebuilding the index: 1 of about 3 messages (33%) · not enough yet to say how long",
         "{filling}"
     );
-    assert_eq!(filling["headline"]["state"], "problem", "{filling}");
+    assert_eq!(filling["headline"]["state"], "working", "{filling}");
 
     // The walk read all three files in its first page, the oldest last.
     let sentence = "the index is being filled from the stored files, newest first: sessions last active before 1 Mar 2026 12:00 UTC are not all in it yet (2 files left to parse)";

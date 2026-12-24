@@ -718,7 +718,7 @@ fn files(status: &Answer, view: &View<'_>) -> Vec<String> {
         total(FileState::Failed) + total(FileState::Refused) + total(FileState::UnknownOrigin);
     if failed > 0 {
         lines.push(view.warning_text(&format!(
-            "{} could not be parsed (PROBLEMS says which)",
+            "{} could not be parsed (PROBLEMS says why)",
             count_words(failed)
         )));
     }

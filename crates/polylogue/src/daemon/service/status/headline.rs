@@ -37,20 +37,19 @@ pub(super) fn unset() -> Headline {
     }
 }
 
-/// Gives the finished reply its headline: from its degraded reasons and
-/// its notes, so that whatever was added to either is counted.
+/// Gives the finished reply its headline: its problems are the degraded
+/// reasons and nothing else, so that a problem shown and exit status 5 are
+/// the same statement. A note is none.
 pub(super) fn set(answer: &mut command_surface::Answer<Answer>, now_ms: i64) {
-    let notes = answer.envelope.notes.clone();
     let (status, reasons) = match &mut answer.outcome {
         Outcome::Ok(status) | Outcome::Empty(status) => (status, Vec::new()),
         Outcome::Degraded { value, missing } => (value, missing.clone()),
         Outcome::Error(_) | Outcome::ErrorAfter { .. } => return,
     };
-    status.headline = of(status, reasons.into_iter().chain(notes), now_ms);
+    status.headline = of(status, reasons, now_ms);
 }
 
-/// The headline of `status`, whose degraded reasons and notes are
-/// `reasons`. A reply without figures says so itself; what is left is what
+/// The headline of `status`, whose degraded reasons are `reasons`. A reply without figures says so itself; what is left is what
 /// needs attention.
 pub(crate) fn of(
     status: &Answer,

@@ -241,7 +241,13 @@ pub fn start(
         prepared_index: None,
     };
     let mut runtime = start_owned(
-        deployment, config, &run, progress, &mut lock, None, programs,
+        deployment,
+        config,
+        &run,
+        &mut progress.steps(LifecycleStage::Opening),
+        &mut lock,
+        None,
+        programs,
     )?;
     runtime.local_owner = Some(lock);
     Ok(runtime)
@@ -251,14 +257,13 @@ pub(crate) fn start_owned(
     deployment: Arc<crate::config::Config>,
     config: Config,
     run: &DaemonRun,
-    progress: &Progress,
+    steps: &mut super::super::lifecycle::StageTracker,
     lock: &mut polylogue_store::ArchiveLock,
     previous_run: Option<crate::protocol::status::RunEnd>,
     programs: Vec<std::path::PathBuf>,
 ) -> std::io::Result<Runtime> {
     let lifetime = run.lifetime;
     let prepared_index = run.prepared_index.as_deref().map(std::ffi::OsStr::new);
-    let mut steps = progress.steps(LifecycleStage::Opening);
     steps.next("checking archive startup settings");
     // Computing the socket protocol's identity writes its cache for this
     // binary, so a hook of the same build does not spend its short budget on it.
@@ -389,7 +394,7 @@ pub(crate) fn start_owned(
         local_owner: None,
         worker_events,
         idle: Arc::new(tokio::sync::watch::channel(None).0),
-        progress: progress.clone(),
+        progress: steps.progress().clone(),
     };
     // Hosted sessions outlive a daemon restart: their hosts, or Codex's
     // app-server, kept them running; connect to each again.

@@ -374,27 +374,45 @@ fn a_status_waiting_on_one_lock_holds_no_other() {
     });
 }
 
+/// What a Drive collector that ran before leaves behind, with no token.
+fn drive_was_set_up(daemon: &mut crate::test_daemon::TestDaemon) {
+    let spool = daemon.daemon.state_dir.join("drive/ai-studio");
+    // The first status snapshot must see the collector state. A direct
+    // snapshot read over a running daemon can race an unrelated commit.
+    daemon.restart_after_stop(|| {
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(
+            spool.join(".revisions.json"),
+            br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
+        )
+        .unwrap();
+    });
+}
+
 /// One caught-up daemon asked over the socket and over MCP: each reply
-/// holds the same headline. Nothing is missing and nothing is degraded, so
-/// what needs attention is exactly the reply's notes (this home has no
-/// Drive authorization), and the one-line form is the first of them.
+/// holds the same headline, whose problems are the reasons that end the
+/// reply with 5. A note is no problem.
 #[test]
 fn every_client_gets_the_headline_the_daemon_composed() {
     use crate::protocol::status::{Headline, HeadlineState};
-    let daemon = crate::test_daemon::start("synthetic source");
+    let mut daemon = crate::test_daemon::start("synthetic source");
+    drive_was_set_up(&mut daemon);
     daemon.wait_for(|status| status["caught_up"] == true);
     let answer =
         crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon);
-    let notes = answer.envelope.notes.clone();
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(answer.exit_code(), 5, "{answer:?}");
+    assert_eq!(answer.envelope.notes.len(), 1, "{answer:?}");
+    let (socket, problems) = crate::test_answers::degraded(answer);
+    let [problem] = problems.as_slice() else {
+        panic!("the lost authorization alone: {problems:?}");
+    };
     let expected = serde_json::to_value(Headline {
         state: HeadlineState::Problem,
-        words: notes[0].clone(),
-        problems: notes.clone(),
-        line: notes[0].clone(),
+        words: problem.clone(),
+        problems: problems.clone(),
+        line: problem.clone(),
     })
     .unwrap();
-    let socket = crate::test_answers::ok(answer);
     assert_eq!(socket["headline"], expected, "{socket}");
     let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
@@ -405,7 +423,33 @@ fn every_client_gets_the_headline_the_daemon_composed() {
     );
     assert_eq!(mcp.value().unwrap()["headline"], expected, "{mcp:?}");
     // The service manager's line carries the same words.
-    assert_eq!(headline(&daemon.daemon).as_deref(), Some(notes[0].as_str()));
+    assert_eq!(headline(&daemon.daemon).as_deref(), Some(problem.as_str()));
+}
+
+/// A tool's folder made after the walk is no longer called absent once a
+/// file from it is stored.
+#[test]
+fn a_folder_made_after_the_walk_is_present_once_a_file_in_it_is_found() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let status_of_codex = |status: &serde_json::Value| {
+        status["sources"]["walks"]["machines"][0]["roots"]
+            .as_array()
+            .and_then(|roots| {
+                roots
+                    .iter()
+                    .find(|root| root["path"].as_str().unwrap().ends_with("/.codex"))
+            })
+            .map(|root| root["status"].clone())
+    };
+    daemon.wait_for(|status| status_of_codex(status) == Some("absent".into()));
+    let dir = daemon.home.join(".codex/sessions/2026/11/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("rollout-2026-11-01T10-00-00-0a0a0a0a-0000-7000-8000-000000000001.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":5}}\n",
+    )
+    .unwrap();
+    daemon.wait_for(|status| status_of_codex(status) == Some("accessible".into()));
 }
 
 #[test]
@@ -1094,39 +1138,79 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
 }
 
 #[test]
-fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
+fn revisions_drive_declined_are_a_note_and_a_lost_authorization_is_a_problem() {
     let mut daemon = crate::test_daemon::start("synthetic source");
-    let spool = daemon.daemon.state_dir.join("drive/ai-studio");
-    // The first status snapshot must see the collector state. A direct
-    // snapshot read over a running daemon can race an unrelated commit.
-    daemon.restart_after_stop(|| {
-        std::fs::create_dir_all(&spool).unwrap();
-        std::fs::write(
-            spool.join(".revisions.json"),
-            br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
-        )
-        .unwrap();
-    });
+    drive_was_set_up(&mut daemon);
     let mut request = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
     request.request.deadline = command_surface::Deadline::None;
     let reply = request.answer(&daemon.daemon);
-    assert_eq!(reply.exit_code(), 0, "{reply:?}");
-    let value = reply.value().unwrap();
-    assert_eq!(value["caught_up"], true, "{reply:?}");
-    assert_eq!(
-        value["sources"]["drive_revisions"],
-        serde_json::json!({"state":"observed", "undownloadable":2}),
-    );
+    assert_eq!(reply.exit_code(), 5, "{reply:?}");
     assert_eq!(
         reply
             .envelope
             .notes
             .iter()
             .map(|note| note.as_str())
-            .filter(|note| note.contains("declined"))
             .collect::<Vec<_>>(),
         ["Drive declined to serve 2 AI Studio prompt revisions"]
     );
+    let (value, problems) = crate::test_answers::degraded(reply);
+    assert_eq!(value["caught_up"], true, "{value}");
+    assert_eq!(
+        value["sources"]["drive_revisions"],
+        serde_json::json!({"state":"observed", "undownloadable":2}),
+    );
+    assert_eq!(
+        problems,
+        [
+            "AI Studio through Drive is no longer authorized; run `polylogue install drive` to go on collecting it"
+        ]
+    );
+}
+
+/// The files that could not be parsed are one line: a single file with its
+/// path and reason, several with their count and the newest.
+#[test]
+fn files_that_could_not_be_parsed_are_one_problem() {
+    use polylogue_store::read::{FailedChain, FileCount, FileCounts, FileState};
+    let counts = |rows: &[(&str, FileState, u64)]| FileCounts {
+        counts: rows
+            .iter()
+            .map(|(origin, state, count)| FileCount {
+                origin: (*origin).into(),
+                state: *state,
+                count: *count,
+                bytes: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let newest = FailedChain {
+        input: "i1".into(),
+        path: Some("/home/op/a.jsonl".into()),
+        detail: "no session id".into(),
+    };
+    assert_eq!(
+        file_problems(&counts(&[("codex", FileState::Failed, 1)]), Some(&newest)),
+        [
+            "1 codex file could not be parsed: /home/op/a.jsonl: no session id; it is parsed again when the file or its reader changes"
+        ]
+    );
+    assert_eq!(
+        file_problems(
+            &counts(&[
+                ("claude-code", FileState::Failed, 1_200),
+                ("codex", FileState::Failed, 2),
+                ("codex", FileState::Refused, 1),
+            ]),
+            Some(&newest)
+        ),
+        [
+            "1,203 files could not be parsed (1,200 claude-code, 3 codex), the newest /home/op/a.jsonl: no session id; they are parsed again when the file or its reader changes"
+        ]
+    );
+    // Its state is read again: nothing is failed now.
+    assert!(file_problems(&counts(&[]), Some(&newest)).is_empty());
 }
 
 /// The snapshot follows commits on a cadence, not after each one: commits
