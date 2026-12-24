@@ -9,12 +9,14 @@
 //! costs add up to its own.
 //!
 //! A row is the instruction's message. Each field looks up where the order
-//! ends, so a page reads only the sessions it shows.
+//! ends, so a page reads only the sessions it shows. Most sessions are one
+//! order, whose cost is the session's own.
 use super::fields::Aliases;
 use crate::session_sql;
 
 /// Whether the message `m` is an instruction to its session's agent.
 fn instruction(m: &str) -> String {
+    // The first three conditions are those of the index `message_told`.
     let text = format!(
         "(SELECT pl_text_at(pl_group_body(og.body,og.at,og.length),ot.start,ot.length)
           FROM block ob JOIN text ot ON ot.id=ob.text_id JOIN content_group og ON og.id=ot.group_id
@@ -29,16 +31,21 @@ fn instruction(m: &str) -> String {
     )
 }
 
+/// The orders of a session are found from its instructions, so its other
+/// messages are not read. The archive keeps no statistics: `+` and the
+/// likelihood make SQLite start from the sessions, or from the message when
+/// its ID is given, and never from every message.
 pub(super) fn from(a: &Aliases) -> String {
     format!(
-        "message {r} JOIN session {s} ON {s}.pk={r}.session_pk AND {s}.kind='subagent' AND ({told} OR (
-           {r}.pk=(SELECT of.pk FROM message of WHERE of.session_pk={r}.session_pk AND of.duplicate_of IS NULL
-                   ORDER BY of.session_order,of.id LIMIT 1)
-           AND NOT EXISTS (SELECT 1 FROM message oi WHERE oi.session_pk={r}.session_pk AND {any})))",
+        "message {r} JOIN session {s} ON {s}.pk=+{r}.session_pk AND likelihood({s}.kind='subagent',0.001) AND {r}.pk IN (
+           SELECT oi.pk FROM message oi INDEXED BY message_told WHERE oi.session_pk={s}.pk AND {told}
+           UNION ALL
+           SELECT of.pk FROM (SELECT f.pk FROM message f WHERE f.session_pk={s}.pk AND f.duplicate_of IS NULL
+                              ORDER BY f.session_order,f.id LIMIT 1) of
+           WHERE NOT EXISTS (SELECT 1 FROM message oi INDEXED BY message_told WHERE oi.session_pk={s}.pk AND {told}))",
         r = a.row,
         s = a.s,
-        told = instruction(&a.row),
-        any = instruction("oi"),
+        told = instruction("oi"),
     )
 }
 
@@ -51,9 +58,9 @@ fn over(a: &Aliases, select: &str) -> String {
 fn messages(a: &Aliases, select: &str, rest: &str) -> String {
     format!(
         "(WITH bounds AS MATERIALIZED (SELECT
-            EXISTS (SELECT 1 FROM message oe WHERE oe.session_pk={r}.session_pk
+            EXISTS (SELECT 1 FROM message oe INDEXED BY message_told WHERE oe.session_pk={r}.session_pk
               AND (oe.session_order,oe.id)<({r}.session_order,{r}.id) AND {earlier}) AS told_before,
-            (SELECT ol.pk FROM message ol WHERE ol.session_pk={r}.session_pk
+            (SELECT ol.pk FROM message ol INDEXED BY message_told WHERE ol.session_pk={r}.session_pk
               AND (ol.session_order,ol.id)>({r}.session_order,{r}.id) AND {later}
               ORDER BY ol.session_order,ol.id LIMIT 1) AS next_pk)
           SELECT {select} FROM bounds LEFT JOIN message onext ON onext.pk=bounds.next_pk
@@ -66,33 +73,54 @@ fn messages(a: &Aliases, select: &str, rest: &str) -> String {
     )
 }
 
-fn response_sum(a: &Aliases, value: &str) -> String {
-    over(a, &format!("sum({})", session_sql::response_value(value)))
+/// `session`, a figure of the whole session, when the row is its only
+/// order, else `part`, summed over the order's own messages.
+fn whole_or(a: &Aliases, session: &str, part: &str) -> String {
+    format!(
+        "(CASE WHEN NOT EXISTS (SELECT 1 FROM message ot INDEXED BY message_told
+           WHERE ot.session_pk={r}.session_pk AND ot.pk<>{r}.pk AND {told})
+         THEN {session} ELSE {part} END)",
+        r = a.row,
+        told = instruction("ot"),
+    )
+}
+
+fn tokens(a: &Aliases, kind: &str) -> String {
+    let part = session_sql::response_value(&format!("m.{kind}"));
+    over(a, &format!("sum({part})"))
 }
 
 pub(super) fn end(a: &Aliases) -> String {
     over(a, "max(m.at)")
 }
 pub(super) fn cost(a: &Aliases) -> String {
-    response_sum(a, crate::cost::COST)
-}
-pub(super) fn cost_complete(a: &Aliases) -> String {
-    over(
+    let part = session_sql::response_value(crate::cost::EXACT_COST);
+    whole_or(
         a,
-        &format!("NOT max({})", session_sql::response_cost_unknown()),
+        &session_sql::cost_of(&format!("{}.pk", a.s)),
+        &format!("pl_nusd({})", over(a, &format!("sum({part})"))),
     )
 }
+pub(super) fn cost_complete(a: &Aliases) -> String {
+    let part = format!("NOT max({})", session_sql::response_cost_unknown());
+    whole_or(a, &session_sql::cost_complete(&a.s), &over(a, &part))
+}
 pub(super) fn unpriced_responses(a: &Aliases) -> String {
-    over(a, &format!("sum({})", session_sql::response_unpriced()))
+    let part = format!("sum({})", session_sql::response_unpriced());
+    whole_or(
+        a,
+        &session_sql::unpriced_in(&format!("{}.pk", a.s)),
+        &over(a, &part),
+    )
 }
 pub(super) fn input_tokens(a: &Aliases) -> String {
-    response_sum(a, "m.input_tokens")
+    tokens(a, "input_tokens")
 }
 pub(super) fn output_tokens(a: &Aliases) -> String {
-    response_sum(a, "m.output_tokens")
+    tokens(a, "output_tokens")
 }
 pub(super) fn reasoning_tokens(a: &Aliases) -> String {
-    response_sum(a, "m.reasoning_tokens")
+    tokens(a, "reasoning_tokens")
 }
 /// The model of its latest response.
 pub(super) fn model(a: &Aliases) -> String {
