@@ -1136,9 +1136,9 @@ fn long_session_append_visits_only_suffix() {
         w.writer.flush().unwrap()
     });
     assert!(report.errors.is_empty(), "{report:?}");
-    // The last earlier message and its hook line, then the two new units.
-    // Layout reuses the earlier lines and the fresh message's composition.
-    assert_eq!(counted[1..], [4, 0, 3], "{counted:?}");
+    // The two new units alone: the unit before them gives the line they
+    // start at, and layout reuses the fresh message's composition.
+    assert_eq!(counted[1..], [2, 0, 3], "{counted:?}");
     let after = stored(&w, "s");
     assert_eq!(after.rewrite_version, before.rewrite_version);
     assert_eq!(after.append_seq, before.append_seq + 1);
