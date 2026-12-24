@@ -460,10 +460,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             home.count("SELECT sum(unreadable) AS n FROM parse_state"),
             1
         );
-        assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
-            0
-        );
+        assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
         assert_eq!(
             home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1
@@ -529,10 +526,7 @@ fn malformed_scan_refuses_once_without_a_checkpoint() {
             home.count("SELECT sum(used+skipped+unreadable) AS n FROM parse_state"),
             1
         );
-        assert_eq!(
-            home.count("SELECT count(*) AS n FROM parse_state WHERE parser_state IS NOT NULL"),
-            0
-        );
+        assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
         assert_eq!(
             home.count("SELECT count(*) AS n FROM field_shape_parse WHERE json_extract(state,'$.refused_export')=1 AND json_extract(state,'$.export_cursor') IS NULL AND json_extract(state,'$.refused')=1 AND json_extract(state,'$.last.covered.source.kind')='container_header'"),
             1

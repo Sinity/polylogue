@@ -160,9 +160,6 @@ pub(super) fn dump(w: &ClaudeHome) -> BTreeMap<String, Vec<String>> {
                     if name == "content_group" {
                         value = grouped_piece(row, &names, n)?;
                     }
-                    if table == "parse_state" && name == "resume" {
-                        value = resume_without_read_range(value);
-                    }
                     text.push_str(&format!("{name}={value:?};"));
                 }
                 Ok(text)
@@ -262,25 +259,6 @@ fn natural_key(table: &str, column: &str) -> Option<String> {
 /// chain alone reads other ranges and so cites other revisions; what they
 /// recorded is compared in full.
 const READ_RANGES: &[&str] = &["first", "last", "last_start", "last_end", "last_hash"];
-
-/// A parser checkpoint as JSON text, without the position its last read
-/// range started at (the base of the parser context changes it carries),
-/// which is where the chain's parse last stopped and went on, not what it
-/// read.
-fn resume_without_read_range(value: rusqlite::types::Value) -> rusqlite::types::Value {
-    let rusqlite::types::Value::Blob(compressed) = &value else {
-        return value;
-    };
-    let mut checkpoint: serde_json::Value =
-        serde_json::from_slice(&zstd::decode_all(&compressed[..]).unwrap()).unwrap();
-    if let Some(context) = checkpoint
-        .pointer_mut("/_polylogue_context")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        context.remove("base");
-    }
-    rusqlite::types::Value::Text(checkpoint.to_string())
-}
 
 /// Rows of `meta` that are the commit number itself or identities each index
 /// is given when it is created.
@@ -401,6 +379,7 @@ fn a_rebuild_reuses_identical_line_inputs_and_keeps_each_reading() {
             "message_parse",
             "message_route",
             "parse_state",
+            "parser_checkpoint",
             "session_parse",
             "field_shape",
             "field_shape_type",

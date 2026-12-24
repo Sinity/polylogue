@@ -15,7 +15,9 @@ CREATE TABLE parse_state (
   used              INTEGER NOT NULL DEFAULT 0,
   skipped           INTEGER NOT NULL DEFAULT 0,
   unreadable        INTEGER NOT NULL DEFAULT 0,
-  parser_state      BLOB,                    -- what the parser carries at parsed_length
+  -- Whether parser_checkpoint holds what the parser carries at parsed_length;
+  -- without it the next parse reads the chain from its start.
+  resumes           INTEGER NOT NULL DEFAULT 0 CHECK (resumes IN (0, 1)),
   failure_kind      TEXT,
   failure_detail    TEXT,
   -- The number of the chain's latest revision the index has taken in: how
@@ -31,9 +33,20 @@ CREATE TABLE parse_state (
   -- A requested reread does not change which parser produced the visible rows.
   force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
-  CHECK ((failure_kind IS NULL) = (failure_detail IS NULL))
+  CHECK ((failure_kind IS NULL) = (failure_detail IS NULL)),
+  CHECK (resumes = 0 OR state = 'parsed')
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX parse_state_failed ON parse_state(failure_kind) WHERE state = 'failed';
+
+-- What the parser carries at a chain's parsed_length. Apart from parse_state,
+-- whose rows every count of files reads: one checkpoint can take hundreds of
+-- kilobytes.
+CREATE TABLE parser_checkpoint (
+  input_pk          INTEGER NOT NULL REFERENCES input_key(pk),
+  chain             INTEGER NOT NULL,
+  state             BLOB NOT NULL,
+  PRIMARY KEY (input_pk, chain)
+) STRICT, WITHOUT ROWID;
 
 -- One chain's statement of a session (model Session as JSON, merged in byte order).
 CREATE TABLE session_parse (

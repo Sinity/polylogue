@@ -226,6 +226,14 @@ pub(crate) const TABLES: &[ChainTable] = &[
         None,
         false,
     ),
+    statements(
+        "parser_checkpoint",
+        // What the chain's parser carries there.
+        Computed,
+        &[],
+        None,
+        false,
+    ),
 ];
 
 /// The statements whose change is being followed.

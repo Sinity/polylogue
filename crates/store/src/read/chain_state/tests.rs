@@ -124,31 +124,13 @@ fn a_failed_chain_cannot_carry_a_checkpoint() {
     writer.send(batch).unwrap();
     assert!(writer.flush().unwrap().errors.is_empty());
 
+    assert!(matches!(state(&archive, chain), ChainState::Failed { .. }));
     let index = crate::archive::open_write(&archive.index_db(), 1).unwrap();
-    index
-        .execute("UPDATE parse_state SET parser_state = X'00'", [])
-        .unwrap();
-    drop(index);
-
-    let pool = ReadPool::open(&archive).unwrap();
-    let reader = pool.reader().unwrap();
-    let full = reader
-        .chain_state("state-input", chain)
+    let refused = index
+        .execute("UPDATE parse_state SET resumes = 1", [])
         .unwrap_err()
         .to_string();
-    let planned = reader
-        .pending_chains_for(
-            &["state-input"],
-            &[("claude-code".into(), "synthetic=1".into())],
-            i64::MAX as u64,
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        full.contains("a parse state's failure columns disagree with its state"),
-        "{full}"
-    );
-    assert_eq!(planned, full);
+    assert!(refused.contains("CHECK constraint failed"), "{refused}");
 }
 
 #[test]
