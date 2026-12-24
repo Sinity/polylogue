@@ -37,9 +37,6 @@ pub struct UnitSpec {
     /// The default order is the identity alone: the unit has no time of its
     /// own, so a key its rows hold for good orders it.
     pub order_by_identity: bool,
-    /// `since:` and `until:`: a condition on `{v}`, the resolved instant.
-    pub since: Option<&'static str>,
-    pub until: Option<&'static str>,
     /// The expression naming the row's session key (`session.pk`).
     pub session_pk: &'static str,
     /// For a unit not in one session: its rows related to the sessions
@@ -761,12 +758,7 @@ fn reference_kind(reference: &str) -> String {
 
 /// When a page last changed: the newest write of its record or of a slot
 /// placed on it.
-macro_rules! page_last_change {
-    () => {
-        "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)"
-    };
-}
-pub(crate) const PAGE_LAST_CHANGE: &str = page_last_change!();
+pub(crate) const PAGE_LAST_CHANGE: &str = "(SELECT max(pt.at) FROM (SELECT {r}.created_at AS at UNION ALL SELECT sa.created_at FROM authored.annotation_link sl JOIN authored.annotation sa ON sa.id=sl.annotation WHERE sl.role='slot_of' AND sl.ref=pl_reference('page',{r}.root)) pt)";
 
 pub(crate) fn slot_page(a: &Aliases) -> String {
     page_name(&a.expand(
