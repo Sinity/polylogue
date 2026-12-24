@@ -61,6 +61,9 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
                 Reference::Annotation(RevisionReference { root: id, revision })
             }
             Some(ReferenceKind::Page) => Reference::Page(RevisionReference { root: id, revision }),
+            Some(ReferenceKind::Study) => {
+                Reference::Study(RevisionReference { root: id, revision })
+            }
             Some(ReferenceKind::Alternate) => Reference::Alternate {
                 revision: RevisionReference { root: id, revision },
                 part: None,
@@ -82,6 +85,22 @@ pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
     conn.create_scalar_function("pl_reference_page", 1, FLAGS, |ctx| {
         Ok(parsed(ctx)?.and_then(|reference| match reference {
             Reference::Page(RevisionReference {
+                root,
+                revision: None,
+            }) => Some(root),
+            _ => None,
+        }))
+    })?;
+    conn.create_scalar_function("pl_reference_revision", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::Annotation(RevisionReference { revision, .. }) => revision,
+            _ => None,
+        }))
+    })?;
+    // Only a reference that names the record and no revision of it.
+    conn.create_scalar_function("pl_reference_root", 1, FLAGS, |ctx| {
+        Ok(parsed(ctx)?.and_then(|reference| match reference {
+            Reference::Annotation(RevisionReference {
                 root,
                 revision: None,
             }) => Some(root),

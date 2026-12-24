@@ -30,6 +30,7 @@ stored_names! {
         Alternate => "alternate",
         Page => "page",
         Role => "role",
+        Study => "study",
         Query => "query",
         Result => "result",
         Delivery => "delivery",
@@ -57,7 +58,7 @@ impl ReferenceKind {
             Self::Block => Form::Ordinal,
             Self::Tool => Form::Key(KeySeparator::Hash),
             Self::Attachment => Form::OrdinalPair,
-            Self::Annotation | Self::Page | Self::Role => Form::Revision,
+            Self::Annotation | Self::Page | Self::Role | Self::Study => Form::Revision,
             Self::Alternate => Form::RevisionPart,
             Self::Query => Form::Invocation,
             Self::Result => Form::ResultRow,
@@ -120,6 +121,7 @@ pub enum Reference {
     },
     Page(RevisionReference),
     Role(RevisionReference),
+    Study(RevisionReference),
     Query {
         key: String,
         parameters: Vec<(String, String)>,
@@ -324,6 +326,14 @@ impl Reference {
                     ..
                 },
             ) => Self::Role(revision(root, version)),
+            (
+                Kind::Study,
+                Body::Revision {
+                    root,
+                    revision: version,
+                    ..
+                },
+            ) => Self::Study(revision(root, version)),
             (Kind::Query, Body::Invocation { key, parameters }) => Self::Query {
                 key: key.into_owned(),
                 parameters: parameters
@@ -415,6 +425,7 @@ impl Reference {
             Self::Alternate { .. } => Kind::Alternate,
             Self::Page(_) => Kind::Page,
             Self::Role(_) => Kind::Role,
+            Self::Study(_) => Kind::Study,
             Self::Query { .. } => Kind::Query,
             Self::Result { .. } => Kind::Result,
             Self::Delivery(_) => Kind::Delivery,
@@ -545,9 +556,10 @@ impl fmt::Display for Reference {
                 first: *block,
                 second: *attachment,
             },
-            Self::Annotation(revision) | Self::Page(revision) | Self::Role(revision) => {
-                revision.body(None)
-            }
+            Self::Annotation(revision)
+            | Self::Page(revision)
+            | Self::Role(revision)
+            | Self::Study(revision) => revision.body(None),
             Self::Alternate { revision, part } => revision.body(*part),
             Self::Query { key, parameters } => Body::Invocation {
                 key: key.as_str().into(),

@@ -1089,6 +1089,67 @@ pub(crate) fn annotation_about(
     ))
 }
 
+/// The value as a stored reference is written: a study by its root, since a
+/// link outlives the study's name.
+fn stored_reference(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<(polylogue_model::Reference, String), QueryError> {
+    let input = x.value()?;
+    let reference = polylogue_model::Reference::parse(&input)
+        .map_err(|error| x.bad(input.clone(), error.to_string()))?;
+    if let polylogue_model::Reference::Study(study) = &reference {
+        let name = c.text_param(&study.root);
+        return Ok((
+            reference,
+            format!(
+                "coalesce((SELECT pl_reference('study',st.root) FROM authored.annotation st \
+                 JOIN authored.revision_standing sts ON sts.kind='annotation' AND sts.id=st.id AND sts.state='current' \
+                 WHERE st.kind='study' AND st.key={name} LIMIT 1),'study:'||{name})"
+            ),
+        ));
+    }
+    let text = c.text_param(&reference.to_string());
+    Ok((reference, text))
+}
+
+/// `scope:study:NAME`: the record belongs to the study, or to any other
+/// scope named the same way.
+pub(crate) fn scope(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (_, target) = stored_reference(c, x)?;
+    Ok(format!(
+        "EXISTS(SELECT 1 FROM authored.annotation_link sc WHERE sc.annotation={}.id AND sc.role='scope' AND sc.ref={target})",
+        x.row()
+    ))
+}
+
+pub(crate) fn rests_on(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    let names = match &reference {
+        polylogue_model::Reference::Annotation(root) if root.revision.is_none() => {
+            crate::session_sql::names_record("l.ref", &target)
+        }
+        _ => format!("l.ref={target}"),
+    };
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::built_on(&names)
+    ))
+}
+
+pub(crate) fn basis_of(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    if !matches!(reference, polylogue_model::Reference::Annotation(_)) {
+        return Err(x.bad(reference.to_string(), "basis_of takes an annotation".into()));
+    }
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::basis_of(&target)
+    ))
+}
+
 // json_each exposes reference strings as text; they are not JSON documents.
 pub(crate) fn refs(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     delivery_member(c, x, "refs_json", "dj.value")

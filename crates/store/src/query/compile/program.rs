@@ -834,7 +834,7 @@ impl<'a> Compiler<'a> {
         scope: &RowContext,
         columns: &mut Vec<RowColumn>,
     ) -> Result<(), QueryError> {
-        if !matches!(scope.unit, Unit::Sessions | Unit::Turns) {
+        if !matches!(scope.unit, Unit::Sessions | Unit::Turns | Unit::Orders) {
             return Ok(());
         }
         for (cost, unpriced) in polylogue_model::price::UNPRICED_BESIDE {
