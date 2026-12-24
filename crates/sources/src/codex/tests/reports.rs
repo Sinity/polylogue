@@ -302,7 +302,9 @@ fn header_or_rate_only_rollouts_report_unknown_boundaries() {
         assert_eq!(event.event.data, json!({}));
         assert_eq!(event.event.at, None);
         assert_eq!(event.event.after, None);
-        assert_eq!(event.event.range, None);
+        // The record that names the thread, however much is read at once.
+        let header = jsonl(&rows[..1]).len() as u64 - 1;
+        assert_eq!(event.event.range, Some((0, header)));
     }
 }
 

@@ -137,6 +137,10 @@ pub(crate) fn run_to<P: Parser>(
                 let event_start = output.events.len();
                 let outcome =
                     parser.parse_record(parser_state, record, &value, &mut output, &mut sink);
+                // An event that states no range of its own cites its record.
+                for row in &mut output.events[event_start..] {
+                    row.event.range.get_or_insert(record.range());
+                }
                 if sink.field_checks() == field_checks {
                     let events = &output.events[event_start..];
                     let root_kept = events.iter().any(|row| row.event.data == value);

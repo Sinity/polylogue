@@ -6,10 +6,9 @@ use polylogue_sources::Support;
 use polylogue_store::index_rows;
 use polylogue_testkit::ClaudeHome;
 
-/// Small enough that most inputs are read in several parts. Both builds use
-/// it: an event its reader gives no range, as Codex's
-/// `response_boundaries_unknown`, cites the part it was read in.
-const PART: u64 = 256;
+/// The parts of the first build, small enough that most inputs are read in
+/// several, and of the second, which reads each input whole.
+const PARTS: [u64; 2] = [256, 1 << 20];
 
 /// Ends the engine once its summaries and search entries are written, and
 /// leaves its index at the returned path.
@@ -27,7 +26,7 @@ fn close(engine: Engine, w: &ClaudeHome) -> PathBuf {
 
 /// The index built as each input was imported, and the one built from the
 /// archive, with no source file ever at the recorded path, hold the same
-/// rows.
+/// rows, however the inputs were divided for reading.
 #[test]
 fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/sources");
@@ -43,7 +42,7 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
         cases.sort();
         let w = ClaudeHome::new();
         let imported = {
-            let (mut engine, _lock) = engine(&w, PART);
+            let (mut engine, _lock) = engine(&w, PARTS[0]);
             for case in &cases {
                 let recorded = std::fs::read_to_string(case.join("path")).unwrap();
                 let input = std::fs::read_dir(case)
@@ -84,7 +83,7 @@ fn every_golden_input_rebuilds_the_same_rows_from_the_archive_alone() {
         // The index, with its full-text files, makes way for the second.
         let first = w.dir.path().join("first");
         std::fs::rename(imported.parent().unwrap(), &first).unwrap();
-        let (mut engine, _lock) = engine(&w, PART);
+        let (mut engine, _lock) = engine(&w, PARTS[1]);
         let rebuilt = engine.run_until_idle().unwrap();
         assert!(rebuilt.errors.is_empty(), "{}: {rebuilt:?}", origin.name);
         let second = close(engine, &w);

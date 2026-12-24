@@ -56,8 +56,8 @@
     "3c18cef36ae3a1a6771c81f25aac746115b8bddcc624a57e937cf92e767eb8ba"
   ],
   "codex": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=7,hook-spool=2,inline-bytes=1",
-    "d90638bc9098e53e117cd22d9154ea3f0a63768a3e99fcad38d4efb15a9e7e78"
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex=9,codex-rollout=8,hook-spool=2,inline-bytes=1",
+    "bb2fec68e10e8e8ad3ff5e11db7150592c7b2d0499ebc8f306384f41ce3e49d7"
   ],
   "codex-cloud": [
     "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,codex-cloud=1",
@@ -120,7 +120,7 @@
     "d1f122014727c799d81e2b49b1a709ea40f32f452b55696084f71f6469c8c3f8"
   ],
   "polylogue-bundle": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=2,bundle-format=3",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=3,bundle-format=3",
     "5bcdcf845f7970069a7a2b88b23d83cf460ad6b26210457cd7c4f08c63d1d012"
   ],
   "polylogue-repo-lookup": [

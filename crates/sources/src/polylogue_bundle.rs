@@ -1,7 +1,7 @@
 //! Current bundle records, framed one record at a time.
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 2);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("polylogue-bundle", 3);
 /// The bundle record format, versioned where the model defines it.
 pub const FORMAT: crate::origin::ParserPart =
     crate::origin::ParserPart::new("bundle-format", polylogue_model::bundle::VERSION);
@@ -240,6 +240,7 @@ impl ExportParser for Bundle {
                 // range of its own.
                 let mut event = record.event;
                 event.range = Some((0, 0));
+                forget_unrecorded_eviction(&mut event);
                 sink.push_event_row(polylogue_model::EventRow {
                     imported: Some(record.identity),
                     ..event.into()
@@ -267,6 +268,18 @@ impl ExportParser for Bundle {
         };
         sink.records.record(kind, &RecordOutcome::Used);
         Ok(())
+    }
+}
+
+/// Bundles used to write an empty list of evicted messages for every
+/// compaction whose source records no such list, and no source has ever
+/// recorded an empty one: in a bundle it says "not recorded".
+fn forget_unrecorded_eviction(event: &mut polylogue_model::Event) {
+    if event.kind == "compaction"
+        && let Some(evicted) = event.data.get_mut("evicted")
+        && evicted.as_array().is_some_and(Vec::is_empty)
+    {
+        *evicted = serde_json::Value::Null;
     }
 }
 
