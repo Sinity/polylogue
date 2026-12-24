@@ -108,7 +108,8 @@ fn validate_value(
     live_value: bool,
     mode: SettingMode,
     saved: &mut SavedResolver<'_>,
-) -> Result<(values::Value, Option<Reference>)> {
+    fields: &mut fields::Fields,
+) -> Result<values::Value> {
     let mut value = shape(statement)?;
     if let values::Value::Setting(setting) = &mut value {
         **setting = setting
@@ -128,120 +129,10 @@ fn validate_value(
             changed: live_value,
         })?;
     }
-    if let values::Value::RubricRun(run) = &value
-        && let Some(Reference::Result { id, row: None }) = &run.population
-    {
-        rubrics::population_size(conn, id)?;
-        let rubric = run
-            .rubric
-            .as_ref()
-            .ok_or(Reason::RubricValueNeedsRubric {})?;
-        if exact_fact(conn, rubric)?.kind != AnnotationKind::Rubric {
-            return Err(Reason::WrongKind {
-                reference: rubric.to_string(),
-                expected: "rubric".into(),
-            }
-            .into());
-        }
+    if let values::Value::FieldValue(answer) = &mut value {
+        **answer = fields.fit(conn, statement, answer.as_ref().clone())?;
     }
-    let rubric = validate_rubric(conn, statement, &value, &request.authorship.author)?;
-    Ok((value, rubric))
-}
-
-impl crate::Reader<'_> {
-    /// Resolve the immutable rubric and run before submitting the batch, so
-    /// an invalid answer can be reported on its own line.
-    pub fn check_rubric_answer(&self, statement: &NewAnnotation, author: &Author) -> Result<()> {
-        validate_rubric(self.conn()?, statement, &shape(statement)?, author).map(drop)
-    }
-}
-
-fn validate_rubric(
-    conn: &Connection,
-    statement: &NewAnnotation,
-    value: &values::Value,
-    author: &Author,
-) -> Result<Option<Reference>> {
-    Ok(if statement.kind == AnnotationKind::RubricValue {
-        let reference = rubric_of(
-            conn,
-            statement
-                .links
-                .iter()
-                .map(|link| (link.role, &link.reference)),
-        )?
-        .ok_or(Reason::RubricValueNeedsRubric {})?;
-        let values::Value::Rubric(rubric) = exact_fact(conn, &reference)?
-            .validate()
-            .map_err(crate::StoreError::stored_data)?
-        else {
-            return Err(Reason::WrongKind {
-                reference: reference.to_string(),
-                expected: "rubric".into(),
-            }
-            .into());
-        };
-        let annotation: Box<values::RubricValue> =
-            value.clone().try_into().map_err(StoreError::internal)?;
-        let key = statement.key.as_deref().expect("annotation key checked");
-        let refused = |part: &str| Reason::NotAllowedByRubric {
-            key: key.into(),
-            part: part.into(),
-        };
-        if key == "abstain" {
-            if !rubric.abstain
-                || annotation
-                    .value
-                    .as_str()
-                    .is_none_or(|text| text.trim().is_empty())
-            {
-                return Err(refused("an abstention without an allowed text reason").into());
-            }
-        } else {
-            let field = rubric
-                .fields
-                .iter()
-                .find(|field| field.name == key)
-                .ok_or_else(|| refused("this field"))?;
-            if !field.allows(&annotation.value) {
-                return Err(refused("this value").into());
-            }
-        }
-        if annotation.confidence.is_some() && !rubric.confidence {
-            return Err(refused("a confidence").into());
-        }
-        if annotation.rationale.is_some() && rubric.rationale == Some(false) {
-            return Err(refused("a rationale").into());
-        }
-        let mut rubric_run_found = false;
-        for origin in statement.links.iter().filter(|link| {
-            link.role == LinkRole::Origin && matches!(link.reference, Reference::Annotation(_))
-        }) {
-            let rubric_run = exact_fact(conn, &origin.reference)?;
-            if rubric_run.kind != AnnotationKind::RubricRun || &rubric_run.author != author {
-                return Err(Reason::RubricRunNotByAuthor {}.into());
-            }
-            let rubric_run = rubric_run
-                .value_as::<values::RubricRun>()
-                .map_err(StoreError::stored_data)?;
-            if rubric_run.rubric.as_ref() != Some(&reference) {
-                return Err(Reason::RubricRunForAnotherRubric {}.into());
-            }
-            if let Some(Reference::Result { id, row: None }) = &rubric_run.population {
-                let count = rubrics::population_size(conn, id)?;
-                if !statement.links.iter().any(|link|link.role==LinkRole::About && matches!(&link.reference,Reference::Result{id:target,row:Some(n)} if target==id && *n<count)){
-                    return Err(refused("a row outside this run's saved population").into());
-                }
-            }
-            rubric_run_found = true;
-        }
-        if !rubric_run_found {
-            return Err(Reason::RubricRunRequired {}.into());
-        }
-        Some(reference)
-    } else {
-        None
-    })
+    Ok(value)
 }
 
 fn refusal(kind: &NewAnnotation, refused: Refused<StoreError>) -> StoreError {
@@ -327,6 +218,7 @@ pub(crate) fn write_preparing(
             expanded.push(statement.clone());
         }
     }
+    let expanded = fields::with_shipped_fields(conn, expanded)?;
     accept(conn, &expanded, true, Stale::Refuse, context, saved).map(|(outcome, _)| outcome)
 }
 
@@ -489,6 +381,8 @@ fn accept(
     let mut withdrew = false;
     let mut revised = false;
     let mut first_stale = None;
+    let mut answered = fields::Fields::default();
+    let mut wrote_field = false;
     for (index, original) in statements.iter().enumerate() {
         if index == 0
             && let Some(id) = reused_page
@@ -501,19 +395,29 @@ fn accept(
         }
         let mut statement = original.clone();
         let span_quotes = text_and_relations(&mut statement, pin)?;
-        if !dirty.is_empty() && needs_current(&statement) {
+        // An answer reads its field by name.
+        let names_written = statement.kind == AnnotationKind::Value && wrote_field;
+        if !dirty.is_empty() && (names_written || needs_current(&statement)) {
             current_revisions::recompute(conn, std::mem::take(&mut dirty))?;
+            wrote_field = false;
         }
         if statement.kind == AnnotationKind::Setting
             && let Some(key) = statement.key.as_deref()
         {
             polylogue_model::settings::authorize_change(key, &request.authorship.author)?;
         }
-        let (value, rubric) =
-            validate_value(conn, request, &mut statement, live_value, mode, saved)?;
+        let value = validate_value(
+            conn,
+            request,
+            &mut statement,
+            live_value,
+            mode,
+            saved,
+            &mut answered,
+        )?;
         pages::bind_links(conn, &mut statement, counter)?;
         let unique = statement
-            .unique(&value, &request.authorship.author, rubric.as_ref())
+            .unique(&value, &request.authorship.author)
             .map_err(|error| Reason::BadAnnotation {
                 problem: error.to_string(),
             })?;
@@ -592,6 +496,17 @@ fn accept(
         }
         let record = planned.records.pop().expect("one placed record");
         let header = &record.header;
+        if let values::Value::Field(field) = &value {
+            let name = statement.key.as_deref().expect("a field's key is checked");
+            let earlier: Vec<_> = header
+                .revises
+                .iter()
+                .map(|base| native(&base.rev))
+                .collect();
+            fields::check_wording(conn, name, field, earlier.iter().map(AsRef::as_ref))?;
+            answered.wrote(Some(name));
+            wrote_field = true;
+        }
         withdrew |= !header.withdraws.is_empty();
         revised |= !header.revises.is_empty();
         if conn
@@ -833,6 +748,12 @@ pub(crate) fn revision_statement(
                 .links
                 .iter()
                 .filter(|link| link.role != LinkRole::Revises)
+                // A changed answer is made under the field's wording now.
+                .filter(|link| {
+                    first.kind != AnnotationKind::Value
+                        || link.role != LinkRole::DerivedFrom
+                        || matches!(patch.value, Change::Keep)
+                })
                 .map(|link| NewAnnotationLink {
                     role: link.role,
                     reference: link.reference.clone(),

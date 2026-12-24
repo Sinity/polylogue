@@ -1318,8 +1318,6 @@ macro_rules! polylogue_field_declarations {
                 => Rule::NONE.sql("{r}.kind"),
             AnnotationsOn = f(Annotations,"on",Match,"dimension of a comparison")
                 => Rule::NONE.sql("CASE WHEN {r}.kind='comparison' THEN {r}.key END"),
-            AnnotationsRubricRun = f(Annotations,"rubric_run",Match,"run that produced a rubric value")
-                => Rule::NONE.sql("(SELECT a.id FROM authored.annotation_link l JOIN authored.annotation a ON l.ref=pl_reference('annotation',a.root,a.id) WHERE l.annotation={r}.id AND l.role='origin' AND a.kind='rubric_run')"),
             AnnotationsKey = f(Annotations, "key", Match, "") => Rule::NONE.sql("{r}.key"),
             AnnotationsValue = f(Annotations, "value", Substring, "").json() => Rule::NONE.sql("{r}.value"),
             AnnotationsAuthor = f(

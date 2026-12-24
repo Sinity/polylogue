@@ -457,7 +457,14 @@ macro_rules! field_rules {
     ($($(#[$doc:meta])* $id:ident = $declaration:expr => $rule:expr,)*) => {
         /// How the store reads each published field.
         pub fn rule(id: FieldId) -> Rule {
-            match id { $(FieldId::$id => $rule,)* }
+            match id {
+                $(FieldId::$id => $rule,)*
+                // [`expr`] gives its SQL.
+                FieldId::Asked(asked) if asked.declaration().kind == Kind::Special => {
+                    Rule::NONE.custom(super::compile::custom_fields::one_of_several)
+                }
+                FieldId::Asked(_) => Rule::NONE,
+            }
         }
     };
 }
@@ -465,6 +472,44 @@ macro_rules! field_rules {
 polylogue_query::polylogue_field_declarations!(field_rules);
 
 pub use polylogue_query::fields::lookup;
+
+/// The SQL of a field's value.
+pub fn expr(id: FieldId, a: &Aliases, now: i64) -> Option<String> {
+    match id {
+        FieldId::Asked(asked) => {
+            let field = asked.declaration();
+            answer(field.unit, field.name, a)
+        }
+        id => rule(id).expr(a, now),
+    }
+}
+
+/// The settled answer to the archive's field `name` for a row of `unit`, or
+/// for `name.why` the reason it has one or none. The row's cells are found
+/// by the reference an answer is stored under.
+pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
+    let target = a.expand(match unit {
+        Unit::Sessions => "'session:' || {s}.id",
+        Unit::Messages => "pl_reference('message', {m}.id)",
+        Unit::Orders => "pl_reference('message', {r}.id)",
+        Unit::ToolCalls => "pl_reference('block', {m}.id, {cb}.position)",
+        Unit::Blocks => "pl_reference('block', {m}.id, {b}.position)",
+        Unit::Documents => "pl_reference('document', {r}.id)",
+        Unit::Annotations => "pl_reference('annotation', {r}.root, {r}.id)",
+        Unit::Deliveries => "pl_reference('delivery', {r}.id)",
+        _ => return None,
+    });
+    let base = name
+        .strip_suffix(polylogue_query::asked::WHY)
+        .unwrap_or(name);
+    debug_assert!(polylogue_model::annotation::fields::valid_name(base));
+    let cells = format!("c.field = '{base}' AND c.target = {target}");
+    Some(if base == name {
+        crate::annotations::fields::settled(&cells)
+    } else {
+        crate::annotations::fields::standing(&cells)
+    })
+}
 
 /// SQL over the aliases a unit's row is read through.
 #[derive(Debug, Clone)]

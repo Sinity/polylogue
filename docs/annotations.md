@@ -1,6 +1,6 @@
 # Annotations
 
-Everything people and agents write about the archive is an annotation: notes, tags, judgments, comparisons, saved queries, watches and settings. This page owns the record and its tables, kinds, links and current revisions, reading annotations, the one write path and the write verbs `note`, `tag`, `edit` and `withdraw`, annotation lines, checked claims, memory and methods. Neighbouring pages own the rest: who wrote a record is [authorship](#authorship); `judge`, comparisons, forecasts, rubrics and passes are [judging.md](judging.md); alternates (translations and other renderings, written with `note --as`) are [alternates](#alternates); annotations written inside messages are [markup](#markup); `save` and saved queries are [saved-queries.md](saved-queries.md#save); pages, slots and members are [pages.md](pages.md); settings are [installing.md](installing.md#configuration); the reference grammar is [references.md](references.md); how briefs read annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory).
+Everything people and agents write about the archive is an annotation: notes, tags, judgments, comparisons, saved queries, watches and settings. This page owns the record and its tables, kinds, links and current revisions, reading annotations, the one write path and the write verbs `note`, `tag`, `edit` and `withdraw`, annotation lines, checked claims, memory and methods. Neighbouring pages own the rest: who wrote a record is [authorship](#authorship); `judge`, comparisons and forecasts are [judging.md](judging.md); fields and their values are [studies.md](studies.md#fields-and-values); alternates (translations and other renderings, written with `note --as`) are [alternates](#alternates); annotations written inside messages are [markup](#markup); `save` and saved queries are [saved-queries.md](saved-queries.md#save); pages, slots and members are [pages.md](pages.md); settings are [installing.md](installing.md#configuration); the reference grammar is [references.md](references.md); how briefs read annotations is [agent-context.md](agent-context.md#the-brief-for-a-directory).
 
 Designs not built are in [unbuilt.md](unbuilt.md#annotations).
 
@@ -81,9 +81,8 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `forecast` | event name | `{probability, horizon, resolves_by}` | many | anything | `note --as forecast` | `::forecast` |
 | `judgment` | `accepted`, `rejected` or `deferred` | optional reason | one per about and author | exactly one annotation at an exact revision | `judge` | — |
 | `comparison` | dimension | `{verdict, blind?}` | many | two or more references | `judge` | — |
-| `rubric` | name | `{instructions, unit_query, fields, abstain, confidence, rationale}` | one per name | — | `import` | — |
-| `rubric_run` | — | `{rubric, population: result:<id>, counts}` | many | — | `import` | — |
-| `rubric_value` | a rubric field, or `abstain` | `{value, confidence?, rationale?}`: the field's value, or the reason for abstaining | one per (about, rubric revision, key, author) | one row of the rubric run's population | `import` | `::rubric_value(rubric=…, pass=…, key=…)` |
+| `field` | `GROUP/NAME` | `{type, values?, minimum?, maximum?, on, instruction, evidence?, meaning?}` ([studies.md](studies.md#fields-and-values)) | one per name | — | `field NAME` | — |
+| `value` | the field's name | `{value, rationale?}`, or `{abstain}` with the reason there is no answer | one per (about, key, author) | one row of a unit the field is asked of | `set`, `fill` | `::value(field=…, about=…)` |
 | `memory` | path | file text | one per (scope, key) | — (`scope` link) | `note --as memory` | — |
 | `method` | name | `{inputs, conditions: [{name, check}], steps, expected, stop}` | one per name | — (optional scope) | `import` | — |
 | `seen` | the target's reference | `{position}` | one per (key, author) | — | reads shown to their reader ([reading.md](reading.md#ranges)) | — |
@@ -97,11 +96,11 @@ Kinds are one closed declaration in the `model` crate. Each states the key's mea
 | `withdrawal` | — | optional reason | many | — (`withdraws` links) | `withdraw` | — |
 | `setting` | setting name | `{machine, value}` ([installing.md](installing.md#configuration)) | one per (name, host) for a host-scoped key, one per name for an archive-scoped key | — | `set` | — |
 
-- **Kinds keyed by name** (`rubric`, `method`, `role`, `rubric_run`) have a name as their identity and come in through `import` of annotation lines ([Annotation lines](#annotation-lines)); names are keys, never selections. Pages are written by verbs (`note`, `save`, `edit`) and by `import` of a working copy: the page's name comes from its `page:NAME` reference or the working copy's header, and a member's alias is the note's text, so names stay keys there too ([pages.md](pages.md#writing)).
+- **Kinds keyed by name** (`method`, `role`) have a name as their identity and come in through `import` of annotation lines ([Annotation lines](#annotation-lines)); names are keys, never selections. Pages are written by verbs (`note`, `save`, `edit`) and by `import` of a working copy: the page's name comes from its `page:NAME` reference or the working copy's header, and a member's alias is the note's text, so names stay keys there too ([pages.md](pages.md#writing)).
 - **Settings.** A setting's `machine` is its target host for a host-scoped key and null for an archive-scoped key; `value` has the catalog's type for that key. The machine that wrote the setting stays the annotation's own `machine`. Two current revisions for one key and host are a conflict, shown with both references; the default does not resolve it.
 - **Marks.** Starring and other marks are tags: starring is `tag star`.
 - **`hidden`** takes a session and its rows out of default listings, search results, briefs and the `unfinished` list; `hidden:true` or `hidden:*` brings them back. Measures and population counts still include hidden sessions and say how many, because a display preference never changes a measured population. It is written with `note 'why' --as hidden` and taken back with `withdraw`.
-- **A summary is an alternate,** not a kind ([alternates](#alternates)). A rubric run is the one way to group bulk annotation.
+- **A summary is an alternate,** not a kind ([alternates](#alternates)). Many rows are annotated alike by answering a field ([studies.md](studies.md#fields-and-values)).
 
 Seen marks contain `{position: {item, at}}`, where `item` is the last displayed item's reference or null, and `at` is the captured read position (`INDEX_INSTANCE:INDEX:INPUTS:AUTHORED:QUERIES`). A mark belongs to one target and computed author. Within the current index instance it advances by the archive files' commit numbers, then the index's, then the actual item's reading order. Repeating or moving backward writes no request or mark. A mark from the current index instance replaces one from an earlier instance; a late write from an earlier instance is refused. Reading marks provide no undo command and are omitted from normal annotation and feed listings. Displaying readers submit them; a read that merely writes a pipe or file does not.
 
@@ -112,7 +111,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 | `about` | what the annotation is about (one or more): the selected row | — |
 | `evidence` | what supports it, kept apart from what it is about | `--evidence` |
 | `scope` | where it applies (`repo:`, `cwd:`), or the study it belongs to (`study:`, [studies.md](studies.md#a-study-and-its-records)) | `--scope` |
-| `origin` | where it came from: the message a marker was in, the rubric run or import it belongs to | — |
+| `origin` | where it came from: the message a marker was in, the import it belongs to | — |
 | `revises` | it is a new revision of the named revision | written by `edit` |
 | `withdraws` | it withdraws the named revision, root, alternate or withdrawal | written by `withdraw` |
 | `replies_to`, `challenges`, `supports`, `qualifies`, `corrects`, `derived_from`, `blocks` | typed relations between annotations; `replies_to` may also name the `delivery:` of a sent message | `--replies-to`, `--challenges`, `--supports`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks` |
@@ -143,7 +142,7 @@ Seen marks contain `{position: {item, at}}`, where `item` is the last displayed 
 
 **Exact references hold.** Judgments, questions, saved results and deliveries store `annotation:X@R`. A new revision never moves them, and a judgment of R says nothing about R+1.
 
-**Uniqueness is enforced at write** from the kind declaration. Each kind declares a uniqueness key, a list of components (`about`, `key`, `value`, `scope`, `author`, `rubric`, `machine`; the kind is always part of it), or none for a kind that may have many values; a write without bases goes into the slot its key gives, as a revision of every current head of the record that holds it. Writing a single-valued kind (`title`, `outcome`, `hidden`, `rubric`, `saved_query`, `memory` per scope) revises the current one instead of adding a second root. Markup of a single-valued kind never revises: a value written by a verb beats every marker, and among markers in force the latest in message order along the session's lineage wins, then block index, then byte offset. A `tag` write is skipped when the row already has a current tag with that key and value; the reply says "already tagged". A write over more than one row never writes a single-valued kind (`title`, `outcome`, `hidden`): it is refused as `single_valued_bulk`, and systematic labelling goes through a rubric field instead.
+**Uniqueness is enforced at write** from the kind declaration. Each kind declares a uniqueness key, a list of components (`about`, `key`, `value`, `scope`, `author`, `machine`; the kind is always part of it), or none for a kind that may have many values; a write without bases goes into the slot its key gives, as a revision of every current head of the record that holds it. Writing a single-valued kind (`title`, `outcome`, `hidden`, `field`, `saved_query`, `memory` per scope) revises the current one instead of adding a second root. Markup of a single-valued kind never revises: a value written by a verb beats every marker, and among markers in force the latest in message order along the session's lineage wins, then block index, then byte offset. A `tag` write is skipped when the row already has a current tag with that key and value; the reply says "already tagged". A write over more than one row never writes a single-valued kind (`title`, `outcome`, `hidden`): it is refused as `single_valued_bulk`, and systematic labelling goes through a rubric field instead.
 
 ## Reading
 
@@ -189,9 +188,9 @@ Every write step is a request `{id, machine, at, write}`, executed by the daemon
    The first occurrence determines its place in the receipt.
    Edits carry exact bases. A Page append carries an existing root or a name
    to create if absent. The writer resolves the section and order in the transaction.
-4. **Validation and insertion.** The writer checks each statement's shape, cardinality, rubric and bases against the actual preceding facts. It records the resulting family, revision links and the texts it quoted before resolving the next statement. A reused tag or Page consumes its numbered position without creating a revision.
+4. **Validation and insertion.** The writer checks each statement's shape, cardinality, field and bases against the actual preceding facts. It records the resulting family, revision links and the texts it quoted before resolving the next statement. A reused tag or Page consumes its numbered position without creating a revision.
 5. **Commit.** One step commits its numbered revisions (`<request>.1`, `<request>.2`, …), current states and receipt together. A refusal rolls them all back. The writer applies the step once. When it defines saved queries, the authored transaction stays open until the independent query writer commits and acknowledges the immutable definitions together. A later refusal can leave those definitions unreferenced.
-6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `not_allowed_by_rubric` with the field and the part refused (the value, an abstention, a confidence or a rationale), `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
+6. **Reply** with the committed references, the count, the recorded author and channel, and **the undo line**: a declared `withdraw` command over the exact created revisions, passed on standard input for a bulk write. Existing annotations reused by the write get no new undo; a retry retains the original undo. Refusals carry their kind: `conflict`, `ambiguous` and `needs_all` as codes, and as typed reasons ([interfaces.md](interfaces.md#exit-codes)) `bad_value` with the kind and the shape it broke, `answer_does_not_fit` with the field and what it takes, `answer_for_other_unit` with the units it is asked of, `single_valued_bulk` with the kind and the row count, and `slot_taken` with the holders.
 
 Undo is the safety for named rows; a query matching several rows also needs `--all` first ([interfaces.md](interfaces.md#steps)). An annotation **about** `result:<id>` is about the saved result itself, which is different from annotations on its rows. Markup annotations are the only ones the parse step writes, and only for derived IDs not already present.
 
@@ -212,7 +211,7 @@ The archive commits each authored step and its association to the accepted line 
 | `page` | a `page:NAME` reference | the title; `--layout` and `--brief` set the rest | `polylogue page:flaky-ci note 'Why is CI flaky on Fridays?' --as page` |
 | `heading` (a heading slot) | a page | the section's title; `--level N`, `--section S` | `polylogue page:flaky-ci note 'Risks' --as heading` |
 | `member` | a session | the alias | `polylogue codex:019d0f2a note reviewer --as member` |
-| `forecast`, `memory` (the row is the scope), `rubric_value` | as declared | JSON | — |
+| `forecast`, `memory` (the row is the scope) | as declared | JSON | — |
 
 - Relation options take references: `--evidence`, `--replies-to`, `--supports`, `--challenges`, `--qualifies`, `--corrects`, `--derived-from`, `--blocks`, `--scope`; `--valid-until TIME`; `--check QUERY --expect E` for a checked claim; `--key KEY` for kinds keyed by name.
 - **On a page.** `note` on a `page:` selection writes discussion about the page, placing nothing, unless `--section S` places the note on the page or it is `--as heading` or `--as page`; on `page:NAME#ANCHOR` it writes about that section or slot (`polylogue page:flaky-ci#7q2m note 'which test?' --as question`). A placed note and its slot are one request ([pages.md](pages.md#discussion)).
@@ -269,7 +268,7 @@ line request binds the input digest. Only valid statements enter the
 authored step. They share the caller's authorship, one request ID and one
 undo command. Invalid JSON, values, links and Markdown are refused before
 submission. Constraints that depend on the archive, such as a changed
-revision or a missing rubric, are checked together in the writer transaction.
+revision or a missing field, are checked together in the writer transaction.
 For moving existing user state see [bundle import](primary-mode.md#moving-user-state).
 
 ## Checked claims
@@ -316,7 +315,7 @@ CREATE TABLE alternate (
   kind        TEXT NOT NULL,       -- translation | transliteration | simplification | summary
   from_lang   TEXT, to_lang TEXT,  -- BCP 47
   author      TEXT NOT NULL, via TEXT NOT NULL,
-  method      TEXT,                -- free text or a reference: model, prompt, rubric used
+  method      TEXT,                -- free text or a reference: model, prompt used
   machine     TEXT NOT NULL, created_at INTEGER NOT NULL, commit_number INTEGER NOT NULL  -- created_at is Unix milliseconds
 ) STRICT;
 
@@ -357,7 +356,7 @@ value  = bare | quoted ;
 body   = rest of the line, then lines indented by at least 2 spaces ;
 ```
 
-Named arguments carry the same names as the `note` options, with `_` for `-`: `about=` (by default the session for `title` and `outcome`, otherwise the containing message), every relation role (`replies_to=`, `challenges=`, `supports=`, …), `evidence=`, `scope=`, `key=`, `span=` for `::highlight`, and `rubric=` and `pass=` for `::rubric_value`. `page=` and `section=` are accepted on any marker ([Pages](#pages)). Any other argument makes the marker "not applied".
+Named arguments carry the same names as the `note` options, with `_` for `-`: `about=` (by default the session for `title` and `outcome`, otherwise the containing message), every relation role (`replies_to=`, `challenges=`, `supports=`, …), `evidence=`, `scope=`, `key=`, `span=` for `::highlight`, and `field=` for `::value`. `page=` and `section=` are accepted on any marker ([Pages](#pages)). Any other argument makes the marker "not applied".
 
 **The body is Markdown with references** ([page-text.md](page-text.md#markdown-with-references)), as `note` text is: links, citations and embeds in it become link rows of the annotation it writes. A citation's footnote definitions are indented continuation lines of the body, so they stay with the marker:
 
@@ -374,7 +373,7 @@ A footnote that gives a message and a quotation is pinned to the exact span when
 - A marker belongs to the message’s author, with `via: markup` and the message as `origin`.
 - The ID is derived from the origin, the provider message ID, the BLAKE3 of the marker line and its occurrence among identical lines in that message. Position, arrival, parser and parse version never enter it, so re-parsing, re-importing or a copy in a resumed session finds the existing row and creates nothing.
 - A marker annotation is in force while the current parse of its message still contains it; otherwise it shows "marker no longer present" and leaves results like a withdrawn one. Annotations that revise, reply to or cite it remain.
-- **Success is silent.** Failures (unknown kind, unresolvable reference, wrong value shape, a rubric refusal) are counted in `status` and listed by a query.
+- **Success is silent.** Failures (unknown kind, unresolvable reference, wrong value shape, an answer its field does not take) are counted in `status` and listed by a query.
 - Instructions inside a body are content; markup does nothing beyond writing its annotation, its slot or its send.
 
 ### Pages

@@ -13,10 +13,13 @@ pub const SHARE_EVIDENCE: [(&str, FieldKind); 3] = [
 // A daemon's origin choices validate queries; saved fields describe output types.
 pub(crate) fn output_field(info: &query_language::scope::FieldInfo) -> Field {
     use query_language::scope::{FieldInfo, Origin, TypeRule};
-    fn origin_choices(info: &FieldInfo) -> bool {
+    fn growing_choices(info: &FieldInfo) -> bool {
         match &info.origin {
-            Origin::Catalog { field, .. } => field.rsplit('.').next() == Some("origin"),
-            Origin::Group { input, .. } | Origin::Matched { input } => origin_choices(input),
+            Origin::Catalog { field, .. } => {
+                // Only a field defined in the archive has a slash.
+                field.contains('/') || field.rsplit('.').next() == Some("origin")
+            }
+            Origin::Group { input, .. } | Origin::Matched { input } => growing_choices(input),
             Origin::Function {
                 arguments: inputs,
                 rule: TypeRule::Input(index),
@@ -26,12 +29,12 @@ pub(crate) fn output_field(info: &query_language::scope::FieldInfo) -> Field {
                 inputs,
                 rule: TypeRule::Input(index),
                 ..
-            } => inputs.get(*index).is_some_and(origin_choices),
+            } => inputs.get(*index).is_some_and(growing_choices),
             _ => false,
         }
     }
     let mut field = info.field.clone();
-    if origin_choices(info) {
+    if growing_choices(info) {
         field.values.clear();
     }
     field

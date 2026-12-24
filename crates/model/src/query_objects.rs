@@ -104,6 +104,9 @@ pub struct RerunBinding {
     pub context: CursorContext<ClockWire>,
     pub access_fingerprint: Option<String>,
     pub original_text: String,
+    /// The archive's fields the query names, as they were at the run.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked: BTreeMap<String, crate::annotation::fields::Shape>,
 }
 
 impl PartialEq for RerunBinding {
@@ -119,6 +122,7 @@ impl PartialEq for RerunBinding {
             && self.context.versions == other.context.versions
             && self.access_fingerprint == other.access_fingerprint
             && self.original_text == other.original_text
+            && self.asked == other.asked
     }
 }
 

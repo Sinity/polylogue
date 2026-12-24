@@ -1,5 +1,6 @@
 //! Saving a query object and replaying it use Polylogue's built-in declarations.
 use super::*;
+use crate::asked::{self, AskedFields};
 use polylogue_model::query_objects::{QueryEdge, QueryObject, SavedQueryDefinition, SourceOutput};
 use query_language::identity;
 use std::collections::{BTreeSet, VecDeque};
@@ -40,8 +41,11 @@ pub fn catalog_fingerprint() -> &'static str {
     });
     &FINGERPRINT
 }
-fn catalog(outputs: &[SourceOutput]) -> Arc<Catalog> {
+fn catalog(outputs: &[SourceOutput], asked: &AskedFields) -> Arc<Catalog> {
     let mut catalog = built_in_catalog();
+    if !asked.is_empty() {
+        crate::catalog::with_asked(Arc::make_mut(&mut catalog), asked);
+    }
     if !outputs.is_empty() {
         Arc::make_mut(&mut catalog).source_outputs =
             outputs.iter().map(SourceOutput::catalog_output).collect();
@@ -192,10 +196,41 @@ fn edge_key(edge: &QueryEdge) -> String {
         QueryEdge::In { query } => format!("in:{query}"),
     }
 }
-fn inline_identity(query: &Query, catalog: &Catalog) -> Result<QueryId, QueryError> {
-    identity::query_id(query, catalog, &BTreeMap::new()).map_err(language)
+/// The query's normal form, the field declarations it depends on, and the
+/// identity both give it.
+struct Identified {
+    query_id: QueryId,
+    normal_form: serde_json::Value,
+    parameters: BTreeMap<String, String>,
 }
-fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError> {
+fn identified(
+    query: &Query,
+    catalog: &Catalog,
+    asked: &AskedFields,
+) -> Result<Identified, QueryError> {
+    let normal_form = identity::normal_form(query, catalog).map_err(language)?;
+    let parameters = asked::parameters(&normal_form, asked)?;
+    Ok(Identified {
+        query_id: identity::query_id_from_normal_form(&normal_form, &parameters)
+            .map_err(language)?,
+        normal_form,
+        parameters,
+    })
+}
+pub(super) fn query_id(
+    query: &Query,
+    catalog: &Catalog,
+    asked: &AskedFields,
+) -> Result<QueryId, QueryError> {
+    let identified = identified(query, catalog, asked)?;
+    query_language::depth::json::drop(identified.normal_form);
+    Ok(identified.query_id)
+}
+fn edges(
+    query: &Query,
+    catalog: &Catalog,
+    asked: &AskedFields,
+) -> Result<Vec<QueryEdge>, QueryError> {
     let output = std::cell::RefCell::new(Vec::new());
     let mut query = query.clone();
     walk(
@@ -216,7 +251,7 @@ fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError>
                 | TransformKind::Diff { query } = &stage.kind
                 {
                     output.borrow_mut().push(QueryEdge::Combine {
-                        query: inline_identity(query, catalog)?,
+                        query: query_id(query, catalog, asked)?,
                     });
                 }
             }
@@ -228,7 +263,7 @@ fn edges(query: &Query, catalog: &Catalog) -> Result<Vec<QueryEdge>, QueryError>
                     query: parse_id(name)?,
                 }),
                 ConditionKind::In { query, .. } => output.borrow_mut().push(QueryEdge::In {
-                    query: inline_identity(query, catalog)?,
+                    query: query_id(query, catalog, asked)?,
                 }),
                 _ => {}
             }
@@ -252,20 +287,27 @@ fn dependencies(edges: &[QueryEdge]) -> Vec<QueryId> {
     ids.into_values().collect()
 }
 /// An inline composition body saved as a definition, like a named input,
-/// unless one with its identity is already there.
+/// unless one with its identity is already there or it is `except`.
 fn add_inline_definition(
     query: &Query,
-    query_id: QueryId,
     catalog: &Catalog,
+    asked: &AskedFields,
+    except: Option<QueryId>,
     definitions: &mut Vec<SavedQueryDefinition>,
 ) -> Result<(), QueryError> {
-    if definitions.iter().any(|node| node.query_id == query_id) {
+    let identified = identified(query, catalog, asked)?;
+    if except == Some(identified.query_id)
+        || definitions
+            .iter()
+            .any(|node| node.query_id == identified.query_id)
+    {
+        query_language::depth::json::drop(identified.normal_form);
         return Ok(());
     }
     definitions.push(SavedQueryDefinition {
-        query_id,
-        normal_form: identity::normal_form(query, catalog).map_err(language)?,
-        parameters: BTreeMap::new(),
+        query_id: identified.query_id,
+        normal_form: identified.normal_form,
+        parameters: identified.parameters,
         query: query.clone(),
         source_outputs: capture_outputs(query, catalog)?,
     });
@@ -277,6 +319,7 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
     }
     let outputs = capture_outputs(&plan.identity, &plan.identity_catalog)?;
     let catalog = &plan.identity_catalog;
+    let asked = &plan.bindings.asked;
     let mut saved_definitions = plan.saved_definitions.clone();
     // Inline composition bodies are saved as definitions, like named inputs.
     let mut query = plan.identity.clone();
@@ -288,18 +331,18 @@ pub(super) fn from_plan(plan: &Plan) -> Result<QueryObject, QueryError> {
                 first = false;
                 return Ok(());
             }
-            let query_id = inline_identity(query, catalog)?;
-            add_inline_definition(query, query_id, catalog, &mut saved_definitions)
+            add_inline_definition(query, catalog, asked, None, &mut saved_definitions)
         },
         &mut |_, _| Ok(()),
     )?;
     saved_definitions.sort_by_key(|node| node.query_id.to_string());
     saved_definitions.dedup_by_key(|node| node.query_id);
-    let edges = edges(&plan.identity, catalog)?;
+    let edges = edges(&plan.identity, catalog, asked)?;
+    let root = identified(&plan.identity, catalog, asked)?;
     let object = QueryObject {
         id: plan.query_id,
-        normal_form: identity::normal_form(&plan.identity, catalog).map_err(language)?,
-        parameters: BTreeMap::new(),
+        normal_form: root.normal_form,
+        parameters: root.parameters,
         query: plan.identity.clone(),
         source_outputs: outputs,
         definitions: saved_definitions,
@@ -363,6 +406,7 @@ impl CheckedQuery {
             }
         }
         let catalog = runtime_catalog(&object)?;
+        let asked = asked_by(&object)?;
         check_node(
             object.id,
             &object.normal_form,
@@ -370,7 +414,7 @@ impl CheckedQuery {
             &object.query,
             &object.source_outputs,
         )?;
-        let actual_edges = edges(&object.query, &catalog)?;
+        let actual_edges = edges(&object.query, &catalog, &asked)?;
         if actual_edges != object.edges || dependencies(&actual_edges) != object.dependencies {
             return Err(QueryError::invalid(
                 "question composition edges do not match its syntax",
@@ -401,7 +445,7 @@ impl CheckedQuery {
             let node = by_id
                 .get(&key)
                 .ok_or_else(|| QueryError::invalid(format!("missing saved question {id}")))?;
-            queue.extend(dependencies(&edges(&node.query, &catalog)?));
+            queue.extend(dependencies(&edges(&node.query, &catalog, &asked)?));
         }
         if seen.len() != by_id.len() {
             return Err(QueryError::invalid(
@@ -504,7 +548,8 @@ impl CheckedQuery {
                 .ok_or_else(|| QueryError::invalid("saved query differs from its declared hash"))?
         };
         let catalog = &self.plan.catalog;
-        let mut queue = VecDeque::from(dependencies(&edges(&node.query, catalog)?));
+        let asked = &self.plan.bindings.asked;
+        let mut queue = VecDeque::from(dependencies(&edges(&node.query, catalog, asked)?));
         let mut seen = BTreeSet::new();
         let mut dependency_nodes = Vec::new();
         while let Some(id) = queue.pop_front() {
@@ -516,7 +561,7 @@ impl CheckedQuery {
                 .iter()
                 .find(|node| node.query_id == id)
                 .ok_or_else(|| QueryError::invalid(format!("missing saved query:{id}")))?;
-            queue.extend(dependencies(&edges(&dependency.query, catalog)?));
+            queue.extend(dependencies(&edges(&dependency.query, catalog, asked)?));
             dependency_nodes.push(dependency.clone());
         }
         Ok((node, dependency_nodes))
@@ -551,9 +596,17 @@ pub(super) fn root_definition(object: &QueryObject) -> SavedQueryDefinition {
     }
 }
 
+/// The archive's fields the query and its definitions name.
+fn asked_by(object: &QueryObject) -> Result<AskedFields, QueryError> {
+    let mut asked = asked::declared_in(&object.parameters)?;
+    for node in &object.definitions {
+        asked::merge(&mut asked, asked::declared_in(&node.parameters)?)?;
+    }
+    Ok(asked)
+}
 /// Bind only the declarations kept with this immutable set of definitions.
 fn runtime_catalog(object: &QueryObject) -> Result<Arc<Catalog>, QueryError> {
-    Ok(catalog(&all_outputs(object)?))
+    Ok(catalog(&all_outputs(object)?, &asked_by(object)?))
 }
 /// The definitions and saved result columns kept with `object`, whose
 /// definitions are bound as `nodes`.
@@ -562,7 +615,10 @@ fn kept_bindings(
     nodes: Vec<(QueryId, BoundQuery)>,
     catalog: &Catalog,
 ) -> Result<Bindings, QueryError> {
-    let mut bindings = Bindings::default();
+    let mut bindings = Bindings {
+        asked: asked_by(object)?,
+        ..Default::default()
+    };
     for (id, bound) in nodes {
         let syntax = crate::reads::render_bound(&bound, catalog).map_err(language)?;
         let mut query = bound.into_query();
@@ -649,7 +705,13 @@ fn check_node(
     query: &Query,
     outputs: &[SourceOutput],
 ) -> Result<BoundQuery, QueryError> {
-    let catalog = catalog(outputs);
+    let asked = asked::declared_in(parameters)?;
+    let catalog = catalog(outputs, &asked);
+    if asked::parameters(form, &asked)? != *parameters {
+        return Err(QueryError::invalid(
+            "stored query does not declare the fields it names",
+        ));
+    }
     let actual = identity::query_id_from_normal_form(form, parameters).map_err(language)?;
     // Normal forms are as deep as the query; the shared walkers compare and
     // drop them without recursing on the stack.
@@ -692,7 +754,8 @@ pub fn rerun_binding(
             schema: output.schema.clone(),
         })
         .collect();
-    let catalog = catalog(&outputs);
+    let asked = &binding.asked;
+    let catalog = catalog(&outputs, asked);
     let mut definitions = Vec::new();
     let mut queries = vec![binding.bound_ast.clone()];
     queries.extend(
@@ -705,20 +768,18 @@ pub fn rerun_binding(
         walk(
             &mut query,
             &mut |query| {
-                let query_id = inline_identity(query, &catalog)?;
-                if query_id == binding.context.query {
-                    return Ok(());
-                }
-                add_inline_definition(query, query_id, &catalog, &mut definitions)
+                let root = Some(binding.context.query);
+                add_inline_definition(query, &catalog, asked, root, &mut definitions)
             },
             &mut |_, _| Ok(()),
         )?;
     }
-    let edges = edges(&binding.bound_ast, &catalog)?;
+    let edges = edges(&binding.bound_ast, &catalog, asked)?;
+    let root = identified(&binding.bound_ast, &catalog, asked)?;
     let object = QueryObject {
         id: binding.context.query,
-        normal_form: identity::normal_form(&binding.bound_ast, &catalog).map_err(language)?,
-        parameters: BTreeMap::new(),
+        normal_form: root.normal_form,
+        parameters: root.parameters,
         query: binding.bound_ast.clone(),
         source_outputs: capture_outputs(&binding.bound_ast, &catalog)?,
         definitions,
