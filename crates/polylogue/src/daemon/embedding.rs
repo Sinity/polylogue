@@ -3,9 +3,10 @@
 //!
 //! The order is: texts that arrived since the last look, highest text ID
 //! first; then the first chunk of every earlier text, newest message first;
-//! then the further chunks of long texts, newest message first. Where the
-//! walk stands is kept in memory only: a daemon start walks again, reading
-//! which texts already have vectors and sending nothing for them.
+//! then the further chunks of long texts, newest message first. A walk that
+//! reached its end is recorded beside the vectors, with the last text it
+//! covers: a daemon start continues with the texts after it. One that did
+//! not is walked again, sending nothing for texts that have vectors.
 
 use super::idle_wait::{IdleWait, Woken};
 use super::service::Daemon;
@@ -13,11 +14,15 @@ use crate::embeddings::fill::{Chunks, Found, PAGE_MESSAGES, Pending, Sender, Sen
 use crate::embeddings::{EmbedError, Provider};
 use crate::protocol::status::EmbeddingFill;
 use polylogue_store::read::limit::ReadLimit;
-use polylogue_store::vectors::{ProseCursor, ProseText, Vectors};
+use polylogue_store::vectors::{Filled, ProseCursor, ProseText, Vectors};
 use std::time::{Duration, Instant};
 
 /// Texts read per page of arrivals.
 const PAGE_TEXTS: u64 = 2_000;
+/// Texts looked at since the last record of it before the next: a start
+/// looks at up to this many again, and the record is not written for every
+/// message.
+const RECORD_EVERY: i64 = 1_000;
 /// How long one turn keeps walking pages that need nothing.
 const TURN: Duration = Duration::from_millis(150);
 /// The longest a turn waits for ordinary work to pause and reads its page.
@@ -69,13 +74,16 @@ enum Backlog {
     Done,
 }
 
-/// Where the fill stands in one index.
+/// Where the fill stands in one index, under one space.
 struct Walk {
     index_instance: String,
+    space: String,
     /// Every text up to this ID is in the backlog or has been looked at.
     last_text: i64,
     arrivals: Option<Arrivals>,
     backlog: Backlog,
+    /// The last text the recorded walk covers, 0 without one.
+    recorded: i64,
 }
 
 /// The fill's state between turns.
@@ -105,20 +113,33 @@ enum Page {
 }
 
 impl Stage {
-    fn page(&mut self, reader: &polylogue_store::Reader<'_>) -> polylogue_store::Result<Page> {
+    fn page(
+        &mut self,
+        reader: &polylogue_store::Reader<'_>,
+        space: String,
+    ) -> polylogue_store::Result<Page> {
         let index_instance = reader.read_position()?.index_instance;
         let last = reader.last_text()?;
-        // Another index numbers its texts anew: the walk starts over.
-        if self
-            .walk
-            .as_ref()
-            .is_none_or(|walk| walk.index_instance != index_instance || last < walk.last_text)
-        {
+        // Another index numbers its texts anew, and other models have other
+        // vectors: the walk starts over.
+        if self.walk.as_ref().is_none_or(|walk| {
+            walk.index_instance != index_instance || walk.space != space || last < walk.last_text
+        }) {
+            let filled = reader.vectors()?.filled()?.filter(|filled| {
+                filled.index_instance == index_instance
+                    && filled.space == space
+                    && filled.text <= last
+            });
             self.walk = Some(Walk {
                 index_instance,
-                last_text: last,
+                space,
+                last_text: filled.as_ref().map_or(last, |filled| filled.text),
                 arrivals: None,
-                backlog: Backlog::First(ProseCursor::default()),
+                recorded: filled.as_ref().map_or(0, |filled| filled.text),
+                backlog: match filled {
+                    Some(_) => Backlog::Done,
+                    None => Backlog::First(ProseCursor::default()),
+                },
             });
         }
         let walk = self.walk.as_mut().expect("a walk");
@@ -205,7 +226,10 @@ impl Stage {
                 Err(error) => return Turn::Failed(error.to_string()),
             };
             if matches!(page, Page::Nothing) {
-                return Turn::Current;
+                return match self.record(daemon) {
+                    Ok(()) => Turn::Current,
+                    Err(error) => Turn::Failed(error.to_string()),
+                };
             }
             if !pending.is_empty() {
                 let mut store = match Vectors::writer(&daemon.archive, CACHE_KIB) {
@@ -240,6 +264,23 @@ impl Stage {
         }
     }
 
+    /// Records how far a finished walk reaches, once enough has come since.
+    fn record(&mut self, daemon: &Daemon) -> polylogue_store::Result<()> {
+        let Some(walk) = self.walk.as_mut() else {
+            return Ok(());
+        };
+        if walk.recorded > 0 && walk.last_text - walk.recorded < RECORD_EVERY {
+            return Ok(());
+        }
+        Vectors::writer(&daemon.archive, CACHE_KIB)?.record_filled(&Filled {
+            index_instance: walk.index_instance.clone(),
+            space: walk.space.clone(),
+            text: walk.last_text,
+        })?;
+        walk.recorded = walk.last_text;
+        Ok(())
+    }
+
     /// The next page and its chunks without a vector, read at idle
     /// priority; the reader is released before anything is sent.
     fn find(
@@ -249,7 +290,7 @@ impl Stage {
     ) -> Result<(Page, Vec<Pending>), EmbedError> {
         let _turn = daemon.requests.background()?;
         let reader = daemon.reads.reader()?;
-        let page = self.page(&reader)?;
+        let page = self.page(&reader, provider.looked_up_under())?;
         let (texts, chunks) = match &page {
             Page::Arrived { texts, .. } => (texts, Chunks::All),
             Page::Walked { texts, chunks, .. } => (texts, *chunks),
