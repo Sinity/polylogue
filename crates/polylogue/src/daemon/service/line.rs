@@ -1248,12 +1248,17 @@ impl Stream<'_> {
             let marks = super::follow::run(call, self.context, &target, None, self.output)?;
             return Ok(Answer::ok(StepAnswer::Followed(Box::new(marks))).into());
         }
-        let answer = verbs::read::stream(
-            verbs::read::request(read.clone(), selection)?,
-            call,
-            self.context,
-            self.output,
-        )?;
+        let answer = match verbs::study::selected(selection) {
+            Some(study) => {
+                verbs::study::stream(read.clone(), study, call, self.context, self.output)?
+            }
+            None => verbs::read::stream(
+                verbs::read::request(read.clone(), selection)?,
+                call,
+                self.context,
+                self.output,
+            )?,
+        };
         Ok(answer
             .map(|complete| StepAnswer::Streamed(Box::new(complete)))
             .into())
