@@ -55,11 +55,20 @@ impl InRepository<'_> {
         }
     }
 
+    /// Whether `value` is its key. A root commit says which repository it is
+    /// as well when a remote is its key: a caller's scope may hold only that.
+    fn has_key(&self, value: &str) -> bool {
+        self.key == value
+            || value
+                .strip_prefix("root:")
+                .is_some_and(|root| self.root == Some(root))
+    }
+
     /// Whether `value`, in lower case, names it: its name, `owner/name`, a
     /// remote in any form, or its root commit.
     fn named(&self, value: &str) -> bool {
         let value = value.trim_end_matches('/');
-        self.key == value
+        self.has_key(value)
             || self
                 .key
                 .strip_suffix(value)
@@ -284,7 +293,7 @@ impl Checkouts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Of {
     Repository,
-    /// A repository by its exact key.
+    /// A repository by its key, or the root commit in it.
     Key,
     Project,
 }
@@ -331,7 +340,7 @@ impl Of {
         let repository = || places.checkouts.repository(directory, at);
         match self {
             Self::Repository => Some(repository()?.named(value)),
-            Self::Key => Some(repository()?.key == value),
+            Self::Key => Some(repository()?.has_key(value)),
             Self::Project => Some(places.project(directory, start, at).named(directory, value)),
         }
     }
@@ -488,7 +497,7 @@ impl Checkouts {
                             recorded: false,
                         };
                         value.is_none_or(|value| match of {
-                            Of::Key => key == value,
+                            Of::Key => repository.has_key(value),
                             _ => repository.named(value),
                         })
                     })

@@ -1037,14 +1037,29 @@ fn here_matches_worktrees_and_the_repository() {
     for (id, cwd, root) in [
         ("test:main", "/workspace/main/src", None),
         ("test:worktree", "/workspace/branch/src", None),
-        ("test:clone", "/elsewhere/clone", Some("shared-root")),
+        (
+            "test:clone",
+            "/elsewhere/clone",
+            Some((None, "shared-root")),
+        ),
+        // Its key is its remote; the scope holds only the root commit.
+        (
+            "test:remote",
+            "/elsewhere/remote",
+            Some((Some("git@example.org:op/morrow.git"), "shared-root")),
+        ),
+        (
+            "test:stranger",
+            "/elsewhere/stranger",
+            Some((Some("git@example.org:op/acme.git"), "other-root")),
+        ),
         ("test:other", "/workspace/mainly", None),
     ] {
         // A repository's root commit comes from a lookup of the directory
         // the session worked in.
-        if let Some(root) = root {
+        if let Some((remote, root)) = root {
             f.directories
-                .push(crate::fixture::writer::checkout(cwd, None, &[root]));
+                .push(crate::fixture::writer::checkout(cwd, remote, &[root]));
         }
         let mut session = session_of(id);
         session.offer_cwd(cwd);
@@ -1071,14 +1086,17 @@ fn here_matches_worktrees_and_the_repository() {
     for (text, expected) in [
         (
             "here | sort by id",
-            vec!["test:clone", "test:main", "test:worktree"],
+            vec!["test:clone", "test:main", "test:remote", "test:worktree"],
         ),
         (
             "repo:here | sort by id",
-            vec!["test:clone", "test:main", "test:worktree"],
+            vec!["test:clone", "test:main", "test:remote", "test:worktree"],
         ),
         ("cwd:here | sort by id", vec!["test:main", "test:worktree"]),
-        ("NOT repo:here | sort by id", vec!["test:other"]),
+        (
+            "NOT repo:here | sort by id",
+            vec!["test:other", "test:stranger"],
+        ),
     ] {
         let p = crate::query::compile(text, &opts).unwrap();
         let got = reader.query_rows(&p).unwrap();
