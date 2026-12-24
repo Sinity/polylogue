@@ -146,7 +146,7 @@ impl Seen {
     }
 
     fn look_up(self, conn: &Connection) -> Result<LastSeen> {
-        let commit = parse_commit(conn, &self.input, self.chain, self.end)?;
+        let commit = parse_commit(conn, &self.input, self.chain, self.end, None)?;
         Ok(LastSeen {
             input: self.input,
             chain: self.chain,
