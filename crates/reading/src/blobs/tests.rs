@@ -18,7 +18,7 @@ fn begin() -> ReadHeader {
         figures: vec![],
         zone: None,
         snapshot: Some(Box::new(ReadSnapshot {
-            selection: SelectionProof::Query {
+            selection: BundleSelection::Query {
                 query: polylogue_model::BlobHash([170; 32]),
             },
             execution: None,
