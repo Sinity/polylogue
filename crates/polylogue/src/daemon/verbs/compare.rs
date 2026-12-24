@@ -275,6 +275,7 @@ pub(super) fn read(
         count: turns.len(),
         notes: Vec::new(),
         address: address.clone(),
+        version: None,
     };
     let deadline = context
         .invocation()

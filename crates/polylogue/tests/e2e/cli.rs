@@ -1318,6 +1318,35 @@ fn ordered_read_destinations_receive_their_own_steps() {
     );
     assert!(!before.contains("delivery-after-first-read"), "{before}");
     assert!(after.contains("delivery-after-first-read"), "{after}");
+    let study = dir.path().join("study.md");
+    for line in [
+        &[
+            "study:morrow/tides",
+            "note",
+            "What moves the gauge?",
+            "--as",
+            "study",
+        ][..],
+        &[
+            "study:morrow/tides",
+            "note",
+            "The moon moves it",
+            "--as",
+            "claim",
+        ],
+        &[
+            "study:morrow/tides",
+            "read",
+            "--to",
+            study.to_str().unwrap(),
+        ],
+    ] {
+        let written = cli(&env, line);
+        assert!(written.status.success(), "{written:?}");
+    }
+    let study = std::fs::read_to_string(study).unwrap();
+    assert!(study.contains("What moves the gauge?"), "{study}");
+    assert!(study.contains("The moon moves it"), "{study}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains("Synthetic ordered delivery body"),

@@ -247,6 +247,37 @@ fn basis_note(after: &Relation, before: &Relation) -> Option<String> {
 }
 
 impl Relation {
+    /// Shows the columns `fields` names of a saved result. One that only
+    /// adds columns (`+NAME`) finds them all here already.
+    pub(super) fn show_kept(&mut self, fields: &[String]) -> Result<(), QueryError> {
+        let Some(kept) = &self.kept else {
+            return Ok(());
+        };
+        if fields.first().is_none_or(|field| field.starts_with('+')) {
+            return Ok(());
+        }
+        self.columns = fields
+            .iter()
+            .map(|name| {
+                self.column(name)
+                    .cloned()
+                    .ok_or_else(|| QueryError::Invalid {
+                        message: format!(
+                            "result:{} has no column {name}; it has {}",
+                            kept.result,
+                            self.columns
+                                .iter()
+                                .map(|column| column.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        position: 0,
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
     /// The columns whose values say that a row here and a row of another
     /// answer are the same row.
     fn compared_by(&self, at: usize) -> Result<Vec<String>, QueryError> {
@@ -1811,6 +1842,8 @@ impl Compiler<'_> {
         relation.columns = columns;
         relation.main_time = None;
         relation.order = order;
+        // These are groups of the saved result's rows, not its rows.
+        relation.kept = None;
         relation.shape = if group.is_some() {
             Shape::Groups
         } else {

@@ -260,9 +260,11 @@ polylogue import-lines '{"kind":"finding","value":"Clock drift","links":[{"role"
 ```
 
 A line that belongs to a study (a `scope` link to `study:NAME`) and names no
-target is about the study. Line N of a request becomes
-`annotation:REQUEST.N` (`annotation:REQUEST` when it is the only line), so a
-later request can link to it.
+target is about the study. A link whose reference is `line:N` is to the record
+that the earlier line N becomes, so records that rest on each other can be
+written at once. The Nth accepted line of a request becomes
+`annotation:REQUEST-1.N` (`annotation:REQUEST-1` when it is the only one), so
+a later request can link to it.
 
 The reply lists accepted line numbers and individual input errors. The
 line request binds the input digest. Only valid statements enter the

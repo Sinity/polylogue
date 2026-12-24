@@ -76,18 +76,9 @@ pub(crate) fn read(
         .invocation()
         .accepted_request()
         .map_or(Default::default(), |r| r.deadline);
-    match render(&mut request, reference, call, &context, deadline) {
-        Err(mut failure) if failure.is(Code::StaleCursor) => {
-            // Restart just this read. Earlier steps may have changed the Page.
-            let restart =
-                crate::daemon::verbs::read::ready_read(&request, None, &context, deadline)?;
-            failure.error = failure
-                .error
-                .with_suggestion(command_surface::Suggestion::Request(restart.request));
-            Err(failure)
-        }
-        result => result,
-    }
+    // Earlier steps may have changed the page: only this read starts again.
+    let page = render(&mut request, reference, call, &context, deadline);
+    super::super::presentation::restarting(page, &request, &context, deadline)
 }
 
 fn render(
@@ -209,6 +200,7 @@ fn render(
         selection: SelectionKey::address(&Reference::Page(shown.clone()))
             .map_err(Failure::internal)?,
         address: printed(&shown),
+        version: None,
     };
     let contents = request.options.view == View::Contents;
     super::super::presentation::render(

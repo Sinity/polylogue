@@ -525,6 +525,12 @@ pub(super) fn bind_links(
             });
             continue;
         }
+        // A result's name goes to the newest result kept under it, so the
+        // link holds the one that was meant.
+        if let Reference::Result { id, .. } = &mut link.reference {
+            *id = crate::selection::saved_result_id(conn, id)?;
+            continue;
+        }
         let Reference::Page(RevisionReference {
             root,
             revision: None,

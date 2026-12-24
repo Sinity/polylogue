@@ -186,7 +186,14 @@ impl Study {
                 .ok_or_else(|| StoreError::NotFound(revision.to_string()))?;
             records.push((annotation, standing, open));
         }
-        records.sort_by_key(|(annotation, _, _)| annotation.commit_number);
+        // Records of one request are numbered in the order they were written.
+        records.sort_by_cached_key(|(annotation, _, _)| {
+            let root = &annotation.fact.root;
+            let number = root
+                .rsplit_once('.')
+                .and_then(|(_, number)| number.parse::<u64>().ok());
+            (annotation.commit_number, number, root.clone())
+        });
         let mut entries = arranged(&root, records);
         for entry in &mut entries {
             if entry.annotation.fact.kind == AnnotationKind::Run {
@@ -232,6 +239,23 @@ impl Study {
                 }
                 standing => standing.to_owned(),
             });
+        }
+        let rests_on: Vec<String> = entry
+            .annotation
+            .fact
+            .links
+            .iter()
+            .filter(|link| matches!(link.role, LinkRole::Evidence | LinkRole::DerivedFrom))
+            .filter(|link| {
+                entry.under.is_none_or(|(role, under)| {
+                    role != link.role
+                        || self.entries[under].annotation.fact.reference() != link.reference
+                })
+            })
+            .map(|link| link.reference.to_string())
+            .collect();
+        if !rests_on.is_empty() {
+            said.push(format!("rests on {}", rests_on.join(", ")));
         }
         if let Some(coverage) = &entry.coverage {
             said.extend(coverage.lines());

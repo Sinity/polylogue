@@ -19,7 +19,7 @@ use serde_json::Value;
 mod execution;
 pub use execution::bind_execution;
 mod prepare;
-pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on};
+pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id};
 mod shipped;
 pub use shipped::shipped_bindings;
 

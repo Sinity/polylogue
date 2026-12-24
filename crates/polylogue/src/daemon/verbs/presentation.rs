@@ -1,5 +1,6 @@
 //! Budgeted readings whose records have stable presentation ordinals.
 use super::StepDone;
+use crate::protocol::ProductCode as _;
 use crate::{daemon::Failure, protocol::line::StepAnswer};
 use polylogue_model::{BlobHash, Timestamp, read::*};
 use polylogue_reading::operation::Context;
@@ -15,7 +16,29 @@ pub(super) struct Listing {
     pub count: usize,
     pub notes: Vec<String>,
     pub address: String,
+    /// What the listed records are, when that is known apart from the
+    /// archive: a cursor then outlives writes that change none of them.
+    pub version: Option<BlobHash>,
 }
+
+/// A stale cursor of `result` offers the same read from its beginning.
+pub(super) fn restarting(
+    result: Result<StepDone, Failure>,
+    request: &polylogue_reading::ReadRequest,
+    context: &Context,
+    deadline: command_surface::Deadline,
+) -> Result<StepDone, Failure> {
+    result.or_else(|mut failure| {
+        if failure.is(polylogue_model::Code::StaleCursor) {
+            let restart = crate::daemon::verbs::read::ready_read(request, None, context, deadline)?;
+            failure.error = failure
+                .error
+                .with_suggestion(command_surface::Suggestion::Request(restart.request));
+        }
+        Err(failure)
+    })
+}
+
 pub(super) fn render(
     request: &polylogue_reading::ReadRequest,
     reader: &Reader<'_>,
@@ -30,6 +53,7 @@ pub(super) fn render(
         count,
         notes,
         address,
+        version,
     } = listing;
     let position = reader.read_position()?;
     let seal = CursorSeal {
@@ -49,9 +73,13 @@ pub(super) fn render(
         context.invocation().calling_session(),
         context.cursor_versions(),
     ));
-    let cut = BlobHash::of(
-        &serde_json::to_vec(&(&position, reader.search_position()?)).map_err(Failure::internal)?,
-    );
+    let cut = match version {
+        Some(version) => version,
+        None => BlobHash::of(
+            &serde_json::to_vec(&(&position, reader.search_position()?))
+                .map_err(Failure::internal)?,
+        ),
+    };
     let cursor = request
         .cursor
         .as_deref()

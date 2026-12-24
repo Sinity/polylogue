@@ -261,3 +261,34 @@ fn annotation_lines_isolate_bad_input_and_undo_once() {
     assert_eq!(count(&d, "annotations where kind:note"), 1);
     assert_eq!(count(&d, "annotations where kind:finding"), 1);
 }
+
+#[test]
+fn a_line_links_to_the_record_of_an_earlier_line() {
+    let d = two_sessions();
+    let input = [
+        r#"{"kind":"claim","value":"The clock drifts","links":[{"role":"about","reference":"session:claude-code:s1"}]}"#,
+        r#"{"kind":"finding","author":"operator","value":"refused","links":[]}"#,
+        r#"{"kind":"finding","value":"It drifts by a second","links":[{"role":"about","reference":"session:claude-code:s1"},{"role":"supports","reference":"line:1"}]}"#,
+        r#"{"kind":"finding","value":"It does not","links":[{"role":"about","reference":"session:claude-code:s1"},{"role":"challenges","reference":"line:3"}]}"#,
+        r#"{"kind":"finding","value":"Built on nothing","links":[{"role":"about","reference":"session:claude-code:s1"},{"role":"supports","reference":"line:2"}]}"#,
+    ].join("\n");
+    let result = steps(
+        &d,
+        "linked",
+        json!({"steps":[{"verb":"import-lines","lines":input}]}),
+    );
+    let reply = &result[0]["outcome"]["reply"]["reply"];
+    assert_eq!(reply["accepted"], json!([1, 3, 4]), "{result:?}");
+    assert_eq!(reply["refused"][1]["line"], 5);
+    assert!(
+        reply["refused"][1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("line:2")
+    );
+    assert_eq!(
+        count(&d, "annotations where links_to:annotation:linked-1.1"),
+        1
+    );
+    assert_eq!(count(&d, "annotations where standing:challenged"), 1);
+}

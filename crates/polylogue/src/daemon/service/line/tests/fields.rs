@@ -314,12 +314,12 @@ fn two_kept_results_name_the_new_row_the_changed_answer_and_the_new_price() {
     let kept = crate::test_answers::ok(line(
         &d,
         "chosen",
-        json!({"selection": format!("{before} | fields work/done")}),
+        json!({"selection": before, "fields": ["work/done"]}),
     ));
     assert_eq!(
         kept["reply"]["rows"],
         json!([{"work/done":"yes"}, {"work/done":"yes"}]),
-        "a kept result has the columns its listing had"
+        "a kept result has the columns its listing had and shows those asked for"
     );
     let same = save_costs(&d, "same");
     let compared = |d: &TestDaemon, after: &str, before: &str| {
