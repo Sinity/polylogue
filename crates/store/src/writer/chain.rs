@@ -28,10 +28,6 @@ struct PartFacts {
     parse_version: Option<String>,
     several_versions: bool,
     failed: bool,
-    /// Some part is not an export's delivery.
-    local_parts: bool,
-    /// The first part starts the chain's parse again (not a delivery).
-    starts_again: bool,
     rows: usize,
     /// Whether the last part read to the end of its bytes.
     at_end: bool,
@@ -149,13 +145,7 @@ impl Replacement {
             ));
         }
         let first = self.facts.parts == 0;
-        if step.delivery.is_none() {
-            step.reset = first;
-        } else if step.reset != first {
-            return Err(StoreError::invalid(
-                "an export replacement must reset exactly on its first callback",
-            ));
-        }
+        step.reset = first;
         let writer = self.target.as_ref().map(|target| &target.writer);
         // Replacement callbacks publish from disk. Only the packed value
         // survives, so skip the queue's in-memory block measurements.
@@ -190,10 +180,6 @@ impl Replacement {
             .parse_version
             .get_or_insert_with(|| step.parse_version.clone());
         facts.failed = step.failure.is_some();
-        if facts.parts == 0 {
-            facts.starts_again = step.reset && step.delivery.is_none();
-        }
-        facts.local_parts |= step.delivery.is_none();
         facts.rows = facts.rows.saturating_add(super::part_weight(&step));
         facts.at_end = step.at_end;
         facts.input_events.add(input_events);
@@ -374,10 +360,9 @@ impl IndexWriterThread {
         // past it is a record still being written), or the parser could
         // not go on.
         let complete = facts.at_end || facts.failed;
-        if facts.local_parts && !complete {
+        if facts.parts != 0 && !complete {
             return Err(StoreError::Invalid(
-                "a chain replacement with non-export steps must read its stored bytes to their end"
-                    .into(),
+                "a chain replacement must read its stored bytes to their end".into(),
             ));
         }
         let refused_or_failed = facts.failed;
@@ -424,28 +409,15 @@ impl IndexWriterThread {
                 |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
             );
         }
-        // Only export deliveries can already have been applied. A byte
-        // replacement is read once, in the transaction that consumes it.
-        if !replacement.facts.local_parts
-            && replacement.read_parts(|step| self.export_applied(&input.id, chain, length, step))?
-        {
-            if let Some(checkpoint) = &replacement.checkpoint {
-                checkpoint.check_source(&self.archive_reads)?;
-            }
-            return Ok(0);
-        }
         // A replacement reads its chain whole: its sessions wait for nothing.
         // Its parts stream from a file, so only what needs no part is
         // checked before the unit writes.
-        let starts_again = replacement.facts.starts_again;
         let checkpoint = replacement.checkpoint.as_ref();
         let preflight = |tx: &Connection, archive: &Connection| {
             if let Some(checkpoint) = checkpoint {
                 checkpoint.check_source(archive)?;
             }
-            if starts_again
-                && crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length
-            {
+            if crate::parse_state::state_of_input(tx, &input.id, chain)?.seen_to() > length {
                 return Err(StoreError::SourceChanged(
                     "a longer reading of this chain committed before its replacement",
                 ));
@@ -469,13 +441,6 @@ impl IndexWriterThread {
                 };
                 let mut committed = None;
                 replacement.read_parts(|step| {
-                    let mode = if step.delivery.is_some() {
-                        rows::AppendMode::Step
-                    } else if step.reset {
-                        rows::AppendMode::ReplacementStart
-                    } else {
-                        rows::AppendMode::ReplacementPart
-                    };
                     let source_commit = crate::source::parse_commit(
                         archive,
                         &input.id,
@@ -491,7 +456,7 @@ impl IndexWriterThread {
                             chain,
                             source_commit: &source_commit,
                             inputs: archive,
-                            mode,
+                            replacement: true,
                             changes,
                             compared: compared.take(),
                         },

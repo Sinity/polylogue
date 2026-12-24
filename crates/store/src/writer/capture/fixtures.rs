@@ -210,7 +210,7 @@ pub(super) fn replayed(conn: &Connection, batch: &Batch) -> Result<StoredInput> 
 pub(in crate::writer) fn stored_answer(
     stored: Vec<Result<StoredInput>>,
     positions: &[usize],
-    rows: Vec<Result<Option<ParseCommitted>>>,
+    rows: Vec<Result<ParseCommitted>>,
     atomic: bool,
 ) -> Vec<Result<Committed>> {
     let mut answers: Vec<_> = stored.iter().map(|_| None).collect();
@@ -232,7 +232,7 @@ pub(in crate::writer) fn stored_answer(
             let stored = stored?;
             Ok(Committed {
                 stored,
-                parse: row.transpose()?.flatten(),
+                parse: row.transpose()?,
             })
         })
         .collect()

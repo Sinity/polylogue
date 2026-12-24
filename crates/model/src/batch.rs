@@ -6,9 +6,6 @@ use crate::{BlobHash, Document, Event, Link, Message, Session, SessionId, ToolOu
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub mod export;
-pub use export::{ExportCursor, ExportDelivery, ExportDeliveryError, ExportDeliverySource};
-
 /// Rows one parse step produced. Sessions and messages are upserts keyed by
 /// their IDs: a later step may send a longer version of the same message
 /// (one still being written), and writing it again is harmless.

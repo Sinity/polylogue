@@ -2626,7 +2626,7 @@ impl IndexWriterThread {
                             .is_some_and(|receipt| receipt.outcome().is_none())
                         && let Some(open) = &mut self.batch
                     {
-                        // The export cursor must be synced before the next delivery.
+                        // An export's delivery is synced before its next.
                         let progress = self.published.clone();
                         open.owed.push(Box::new(move |lost| {
                             // A lost parser will restart from the committed checkpoint.
@@ -2695,7 +2695,7 @@ impl IndexWriterThread {
         &mut self,
         batches: &[ParsedBatch],
         parsed: &capture::ParsedGroup,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) {
         let start = answers.len();
         self.lost_batch = None;
@@ -2742,7 +2742,7 @@ impl IndexWriterThread {
         batches: &[ParsedBatch],
         unwaited: bool,
         checkpoint: Option<&ParseCheckpoint>,
-        answers: &mut Vec<Result<Option<ParseCommitted>>>,
+        answers: &mut Vec<Result<ParseCommitted>>,
     ) -> Result<()> {
         let mut chains = Vec::with_capacity(batches.len());
         for b in batches {
@@ -2760,27 +2760,6 @@ impl IndexWriterThread {
             }
             chains.push(stored_parse_chain(&self.archive_reads, &b.source)?);
         }
-        let steps = batches
-            .iter()
-            .zip(&chains)
-            .flat_map(|(b, chain)| b.parts.iter().map(move |step| (b, *chain, step)));
-        let mut has_step = false;
-        let mut all_applied = true;
-        for (b, chain, step) in steps {
-            has_step = true;
-            if !self.export_applied(&b.source.input.id, chain, b.source.length, step)? {
-                all_applied = false;
-                break;
-            }
-        }
-        if has_step && all_applied {
-            if let Some(checkpoint) = checkpoint {
-                checkpoint.check_state(&self.index)?;
-                checkpoint.check_source(&self.archive_reads)?;
-            }
-            answers.extend(batches.iter().map(|_| Ok(None)));
-            return Ok(());
-        }
         let inputs: Vec<&str> = batches.iter().map(|b| b.source.input.id.as_str()).collect();
         let settling = Settling::of(batches.iter().map(|b| (b, unwaited)));
         let preflight = |tx: &Connection, archive: &Connection| {
@@ -2789,7 +2768,7 @@ impl IndexWriterThread {
                     checkpoint.check_source(archive)?;
                     checkpoint.check_state(tx)?;
                 }
-                rows::preflight(tx, &b.source, *chain, rows::AppendMode::Step, &b.parts)?;
+                rows::preflight(tx, &b.source, *chain, &b.parts)?;
             }
             Ok(())
         };
@@ -2824,7 +2803,7 @@ impl IndexWriterThread {
                                 chain: *chain,
                                 source_commit: &source_commit,
                                 inputs: archive,
-                                mode: rows::AppendMode::Step,
+                                replacement: false,
                                 changes,
                                 compared: None,
                             },
@@ -2839,7 +2818,9 @@ impl IndexWriterThread {
                     if let (Some(checkpoint), Some(report)) = (checkpoint, &mut report) {
                         report.incarnation = checkpoint.stamp(tx)?;
                     }
-                    answers.push(Ok(report));
+                    answers.push(Ok(report.ok_or_else(|| {
+                        StoreError::internal("a chain was handed over without a part")
+                    })?));
                 }
                 Ok(())
             },
@@ -2855,19 +2836,6 @@ impl IndexWriterThread {
         batch.after.parse_batches += batches.len() as u64;
         batch.after.messages += messages;
         Ok(())
-    }
-
-    /// Whether `step` is an export delivery the index has already applied
-    /// ([`crate::export_cursor::accept`]). A unit of such steps needs no write.
-    fn export_applied(
-        &self,
-        input: &str,
-        chain: i64,
-        length: u64,
-        step: &PreparedPart,
-    ) -> Result<bool> {
-        Ok(step.delivery.is_some()
-            && !crate::export_cursor::accept(&self.index, input, chain, length, step)?)
     }
 
     /// Writes parse rows in one index transaction: `write` puts the steps'
