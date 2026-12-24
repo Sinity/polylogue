@@ -449,6 +449,19 @@ impl Reader<'_> {
         let counted = self.with_clock(&program.clock, || {
             self.query_counts(&sql, &values(&program.params))
         })?;
+        self.keep_count(key, counted)?;
+        Ok(counted)
+    }
+
+    /// Keeps the count of a query whose first page held every row, as
+    /// [`Self::query_count`] would have found it, for
+    /// [`Self::counted_query`]. The program ranks nothing by similarity.
+    pub fn page_counted(&self, program: &Program, count: u64) -> Result<(), StoreError> {
+        let (key, _) = self.count_key(program)?;
+        self.keep_count(key, (count, 0))
+    }
+
+    fn keep_count(&self, key: blake3::Hash, counted: (u64, u64)) -> Result<(), StoreError> {
         let mut cache = self
             .count_cache()
             .lock()
@@ -459,7 +472,7 @@ impl Reader<'_> {
             }
             cache.entries.push_back((key, counted));
         }
-        Ok(counted)
+        Ok(())
     }
 
     /// Visit the rows of one page in order: at most `limit` rows (all for
