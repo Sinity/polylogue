@@ -554,13 +554,6 @@ pub(super) fn accept_selection(
             }),
         };
     }
-    let accepted = ask
-        .context
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Failure::internal)?;
     let mut binding = prepared.execution_binding(
         polylogue_store::query::execute::options_snapshot(
             &options,
@@ -568,7 +561,10 @@ pub(super) fn accept_selection(
             ask.ranking_identity.clone(),
         )?,
         ExecutionPresentation::Query,
-        accepted,
+        ask.context
+            .invocation()
+            .accepted_value()
+            .map_err(Failure::internal)?,
     )?;
     if prepared.program().uses_search_postings() {
         page::bind_search_position(&mut binding.replay.context, reader, false, false)?;
@@ -838,23 +834,13 @@ fn save_measure(
     })
 }
 
-/// How a query answered, decided where the answer is assembled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome {
-    Rows,
-    Empty,
-    /// Assembled from parts of which at least one failed.
-    Incomplete,
-    Measure,
-}
-
-/// A query's answer with its outcome and the notes that explain it.
+/// A query's answer. What it lacks and what explains it stands in its rows.
 #[derive(Debug)]
 pub struct QueryAnswer {
     pub value: crate::protocol::query::Answer,
     pub logical_sessions: Vec<bool>,
-    pub outcome: Outcome,
-    pub notes: Vec<String>,
+    /// What explains a measure, whose value holds no notes.
+    pub measure_notes: Vec<String>,
 }
 
 impl QueryAnswer {
@@ -862,16 +848,15 @@ impl QueryAnswer {
         Self {
             value,
             logical_sessions: Vec::new(),
-            outcome: Outcome::Measure,
-            notes: Vec::new(),
+            measure_notes: Vec::new(),
         }
     }
 
-    fn count_note(&mut self, note: String) {
-        if let crate::protocol::query::Answer::Rows(rows) = &mut self.value {
-            rows.notes.push(note.clone());
+    fn note(&mut self, note: String) {
+        match &mut self.value {
+            crate::protocol::query::Answer::Rows(rows) => rows.notes.push(note),
+            _ => self.measure_notes.push(note),
         }
-        self.notes.push(note);
     }
 }
 
@@ -898,7 +883,7 @@ pub struct PreparedQuery<'read, 'pool> {
 }
 impl PreparedQuery<'_, '_> {
     pub(super) fn is_empty(&self) -> bool {
-        self.answer.outcome == Outcome::Empty
+        self.answer.value.is_empty()
     }
 
     pub(super) fn without_exact_count(mut self) -> Result<QueryAnswer, Failure> {
@@ -965,18 +950,16 @@ impl PreparedQuery<'_, '_> {
                     if program.counts_near {
                         rows.unknown.insert("similar".into(), without);
                         if without > 0 {
-                            let note = format!(
+                            rows.notes.push(format!(
                                 "{without} of {count} rows have no vector; their semantic ranking is unknown"
-                            );
-                            rows.notes.push(note.clone());
-                            answer.notes.push(note);
+                            ));
                         }
                     }
                 }
                 _ => unreachable!("measures supply their own population"),
             }
         } else {
-            answer.count_note(format!(
+            answer.note(format!(
                 "count deferred; run the exact count without a deadline: polylogue {} --deadline none",
                 polylogue_render::shell_quote(&format!("{} | count", program.query))
             ));
@@ -1007,14 +990,10 @@ fn explain_counts(
 }
 
 fn note_unfinished_counts(answer: &mut QueryAnswer, query: &str) {
-    let note = format!(
+    answer.note(format!(
         "some explanation counts did not finish within the deadline and are unknown; run them without one: polylogue {} --why --deadline none",
         polylogue_render::shell_quote(query)
-    );
-    if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
-        rows.notes.push(note.clone());
-    }
-    answer.notes.push(note);
+    ));
 }
 
 /// An empty first page names each top-level condition whose removal alone
@@ -1035,10 +1014,7 @@ fn name_emptying(
         if let Some(nearest) = &relaxation.nearest {
             note.push_str(&format!("; the nearest bound that matches is {nearest}"));
         }
-        answer.notes.push(note.clone());
-        if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
-            rows.notes.push(note);
-        }
+        answer.note(note);
     }
     if let crate::protocol::query::Answer::Rows(rows) = &mut answer.value {
         rows.emptied_by = emptied_by;
@@ -1355,13 +1331,13 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         if ask.cursor.is_some() && call.is_some() {
             answer.value.restore_first_page_count(original_count);
             if original_count.is_some() {
-                answer.count_note("count observed on the first page".into());
+                answer.note("count observed on the first page".into());
             }
         }
         let listed =
             fixed.is_none() && matches!(answer.value, crate::protocol::query::Answer::Rows(_));
         let why = listed && ask.why;
-        let empty = listed && ask.cursor.is_none() && answer.outcome == Outcome::Empty;
+        let empty = listed && ask.cursor.is_none() && answer.value.is_empty();
         let explanations = (why || empty)
             .then(|| reader.explanations(&plan, &opts))
             .transpose()?
@@ -1574,15 +1550,6 @@ fn answer(
     let mut notes = program.notes.clone();
     notes.extend(moved_note);
     let unknown = std::collections::BTreeMap::new();
-    let outcome = if !program.incomplete.is_empty() {
-        Outcome::Incomplete
-    } else if rows.is_empty() && next.is_none() {
-        Outcome::Empty
-    } else {
-        Outcome::Rows
-    };
-    let mut answer_notes = notes.clone();
-    answer_notes.extend(program.incomplete.iter().cloned());
     Ok(QueryAnswer {
         logical_sessions,
         value: Answer::Rows(Box::new(Rows {
@@ -1615,8 +1582,7 @@ fn answer(
             why: None,
             emptied_by: Vec::new(),
         })),
-        outcome,
-        notes: answer_notes,
+        measure_notes: Vec::new(),
     })
 }
 

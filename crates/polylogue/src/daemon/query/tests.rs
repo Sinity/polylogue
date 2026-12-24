@@ -53,11 +53,11 @@ fn run_q(w: &WriterArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
 fn run(r: &Reader<'_>, a: QueryRequest<'_>) -> Result<Value, Failure> {
     super::run(r, a).map(|answer| {
         let mut value = serde_json::to_value(&answer.value).unwrap();
-        value["outcome"] = json!(match answer.outcome {
-            Outcome::Rows => "rows",
-            Outcome::Empty => "empty",
-            Outcome::Incomplete => "incomplete",
-            Outcome::Measure => "measure",
+        value["outcome"] = json!(match &answer.value {
+            value if value.is_incomplete() => "incomplete",
+            value if value.is_empty() => "empty",
+            crate::protocol::query::Answer::Rows(_) => "rows",
+            _ => "measure",
         });
         value
     })
