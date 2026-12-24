@@ -967,7 +967,9 @@ fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
     w.writer.index_filled();
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
     let first = group(&w, &["first"]);
-    let blocker = group(&w, &["blocker"]);
+    // It has no session, so no summary of its own keeps the worker busy.
+    let document = super::documents::document("blocker", "no session", 1);
+    let blocker = super::documents::doc_batch("blocker", document);
     let more = batch(
         "more",
         Route::Live,
@@ -978,13 +980,15 @@ fn a_session_changed_in_the_batch_of_its_summaries_is_summarized_again() {
         )],
         &["first"],
     );
-    let bytes = w.archive.prepare_bytes([b'm'; 100].as_slice()).unwrap();
-    let more: Vec<_> = w
-        .commit_readings([(more, bytes)])
-        .unwrap()
-        .into_iter()
-        .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
-        .collect();
+    let stored = |reading: Batch, bytes: [u8; 100]| -> Vec<_> {
+        let bytes = w.archive.prepare_bytes(bytes.as_slice()).unwrap();
+        w.commit_readings([(reading, bytes)])
+            .unwrap()
+            .into_iter()
+            .map(|(_, parse)| PreparedBatch::new(parse, vec![]))
+            .collect()
+    };
+    let (blocker, more) = (stored(blocker, [b'b'; 100]), stored(more, [b'm'; 100]));
     let summary = w.writer.sender().pause_summary_for_test();
     for answer in w.writer.store_group(first).unwrap() {
         answer.unwrap();
