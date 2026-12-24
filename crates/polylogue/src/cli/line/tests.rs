@@ -692,3 +692,33 @@ fn annotation_lines_take_targets_from_standard_input() {
     assert!(input.selection.is_none());
     assert_eq!(input.steps[0].stdin.as_deref(), Some("lines"));
 }
+
+#[test]
+fn an_outside_table_is_read_from_standard_input_with_the_hash_of_its_program() {
+    let home = tempfile::tempdir().unwrap();
+    let program = home.path().join("score.py");
+    std::fs::write(&program, "print(1)\n").unwrap();
+    let words = [
+        "save",
+        "scores",
+        "--table",
+        "-",
+        "--program",
+        program.to_str().unwrap(),
+        "--input",
+        "result:orders",
+    ]
+    .map(str::to_owned);
+    let mut line = parse(&words, true).unwrap();
+    super::super::run_line::name_programs(&mut line).unwrap();
+    let mut input = std::io::Cursor::new(b"{\"score\":1}\n".as_slice());
+    super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
+    let hash = polylogue_model::BlobHash::of(b"print(1)\n");
+    assert_eq!(
+        line.steps[0].step,
+        serde_json::json!({
+            "verb": "save", "name": "scores", "table": "{\"score\":1}\n",
+            "program": format!("score.py@{hash}"), "input": ["result:orders"],
+        })
+    );
+}

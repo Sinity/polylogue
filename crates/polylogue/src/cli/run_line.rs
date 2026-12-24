@@ -209,7 +209,7 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
 }
 /// `--program FILE` of an outside table: the daemon gets the file's name and
 /// the hash of its content, never the file.
-fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
+pub(crate) fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
     for step in &mut parsed.steps {
         let Some(given) = step.step.get("program").and_then(Value::as_str) else {
             continue;
