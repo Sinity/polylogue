@@ -20,7 +20,6 @@ use crate::helpers::ConnExt;
 use polylogue_model::{Session, SessionKind, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the rows of one table of chain rows are.
@@ -366,23 +365,21 @@ impl ReplacedChain {
         compared: Option<Restated>,
         touched: &mut ChangedNames,
     ) -> Result<()> {
-        // Each reset inventories the rows it replaces, including statements
-        // and text written since an earlier reset in this unit. The final
-        // ownership comparison still starts from the first reset.
         let rows = match compared {
             Some(rows) => rows,
             None => Restated::of(tx, input_pk, chain)?,
         };
         Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
-        match touched.replaced.entry((input_pk, chain)) {
-            Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
-            Entry::Vacant(entry) => {
-                entry.insert(Self {
-                    rows,
-                    owners: Owners::read(tx, input_pk, chain)?,
-                });
-            }
-        }
+        let owners = Owners::read(tx, input_pk, chain)?;
+        let earlier = touched
+            .replaced
+            .insert((input_pk, chain), Self { rows, owners });
+        // Only a parse's first part starts it again, and a unit holds one
+        // parse of a chain.
+        debug_assert!(
+            earlier.is_none(),
+            "a chain's parse replaced twice in a unit"
+        );
         Ok(())
     }
 
