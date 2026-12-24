@@ -38,7 +38,6 @@ For a Claude Code sidechain whose first record has no UUID, give its session or 
 
 - `polylogue_store::fixture::arrivals::check` takes what parsers said (a `World` of inputs, their earlier contents and parses) and builds it once from empty, in its own order committed after each arrival, and in reverse committed once. A case about order asks for more (`Orders::Every` for all orders of a small world), one about restarts for a restart, and `Case::after` states what is shown when only some have arrived. For the rules of composition.
 - `polylogue_testkit::check` takes tools' files (`FileCase`) and gives them to the real engine whole, in reverse and cut in two, by any extra `Schedule`, and again from an empty index with the files gone. Archives that hold the same revisions must have the same index rows; one that stored a file in other pieces has other chains, and must show and find the same. A path that occurs again is the file saved with other contents. For parsers and capture.
-- `check` in the daemon's `query/tests/table.rs` takes an archive, built from files or a shared fixture, and query lines with the rows or the failure each gives, and reads every answer whole, in pages of every size and as a kept result.
 
 What a case cannot say stays a test of its own: how much work a step does, a transaction that fails, what a cursor held across a write reads.
 
@@ -61,7 +60,7 @@ These properties are required for every input; named tests identify existing cov
 - Rebuilding the index (catch-up from an empty index) gives the same replies, and keeps authored records and paid vectors (`a_deleted_index_keeps_authored_rows_and_vectors`).
 - An export imported into a fresh archive gives the same sessions, IDs and user state (`an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_state`, `read_to_bundle_import_round_trip_preserves_structured_values_and_unknown_tool_fields`).
 - The current revision of an authored record is a pure function of its revision links (`current_revisions`, `revision_standing`).
-- Budgeted pages concatenate to the whole read (`queries_inside_queries_give_their_rows`, `pages_of_every_size_concatenate_to_the_whole_answer`).
+- Budgeted pages concatenate to the whole read (`fused_pages_concatenate_to_the_whole_answer`, `pages_of_every_size_concatenate_to_the_whole_answer`).
 - Archived text renders inert in every format (`archived_html_and_dangerous_urls_stay_inert`, `archive_quotes_escape_roles_and_controls_without_changing_source`).
 - Writes between pages neither repeat nor skip rows, and a rebuild retires the cursor (`writes_between_pages_neither_refuse_nor_repeat_rows`).
 - Re-parsing the same bytes twice yields identical rows; the same query gives identical replies over CLI, socket, HTTP and MCP.

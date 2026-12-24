@@ -569,12 +569,13 @@ fn pages_continue_with_a_cursor_and_keep_their_now() {
     assert_eq!(detail["message"], "the cursor belongs to a different query");
 }
 
+mod combine;
 mod day;
 mod language;
 mod live;
+mod modes;
 mod morrow_examples;
 mod seen_by;
-mod table;
 mod unknowns;
 
 #[test]
