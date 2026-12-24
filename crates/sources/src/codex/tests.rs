@@ -1667,37 +1667,46 @@ fn an_older_fork_keeps_its_own_records_after_the_copy() {
             "content": [{"type": "output_text", "text": "Reported."}]}),
         ),
     ];
-    let step = run(&rollout(), &mut ParserState::default(), &jsonl(&records), 0).unwrap();
-    let messages = final_messages(std::slice::from_ref(&step));
-    let stated: Vec<_> = messages
-        .iter()
-        .map(|m| {
-            (
-                m.session.native().as_str(),
-                m.role,
-                polylogue_model::WrittenBy::of(m),
-            )
-        })
-        .collect();
-    assert_eq!(
-        stated,
-        [
-            (fork, Role::User, polylogue_model::WrittenBy::Human),
-            (fork, Role::Assistant, polylogue_model::WrittenBy::Model),
-            (THREAD, Role::User, polylogue_model::WrittenBy::Model),
-            (THREAD, Role::Assistant, polylogue_model::WrittenBy::Model),
-        ]
-    );
-    let fork_link = step
-        .output
-        .links
-        .iter()
-        .find(|link| link.copies_prefix)
-        .expect("fork relation");
-    assert_eq!(
-        fork_link.branch_point.as_ref().unwrap().native().as_str(),
-        "fc_spawn"
-    );
+    let input = jsonl(&records);
+    for whole in 0..records.len() {
+        // Read in two parts, with the state between them stored.
+        let cut = jsonl(&records[..whole]).len();
+        let mut state = ParserState::default();
+        let first = run(&rollout(), &mut state, &input[..cut], 0).unwrap();
+        let mut state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let second = run(&rollout(), &mut state, &input[cut..], cut as u64).unwrap();
+        let steps = [first, second];
+        let messages = final_messages(&steps);
+        let stated: Vec<_> = messages
+            .iter()
+            .map(|m| {
+                (
+                    m.session.native().as_str(),
+                    m.role,
+                    polylogue_model::WrittenBy::of(m),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stated,
+            [
+                (fork, Role::User, polylogue_model::WrittenBy::Human),
+                (fork, Role::Assistant, polylogue_model::WrittenBy::Model),
+                (THREAD, Role::User, polylogue_model::WrittenBy::Model),
+                (THREAD, Role::Assistant, polylogue_model::WrittenBy::Model),
+            ],
+            "cut after {whole} records"
+        );
+        let fork_link = steps
+            .iter()
+            .flat_map(|step| &step.output.links)
+            .find(|link| link.copies_prefix)
+            .expect("fork relation");
+        assert_eq!(
+            fork_link.branch_point.as_ref().unwrap().native().as_str(),
+            "fc_spawn"
+        );
+    }
 }
 
 /// A message item's role is one the Responses item format defines; one with

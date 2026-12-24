@@ -344,6 +344,13 @@ struct Call {
     completed: Option<ItemCompletion>,
 }
 
+/// The end of a copied history that its header does not state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UnstatedBoundary {
+    /// The message of the last spawn call the copy has held so far.
+    spawned: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ParserState {
     session: Option<Session>,
@@ -358,7 +365,7 @@ pub(crate) struct ParserState {
     /// whole record count. The copy then ends at the first prompt equal to
     /// the message of the last spawn call it holds: the fork's own prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unstated_boundary: Option<Option<String>>,
+    unstated_boundary: Option<UnstatedBoundary>,
     /// The last copied item, where the child branched.
     branch_point: Option<MessageId>,
     /// The running subagent threads whose `started` activity has stated a
@@ -572,7 +579,7 @@ impl Rollout {
             parser_state.unstated_boundary = p
                 .str("cli_version")
                 .is_none_or(states_whole_count)
-                .then_some(None);
+                .then(UnstatedBoundary::default);
         }
         // The thread this one branched from is its fork source. The header
         // states a plain fork; subsequent evidence can locate the branch
@@ -1591,7 +1598,7 @@ impl Rollout {
             parser_state.usage.start();
         }
         if Self::copied(parser_state, ordinal)
-            && let Some(spawned) = parser_state.unstated_boundary.as_mut()
+            && let Some(UnstatedBoundary { spawned }) = parser_state.unstated_boundary.as_mut()
         {
             let event_item = user_event.then(|| user_event_item(p));
             let prompt = event_item
