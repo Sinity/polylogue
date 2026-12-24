@@ -1375,7 +1375,8 @@ fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
     let text = |at: usize| values.get(at)?.as_str();
     match unit {
         Unit::Sessions => SessionId::parse(text(0)?).ok().map(ReadTarget::Session),
-        Unit::Messages => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
+        // An order is the message that gave it.
+        Unit::Messages | Unit::Orders => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
         Unit::Documents => DocumentId::parse(text(0)?).ok().map(ReadTarget::Document),
         Unit::Events => Some(ReadTarget::Event(text(0)?.to_owned())),
         // A slot is an annotation, so its row is read and withdrawn as one.
