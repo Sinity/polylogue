@@ -433,3 +433,51 @@ fn combined_words_give_each_row_its_snippet() {
         ],
     );
 }
+
+/// `kid` is in the archive, `gone` is only named by its link.
+#[test]
+fn a_link_to_an_absent_child_meets_no_condition_on_the_child() {
+    use polylogue_model::{LinkKind, Session, SessionId, SessionKind};
+    use polylogue_store::fixture::writer::{link, prompt_in};
+    let mut w = WriterArchive::new();
+    for child in ["claude-code:kid", "claude-code:gone"] {
+        w.links
+            .push(link(LinkKind::Spawn, "claude-code:top", child));
+    }
+    for id in ["claude-code:top", "claude-code:kid"] {
+        w.write_session(
+            Session::new(SessionId::parse(id).unwrap(), SessionKind::Main),
+            vec![prompt_in(id, &format!("{id}-p"), 1_000)],
+        );
+    }
+    let kid = || Cells(json!([{"child": "claude-code:kid"}]));
+    check(
+        &w,
+        &[
+            (
+                "session_links | group by child | sort by child",
+                Cells(json!([{"child": "claude-code:gone"}, {"child": "claude-code:kid"}])),
+            ),
+            (
+                "session_links where child:claude-code:kid | group by child",
+                kid(),
+            ),
+            // The condition reads the child session, which `gone` has not:
+            // unknown, so NOT leaves its link out too.
+            (
+                "session_links where NOT child:claude-code:kid | group by child",
+                Ids(&[]),
+            ),
+            // No session has this ID, so no row meets the condition and
+            // each link with a known child meets its NOT.
+            (
+                "session_links where child:claude-code:gone | group by child",
+                Ids(&[]),
+            ),
+            (
+                "session_links where NOT child:claude-code:gone | group by child",
+                kid(),
+            ),
+        ],
+    );
+}
