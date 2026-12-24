@@ -719,3 +719,38 @@ fn per_group_stages_read_the_rows_entering_them_once() {
         assert_eq!(scans, 1, "{text}: {steps:#?}");
     }
 }
+
+/// Few rows have an answer to a field, so a condition on one starts from
+/// the answers and finds their rows by ID, in a page and in a count.
+#[test]
+fn a_condition_on_a_field_starts_from_its_answers() {
+    let f = fixture();
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for text in [
+        "sessions where activity/primary:research",
+        "messages where activity/primary:known",
+        "orders where delegation/autonomy:low",
+        "orders where delegation/autonomy.why:disagree",
+        "orders where delegation/autonomy:known | count",
+    ] {
+        let selected = reader.prepare_query_selection(text, &options()).unwrap();
+        let program = selected.program();
+        let steps = plan(
+            &reader,
+            &program.statements.page(
+                &program.order,
+                program.params.len(),
+                None,
+                false,
+                crate::query::PageColumns::All,
+            ),
+        );
+        let by_id_from_the_answers = steps.windows(3).any(|step| {
+            step[0].ends_with("(id=?)")
+                && step[1].starts_with("LIST SUBQUERY")
+                && step[2] == "SEARCH ac USING PRIMARY KEY (field=?)"
+        });
+        assert!(by_id_from_the_answers, "{text}: {steps:#?}");
+    }
+}
