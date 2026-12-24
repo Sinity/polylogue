@@ -118,11 +118,14 @@ pub(crate) fn can_wait(now: i64) -> String {
     )
 }
 
+/// A column, and the SQL that computes it for a session key.
+type RowFact = (&'static str, fn(&str) -> String);
+
 /// The columns of `session_triage` that follow from a session's own rows,
 /// each with the SQL that computes it for a session key: the summary
 /// stores these values, and a read of a session whose summary is not
 /// current computes them.
-pub(crate) const ROW_FACTS: [(&str, fn(&str) -> String); 4] = [
+pub(crate) const ROW_FACTS: [RowFact; 4] = [
     ("unanswered_prompt", |session_pk| {
         format!(
             "coalesce((SELECT m.written_by='human' AND coalesce(m.prompt_kind,'prose')<>'command' FROM message m WHERE {} ORDER BY m.session_order DESC,m.id DESC LIMIT 1),0)",
