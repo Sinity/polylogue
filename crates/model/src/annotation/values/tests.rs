@@ -363,6 +363,10 @@ fn kind_shapes_decode_declared_and_refuse_malformed() {
                 value: Json::Bool(true),
                 rationale: None,
             })),
+            K::Run => Value::Run(Box::new(Run {
+                text: "Read each order to its end".into(),
+                fields: vec!["order/end".into()],
+            })),
             K::Study => Value::Study(Box::new(Study {
                 question: "What moves the tide gauge?".into(),
                 answer_shape: None,

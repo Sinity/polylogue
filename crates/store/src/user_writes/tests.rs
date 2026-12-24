@@ -28,6 +28,7 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
     let kept = crate::fixture::authored::operator_request(
         "kept".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some("example".into()),
             query: "sessions".into(),
             rows_json: "{\"unit\":\"sessions\",\"columns\":[],\"rows\":[]}".into(),
@@ -40,6 +41,7 @@ fn search_requests_with_resolved_content_hashes_conflict_without_changing_data()
     let saved = crate::fixture::authored::operator_request(
         "saved".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some("example".into()),
             query: "sessions".into(),
             denominator: None,
@@ -129,6 +131,7 @@ fn a_kept_body_later_preparations_cannot_decode_is_refused_without_recording_a_r
         let request = crate::fixture::authored::operator_request(
             id.into(),
             UserWrite::Save(Box::new(polylogue_model::user::Save {
+                origin: None,
                 name: None,
                 query: "sessions".into(),
                 rows_json: rows_json.into(),
@@ -158,6 +161,7 @@ fn a_kept_body_later_preparations_cannot_decode_is_refused_without_recording_a_r
     let saved = crate::fixture::authored::operator_request(
         "saved-after-refusal".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some("after".into()),
             query: "sessions".into(),
             denominator: None,
@@ -356,6 +360,7 @@ fn save_selection_rolls_back_every_effect_when_the_kept_insert_fails() {
     let request = crate::fixture::authored::operator_request(
         "atomic-save".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             outcomes: Some(polylogue_model::user::SaveReport {
                 saved: None,
                 request: "forged-request".into(),

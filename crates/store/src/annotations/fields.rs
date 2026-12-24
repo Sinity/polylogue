@@ -465,7 +465,67 @@ pub struct GivenAnswer {
     pub value: polylogue_model::Json,
 }
 
+/// How many rows of a population one author has answered for one field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorCoverage {
+    pub author: String,
+    pub answered: u64,
+    pub cannot_say: u64,
+    /// Answers to an earlier wording, which no longer count.
+    pub earlier: u64,
+}
+
+/// How far a population is answered for one field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldCoverage {
+    pub field: String,
+    /// Rows with an answer of any author, `cannot say` included.
+    pub rows: u64,
+    pub authors: Vec<AuthorCoverage>,
+}
+
 impl crate::Reader<'_> {
+    /// How far `targets` are answered for each of `fields`, by author.
+    pub fn coverage(&self, fields: &[String], targets: &[Reference]) -> Result<Vec<FieldCoverage>> {
+        let conn = self.conn()?;
+        let targets = serde_json::to_string(targets)?;
+        let mut by_author = conn.prepare_cached(
+            "SELECT c.author, count(DISTINCT CASE WHEN c.state='answer' THEN c.target END),
+                    count(DISTINCT CASE WHEN c.state='abstained' THEN c.target END),
+                    count(DISTINCT CASE WHEN c.state='earlier' THEN c.target END)
+             FROM json_each(?2) t CROSS JOIN authored.value_cell c
+               ON c.field=?1 AND c.target=t.value
+             GROUP BY c.author ORDER BY c.author",
+        )?;
+        let mut rows = conn.prepare_cached(
+            "SELECT count(DISTINCT t.value) FROM json_each(?2) t WHERE EXISTS(
+               SELECT 1 FROM authored.value_cell c
+               WHERE c.field=?1 AND c.target=t.value AND c.state<>'earlier')",
+        )?;
+        fields
+            .iter()
+            .map(|field| {
+                self.check()?;
+                Ok(FieldCoverage {
+                    field: field.clone(),
+                    rows: rows
+                        .query_row(params![field, targets], |row| row.get::<_, i64>(0))?
+                        .unsigned_abs(),
+                    authors: by_author
+                        .query_map(params![field, targets], |row| {
+                            Ok(AuthorCoverage {
+                                author: row.get(0)?,
+                                answered: row.get::<_, i64>(1)?.unsigned_abs(),
+                                cannot_say: row.get::<_, i64>(2)?.unsigned_abs(),
+                                earlier: row.get::<_, i64>(3)?.unsigned_abs(),
+                            })
+                        })?
+                        .collect::<rusqlite::Result<_>>()?,
+                })
+            })
+            .collect()
+    }
+
     /// The current wording of a field: the stored one, else the one the
     /// program ships.
     pub fn field(&self, name: &str) -> Result<Option<Field>> {

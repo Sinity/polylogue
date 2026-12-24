@@ -39,6 +39,28 @@ impl Compiler<'_> {
     }
 }
 
+impl Compiler<'_> {
+    /// `in:result:ID`: the row's identity is one the result kept.
+    pub(super) fn kept_rows(&mut self, result: &str, scope: &RowContext) -> String {
+        let id = self.text_param(result);
+        let terms = units::spec(scope.unit).identity;
+        let row: Vec<String> = terms.iter().map(|term| scope.a.expand(term)).collect();
+        let kept: Vec<String> = (0..terms.len())
+            .map(|index| {
+                format!(
+                    "pl_saved_identity(k.identity_json, {index}, {})",
+                    terms.len()
+                )
+            })
+            .collect();
+        format!(
+            "({}) IN (SELECT {} FROM authored.saved_result_row k WHERE k.result={id} AND k.part='rows')",
+            row.join(", "),
+            kept.join(", ")
+        )
+    }
+}
+
 /// A query whose source is a saved result (`result:<id>`, `.rows` or
 /// `.matches`): its stored values, read as they were kept, never re-run.
 /// Only stages may follow.

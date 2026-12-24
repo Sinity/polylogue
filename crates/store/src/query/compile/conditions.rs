@@ -85,6 +85,7 @@ impl<'a> Compiler<'a> {
                 )?,
                 Filter::SessionWord { word, span } => self.reference_word(word, scope, *span)?,
                 Filter::Session { id, span } => self.session_ref(id, scope, *span)?,
+                Filter::Kept { result, .. } => self.kept_rows(result, scope),
                 Filter::Rows { reference, span } => {
                     self.reference_membership(reference, scope, *span)?
                 }

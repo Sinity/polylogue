@@ -100,6 +100,9 @@ pub struct SavedResult {
     pub ran_at: Timestamp,
     pub read_position: String,
     pub rows_json: String,
+    /// Of a table made outside; its `query` is then empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::saved_result::Origin>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeliveryEvent {

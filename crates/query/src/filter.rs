@@ -46,6 +46,9 @@ pub struct Binder<'a> {
     pub saved_results: &'a std::collections::BTreeMap<String, crate::SavedResultSource>,
 }
 
+/// How a condition names the rows of a saved result.
+pub(crate) const IN_RESULT: &str = "in:result:";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Filter {
     /// Every condition holds. Search words directly inside one `All`
@@ -69,6 +72,11 @@ pub enum Filter {
     /// A reference to rows by their natural key (`block:…`, `message:a..b`).
     Rows {
         reference: Box<polylogue_model::Reference>,
+        span: Span,
+    },
+    /// `in:result:ID`: the rows a saved result kept, by their identity.
+    Kept {
+        result: String,
         span: Span,
     },
     /// A condition on a field of a related unit (`session.repo:x`).
@@ -685,10 +693,36 @@ impl Binder<'_> {
         }
     }
 
+    /// The rows a saved result kept, when they are rows of this unit.
+    fn kept(&self, result: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
+        let source = self
+            .saved_results
+            .get(result)
+            .ok_or_else(|| QueryError::Unavailable {
+                reason: format!("saved result {result:?} is unavailable"),
+            })?;
+        let rows = matches!(source.shape, None | Some(crate::Shape::Rows));
+        if !rows || !source.row_identity || source.unit != unit.name() {
+            let holds = if rows && source.row_identity {
+                source.unit.as_str()
+            } else {
+                "values that are no rows of a unit"
+            };
+            return Err(QueryError::Invalid {
+                message: format!("result:{result} holds {holds}, not {}", unit.name()),
+                position: span.start,
+            });
+        }
+        Ok(Filter::Kept {
+            result: result.to_owned(),
+            span,
+        })
+    }
+
     /// Bind a lexer-classified reference without treating its kind as a field.
     fn reference(&self, text: &str, unit: Unit, span: Span) -> Result<Filter, QueryError> {
-        if text.starts_with("in:result:") {
-            return Err(not_built("in:result: conditions"));
+        if let Some(result) = text.strip_prefix(IN_RESULT) {
+            return self.kept(result, unit, span);
         }
         if text.starts_with('@') {
             return Err(QueryError::Invalid {

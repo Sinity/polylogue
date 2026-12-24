@@ -92,3 +92,38 @@ A saved query keeps the type and units of the fields it names. If a field gets a
 `measure agreement` compares answers with a reference judge ([measures.md](measures.md#rankings-and-agreement)).
 
 The table `value_cell` in `authored.db` holds the current answers by field and row. It is the lookup queries read, derived from the annotations and written in the same transaction.
+
+## Runs
+
+A run is one time that work was done over a set of rows: which rows, and which fields it answers. Several agents and days can go into one run.
+
+```bash
+polylogue 'orders where repo:morrow | sample 300 seed 7' save order-sample --all
+polylogue study:morrow/orders note 'Read each order to its last message' --as run --population result:order-sample --fields order/end,order/landed
+polylogue result:order-sample sheet --fields order/end,order/landed --part 1/3
+```
+
+- **`--population`** is one saved result, which stays the same, or a saved query, which follows its rows.
+- **`--fields`** are the fields the run answers. A run without fields records work of another kind, such as a measurement.
+- **`--derived-from`** links the method it follows, a `method` annotation.
+- **Coverage** is computed when the study is read or briefed: how many of the rows are answered for each field, and by whom, with what they could not say. A half-finished run says so. When the rows cannot be read, the outline gives the reason instead of a figure.
+
+A run is an annotation of kind `run`, about its population and in the scope of its study.
+
+## Work done outside
+
+A Python script or a notebook reads a kept result and gives values or a table back. The archive is never copied.
+
+```bash
+polylogue result:order-sample read --format jsonl
+polylogue save order-clusters --table - --program ./cluster.py --input result:order-sample
+polylogue 'orders | join (result:order-clusters) on id = id | group by match.cluster | agg count(), sum(cost)'
+```
+
+- **Values** about rows go through `fill`.
+- **A table** goes through `save NAME --table -`: JSON lines from standard input, one object per row. A column holds one type; the line that breaks this is named and nothing is kept.
+- **`target`** in every line names the session, message, document, block or tool call the line is about. The table is then also a set of those rows: `in:result:order-clusters` selects them, and `id` is added for joining when the lines have none.
+- **`--program`** names the program by its file name and the BLAKE3 hash of its content. The command line computes the hash; over MCP give `NAME@HASH`. The file itself is not stored.
+- **`--input`** are the results, queries or query runs it read.
+
+`polylogue 'results where program:cluster.py' --fields id,program_hash,inputs,read_position` traces a table to the program, its input and the position of the archive it was kept at. The same fields of the input give the position its rows were read at. Whether the program gives the same table again is not known to Polylogue.

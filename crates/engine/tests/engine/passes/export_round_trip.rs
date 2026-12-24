@@ -326,6 +326,7 @@ fn an_export_imported_into_a_fresh_archive_gives_the_same_sessions_ids_and_user_
         machine: None,
     });
     write(UserWrite::Save(Box::new(polylogue_model::user::Save {
+        origin: None,
         name: Some("kept".into()),
         query: "sessions".into(),
         rows_json: "{\"unit\":\"sessions\",\"columns\":[],\"rows\":[]}".into(),

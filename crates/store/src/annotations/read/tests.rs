@@ -304,6 +304,7 @@ fn kept_result_retries_ignore_resolved_rows_and_time_but_preserve_intent() {
     let request = crate::fixture::authored::operator_request(
         "kept#source.matches".into(),
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some("before".into()),
             query: "annotations".into(),
             rows_json: "{\"unit\":\"annotations\",\"columns\":[],\"rows\":[]}".into(),
@@ -381,6 +382,7 @@ fn resolved_saved_revisions_repeat_but_explicit_revisions_conflict() {
         crate::fixture::authored::operator_request(
             id.into(),
             UserWrite::Save(Box::new(polylogue_model::user::Save {
+                origin: None,
                 name: Some("everything".into()),
                 query: text.into(),
                 denominator: None,
@@ -815,6 +817,7 @@ fn every_annotation_kind_round_trips_with_its_links() {
             K::Highlight => vec![link(L::About, "span:message:codex:message#b=0-4")],
             K::Judgment => vec![link(L::About, "annotation:note@note")],
             K::Comparison => vec![link(L::About, "session:codex:other"), session],
+            K::Run => vec![link(L::About, "result:kept")],
             K::Memory => vec![link(L::Scope, "page:project")],
             K::Slot => vec![link(L::SlotOf, "page:project")],
             K::Member => vec![session, link(L::MemberOf, "page:project")],

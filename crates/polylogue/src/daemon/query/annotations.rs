@@ -98,6 +98,20 @@ pub(crate) fn standings(
     Ok(found)
 }
 
+/// The rows a query or saved result selects, each once, as answers name them.
+pub(crate) fn rows_of(
+    reader: &Reader<'_>,
+    text: &str,
+    context: &std::sync::Arc<polylogue_reading::operation::Context>,
+) -> Result<Vec<polylogue_model::Reference>, crate::daemon::Failure> {
+    let ask = QueryRequest::new(text, std::sync::Arc::clone(context));
+    let options = super::execution_options(reader, &ask, 0)?;
+    let prepared = reader.prepare_query_selection(text, &options)?;
+    reader
+        .query_references(prepared.program())?
+        .ok_or_else(|| crate::daemon::Failure::bad_request(format!("{text} has no rows of a unit")))
+}
+
 /// Every row `annotations where CONDITIONS` selects, in one pass.
 fn visit(
     reader: &Reader<'_>,

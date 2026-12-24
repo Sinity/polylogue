@@ -94,6 +94,11 @@ pub fn examples() -> Vec<(K, Option<&'static str>, Option<Json>)> {
             Some("morrow/tides"),
             Some(serde_json::json!({"question":"What moves the tide gauge?"})),
         ),
+        (
+            K::Run,
+            None,
+            Some(serde_json::json!({"text":"Read each order to its end","fields":["order/end"]})),
+        ),
         (K::Withdrawal, None, None),
         (K::Hidden, None, Some(Json::String("duplicate".into()))),
         (

@@ -81,6 +81,7 @@ impl Store {
             request: crate::fixture::authored::operator_request(
                 "kept".into(),
                 UserWrite::Save(Box::new(polylogue_model::user::Save {
+                    origin: None,
                     name: Some("focus".into()),
                     query: text.into(),
                     denominator: Some(denominator.into()),

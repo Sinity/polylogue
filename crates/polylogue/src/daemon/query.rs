@@ -1086,7 +1086,9 @@ fn read_page(
 
 /// What one read transaction read: the index instance and the
 /// counters, scoped to the current index.
-fn read_position(reader: &Reader<'_>) -> Result<crate::protocol::query::Position, Failure> {
+pub(crate) fn read_position(
+    reader: &Reader<'_>,
+) -> Result<crate::protocol::query::Position, Failure> {
     let position = reader.read_position()?;
     let counter = |value: i64| {
         u64::try_from(value).map_err(|error| {
