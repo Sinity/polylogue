@@ -3945,7 +3945,7 @@ fn the_final_signed_wire_includes_backward_row_numbers_and_control_escapes() {
             index_instance: "test".into(),
         };
         pager
-            .finish_records(ReadFooter::default(), |place, direction| {
+            .finish_records(ReadFooter::default(), Some(upper), |place, direction| {
                 Ok(ready(
                     json!({"cursor":seal.seal(b"reading-test",&(place,direction))}),
                 ))

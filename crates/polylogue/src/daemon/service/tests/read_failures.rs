@@ -27,6 +27,11 @@ fn stale_cursor_failures_suggest_rerun() {
             "messages where words >= 5 | sort by id",
             View::Transcript,
         ),
+        (
+            "rewritten session in a row",
+            "messages | sort by id",
+            View::Transcript,
+        ),
         ("changed links", "session:claude-code:s1", View::Tree),
     ] {
         let daemon =
@@ -52,7 +57,7 @@ fn stale_cursor_failures_suggest_rerun() {
         let page = crate::test_answers::read(response);
         let cursor = page.document.footer.next.expect(case).request;
         match case {
-            "rewritten session" => replace(
+            "rewritten session" | "rewritten session in a row" => replace(
                 &daemon,
                 user("u1", "the question was rewritten after its first page"),
             ),

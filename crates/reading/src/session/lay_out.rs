@@ -47,12 +47,6 @@ pub(super) fn lead_items(
             }),
         },
     }];
-    if let Some(text) = layout_facts::annotation_notice(options) {
-        out.push(ReadItem {
-            source: Source::record(target),
-            kind: ItemKind::Text { text },
-        });
-    }
     let source = Source::record(target);
     for issue in composed.issues.iter().filter(|_| options.inherited()) {
         out.push(ReadItem {

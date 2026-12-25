@@ -1,41 +1,37 @@
 //! Bind the indexed transcript walk to the shared pager. A layout item can
 //! cite a different source than the entry that owns its place in the walk.
-use super::bind::{seen_marks, session_read};
+use super::bind::seen_marks;
 use super::entries::PageEntry;
 use super::{SessionReading, still_wanted};
-use crate::{Error, ReadRequest, ReadServices};
+use crate::{
+    Error, ReadRequest, ReadServices,
+    rows::{Places, Step},
+};
 use polylogue_model::read::*;
 use polylogue_render::pager::{Frame, PageBuilder, PagerPush};
 use polylogue_store::Reader;
 use polylogue_store::read::limit::ReadLimit;
 use std::sync::Arc;
 
-fn locator(entry: &PageEntry) -> SelectionLocator {
-    let kind = match entry.entry.key {
-        EntryKey::Message { .. } => ReadRecordKind::Message,
-        EntryKey::Event { .. } => ReadRecordKind::Event,
-    };
-    SelectionLocator {
-        row: entry.part as u64,
-        record: ReadRecordLocator {
-            kind,
-            ordinal: entry.seq as u64,
+fn record(entry: &PageEntry) -> ReadRecordLocator {
+    ReadRecordLocator {
+        kind: match entry.entry.key {
+            EntryKey::Message { .. } => ReadRecordKind::Message,
+            EntryKey::Event { .. } => ReadRecordKind::Event,
         },
+        ordinal: entry.seq as u64,
     }
 }
 
-fn opening(index: usize) -> SelectionLocator {
-    SelectionLocator {
-        row: 0,
-        record: ReadRecordLocator {
-            kind: ReadRecordKind::Presentation,
-            ordinal: index as u64,
-        },
+fn opening(index: usize) -> ReadRecordLocator {
+    ReadRecordLocator {
+        kind: ReadRecordKind::Presentation,
+        ordinal: index as u64,
     }
 }
 
 impl SessionReading {
-    fn position(&self, entry: &PageEntry, inside: Option<ItemPlace>) -> PagePosition {
+    fn position(&self, entry: &PageEntry) -> PagePosition {
         let owner = &self.composed.parts[entry.part].session;
         let occurrence = self.composed.parts[..entry.part]
             .iter()
@@ -45,7 +41,7 @@ impl SessionReading {
             owner: owner.clone(),
             occurrence,
             key: entry.entry.key.clone(),
-            inside,
+            inside: None,
         }
     }
 
@@ -72,6 +68,127 @@ impl SessionReading {
             "the entry's placement changed since this page was issued",
         ))
     }
+
+    /// Offer the reading to a page in either direction, from `within` it
+    /// when the page resumes there; false once the page is full. A reading
+    /// of one session and each row of several are placed by this one walk.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn place(
+        &self,
+        reader: &Reader<'_>,
+        services: &impl ReadServices,
+        operation: &crate::operation::Context,
+        shown: &super::ShownEntries<'_, '_>,
+        (within, direction): (Option<&PagePosition>, ReadDirection),
+        pager: &mut PageBuilder,
+        places: &mut Places,
+    ) -> Result<bool, Error> {
+        let backwards = direction == ReadDirection::Before;
+        let mut from = if backwards {
+            (usize::MAX, usize::MAX)
+        } else {
+            shown.start()
+        };
+        let mut lead = 0..self.lead.len();
+        match within {
+            None => (),
+            Some(PagePosition::Opening { place }) => {
+                let at = place.selection.record.ordinal as usize;
+                if at >= lead.end
+                    || opening(at) != place.selection.record
+                    || direction == ReadDirection::Past
+                {
+                    return Err(Error::stale_cursor("the opening line no longer exists"));
+                }
+                if backwards {
+                    lead.end = at + 1;
+                } else {
+                    lead.start = at;
+                }
+            }
+            Some(PagePosition::Entry {
+                owner,
+                occurrence,
+                key,
+                inside,
+            }) => {
+                from = self.locate(reader, owner, *occurrence, key)?;
+                if !backwards {
+                    lead.end = 0;
+                }
+                if inside.is_some()
+                    && shown
+                        .first_at(from)?
+                        .is_none_or(|entry| entry.place() != from)
+                {
+                    return Err(Error::stale_cursor("the entry is no longer shown"));
+                }
+                if direction == ReadDirection::Past || (backwards && inside.is_some()) {
+                    from.1 += 1;
+                }
+            }
+            Some(_) => {
+                return Err(Error::invalid_query(
+                    "the cursor does not name a transcript entry",
+                ));
+            }
+        }
+        let open = |pager: &mut PageBuilder, places: &mut Places| {
+            let mut lines = lead.clone();
+            while let Some(i) = if backwards {
+                lines.next_back()
+            } else {
+                lines.next()
+            } {
+                let at = places.at(0, opening(i));
+                places.steps.push(Step {
+                    at,
+                    entry: None,
+                    payload: false,
+                    position: PagePosition::Opening {
+                        place: ItemPlace::start(at),
+                    },
+                });
+                if pager.push_entry(at, None, vec![self.lead[i].clone()])? == PagerPush::Full {
+                    return Ok::<_, Error>(false);
+                }
+            }
+            Ok(true)
+        };
+        if !backwards && !open(pager, places)? {
+            return Ok(false);
+        }
+        let mut cache = None;
+        let mut keep = true;
+        let visit = |entry: &PageEntry| {
+            still_wanted(reader)?;
+            let at = places.at(entry.part as u64, record(entry));
+            places.steps.push(Step {
+                at,
+                entry: Some(entry.clone()),
+                payload: false,
+                position: self.position(entry),
+            });
+            let cost = shown.cost(&entry.entry);
+            keep = pager.accepts_entry(at, cost);
+            if keep {
+                let laid =
+                    self.lay_out(reader, services, shown, entry, operation, &mut cache, false)?;
+                if let Some(step) = places.steps.last_mut() {
+                    step.payload = laid.has_payload;
+                }
+                keep = pager.push_entry(at, Some(cost), laid.items)? != PagerPush::Full;
+            }
+            Ok(keep)
+        };
+        if backwards {
+            shown.walk_back(from, visit)?;
+            Ok(keep && open(pager, places)?)
+        } else {
+            shown.walk(from, visit)?;
+            Ok(keep)
+        }
+    }
 }
 
 pub(super) fn page(
@@ -80,6 +197,7 @@ pub(super) fn page(
     original: &ReadRequest,
     operation: &Arc<crate::operation::Context>,
     reading: &SessionReading,
+    header: ReadHeader,
     (opened, key): (Option<&PageCursor>, &CursorSeal),
 ) -> Result<(ReadPage, Vec<polylogue_model::user::SeenMark>), Error> {
     ReadLimit::set_stage("read message selection");
@@ -87,7 +205,7 @@ pub(super) fn page(
     let request = &reading.request;
     let continuation = &reading.continuation;
     let composed = &reading.composed;
-    let versions = PageCursor::version(&composed.versions(reader)?);
+    let versions = reading.versions(reader)?;
     if opened.is_some_and(|opened| opened.rewritten(&versions)) {
         return Err(Error::stale_cursor(
             "this session or one of its linked sessions changed since this page was issued",
@@ -97,58 +215,6 @@ pub(super) fn page(
     let shown = reading.shown(reader)?;
     let direction = opened.map_or(ReadDirection::After, |cursor| cursor.direction);
     let backwards = direction == ReadDirection::Before;
-    let mut from = shown.start();
-    let mut lead = 0..reading.lead.len();
-    let mut inside = None;
-    match opened.map(|cursor| &cursor.position) {
-        None => (),
-        Some(PagePosition::Opening { place }) => {
-            let at = place.selection.record.ordinal as usize;
-            if at >= reading.lead.len()
-                || opening(at) != place.selection
-                || direction == ReadDirection::Past
-            {
-                return Err(Error::stale_cursor("the opening line no longer exists"));
-            }
-            inside = Some(*place);
-            if backwards {
-                lead.end = at + 1;
-            } else {
-                lead.start = at;
-            }
-        }
-        Some(PagePosition::Entry {
-            owner,
-            occurrence,
-            key,
-            inside: resume,
-        }) => {
-            from = reading.locate(reader, owner, *occurrence, key)?;
-            if !backwards {
-                lead.end = 0;
-            }
-            if let Some(place) = resume {
-                let entry = shown
-                    .first_at(from)?
-                    .filter(|entry| entry.place() == from)
-                    .ok_or_else(|| Error::stale_cursor("the entry is no longer shown"))?;
-                // The sealed key and occurrence select the enclosing part.
-                // Its transient vector index can change when another part grows.
-                inside = Some(ItemPlace {
-                    selection: locator(&entry),
-                    ..*place
-                });
-            }
-            if direction == ReadDirection::Past || (backwards && inside.is_some()) {
-                from.1 += 1;
-            }
-        }
-        _ => {
-            return Err(Error::invalid_query(
-                "the cursor does not name a transcript entry",
-            ));
-        }
-    }
     let snapshot = ReadPageSnapshot {
         selection: SelectionKey::address(&reading.addressed).map_err(Error::internal)?,
         execution: None,
@@ -160,70 +226,30 @@ pub(super) fn page(
     let mut pager = PageBuilder::new(
         Frame {
             format,
-            header: reading.header.clone(),
+            header,
             snapshot,
         },
         limits,
         direction,
-        inside,
+        opened.and_then(|cursor| cursor.position.inside()),
         ReadFraming::Address {
             reference: original.target.clone(),
         },
     )?;
-    let opening_lines = |pager: &mut PageBuilder| -> Result<bool, Error> {
-        let mut indices = lead.clone();
-        while let Some(i) = if backwards {
-            indices.next_back()
-        } else {
-            indices.next()
-        } {
-            if pager.push_entry(opening(i), None, vec![reading.lead[i].clone()])? == PagerPush::Full
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
-    let mut entries = Vec::new();
-    let mut decorations_only = Vec::new();
-    let mut after = None;
-    let mut cache = None;
-    if backwards || opening_lines(&mut pager)? {
-        let mut stopped = false;
-        let mut visit = |entry: &PageEntry| {
-            still_wanted(reader)?;
-            let cost = shown.cost(&entry.entry);
-            if !pager.accepts_entry(cost) {
-                after = Some(reading.position(entry, None));
-                stopped = true;
-                return Ok(false);
-            }
-            let laid = reading.lay_out(
-                reader, services, &shown, entry, operation, &mut cache, false,
-            )?;
-            if !laid.items.is_empty() {
-                if !laid.has_payload {
-                    decorations_only.push(locator(entry));
-                }
-                entries.push(entry.clone());
-            }
-            stopped = pager.push_entry(locator(entry), Some(cost), laid.items)? == PagerPush::Full;
-            Ok(!stopped)
-        };
-        if backwards {
-            shown.walk_back(from, &mut visit)?;
-            if !stopped {
-                opening_lines(&mut pager)?;
-            }
-            entries.reverse();
-        } else {
-            shown.walk(from, visit)?;
-        }
-    }
+    let mut places = Places::default();
+    reading.place(
+        reader,
+        services,
+        operation,
+        &shown,
+        (opened.map(|cursor| &cursor.position), direction),
+        &mut pager,
+        &mut places,
+    )?;
     still_wanted(reader)?;
     let call = |position, direction| {
         let cursor = PageCursor {
-            session_read: session_read(request).cloned(),
+            session_read: reading.accepted_start().cloned(),
             target: continuation.target.clone(),
             digest: digest.clone(),
             alternates: request.alternates.clone(),
@@ -233,21 +259,11 @@ pub(super) fn page(
         };
         crate::next_call(services, continuation, cursor.seal(key), operation)
     };
-    let entry_at = |place: ItemPlace| {
-        entries
-            .iter()
-            .find(|entry| locator(entry) == place.selection)
-    };
-    let position = |place: ItemPlace| {
-        if place.selection.record.kind == ReadRecordKind::Presentation {
-            PagePosition::Opening { place }
-        } else {
-            let entry = entry_at(place).expect("a packed item came from the indexed walk");
-            reading.position(
-                entry,
-                (place.item != 0 || place.character != 0).then_some(place),
-            )
-        }
+    let entry_at = |place: ItemPlace| places.step(&place).and_then(|step| step.entry.as_ref());
+    let position = |place| {
+        places
+            .within(&place)
+            .expect("a packed item came from the indexed walk")
     };
     // Several fragment candidates can share a single indexed lower bound.
     let mut ranked = None;
@@ -287,15 +303,16 @@ pub(super) fn page(
         let next = if backwards {
             opened.map(|cursor| cursor.position.clone())
         } else {
-            interval.more.map(position).or_else(|| after.clone())
+            interval.more.map(position)
         }
         .map(|p| call(p, ReadDirection::After))
         .transpose()?;
         let follow = if next.is_none() {
             interval
                 .last
-                .and_then(entry_at)
-                .map(|entry| call(reading.position(entry, None), ReadDirection::Past))
+                .and_then(|place| places.step(&place))
+                .filter(|step| step.entry.is_some())
+                .map(|step| call(step.position.clone(), ReadDirection::Past))
                 .transpose()?
         } else {
             None
@@ -318,9 +335,15 @@ pub(super) fn page(
     // Only entries with a surviving payload that reaches their upper edge
     // are eligible for a display acknowledgement. A forward suffix can
     // complete an entry. A backward prefix ending inside it cannot.
-    entries.retain(|entry| {
-        interval.completed.contains(&locator(entry)) && !decorations_only.contains(&locator(entry))
-    });
+    let mut entries: Vec<PageEntry> = places
+        .steps
+        .iter()
+        .filter(|step| step.payload && interval.completed.contains(&step.at))
+        .filter_map(|step| step.entry.clone())
+        .collect();
+    if backwards {
+        entries.reverse();
+    }
     let marks = seen_marks(
         reader,
         composed,

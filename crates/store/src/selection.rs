@@ -794,7 +794,17 @@ impl Reader<'_> {
             })
         };
         if !matches!(cells, Cells::Capture) || !program.needs_enrichment() {
-            return self.visit_page(program, after, None, reverse, -1, |row| emit(row, None));
+            // A reading starts at the hit its session's listing shows.
+            let hits = matches!(cells, Cells::Read) && program.unit == Unit::Sessions;
+            return self.visit_page(program, after, None, reverse, -1, |mut row| {
+                let hit = if hits {
+                    crate::query::execute::snippets(self, program, std::slice::from_mut(&mut row))?
+                        .remove(&0)
+                } else {
+                    None
+                };
+                emit(row, hit)
+            });
         }
         let mut batch = Vec::new();
         let mut flush = |rows: &mut Vec<Value>| {
