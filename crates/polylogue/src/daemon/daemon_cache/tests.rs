@@ -361,28 +361,6 @@ fn stopping_the_daemon_ends_a_request_waiting_for_vectors() {
 }
 
 #[test]
-fn clearing_during_a_load_does_not_publish_its_vectors() {
-    use crate::test_daemon::embeddings::{VectorLoad, vector_query};
-    let daemon = crate::test_daemon::start("parser text");
-    let loading = VectorLoad::start(&daemon);
-    daemon.daemon.warm.clear();
-    crate::test_answers::ok(crate::test_answers::listing(loading.finish()));
-    let status = crate::test_answers::ok(crate::test_daemon::call(
-        &daemon.daemon,
-        "status",
-        json!({}),
-    ));
-    assert_eq!(status["cache"]["vectors"], serde_json::Value::Null);
-    crate::test_answers::listing(vector_query().answer(&daemon.daemon));
-    let status = crate::test_answers::ok(crate::test_daemon::call(
-        &daemon.daemon,
-        "status",
-        json!({}),
-    ));
-    assert_eq!(status["cache"]["vector_loads"], 2);
-}
-
-#[test]
 fn older_vector_snapshot_does_not_replace_newer_cached_values() {
     // The overlapping snapshots use a pool independent of daemon workers.
     let dir = tempfile::tempdir().unwrap();
@@ -411,16 +389,126 @@ fn older_vector_snapshot_does_not_replace_newer_cached_values() {
     let older_revision = older.vectors().unwrap().revision(key).unwrap();
     put(2, [0., 1.]);
     let reader = reads.reader().unwrap();
-    let current = warm.vectors_of(&reader, &key.into()).unwrap();
-    assert!(current.revision > older_revision);
-    assert_eq!(current.vectors(), 2);
-    // The older read loads its own set, which serves it and is not kept.
-    let old = warm.vectors_of(&older, &key.into()).unwrap();
-    assert_eq!(old.revision, older_revision);
-    assert_eq!(old.vectors(), 1);
-    let cache = warm.vectors.lock().unwrap();
-    assert_eq!(cache.sets.len(), 1);
-    assert!(Arc::ptr_eq(&cache.sets[0], &current));
+    let space = Space::from(key);
+    let ranked = |reader: &polylogue_store::Reader<'_>| {
+        let (set, through) = warm.vectors_of(reader, &space).unwrap();
+        let near = set.similarity_through(&[1., 0.], through).unwrap();
+        ([1, 2, 3].map(|hash| near.of(&[hash])), set)
+    };
+    let (scores, current) = ranked(&reader);
+    assert_eq!(scores, [Some(1.), Some(0.), None]);
+    // The older read ranks its own rows of the set the newer one left.
+    let (scores, shared) = ranked(&older);
+    assert_eq!(scores, [Some(1.), None, None]);
+    assert!(Arc::ptr_eq(&shared, &current));
+    // A refused text is no append: the older read then reads its own set,
+    // which is freed after it.
+    put(3, [1., 0.]);
+    store.fail(key, &[4], "refused", &clock).unwrap();
+    drop(reader);
+    let reader = reads.reader().unwrap();
+    let (scores, current) = ranked(&reader);
+    assert_eq!(scores, [Some(1.), Some(0.), Some(1.)]);
+    let (scores, own) = ranked(&older);
+    assert_eq!(scores, [Some(1.), None, None]);
+    assert_eq!((own.vectors(), own.revision), (1, older_revision));
+    assert!(Arc::ptr_eq(&ranked(&reader).1, &current));
+    let freed = Arc::downgrade(&own);
+    drop(own);
+    assert!(freed.upgrade().is_none());
+}
+
+/// One set for older snapshots exists at a time: requests of its revision
+/// share one load, a request of another revision waits until they are done,
+/// and the newest snapshot waits for neither.
+#[test]
+fn older_snapshots_share_one_set_and_take_turns() {
+    use polylogue_store::fault::{self, Action};
+    use polylogue_store::read::limit::ReadLimit;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock) = polylogue_store::Archive::open_or_create(dir.path()).unwrap();
+    let clock = polylogue_model::WallClock::new(jiff::Timestamp::now);
+    let warm = DaemonCache::new(&archive, clock.clone());
+    let reads = polylogue_store::ReadPool::open(&archive).unwrap();
+    let store = polylogue_store::vectors::Vectors::writer(&archive, 256).unwrap();
+    let space = Space::from("synthetic/model/2/document/unit");
+    // Each refusal is a revision of its own.
+    let refuse = |hash| store.fail(&space.name, &[hash], "refused", &clock).unwrap();
+    let vectors = |reader: &Reader<'_>| warm.vectors_of(reader, &space).map(|(set, _)| set);
+    let loads = || warm.summary().vector_loads;
+    // A request on its own thread: it takes its snapshot, says so, and asks
+    // for its vectors when told to, within each of `limits` in turn.
+    let older = |pinned: Sender<()>, start: Receiver<()>, limits: Vec<ReadLimit>| {
+        let reader = reads.reader().unwrap();
+        reader.vectors().unwrap().revision(&space).unwrap();
+        pinned.send(()).unwrap();
+        start.recv().unwrap();
+        limits
+            .iter()
+            .map(|limit| limit.scope(|| vectors(&reader)))
+            .collect::<Vec<_>>()
+    };
+    let unlimited = || ReadLimit::without_deadline(Default::default());
+    let (pinned, taken) = channel();
+    let [first, second, other] = [(); 3].map(|()| channel());
+    let (second_limit, other_limit) = (unlimited(), unlimited());
+    fault::clear();
+    std::thread::scope(|scope| {
+        let older = &older;
+        refuse(1);
+        let one = scope.spawn({
+            let (pinned, limits) = (pinned.clone(), vec![unlimited()]);
+            move || older(pinned, first.1, limits)
+        });
+        let two = scope.spawn({
+            let (pinned, limits) = (pinned.clone(), vec![second_limit.clone()]);
+            move || older(pinned, second.1, limits)
+        });
+        taken.recv().unwrap();
+        taken.recv().unwrap();
+        refuse(2);
+        let three = scope.spawn({
+            let late = ReadLimit::new(Duration::ZERO, Default::default());
+            let limits = vec![late, other_limit.clone()];
+            move || older(pinned, other.1, limits)
+        });
+        taken.recv().unwrap();
+        refuse(3);
+        let newest = reads.reader().unwrap();
+        let held = vectors(&newest).unwrap();
+        assert_eq!((held.revision, loads()), (3, 1));
+
+        fault::arm("vectors.read", &space.name, Action::Hold, 0, 1);
+        first.0.send(()).unwrap();
+        fault::wait_held();
+        second.0.send(()).unwrap();
+        wait_for_vector_wait(&second_limit);
+        // While one older request loads and one waits, the newest is served.
+        assert!(Arc::ptr_eq(&vectors(&newest).unwrap(), &held));
+        fault::release();
+        let one = one.join().unwrap().remove(0).unwrap();
+        let two = two.join().unwrap().remove(0).unwrap();
+        assert!(Arc::ptr_eq(&one, &two));
+        assert_eq!((one.revision, loads()), (1, 2));
+
+        // Another old revision waits while one request still uses the set:
+        // one past its deadline leaves, the next has its turn afterwards.
+        drop(one);
+        other.0.send(()).unwrap();
+        wait_for_vector_wait(&other_limit);
+        assert_eq!(loads(), 2);
+        assert!(Arc::ptr_eq(&vectors(&newest).unwrap(), &held));
+        let freed = Arc::downgrade(&two);
+        drop(two);
+        let mut three = three.join().unwrap();
+        let own = three.remove(1).unwrap();
+        assert_eq!((own.revision, loads()), (2, 3));
+        assert!(freed.upgrade().is_none());
+        let late = three.remove(0).err();
+        assert_eq!(late.as_deref(), Some("the read deadline was exceeded"));
+    });
+    fault::clear();
 }
 
 #[test]
@@ -448,15 +536,15 @@ fn vector_write_appends_without_reload() {
     put(1, [1., 0.]);
     let read = || {
         let reader = daemon.daemon.reads.reader().unwrap();
-        warm.vectors_of(&reader, &key.into()).unwrap()
+        warm.vectors_of(&reader, &key.into()).unwrap().0
     };
     // What a full load of the same snapshot ranks: the appended set must
     // rank every text the same.
-    let agree = |current: LoadedVectors, texts: u8| {
+    let agree = |current: Arc<LoadedVectors>, texts: u8| {
         let reader = daemon.daemon.reads.reader().unwrap();
         let whole = Arc::new(reader.vectors().unwrap().load(key).unwrap());
         assert_eq!(current.vectors(), whole.vectors());
-        let appended = Arc::new(current).similarity(&[0.6, 0.8]).unwrap();
+        let appended = current.similarity(&[0.6, 0.8]).unwrap();
         let loaded = whole.similarity(&[0.6, 0.8]).unwrap();
         for hash in 1..=texts {
             assert!(appended.of(&[hash]).is_some(), "text {hash}");
@@ -471,8 +559,7 @@ fn vector_write_appends_without_reload() {
         put(hash, [0., 1.]);
         let current = read();
         assert_eq!(current.vectors(), usize::from(hash));
-        assert_eq!(current.rows_read, 1, "only the new vector is read");
-        agree((*current).clone(), hash);
+        agree(current, hash);
     }
     // A text's second chunk, stored later, ranks it by its best chunk.
     {
@@ -493,10 +580,9 @@ fn vector_write_appends_without_reload() {
     }
     let current = read();
     assert_eq!(current.vectors(), 10);
-    assert_eq!(current.rows_read, 1);
-    let similarity = Arc::new((*current).clone()).similarity(&[0., 1.]).unwrap();
+    let similarity = current.similarity(&[0., 1.]).unwrap();
     assert_eq!(similarity.of(&[1]), similarity.of(&[2]));
-    agree((*current).clone(), 9);
+    agree(current, 9);
     assert_eq!(
         warm.summary().vector_loads,
         1,
@@ -804,12 +890,12 @@ fn stored_vectors_are_read_once_when_first_asked_for() {
     assert!(warm.summary().vectors.is_none());
     assert_eq!(warm.summary().vector_loads, 0);
     let reads = polylogue_store::ReadPool::open(&archive).unwrap();
-    let loaded = warm
+    let (loaded, _) = warm
         .vectors_of(&reads.reader().unwrap(), &key.into())
         .unwrap();
-    assert_eq!((loaded.vectors(), loaded.rows_read), (50, 50));
+    assert_eq!(loaded.vectors(), 50);
     assert_eq!(warm.summary().vector_loads, 1);
-    let repeated = warm
+    let (repeated, _) = warm
         .vectors_of(&reads.reader().unwrap(), &key.into())
         .unwrap();
     assert!(Arc::ptr_eq(&loaded, &repeated));

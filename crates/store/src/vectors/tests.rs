@@ -1520,9 +1520,8 @@ fn counting_a_ranked_selection_scores_nothing() {
 #[test]
 fn records_scored_on_several_threads_are_each_scored_once() {
     let records = 300_000_i64;
-    let mut loading = super::search::LoadedVectors::empty(&Space::default())
-        .extended(1)
-        .unwrap();
+    use super::search::{LoadedVectors, Records, record_of};
+    let mut bytes = Vec::new();
     // One vector points along the query; the others stand across it.
     let nearest = 212_345;
     for id in 1..=records {
@@ -1531,9 +1530,18 @@ fn records_scored_on_several_threads_are_each_scored_once() {
         } else {
             [0.0, 1.0]
         };
-        loading.push(id, &id.to_be_bytes(), &values).unwrap();
+        bytes.extend(record_of(id, &id.to_be_bytes(), &values).unwrap());
     }
-    let similarity = Arc::new(loading.finish()).similarity(&[1.0, 0.0]).unwrap();
+    let loaded = LoadedVectors::new(
+        &Space::default(),
+        1,
+        2,
+        Records::Memory(bytes),
+        records as usize,
+        None,
+    )
+    .unwrap();
+    let similarity = Arc::new(loaded).similarity(&[1.0, 0.0]).unwrap();
     let left = std::cell::Cell::new(1);
     let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
         0 => Err(StoreError::ReadDeadlineExceeded),

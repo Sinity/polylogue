@@ -20,6 +20,31 @@ fn store(dir: &std::path::Path) -> (Archive, crate::ArchiveLock, Vectors) {
     (archive, lock, vectors)
 }
 
+/// What a daemon holding `held`, or starting with the file alone, ranks by.
+fn bring(
+    archive: &Archive,
+    v: &Vectors,
+    space: &Space,
+    held: Option<&Arc<LoadedVectors>>,
+) -> Arc<LoadedVectors> {
+    SearchFile::of(archive, &v.archive_id().unwrap(), space)
+        .bring(v, held.cloned())
+        .unwrap()
+}
+
+/// The path of the only search file.
+fn search_file(archive: &Archive) -> std::path::PathBuf {
+    let mut files = std::fs::read_dir(archive.paths.index_dir().join("vectors")).unwrap();
+    let file = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    file
+}
+
+/// Which file it is: an append keeps it, a set read whole replaces it.
+fn inode(archive: &Archive) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(search_file(archive)).unwrap())
+}
+
 const SERIES: &str = "voyage/voyage-4*/{dims}/document/unit";
 
 fn series() -> Vec<String> {
@@ -31,7 +56,7 @@ fn series() -> Vec<String> {
 #[test]
 fn the_keys_of_one_space_rank_together_and_a_new_key_joins_them() {
     let dir = tempfile::tempdir().unwrap();
-    let (_archive, _lock, mut v) = store(dir.path());
+    let (archive, _lock, mut v) = store(dir.path());
     assert_eq!(v.space(SERIES, &series()).unwrap(), None);
     v.put(
         "voyage/voyage-4/2/document/unit",
@@ -71,7 +96,8 @@ fn the_keys_of_one_space_rank_together_and_a_new_key_joins_them() {
             ],
         }
     );
-    let loaded = Arc::new(v.load(&space).unwrap());
+    let loaded = bring(&archive, &v, &space, None);
+    let file = inode(&archive);
     assert_eq!((loaded.vectors(), loaded.revision), (2, 2));
     let near = loaded.similarity(&[1., 0.]).unwrap();
     assert_eq!(
@@ -87,11 +113,9 @@ fn the_keys_of_one_space_rank_together_and_a_new_key_joins_them() {
     .unwrap();
     let grown = v.space(SERIES, &series()).unwrap().unwrap();
     assert_eq!(grown.keys.len(), 3);
-    let extended = Arc::new(v.bring(&loaded.in_space(&grown)).unwrap());
-    assert_eq!(
-        (extended.vectors(), extended.rows_read, extended.revision),
-        (3, 1, 3)
-    );
+    let extended = bring(&archive, &v, &grown, Some(&loaded));
+    assert_eq!((extended.vectors(), extended.revision), (3, 3));
+    assert_eq!(inode(&archive), file);
     let score = extended
         .similarity(&[1., 0.])
         .unwrap()
@@ -112,25 +136,58 @@ fn the_keys_of_one_space_rank_together_and_a_new_key_joins_them() {
     );
 }
 
+/// A set that follows newer rows still answers a reader's older snapshot,
+/// up to that snapshot's last row. After a change that was no append it does
+/// not, and the snapshot's own rows do.
 #[test]
-fn a_snapshot_older_than_a_set_sees_its_first_records() {
+fn an_older_snapshot_ranks_by_its_own_rows() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock, mut v) = store(dir.path());
     let key = "local/test/2/document/unit";
-    v.put(key, &[vector(1, &[1., 0.])], &clock()).unwrap();
-    let older = Vectors::snapshot(&archive, 256).unwrap();
-    assert_eq!(older.revision(key).unwrap(), 1);
-    v.put(key, &[vector(2, &[0., 1.]), vector(3, &[1., 0.])], &clock())
+    let space = Space::from(key);
+    v.put(key, &[vector(1, &[1., 0.]), vector(2, &[0., 1.])], &clock())
         .unwrap();
-    let newest = v.load(key).unwrap();
-    assert_eq!(newest.vectors(), 3);
-    let part = Arc::new(older.bring(&newest).unwrap());
-    assert_eq!((part.vectors(), part.revision, part.rows_read), (1, 1, 0));
-    let near = part.similarity(&[1., 0.]).unwrap();
-    assert_eq!([near.of(&[1; 32]), near.of(&[3; 32])], [Some(1.), None]);
-    // A part is never extended in place: the newer snapshot reads its own.
-    let again = v.bring(&part).unwrap();
-    assert_eq!((again.vectors(), again.rows_read), (3, 3));
+    let older = Vectors::snapshot(&archive, 256).unwrap();
+    let (revision, last) = (older.revision(key).unwrap(), older.last_row().unwrap());
+    let own = |set: &Arc<LoadedVectors>| {
+        let near = set.similarity_through(&[1., 0.], last).unwrap();
+        let best = near.best_texts(9, &|| Ok(())).unwrap();
+        assert_eq!(best.texts.len(), 2);
+        assert_eq!(near.pin(), last.to_string());
+        assert!(!near.has_vector(&[3; 32]));
+        [1, 2, 3].map(|hash| near.of(&[hash; 32]))
+    };
+    let expected = [Some(1.), Some(0.), None];
+
+    // The third text is new, and so is a nearer chunk of the second.
+    let nearer = Vector {
+        chunk: 1,
+        ..vector(2, &[1., 0.])
+    };
+    v.put(key, &[vector(3, &[1., 0.]), nearer], &clock())
+        .unwrap();
+    let set = bring(&archive, &v, &space, None);
+    assert_eq!(set.vectors(), 4);
+    assert!(set.answers(revision, last));
+    assert_eq!(own(&set), expected);
+
+    // A refusal, then a withdrawn text.
+    v.fail(key, &[4; 32], "refused", &clock()).unwrap();
+    let set = bring(&archive, &v, &space, Some(&set));
+    assert!(!set.answers(revision, last));
+    assert_eq!(own(&Arc::new(older.load(key).unwrap())), expected);
+    v.conn
+        .execute(
+            "DELETE FROM vectors.vector WHERE text_hash = ?1",
+            [[1u8; 32]],
+        )
+        .unwrap();
+    raise_revision(&v.conn, key, 1).unwrap();
+    let set = bring(&archive, &v, &space, Some(&set));
+    assert_eq!(set.vectors(), 3);
+    assert_eq!(set.similarity(&[1., 0.]).unwrap().of(&[1; 32]), None);
+    assert!(!set.answers(revision, last));
+    assert_eq!(own(&Arc::new(older.load(key).unwrap())), expected);
 }
 
 #[test]
@@ -171,7 +228,7 @@ fn only_the_first_values_are_scanned_and_the_rescore_reads_them_all() {
         .unwrap();
     let store = reader.vectors().unwrap();
     let loaded = Arc::new(store.load(&key).unwrap());
-    assert_eq!((loaded.dims, loaded.search_dims()), (dims, SEARCH_DIMS));
+    assert_eq!(loaded.dims, dims);
     let near = loaded.similarity(&two).unwrap();
     let (first, second) = (near.of(&[1; 32]).unwrap(), near.of(&[2; 32]).unwrap());
     assert!((first - second).abs() < 1e-3, "{first} and {second} tie");
@@ -183,147 +240,35 @@ fn only_the_first_values_are_scanned_and_the_rescore_reads_them_all() {
     assert!(exact < 0.9);
 }
 
+/// Every set brought from the file scores as one read from the store alone,
+/// also where a text's best chunk is in the file and where it came later.
 #[test]
-fn the_search_file_follows_the_store_and_a_torn_or_foreign_one_reads_as_absent() {
+fn the_search_file_follows_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock, mut v) = store(dir.path());
     let key = "local/test/3/document/unit";
     let space = Space::from(key);
-    let id = v.archive_id().unwrap();
-    let mut file = SearchFile::of(&archive, &id, &space);
-    assert!(file.read(&space).unwrap().is_none());
-    v.put(
-        key,
-        &[
-            vector(1, &[1., 0., 0.]),
-            vector(2, &[0., 1., 0.]),
-            Vector {
-                text_hash: vec![2; 32],
-                chunk: 1,
-                values: unit(&[0.9, 0.1, 0.0]),
-            },
-        ],
-        &clock(),
-    )
-    .unwrap();
-    let loaded = v.load(&space).unwrap();
-    file.save(&loaded).unwrap();
-    let path = archive.paths.index_dir().join("vectors");
-    let name = std::fs::read_dir(&path)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let length = || std::fs::metadata(&name).unwrap().len();
-    let first = length();
-
-    // Another handle reads what the store held, without reading the store.
-    let scores = |set: LoadedVectors| {
-        let near = Arc::new(set).similarity(&unit(&[1.0, 0.05, 0.0])).unwrap();
-        [1u8, 2, 3].map(|hash| near.of(&[hash; 32]))
-    };
-    let mut reopened = SearchFile::of(&archive, &id, &space);
-    let read = reopened.read(&space).unwrap().unwrap();
-    assert_eq!(
-        (read.vectors(), read.revision, read.dims, read.rows_read),
-        (3, 3, 3, 0)
-    );
-    assert_eq!(scores(read.clone()), scores(loaded));
-
-    // Rows stored since are read from the store and appended to the file.
-    v.put(key, &[vector(3, &[0., 0., 1.])], &clock()).unwrap();
-    let extended = v.bring(&read).unwrap();
-    assert_eq!((extended.vectors(), extended.rows_read), (4, 1));
-    reopened.save(&extended).unwrap();
-    assert_eq!(length(), first + (first - 104) / 3);
-    let mut third = SearchFile::of(&archive, &id, &space);
-    let read = third.read(&space).unwrap().unwrap();
-    assert_eq!((read.vectors(), read.revision), (4, 4));
-    assert_eq!(scores(read.clone()), scores(extended));
-
-    // A store whose rows changed in place is a different set: the file is
-    // written whole again and holds the new value.
-    v.conn
-        .execute(
-            "UPDATE vectors.vector SET vector = ?1 WHERE text_hash = ?2",
-            params![
-                [0f32, 0., 1.]
-                    .iter()
-                    .flat_map(|x| x.to_le_bytes())
-                    .collect::<Vec<_>>(),
-                [1u8; 32]
-            ],
-        )
-        .unwrap();
-    raise_revision(&v.conn, key, 1).unwrap();
-    let replaced = v.bring(&read).unwrap();
-    assert_eq!((replaced.vectors(), replaced.rows_read), (4, 4));
-    third.save(&replaced).unwrap();
-    let read = SearchFile::of(&archive, &id, &space)
-        .read(&space)
-        .unwrap()
-        .unwrap();
-    let near = Arc::new(read).similarity(&[0., 0., 1.]).unwrap();
-    assert_eq!(near.of(&[1; 32]), Some(1.));
-
-    // The store is put back from an older copy: it holds less than the
-    // file and at an earlier revision. The file is written again from it.
-    v.conn
-        .execute_batch(&format!(
-            "DELETE FROM vectors.vector WHERE text_hash = x'{}';
-             UPDATE vectors.key_revision SET revision = 2 WHERE embedding_key = '{key}';",
-            "03".repeat(32)
-        ))
-        .unwrap();
-    let mut stale = SearchFile::of(&archive, &id, &space);
-    let held = stale.read(&space).unwrap().unwrap();
-    assert_eq!((held.vectors(), held.revision), (4, 5));
-    let replaced = v.bring(&held).unwrap();
-    assert_eq!((replaced.vectors(), replaced.revision), (3, 2));
-    stale.save(&replaced).unwrap();
-    let read = SearchFile::of(&archive, &id, &space)
-        .read(&space)
-        .unwrap()
-        .unwrap();
-    assert_eq!((read.vectors(), read.revision), (3, 2));
-
-    // A file of another archive, and one cut short, are no file.
-    assert!(
-        SearchFile::of(&archive, "another archive", &space)
-            .read(&space)
-            .unwrap()
-            .is_none()
-    );
-    let whole = std::fs::read(&name).unwrap();
-    std::fs::write(&name, &whole[..whole.len() - 1]).unwrap();
-    assert!(
-        SearchFile::of(&archive, &id, &space)
-            .read(&space)
-            .unwrap()
-            .is_none()
-    );
-    // The next save writes it whole.
-    let mut rewritten = SearchFile::of(&archive, &id, &space);
-    assert!(rewritten.read(&space).unwrap().is_none());
-    rewritten.save(&replaced).unwrap();
-    assert_eq!(std::fs::read(&name).unwrap(), whole);
-}
-
-/// A set mapped from the search file and extended by later rows scores as
-/// one read from the store alone, also where a text's best chunk is in the
-/// file and where it came later.
-#[test]
-fn a_mapped_set_extended_from_the_store_scores_as_the_store() {
-    let dir = tempfile::tempdir().unwrap();
-    let (archive, _lock, mut v) = store(dir.path());
-    let key = "local/test/3/document/unit";
-    let space = Space::from(key);
-    let id = v.archive_id().unwrap();
     let chunk = |hash: u8, chunk, values: &[f32]| Vector {
         text_hash: vec![hash; 32],
         chunk,
         values: unit(values),
+    };
+    let scores = |set: Arc<LoadedVectors>| {
+        let near = set.similarity(&[1., 0., 0.]).unwrap();
+        [1u8, 2, 3, 4, 5].map(|hash| near.of(&[hash; 32]))
+    };
+    // Checks a start with the file alone, and gives what it ranks by.
+    let started = |v: &Vectors, vectors: usize, revision: i64| {
+        let set = bring(&archive, v, &space, None);
+        assert_eq!(
+            (set.vectors(), set.revision, set.dims),
+            (vectors, revision, 3)
+        );
+        assert_eq!(
+            scores(set.clone()),
+            scores(Arc::new(v.load(&space).unwrap()))
+        );
+        set
     };
     let first = [
         chunk(1, 0, &[0.1, 1., 0.]),
@@ -331,40 +276,179 @@ fn a_mapped_set_extended_from_the_store_scores_as_the_store() {
         chunk(3, 0, &[0., 0., 1.]),
     ];
     v.put(key, &first, &clock()).unwrap();
-    SearchFile::of(&archive, &id, &space)
-        .save(&v.load(&space).unwrap())
-        .unwrap();
-    let later = [
-        chunk(1, 1, &[1., 0., 0.]),
-        chunk(2, 1, &[0., 1., 0.]),
-        chunk(4, 0, &[1., 1., 0.]),
-    ];
-    v.put(key, &later, &clock()).unwrap();
+    let set = started(&v, 3, 3);
+    let (file, length) = (
+        inode(&archive),
+        std::fs::metadata(search_file(&archive)).unwrap().len(),
+    );
+    started(&v, 3, 3);
 
-    let mapped = SearchFile::of(&archive, &id, &space)
-        .read(&space)
-        .unwrap()
-        .unwrap();
-    let extended = v.bring(&mapped).unwrap();
-    assert_eq!((extended.vectors(), extended.rows_read), (6, 3));
-    let scores = |set: LoadedVectors| {
-        let near = Arc::new(set).similarity(&[1., 0., 0.]).unwrap();
-        [1u8, 2, 3, 4, 5].map(|hash| near.of(&[hash; 32]))
-    };
-    let shown = scores(extended);
-    assert_eq!(shown, scores(v.load(&space).unwrap()));
-    for (score, expected) in shown.into_iter().zip([
-        Some(1.),
-        Some(1. / 1.01_f32.sqrt()),
-        Some(0.),
-        Some(0.5_f32.sqrt()),
-        None,
-    ]) {
-        match (score, expected) {
-            (Some(score), Some(expected)) => assert!((score - expected).abs() < 0.01),
-            other => assert_eq!(other, (None, None)),
-        }
+    // Rows stored since are appended, by a daemon holding the earlier set
+    // and by one that starts with the file.
+    v.put(key, &[chunk(1, 1, &[1., 0., 0.])], &clock()).unwrap();
+    let held = bring(&archive, &v, &space, Some(&set));
+    assert_eq!(scores(held), scores(started(&v, 4, 4)));
+    let later = [chunk(2, 1, &[0., 1., 0.]), chunk(4, 0, &[1., 1., 0.])];
+    v.put(key, &later, &clock()).unwrap();
+    let shown = scores(started(&v, 6, 6));
+    assert_eq!(inode(&archive), file);
+    assert_eq!(
+        std::fs::metadata(search_file(&archive)).unwrap().len(),
+        length + (length - 104)
+    );
+    let expected = [1., 1. / 1.01_f32.sqrt(), 0., 0.5_f32.sqrt()];
+    for (score, expected) in shown.iter().zip(expected) {
+        assert!((score.unwrap() - expected).abs() < 0.01, "{shown:?}");
     }
+    assert_eq!(shown[4], None);
+    // The set mapped before the appends reads as it did.
+    assert_eq!(set.vectors(), 3);
+    assert!(scores(set)[0].unwrap() < 0.2);
+
+    // A row changed in place is no append: a new file holds the new value.
+    v.conn
+        .execute(
+            "UPDATE vectors.vector SET vector = x'00000000000000000000803f' WHERE text_hash = ?1",
+            [[4u8; 32]],
+        )
+        .unwrap();
+    raise_revision(&v.conn, key, 1).unwrap();
+    assert_eq!(scores(started(&v, 6, 7))[3], Some(0.));
+    assert_ne!(inode(&archive), file);
+
+    // The store is put back from an older copy: it holds less than the file
+    // and at an earlier revision.
+    v.conn
+        .execute_batch(&format!(
+            "DELETE FROM vectors.vector WHERE id > 3;
+             UPDATE vectors.key_revision SET revision = 3 WHERE embedding_key = '{key}';"
+        ))
+        .unwrap();
+    started(&v, 3, 3);
+}
+
+/// Without a file that can be read or written a query ranks the same, and
+/// `vectors.db` is only read.
+#[test]
+fn a_missing_damaged_or_unwritable_search_file_still_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, mut v) = store(dir.path());
+    let key = "local/test/2/document/unit";
+    let space = Space::from(key);
+    v.put(key, &[vector(1, &[1., 0.]), vector(2, &[0., 1.])], &clock())
+        .unwrap();
+    let paid = |archive: &Archive| {
+        let path = archive.paths.vectors_db();
+        let log = path.with_file_name("vectors.db-wal");
+        (std::fs::read(path).unwrap(), std::fs::read(log).ok())
+    };
+    let before = paid(&archive);
+    let answers = |set: &Arc<LoadedVectors>| {
+        let near = set.similarity(&[1., 0.]).unwrap();
+        assert_eq!(
+            [1, 2].map(|hash| near.of(&[hash; 32])),
+            [Some(1.), Some(0.)]
+        );
+    };
+    answers(&bring(&archive, &v, &space, None));
+    let file = search_file(&archive);
+    let whole = std::fs::read(&file).unwrap();
+    let mut foreign = whole.clone();
+    foreign[8] ^= 1;
+    let mut count = whole.clone();
+    count[48] ^= 1;
+    for damaged in [
+        &whole[..whole.len() - 1],
+        &whole[..50],
+        b"",
+        &foreign,
+        &count,
+    ] {
+        std::fs::write(&file, damaged).unwrap();
+        answers(&bring(&archive, &v, &space, None));
+        assert_eq!(std::fs::read(&file).unwrap(), whole);
+    }
+    std::fs::remove_file(&file).unwrap();
+    let held = bring(&archive, &v, &space, None);
+    answers(&held);
+    assert_eq!(std::fs::read(&file).unwrap(), whole);
+    assert_eq!(paid(&archive), before);
+
+    // No directory can be made where a file stands: the records stay in
+    // memory, later ones too, until a file can be written again.
+    let parent = file.parent().unwrap();
+    std::fs::remove_dir_all(parent).unwrap();
+    std::fs::write(parent, b"").unwrap();
+    let first = bring(&archive, &v, &space, None);
+    answers(&first);
+    assert!(first.memory_bytes() > held.memory_bytes());
+    assert_eq!(paid(&archive), before);
+    v.put(key, &[vector(3, &[1., 0.])], &clock()).unwrap();
+    for held in [&first, &held] {
+        let set = bring(&archive, &v, &space, Some(held));
+        assert_eq!(set.vectors(), 3);
+        answers(&set);
+    }
+    std::fs::remove_file(parent).unwrap();
+    v.put(key, &[vector(4, &[1., 0.])], &clock()).unwrap();
+    let written = bring(&archive, &v, &space, Some(&first));
+    assert_eq!(written.vectors(), 4);
+    assert!(file.exists());
+    answers(&bring(&archive, &v, &space, None));
+}
+
+/// A read of `vectors.db` that ends part way, as a deadline ends one, leaves
+/// the file with the set it held, for an append and for a whole build.
+#[test]
+fn an_interrupted_build_leaves_the_previous_search_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (archive, _lock, mut v) = store(dir.path());
+    let key = "local/test/2/document/unit";
+    let space = Space::from(key);
+    v.put(key, &[vector(1, &[1., 0.])], &clock()).unwrap();
+    bring(&archive, &v, &space, None);
+    let file = inode(&archive);
+    // `damage` leaves a row that cannot be read after one that can.
+    let interrupted = |v: &Vectors, damage: &str, mend: &str| {
+        v.conn.execute_batch(damage).unwrap();
+        let built = SearchFile::of(&archive, &v.archive_id().unwrap(), &space).bring(v, None);
+        assert!(built.is_err());
+        // `inode` also checks that no part of a new file is left.
+        assert_eq!(inode(&archive), file);
+        v.conn.execute_batch(mend).unwrap();
+    };
+    v.put(key, &[vector(2, &[0., 1.])], &clock()).unwrap();
+    interrupted(
+        &v,
+        "INSERT INTO vectors.vector(text_hash, embedding_key, chunk, chunk_chars, dims, vector, embedded_at)
+         VALUES (x'09', 'local/test/2/document/unit', 0, 6000, 3, zeroblob(12), 0)",
+        "DELETE FROM vectors.vector WHERE text_hash = x'09'",
+    );
+    // The next start appends to the set the file still holds.
+    let set = bring(&archive, &v, &space, None);
+    assert_eq!((set.vectors(), set.revision), (2, 2));
+    assert_eq!(inode(&archive), file);
+
+    let before = std::fs::read(search_file(&archive)).unwrap();
+    v.fail(key, &[3; 32], "refused", &clock()).unwrap();
+    v.put(key, &[vector(4, &[1., 0.])], &clock()).unwrap();
+    // The new row is no whole change, so every row is read, and the second
+    // does not have the first one's length.
+    interrupted(
+        &v,
+        "UPDATE vectors.vector SET dims = 3, vector = zeroblob(12) WHERE id = 1",
+        "UPDATE vectors.vector SET dims = 2, vector = x'0000803f00000000' WHERE id = 1",
+    );
+    let after = std::fs::read(search_file(&archive)).unwrap();
+    assert_eq!(after[..before.len()], before);
+    let set = bring(&archive, &v, &space, None);
+    assert_eq!((set.vectors(), set.revision), (3, 4));
+    assert_ne!(inode(&archive), file);
+    let near = set.similarity(&[1., 0.]).unwrap();
+    assert_eq!(
+        [1, 2, 3, 4].map(|hash| near.of(&[hash; 32])),
+        [Some(1.), Some(0.), None, Some(1.)]
+    );
 }
 
 #[test]
