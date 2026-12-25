@@ -262,3 +262,95 @@ fn import_collision_reported_and_rest_restored() {
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.request"), 2);
     assert_eq!(w.count("SELECT count(*) AS n FROM authored.annotation WHERE id='setting-request' AND machine='exported-machine'"),1);
 }
+
+#[test]
+fn stored_unsupported_bundle_is_refused_until_reader_changes() {
+    let w = ClaudeHome::new();
+    let raw = [
+        json!({
+            "record": "manifest",
+            "data": {
+                "format": "polylogue-bundle",
+                "version": 2,
+                "query": {"limit": 10},
+                "ran_at": "2026-01-01T00:00:00Z"
+            }
+        }),
+        json!({
+            "record": "annotation",
+            "data": {"id": "legacy-note"}
+        }),
+    ]
+    .into_iter()
+    .flat_map(|record| {
+        let mut line = serde_json::to_vec(&record).unwrap();
+        line.push(b'\n');
+        line
+    })
+    .collect::<Vec<u8>>();
+    let path = w.dir.path().join("legacy-bundle.jsonl");
+    fs::write(&path, &raw).unwrap();
+    let (mut engine, _lock) = engine(&w, 64);
+    let captured =
+        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let origin = polylogue_sources::origin::by_name("polylogue-bundle").unwrap();
+    let due = engine
+        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .unwrap()
+        .unwrap();
+    let input_id = due.input.id.clone();
+    fs::remove_file(&path).unwrap();
+
+    let first = engine.run_until_idle().unwrap();
+    assert!(first.errors.is_empty(), "{first:?}");
+    assert!(!first.more_work, "{first:?}");
+    let details: Vec<String> = engine
+        .reads
+        .reader()
+        .unwrap()
+        .query(
+            "SELECT failure_detail FROM parse_state WHERE failure_kind='refused' AND state='failed'",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row["failure_detail"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert!(details[0].contains("query"), "{}", details[0]);
+
+    let (progress, stored) = {
+        let reader = engine.reads.reader().unwrap();
+        let progress = reader.latest_chain(&input_id).unwrap().unwrap();
+        let stored = reader
+            .stored_chain(&input_id, progress.chain, progress.stored)
+            .unwrap();
+        (progress, stored)
+    };
+    assert_eq!(progress.stored, raw.len() as u64);
+    let mut kept = Vec::new();
+    std::io::Read::read_to_end(&mut stored.reader(Arc::clone(&engine.blobs)), &mut kept).unwrap();
+    assert_eq!(kept, raw);
+
+    let idle = engine.run_until_idle().unwrap();
+    assert!(idle.errors.is_empty(), "{idle:?}");
+    assert!(!idle.more_work, "{idle:?}");
+    assert_eq!(idle.bytes_read, 0);
+
+    assert_eq!(
+        polylogue_store::fixture::older_parse(&engine.archive, "polylogue-bundle")
+            .unwrap()
+            .0,
+        1
+    );
+    let again = engine.run_until_idle().unwrap();
+    assert!(again.errors.is_empty(), "{again:?}");
+    assert!(!again.more_work, "{again:?}");
+    assert_eq!(again.bytes_stored, 0);
+    assert_eq!(
+        w.count(
+            "SELECT count(*) AS n FROM parse_state WHERE failure_kind='refused' AND state='failed' AND failure_detail LIKE '%query%'"
+        ),
+        1
+    );
+}
