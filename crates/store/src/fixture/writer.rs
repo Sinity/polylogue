@@ -7,6 +7,7 @@ use super::changes::{Batch, Change, PreparedBatch};
 use crate::staging::{PreparedBytes, StoredInput};
 use crate::writer::{InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
 use crate::{Archive, ReadPool, StoreError, Writer};
+use polylogue_model::LockExt as _;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
     Output, PromptKind, RecordCounts, RecordOutcome, Role, Route, Session, SessionId, SessionKind,
@@ -29,10 +30,24 @@ pub struct WriterArchive {
     pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
+    figures: FiguresChecked,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
     _dir: tempfile::TempDir,
+}
+
+/// The figures compared with the rows after each write, and those left out
+/// at the end.
+#[derive(Default)]
+struct FiguresChecked(std::sync::Mutex<crate::summary::figures::Checked>);
+
+impl Drop for FiguresChecked {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.locked().end();
+        }
+    }
 }
 
 impl Default for WriterArchive {
@@ -599,6 +614,7 @@ impl WriterArchive {
             mid_parse: false,
             directories: vec![],
             requests: Default::default(),
+            figures: FiguresChecked::default(),
         }
     }
 
@@ -955,7 +971,8 @@ impl WriterArchive {
         assert!(report.errors.is_empty(), "{report:?}");
         self.assert_statements_apart();
         if derive {
-            crate::fixture::assert_figures(&self.archive.paths);
+            let index = self.archive.paths.index_db();
+            self.figures.0.locked().check(&index);
         }
     }
 

@@ -351,27 +351,88 @@ pub(crate) fn changes(conn: &Connection, pk: i64, figures: Figures) -> Result<Ve
     Ok(changes)
 }
 
-/// Every session whose summaries are current has the figures its rows give.
-pub(crate) fn assert_stored(index: &std::path::Path) {
-    let mut conn =
-        Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    crate::sql_functions::register(&conn).unwrap();
-    let conn = conn.transaction().unwrap();
-    if super::unread_fill::running(&conn).unwrap() {
-        return;
+/// The index commit that last changed the session `s`.
+const CHANGED: &str = "max(s.commit_number, coalesce(s.summary_commit_number, 0), \
+                       coalesce(s.live_commit_number, 0))";
+
+/// Which figures of a growing index have been compared with its rows.
+#[derive(Default)]
+pub(crate) struct Checked {
+    index: std::path::PathBuf,
+    /// The index commit from which a change is still to be checked.
+    next: i64,
+    /// The number of sessions when all of them were last checked.
+    whole_at: i64,
+    /// Whether a check since then left sessions out.
+    partial: bool,
+}
+
+/// Up to this many sessions, every check takes all of them.
+const FEW_SESSIONS: i64 = 16;
+
+impl Checked {
+    /// Every changed session whose summaries are current has the figures its
+    /// rows give. All sessions are checked while they are few and whenever
+    /// their number has doubled, which finds a write that changed another
+    /// session's figures without marking it changed; the cost stays in
+    /// proportion to the sessions stored.
+    pub fn check(&mut self, index: &std::path::Path) {
+        if self.index != index {
+            *self = Self {
+                index: index.to_owned(),
+                ..Self::default()
+            };
+        }
+        let mut conn =
+            Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        crate::sql_functions::register(&conn).unwrap();
+        let conn = conn.transaction().unwrap();
+        if super::unread_fill::running(&conn).unwrap() {
+            return;
+        }
+        let (count, newest): (i64, i64) = conn
+            .query_row(
+                &format!("SELECT count(*), coalesce(max({CHANGED}), 0) FROM session s"),
+                [],
+                |r| r.try_into(),
+            )
+            .unwrap();
+        let whole = count <= FEW_SESSIONS || count >= 2 * self.whole_at;
+        assert_stored(&conn, if whole { 0 } else { self.next });
+        // A session left out because its summaries were not current is
+        // changed again by the write that makes them so.
+        self.next = newest + 1;
+        self.partial = !whole;
+        if whole {
+            self.whole_at = count;
+        }
     }
+
+    /// Checks every session when the last check left some out.
+    pub fn end(&mut self) {
+        if self.partial && self.index.exists() {
+            self.whole_at = 0;
+            let index = self.index.clone();
+            self.check(&index);
+        }
+    }
+}
+
+/// Every session changed by index commit `after` or a later one, and whose
+/// summaries are current, has the figures its rows give.
+fn assert_stored(conn: &Connection, after: i64) {
     let sessions: Vec<(i64, String)> = conn
         .prepare(&format!(
-            "SELECT s.pk, s.id FROM session s WHERE {}",
+            "SELECT s.pk, s.id FROM session s WHERE {CHANGED} >= ?1 AND {}",
             crate::session_sql::current("s", super::ordered::NAME)
         ))
         .unwrap()
-        .query_map([], |r| <(_, _)>::try_from(r))
+        .query_map([after], |r| <(_, _)>::try_from(r))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     for (pk, id) in sessions {
-        let differ: Vec<String> = changes(&conn, pk, figures(&conn, pk).unwrap())
+        let differ: Vec<String> = changes(conn, pk, figures(conn, pk).unwrap())
             .unwrap()
             .into_iter()
             .map(|c| {

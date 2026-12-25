@@ -42,7 +42,7 @@ pub fn steps<C: Borrow<Connection>, T>(mut conn: C, work: impl FnOnce(&mut C) ->
 /// Every session whose summaries are current has the figures that computing
 /// them from its rows gives.
 pub fn assert_figures(paths: &crate::paths::HomePaths) {
-    crate::summary::figures::assert_stored(&paths.index_db());
+    crate::summary::figures::Checked::default().check(&paths.index_db());
 }
 
 /// The parser version the writer fixtures parse `claude-code` chains under,
