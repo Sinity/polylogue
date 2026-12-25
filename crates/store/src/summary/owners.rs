@@ -77,11 +77,14 @@ impl Drop for Claim {
 
 /// Cap the estimate at the first item over the allowance. Charge at
 /// least a KiB per row and account for the decoded payload of wide rows.
+/// Messages, calls and events are counted in their indexes first, so a
+/// session with more of them than the allowance opens none of their rows.
 pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u64> {
     let mut kib = 0;
     for sql in [
         "SELECT count(*) FROM (SELECT 1 FROM message WHERE session_pk = ?1 LIMIT ?2)",
         "SELECT count(*) FROM (SELECT 1 FROM tool_call WHERE session_pk = ?1 LIMIT ?2)",
+        "SELECT count(*) FROM (SELECT 1 FROM event WHERE session_pk = ?1 LIMIT ?2)",
     ] {
         kib += read
             .prepare_cached(sql)?
@@ -91,7 +94,7 @@ pub(super) fn estimate_kib(read: &Connection, pk: i64, budget: u64) -> Result<u6
         }
     }
     for sql in [
-        "SELECT 1 + p.content_length / 1024 + p.data_length / 1024
+        "SELECT p.content_length / 1024 + p.data_length / 1024
          FROM event e JOIN event_parse p ON p.pk=e.statement_pk WHERE e.session_pk=?1",
         "SELECT 1 + b.content_length / 1024 + coalesce(b.data_length, 0) / 1024
                   + coalesce(t.length, 0) / 1024

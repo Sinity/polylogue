@@ -41,10 +41,10 @@ A brief for continuing work lets its recipient recover the goal, the constraints
 
 **Fitting.** One fitter fits every form.
 - Figures (counts, totals) are computed over every candidate before fitting, so they do not depend on the budget.
-- Every entry has forms from its shortest (its line, with a short start of what it quotes) to its whole. Entries are taken on their shortest form, in order, into half the room, so a long first passage cannot crowd out the rest. Then all of them grow, one form at a time, each quoting twice as much as the last; what growth leaves takes further entries. An entry that does not fit is left out whole, the last of its section first.
+- Every entry has forms from its shortest (its line, with a short start of what it quotes) to its whole. Entries are taken on their shortest form, in order, into half the room, so a long first passage cannot crowd out the rest: the first eight of every section, then the first sixteen, and so on, so a long section leaves room for the start of those after it. Then all of them grow, one form at a time, each quoting twice as much as the last; what growth leaves takes further entries. An entry that does not fit is left out whole, the last of its section first.
 - What an entry's longer forms need is read only when the entry grows to show it.
 - The entry map counts whole, shortened and omitted entries of each section and names the line that reads them.
-- A section whose read failed or ran past its deadline renders "not available (reason)", never "none".
+- A section whose read failed or ran past its deadline renders "not available (reason)", never "none". Entries whose longer forms the deadline kept from being read stay on the form they have, and the entry map counts them.
 - **Stable prefixes:** section order is fixed, items within a section are ordered by a stable key, and the skill file comes first, so a later delivery to the same session adds a difference and earlier text keeps its prompt-cache reuse.
 - Large relevant documents are legitimate context; a table of contents is never mandatory.
 - No model calls.
@@ -76,7 +76,7 @@ An unanswered prompt is the last active message written by a human, excluding co
 6. **Other agents working in this repository now** ([live sessions](live-sessions.md#live-state)): last event, live state and wait, directory, task, uncommitted-edit count; the caller left out.
 7. **Observed task claims here:** last-observed claims with no observed close or release, without an age cutoff. The heading says that the tracker was not checked; Polylogue does not infer that the work is still active.
 8. **Recent sessions**, latest first: each one's line, then commits, pull requests and files changed, the task it still holds open, the notes on it, its latest observed prose request with its message reference, then its last model message.
-9. The recorded command durations of those sessions per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart. Then the checks that failed here with no later pass.
+9. The recorded command durations of those sessions' latest 2,000 calls per time key (`| measure time` `commands`): calls timed from start to result, total and longest, with calls without a result counted apart. Then the checks that failed here with no later pass.
 10. **Pending notices** addressed to this session or in its directory scope, without an age cutoff; any recorded outcome removes a notice, including an uncertain or failed send. Records with unknown scope or an older signal state are counted with the line that reads them; no global target or unsent state is inferred ([notices to sessions](session-control.md#notices-to-sessions)).
 11. **Left out:** each group with the line that lists it.
 
@@ -114,7 +114,8 @@ The hook asks for the brief through `internal hook` with the payload's source, d
 
 A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that contains session references gets the brief of those sessions injected. A reference is an origin-prefixed ID, a bare UUID (a session of each origin whose IDs are UUIDs) or a supported provider conversation URL. A unique prefix of an ID names its session, as in any reference ([references.md](references.md)).
 
-- **Exact or nothing.** Plain words never trigger a lookup. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover. An ambiguous prefix injects its candidates.
+- **Only what a person typed.** Harnesses hand their own notices and other agents' messages to the same hook. The IDs in those are the envelope's (the sender, a background task, its output file), so a message that opens as one gets no session brief, and a harness notice gets no context at all. A message the operator sends with `send` counts as typed.
+- **Exact or nothing.** Plain words never trigger a lookup. A bare run of hexadecimal digits that names no session, or several, injects nothing: it is as often a commit. A session not in the archive injects "session <ref> is not in the archive (yet)"; a provider URL not yet captured also names `polylogue import chatgpt` (or the provider's name). A session never receives its own takeover. An ambiguous prefix after an origin (`codex:019d`) injects its candidates.
 - **Lineage.** A resumed or continued session is taken over through its newest successor, and the brief says so.
 - **Prompt times.** The prompts section opens with `Times are in ZONE.`, naming the logical-day zone. Each prompt carries its stored message time with the offset at that instant, or `unknown time`, in session order even when the clock moves backward.
 
@@ -129,7 +130,7 @@ A prompt (`UserPromptSubmit`, Gemini `BeforeAgent`, Hermes `pre_llm_call`) that 
 
 A part with nothing recorded says so. Other tool calls are left out.
 
-**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (last activity, title, reference, harness, directory, live state) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted. This also bounds prompts that harnesses write themselves, without detecting them.
+**Several references in one prompt share one budget.** One or two sessions each get a full takeover, split evenly. Three or more inject an index: one line per session (last activity, title, reference, harness, directory, live state) and "`polylogue REF brief` for any of these"; the budget decides how many lines, and the rest are counted.
 
 ### The brief of a search
 

@@ -70,6 +70,9 @@ pub enum TransformBinding {
     None,
     /// `| where` over a relation.
     Where(Box<RelationCondition>),
+    /// `| agg`: the condition of each `share`, in the aggregates' order,
+    /// over the rows the aggregates read.
+    Shares(Vec<Option<RelationCondition>>),
     /// The query a combination, join or diff reads, or the query over the
     /// related unit of `| UNIT where …`.
     Query(Result<Box<QueryBinding>, QueryError>),
@@ -143,7 +146,7 @@ pub enum UnitLeaf {
     /// Unit rows and relation columns use the same scalar predicate.
     Scalar,
     /// Native-field binding, or its diagnostic if this unit cannot answer it.
-    Bound(Result<Filter, QueryError>),
+    Bound(Box<Result<Filter, QueryError>>),
 }
 
 impl RelationCondition {
@@ -177,7 +180,7 @@ impl RelationCondition {
             RelationTest::Leaf {
                 unit: UnitLeaf::Bound(filter),
                 ..
-            } => filter.clone(),
+            } => filter.as_ref().clone(),
             RelationTest::Leaf {
                 unit: UnitLeaf::Scalar,
                 ..
@@ -384,8 +387,38 @@ impl QueryBinding {
                 | TransformKind::Offset { .. }
                 | TransformKind::Distinct
                 | TransformKind::Group { .. }
-                | TransformKind::Aggregate { .. }
                 | TransformKind::AsOf { .. } => TransformBinding::None,
+                TransformKind::Aggregate { aggregates } => {
+                    // Grouped rows are read as they were before the grouping.
+                    let grouped = index > 0
+                        && matches!(
+                            query.transforms[index - 1].kind,
+                            TransformKind::Group { .. }
+                        );
+                    let rows = RelationScope {
+                        unit,
+                        fields: scope
+                            .and_then(|scope| scope.transforms.get(index - usize::from(grouped)))
+                            .map(|transform| &transform.before),
+                        typing,
+                    };
+                    TransformBinding::Shares(
+                        aggregates
+                            .iter()
+                            .enumerate()
+                            .map(|(at, aggregate)| match &aggregate.function {
+                                AggregateFunction::Share(condition) => Some(relation_condition(
+                                    condition,
+                                    &rows,
+                                    share_path(transform_path(index), at),
+                                    None,
+                                    binder,
+                                )),
+                                _ => None,
+                            })
+                            .collect(),
+                    )
+                }
                 _ => {
                     let binding =
                         TransformBinding::UnitRows(unit_rows(unit, &patterns, transform, binder));
@@ -411,6 +444,15 @@ impl QueryBinding {
             stages,
         })
     }
+}
+
+/// Where the condition of the aggregate at `index` is in the syntax tree.
+pub(crate) fn share_path(transform: NodePath, index: usize) -> NodePath {
+    transform
+        .field("aggregates")
+        .index(index)
+        .field("function")
+        .field("share")
 }
 
 pub(crate) fn transform_path(index: usize) -> NodePath {
@@ -484,7 +526,7 @@ fn relation_condition(
                 .and_then(|unit| binder.bind(condition, unit, typing.clone()));
             RelationTest::Leaf {
                 leaf,
-                unit: UnitLeaf::Bound(unit),
+                unit: UnitLeaf::Bound(Box::new(unit)),
             }
         };
         let parts = |conditions: &[Condition]| {
@@ -546,8 +588,8 @@ fn relation_condition(
                     .and_then(|unit| binder.bind_native_scalar(condition, unit))
                 {
                     Ok(None) => UnitLeaf::Scalar,
-                    Ok(Some(filter)) => UnitLeaf::Bound(Ok(filter)),
-                    Err(error) => UnitLeaf::Bound(Err(error)),
+                    Ok(Some(filter)) => UnitLeaf::Bound(Box::new(Ok(filter))),
+                    Err(error) => UnitLeaf::Bound(Box::new(Err(error))),
                 };
                 RelationTest::Leaf {
                     leaf: RelationLeaf::Scalar(predicate),

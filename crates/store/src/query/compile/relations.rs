@@ -79,6 +79,16 @@ impl RelationColumn {
         }
     }
 
+    /// A column that names no entity.
+    pub(super) fn plain(name: &str, kind: ColKind, slot: impl Into<String>) -> Self {
+        let column = Column {
+            name: name.into(),
+            kind,
+            reference: None,
+        };
+        Self::new(column, slot.into())
+    }
+
     pub(super) fn native(column: Column, unit: Unit, field: &str) -> Self {
         let slot = column.name.clone();
         let mut result = Self::new(column, slot);
@@ -184,9 +194,122 @@ pub(super) struct Relation {
     /// a kept result's ordinal: the last term of the row identity, so cuts,
     /// sorts and pages keep every occurrence once.
     pub occurrence: Option<String>,
+    /// The saved result whose rows these are.
+    pub kept: Option<KeptRows>,
+}
+
+/// A saved result as one side of a `diff`.
+#[derive(Clone)]
+pub(super) struct KeptRows {
+    pub result: String,
+    /// The columns that name its groups.
+    pub keys: Vec<String>,
+    pub basis: std::collections::BTreeMap<String, String>,
+}
+
+use query_language::diff::CHANGED_FIELDS;
+
+/// What two saved results were computed under differently, in words.
+fn basis_note(after: &Relation, before: &Relation) -> Option<String> {
+    let (after, before) = match (&after.kept, &before.kept) {
+        (Some(after), Some(before)) => (after, before),
+        (None, None) => return None,
+        _ => {
+            return Some(
+                "only one side is a saved result: save both to see whether prices, wordings or derivations differ".into(),
+            );
+        }
+    };
+    if let Some(unrecorded) = [after, before]
+        .into_iter()
+        .find(|kept| kept.basis.is_empty())
+    {
+        return Some(format!(
+            "result:{} does not record what it was computed under",
+            unrecorded.result
+        ));
+    }
+    let names: std::collections::BTreeSet<&String> =
+        after.basis.keys().chain(before.basis.keys()).collect();
+    let differ: Vec<&str> = names
+        .into_iter()
+        .filter(|name| after.basis.get(*name) != before.basis.get(*name))
+        .map(String::as_str)
+        .collect();
+    Some(if differ.is_empty() {
+        "both results were computed under the same prices, wordings and derivations".into()
+    } else {
+        format!(
+            "the results were computed under different: {}",
+            differ.join(", ")
+        )
+    })
 }
 
 impl Relation {
+    /// Shows the columns `fields` names of a saved result. One that only
+    /// adds columns (`+NAME`) finds them all here already.
+    pub(super) fn show_kept(&mut self, fields: &[String]) -> Result<(), QueryError> {
+        let Some(kept) = &self.kept else {
+            return Ok(());
+        };
+        if fields.first().is_none_or(|field| field.starts_with('+')) {
+            return Ok(());
+        }
+        self.columns = fields
+            .iter()
+            .map(|name| {
+                self.column(name)
+                    .cloned()
+                    .ok_or_else(|| QueryError::Invalid {
+                        message: format!(
+                            "result:{} has no column {name}; it has {}",
+                            kept.result,
+                            self.columns
+                                .iter()
+                                .map(|column| column.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        position: 0,
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    /// The columns whose values say that a row here and a row of another
+    /// answer are the same row.
+    fn compared_by(&self, at: usize) -> Result<Vec<String>, QueryError> {
+        let Some(kept) = &self.kept else {
+            return Ok(self.identity_columns());
+        };
+        // The ordinal in the result tells occurrences apart, not rows.
+        if let RowKind::UnitRows { columns, .. } = &self.row_kind {
+            return Ok(columns.clone());
+        }
+        let keys: Option<Vec<String>> = kept
+            .keys
+            .iter()
+            .map(|name| self.column(name).map(|column| column.slot.clone()))
+            .collect();
+        keys.filter(|keys| !keys.is_empty() || self.shape == Shape::Summary)
+            .ok_or_else(|| QueryError::Invalid {
+                message: format!(
+                    "the rows of result:{} have nothing that names them, so they cannot be compared one by one",
+                    kept.result
+                ),
+                position: at,
+            })
+    }
+
+    fn identity_columns(&self) -> Vec<String> {
+        self.identity_order()
+            .into_iter()
+            .map(|key| key.column)
+            .collect()
+    }
+
     pub(super) fn new(rows: RowSql, unit: Unit, shape: Shape, row_kind: RowKind) -> Self {
         Self {
             rows,
@@ -198,6 +321,7 @@ impl Relation {
             sources: Vec::new(),
             open_fields: false,
             occurrence: None,
+            kept: None,
             main_time: None,
             count: None,
             members: None,
@@ -386,7 +510,7 @@ impl Relation {
                     return Ok((
                         format!(
                             "(SELECT {value} FROM {} WHERE {key} = {alias}.{})",
-                            base_from(source.unit, &context.a),
+                            compiler.base_from(source.unit, &context.a),
                             column_sql(&source.key)
                         ),
                         kind,
@@ -498,6 +622,23 @@ impl<'q> RowsRead<'q> {
         read
     }
 
+    /// The columns of the one `fields` stage of a pipeline that otherwise
+    /// only sorts and cuts.
+    fn only_projection<'s>(
+        &self,
+        stages: &'s [Transform],
+    ) -> Option<&'s [query_language::ast::Column]> {
+        let index = match (self.projections.as_slice(), stages.len() - self.stages) {
+            ([index], 0) => *index,
+            ([], 1) => self.stages,
+            _ => return None,
+        };
+        match &stages[index].kind {
+            TransformKind::Fields { columns } => Some(columns),
+            _ => None,
+        }
+    }
+
     /// The cut, when a stage makes one.
     fn window(&self) -> Option<RowWindow> {
         let clamp = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
@@ -542,6 +683,35 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// The names a listing's `fields` would give for `columns`, when each is
+    /// a field of the unit under its own name and nothing else chose fields.
+    fn shown_fields(
+        &self,
+        selection: &Selection,
+        columns: &[query_language::ast::Column],
+    ) -> Option<Vec<String>> {
+        if selection.field_selection != FieldSelection::Default {
+            return None;
+        }
+        let mut trial = self.nested(self.text);
+        let scope = RowContext {
+            unit: selection.unit,
+            a: trial.fresh(),
+        };
+        let mut names: Vec<String> = Vec::with_capacity(columns.len());
+        for column in columns {
+            let Expression::Field { name } = &column.expression else {
+                return None;
+            };
+            let shown = trial.output_field(&scope, name).ok()?.column.name;
+            if column.column() != shown || names.contains(name) {
+                return None;
+            }
+            names.push(name.clone());
+        }
+        Some(names)
+    }
+
     pub(super) fn lower_selection(
         &mut self,
         bound: &QueryBinding,
@@ -560,10 +730,10 @@ impl<'a> Compiler<'a> {
         // where the order has one, and only the rows the cut keeps. They
         // are the answer itself when nothing follows them, and otherwise
         // the rows the stages after them read.
-        let read = if bound.source_condition.is_none()
+        let whole_rows = bound.source_condition.is_none()
             && selection.stages_from == first
-            && !selection.written.iter().any(contains_order)
-        {
+            && !selection.written.iter().any(contains_order);
+        let read = if whole_rows {
             RowsRead::of(&query.transforms[first..], |sort| {
                 self.sorts_by_unit_fields(selection.unit, sort)
             })
@@ -571,12 +741,30 @@ impl<'a> Compiler<'a> {
             RowsRead::default()
         };
         let read_stages: Vec<Transform> = read.sort.into_iter().cloned().collect();
+        // One selection of the unit's own fields beside them is what the
+        // listing's `fields` asks for, so its rows are read a page at a time.
+        let shown = if purpose.answer && whole_rows {
+            read.only_projection(&query.transforms[first..])
+                .and_then(|columns| self.shown_fields(selection, columns))
+        } else {
+            None
+        };
         if purpose.answer
-            && read.stages > 0
-            && read.projections.is_empty()
-            && first + read.stages == query.transforms.len()
+            && (shown.is_some()
+                || read.stages > 0
+                    && read.projections.is_empty()
+                    && first + read.stages == query.transforms.len())
         {
-            let mut relation = self.unit_relation(selection, &read_stages, purpose)?;
+            let shown = shown.map(|fields| Selection {
+                field_selection: FieldSelection::Fields(fields),
+                ..selection.clone()
+            });
+            let selected = shown.as_ref().unwrap_or(selection);
+            let mut relation = self.unit_relation(selected, &read_stages, purpose)?;
+            if shown.is_some() {
+                // The cells a stage made are kept with a result as they were.
+                self.current_fields = None;
+            }
             if let Some(window) = read.window() {
                 relation.cut(window);
             }
@@ -693,6 +881,7 @@ impl<'a> Compiler<'a> {
                             &mut relation,
                             Some(keys),
                             aggregates,
+                            shares(&bound.stages[stage.transforms.start + 1]),
                             then.span.start,
                             "count(*)",
                         )?,
@@ -908,7 +1097,8 @@ impl<'a> Compiler<'a> {
                             .sources
                             .iter()
                             .find(|source| {
-                                source.prefix.is_empty() && units::spec(source.unit).order.is_none()
+                                source.prefix.is_empty()
+                                    && !units::spec(source.unit).order_by_identity
                             })
                             .map(|source| (source.clone(), key.descending))
                     }
@@ -926,7 +1116,7 @@ impl<'a> Compiler<'a> {
                     select.push(format!(
                         "(SELECT {}.session_order FROM {} WHERE {key} = r.{}) AS {}",
                         context.a.m,
-                        base_from(source.unit, &context.a),
+                        self.base_from(source.unit, &context.a),
                         column_sql(&source.key),
                         column_sql(&slot)
                     ));
@@ -966,11 +1156,16 @@ impl<'a> Compiler<'a> {
             TransformKind::Distinct => self.relation_distinct(relation),
             // `| group by K` alone is one row per group with its count.
             TransformKind::Group { keys } => {
-                self.relation_aggregate(relation, Some(keys), &[], at, "count(*)")?
+                self.relation_aggregate(relation, Some(keys), &[], &[], at, "count(*)")?
             }
-            TransformKind::Aggregate { aggregates } => {
-                self.relation_aggregate(relation, None, aggregates, at, "count(*)")?
-            }
+            TransformKind::Aggregate { aggregates } => self.relation_aggregate(
+                relation,
+                None,
+                aggregates,
+                shares(binding),
+                at,
+                "count(*)",
+            )?,
             TransformKind::Join { on, .. } => {
                 let inner = self.other_query(other()?, at, None)?;
                 self.rel_join_pair(relation, inner, on, at)?;
@@ -1040,7 +1235,7 @@ impl<'a> Compiler<'a> {
                 let key = context.a.expand(units::spec(context.unit).key);
                 return Ok(format!(
                     "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
-                    base_from(context.unit, &context.a),
+                    self.base_from(context.unit, &context.a),
                     column_sql(&source.key)
                 ));
             }
@@ -1206,7 +1401,7 @@ impl<'a> Compiler<'a> {
         let key = context.a.expand(units::spec(context.unit).key);
         format!(
             "(SELECT ({predicate}) FROM {} WHERE {key} = r.{})",
-            base_from(source.unit, &context.a),
+            self.base_from(source.unit, &context.a),
             column_sql(&source.key)
         )
     }
@@ -1445,11 +1640,23 @@ impl Compiler<'_> {
         relation: &mut Relation,
         group: Option<&[query_language::ast::Column]>,
         aggregates: &[Aggregate],
+        shares: &[Option<RelationCondition>],
         at: usize,
         rows_count: &str,
     ) -> Result<(), QueryError> {
-        let step = self.input(relation);
+        let mut step = self.input(relation);
         let input = &*relation;
+        // Each condition reads the rows entering the aggregate, aliased `r`
+        // there as in a `| where`.
+        let mut tests = Vec::with_capacity(aggregates.len());
+        for index in 0..aggregates.len() {
+            tests.push(match shares.get(index) {
+                Some(Some(condition)) => {
+                    Some(self.relation_condition(input, &mut step, condition, &mut None)?)
+                }
+                _ => None,
+            });
+        }
         // Aggregates with field arguments may need values from the original
         // unit. A row count only needs the relation entering the grouping.
         let unit_rows = if aggregates
@@ -1474,7 +1681,7 @@ impl Compiler<'_> {
             let key = context.a.expand(units::spec(context.unit).key);
             format!(
                 "{} JOIN {step} r ON {key}=r.{}",
-                base_from(context.unit, &context.a),
+                self.base_from(context.unit, &context.a),
                 column_sql(&input.sources[0].key)
             )
         } else {
@@ -1515,7 +1722,16 @@ impl Compiler<'_> {
                 false,
             ));
         }
-        for aggregate in aggregates {
+        for (aggregate, test) in aggregates.iter().zip(&tests) {
+            if let Some(test) = test {
+                values.extend(
+                    share_columns(&aggregate.column(), test)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (name, sql))| (name, sql, ColKind::Number, None, index == 3)),
+                );
+                continue;
+            }
             let lineage = if matches!(
                 aggregate.function,
                 AggregateFunction::Min | AggregateFunction::Max
@@ -1556,13 +1772,9 @@ impl Compiler<'_> {
                     }
                 },
                 evidence,
+                rows_count,
             )?;
             for (index, (name, expression, kind)) in values_for_aggregate.into_iter().enumerate() {
-                let expression = if expression == "count(*)" {
-                    rows_count.to_owned()
-                } else {
-                    expression
-                };
                 let evidence = index != 0;
                 values.push((
                     name,
@@ -1630,6 +1842,8 @@ impl Compiler<'_> {
         relation.columns = columns;
         relation.main_time = None;
         relation.order = order;
+        // These are groups of the saved result's rows, not its rows.
+        relation.kept = None;
         relation.shape = if group.is_some() {
             Shape::Groups
         } else {
@@ -1745,8 +1959,7 @@ impl Compiler<'_> {
         self.why = std::mem::take(&mut compiler.why);
         self.attach = std::mem::take(&mut compiler.attach);
         *relation = result;
-        join(&mut self.snippet_terms, &mut compiler.snippet_terms);
-        self.absorb(compiler);
+        self.absorb_operand(compiler);
         Ok(())
     }
 
@@ -1761,27 +1974,26 @@ impl Compiler<'_> {
         let before_input = self.input(&mut before);
         let left_keys = relation.identity_order();
         let right_keys = before.identity_order();
-        if left_keys.len() != right_keys.len() || left_keys.is_empty() {
+        let compared = (relation.compared_by(at)?, before.compared_by(at)?);
+        let summaries = relation.shape == Shape::Summary && before.shape == Shape::Summary;
+        if compared.0.len() != compared.1.len() || (compared.0.is_empty() && !summaries) {
             return Err(QueryError::Invalid {
                 message: "diff requires the same row identity on both sides".into(),
                 position: at,
             });
         }
-        let join = left_keys
+        self.notes.extend(basis_note(relation, &before));
+        let matching: Vec<String> = compared
+            .0
             .iter()
-            .zip(&right_keys)
-            .map(|(left, right)| {
-                format!(
-                    "a.{} IS b.{}",
-                    column_sql(&left.column),
-                    column_sql(&right.column)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" AND ");
+            .zip(&compared.1)
+            .map(|(left, right)| format!("a.{} IS b.{}", column_sql(left), column_sql(right)))
+            .collect();
+        let join = and_all(&matching);
         let ordinal = self.slot();
         let previous = self.slot();
         let change = self.slot();
+        let changed_fields = self.slot();
         let after_rows = format!(
             "SELECT r.*, row_number() OVER (ORDER BY {}) AS {ordinal} FROM {after_input} r",
             relation_order(&relation.order),
@@ -1790,11 +2002,14 @@ impl Compiler<'_> {
             "SELECT r.*, row_number() OVER (ORDER BY {}) AS {previous} FROM {before_input} r",
             relation_order(&before.order),
         );
-        // The public relation carries rows that entered, left, or changed rank.
+        // The public relation carries rows that entered, left, or changed in
+        // a value or in rank.
         relation
             .columns
-            .retain(|column| !matches!(column.name.as_str(), "change" | "old_rank" | "new_rank"));
+            .retain(|column| !query_language::diff::FIELDS.contains(&column.name.as_str()));
         let mut values = vec![];
+        // By name, the order `changed_fields` lists them in.
+        let mut differing = std::collections::BTreeMap::new();
         let mut evidence_slots = Vec::new();
         for column in &relation.columns {
             let left = column_sql(&column.slot);
@@ -1804,6 +2019,11 @@ impl Compiler<'_> {
                 Some(right) => {
                     let right_value =
                         before.display_column_on(self, right, column.kind, at, "b")?;
+                    let differs = format!(
+                        "CASE WHEN ({left_value}) IS NOT ({right_value}) THEN ', {}' ELSE '' END",
+                        column.name.replace('\'', "''")
+                    );
+                    differing.insert(column.name.clone(), differs);
                     format!(
                         "CASE WHEN a.{ordinal} IS NULL THEN {right_value} ELSE {left_value} END"
                     )
@@ -1840,11 +2060,23 @@ impl Compiler<'_> {
                 "CASE WHEN a.{ordinal} IS NULL THEN b.{right} ELSE a.{left} END AS {left}"
             ));
         }
-        values.push(format!("CASE WHEN a.{ordinal} IS NULL THEN 'left' WHEN b.{previous} IS NULL THEN 'joined' ELSE 'moved' END AS {change}"));
+        let mut differing: Vec<String> = differing.into_values().collect();
+        if differing.is_empty() {
+            differing.push("''".into());
+        }
+        values.push(format!(
+            "CASE WHEN a.{ordinal} IS NOT NULL AND b.{previous} IS NOT NULL THEN nullif(substr({}, 3), '') END AS {changed_fields}",
+            differing.join(" || ")
+        ));
         values.push(format!("a.{ordinal} AS {ordinal}"));
         values.push(format!("b.{previous} AS {previous}"));
         let changes = format!(
-            "WITH after_rows AS ({after_rows}), before_rows AS ({before_rows}) SELECT {} FROM after_rows a FULL OUTER JOIN before_rows b ON {join} WHERE a.{ordinal} IS NULL OR b.{previous} IS NULL OR a.{ordinal} != b.{previous} ORDER BY coalesce(a.{ordinal}, b.{previous})",
+            "WITH after_rows AS ({after_rows}), before_rows AS ({before_rows}), \
+             compared AS (SELECT {} FROM after_rows a FULL OUTER JOIN before_rows b ON {join}) \
+             SELECT c.*, CASE WHEN {ordinal} IS NULL THEN 'left' WHEN {previous} IS NULL THEN 'joined' \
+             WHEN {changed_fields} IS NOT NULL THEN 'changed' ELSE 'moved' END AS {change} FROM compared c \
+             WHERE {ordinal} IS NULL OR {previous} IS NULL OR {changed_fields} IS NOT NULL OR {ordinal} != {previous} \
+             ORDER BY coalesce({ordinal}, {previous})",
             values.join(", ")
         );
         let changes = self.set_rows(relation, changes);
@@ -1854,17 +2086,13 @@ impl Compiler<'_> {
         }
         for (name, slot, kind) in [
             ("change", change, ColKind::Text),
+            (CHANGED_FIELDS, changed_fields, ColKind::Text),
             ("new_rank", ordinal.clone(), ColKind::Number),
             ("old_rank", previous, ColKind::Number),
         ] {
-            relation.columns.push(RelationColumn::new(
-                Column {
-                    name: name.into(),
-                    kind,
-                    reference: None,
-                },
-                slot,
-            ));
+            relation
+                .columns
+                .push(RelationColumn::plain(name, kind, slot));
         }
         let final_order = self.slot();
         let sql = format!(
@@ -1954,8 +2182,8 @@ impl Compiler<'_> {
         let input = self.input(relation);
         let keys = format!(
             "SELECT DISTINCT {target_key} AS _pk FROM {}, {} WHERE {link} AND {source_key} IN (SELECT {} FROM {input})",
-            base_from(source.unit, &source_context.a),
-            base_from(target, &target_context.a),
+            self.base_from(source.unit, &source_context.a),
+            self.base_from(target, &target_context.a),
             column_sql(&source.key),
         );
         let TransformBinding::Query(related) = binding else {
@@ -1977,8 +2205,7 @@ impl Compiler<'_> {
         self.similar_text = compiler.similar_text.take();
         self.why = std::mem::take(&mut compiler.why);
         self.attach = std::mem::take(&mut compiler.attach);
-        join(&mut self.snippet_terms, &mut compiler.snippet_terms);
-        self.absorb(compiler);
+        self.absorb_operand(compiler);
         Ok(())
     }
 }
@@ -1994,4 +2221,31 @@ fn keeps_rows_and_names(transforms: &[Transform]) -> bool {
         }),
         _ => false,
     })
+}
+/// The conditions of an aggregate stage's shares.
+fn shares(binding: &TransformBinding) -> &[Option<RelationCondition>] {
+    match binding {
+        TransformBinding::Shares(shares) => shares,
+        _ => &[],
+    }
+}
+
+/// `share` as columns: its value over the rows whose `test` is known, its
+/// bounds over all rows and the rows whose `test` is unknown
+/// (`polylogue_query::compile::SHARE_EVIDENCE`).
+fn share_columns(column: &str, test: &str) -> [(String, String); 4] {
+    let yes = format!("sum(({test}) IS TRUE)");
+    let known = format!("count({test})");
+    [
+        (column.into(), format!("{yes} * 1.0 / nullif({known}, 0)")),
+        (
+            format!("{column}_low"),
+            format!("{yes} * 1.0 / nullif(count(*), 0)"),
+        ),
+        (
+            format!("{column}_high"),
+            format!("({yes} + count(*) - {known}) * 1.0 / nullif(count(*), 0)"),
+        ),
+        (format!("{column}_unknown"), format!("count(*) - {known}")),
+    ]
 }

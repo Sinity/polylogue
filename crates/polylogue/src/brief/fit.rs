@@ -11,6 +11,7 @@ use super::{PreparedBrief, with_notices};
 use polylogue_model::user::LeftOut;
 use polylogue_model::{DeliveryEvent, Reason};
 use polylogue_render::terminal::escape;
+use polylogue_store::read::limit::ReadLimit;
 use polylogue_store::{Reader, StoreError};
 use std::fmt::Write as _;
 
@@ -25,6 +26,8 @@ pub(super) struct Shown {
     pub text: String,
     pub refs: Vec<String>,
     pub whole: bool,
+    /// Reading more of the entry failed: it stays as it is.
+    pub failed: bool,
 }
 
 /// What a section lists.
@@ -103,6 +106,7 @@ impl Entry for Item<'_> {
             text: format!("- {}\n", one_line(&self.line)),
             refs: self.refs.clone(),
             whole: self.read.is_none(),
+            failed: false,
         };
         for fact in &self.facts {
             writeln!(shown.text, "    {}", one_line(fact)).expect("writing to a String");
@@ -183,6 +187,9 @@ pub(super) fn datamarked(text: &str, indent: &str) -> String {
         .replace("</system", "<\\/system")
 }
 
+/// Entries of each section in the first round of [`admit_all`].
+const FIRST_ROUND: usize = 8;
+
 struct Section<'a> {
     heading: String,
     entries: Vec<Box<dyn Entry + 'a>>,
@@ -210,15 +217,16 @@ impl Section<'_> {
         self.map_line(n, n, n, &status).len()
     }
 
-    /// Admits entries on their shortest form, in order, while `keep` bytes
-    /// of `left` remain. The first that does not fit ends the section.
-    fn admit(&mut self, left: &mut usize, keep: usize) -> Result<(), StoreError> {
+    /// Admits the first `most` entries on their shortest form, in order,
+    /// while `keep` bytes of `left` remain. The first that does not fit ends
+    /// the section.
+    fn admit(&mut self, left: &mut usize, keep: usize, most: usize) -> Result<(), StoreError> {
         let mut heading = if self.shown.iter().any(Option::is_some) {
             0
         } else {
             self.heading.len()
         };
-        for (entry, slot) in self.entries.iter_mut().zip(&mut self.shown) {
+        for (entry, slot) in self.entries.iter_mut().zip(&mut self.shown).take(most) {
             if slot.is_some() {
                 continue;
             }
@@ -239,12 +247,13 @@ impl Section<'_> {
     /// whether any did. The first that does not fit ends the section's
     /// growth: no entry is read that could not be shown.
     fn grow(&mut self, level: usize, left: &mut usize, left_out: &mut Vec<LeftOut>) -> bool {
+        let what = self.what;
         let mut grew = false;
         for (entry, slot) in self.entries.iter_mut().zip(&mut self.shown) {
-            let Some(shown) = slot.as_mut().filter(|shown| !shown.whole) else {
+            let Some(shown) = slot.as_mut().filter(|shown| !shown.whole && !shown.failed) else {
                 continue;
             };
-            match entry.form(level).map(escaped) {
+            match ReadLimit::during_stage(what, || entry.form(level)).map(escaped) {
                 Ok(Some(form)) => {
                     let Some(rest) = (*left + shown.text.len()).checked_sub(form.text.len()) else {
                         break;
@@ -254,11 +263,15 @@ impl Section<'_> {
                     grew = true;
                 }
                 Ok(None) => {}
+                // One fact about the brief, not one about each entry: the
+                // entry map says it.
+                Err(StoreError::ReadDeadlineExceeded) => {
+                    shown.failed = true;
+                    self.unavailable.push("deadline");
+                }
                 Err(error) => {
-                    self.unavailable.push(match error {
-                        StoreError::ReadDeadlineExceeded => "deadline",
-                        _ => "read failure",
-                    });
+                    shown.failed = true;
+                    self.unavailable.push("read failure");
                     let line = escape(&format!("    details not available ({error})\n"));
                     if let Some(rest) = left.checked_sub(line.len()) {
                         *left = rest;
@@ -323,6 +336,26 @@ impl Section<'_> {
     }
 }
 
+/// Admits the sections' entries in rounds of twice as many each, so that a
+/// long section leaves room for the first entries of those after it.
+fn admit_all(
+    sections: &mut [Section<'_>],
+    left: &mut usize,
+    keep: usize,
+) -> Result<(), StoreError> {
+    let longest = sections.iter().map(|section| section.entries.len()).max();
+    let mut most = FIRST_ROUND;
+    loop {
+        for section in sections.iter_mut().filter(|section| !section.newest_whole) {
+            section.admit(left, keep, most)?;
+        }
+        if longest.is_none_or(|longest| longest <= most) {
+            return Ok(());
+        }
+        most *= 2;
+    }
+}
+
 /// Entries are measured as they are sent: with controls escaped.
 fn escaped(form: Option<Shown>) -> Option<Shown> {
     form.map(|form| Shown {
@@ -342,6 +375,9 @@ pub(super) struct Fitter<'a> {
     pub pointers: Vec<String>,
     /// The line that prints this brief without a deadline.
     pub without_deadline: Option<String>,
+    /// Entries take all the room on their shortest forms before any grows,
+    /// so that a brief whose point is the list names as many as it can.
+    pub names_first: bool,
     late: Vec<&'static str>,
     sections: Vec<Section<'a>>,
 }
@@ -355,6 +391,7 @@ impl<'a> Fitter<'a> {
             left_out: Vec::new(),
             pointers: Vec::new(),
             without_deadline: None,
+            names_first: false,
             late: Vec::new(),
             sections: Vec::new(),
         }
@@ -373,7 +410,10 @@ impl<'a> Fitter<'a> {
         what: &'static str,
         work: impl FnOnce() -> Result<T, StoreError>,
     ) -> Option<T> {
-        match reader.check().and_then(|()| work()) {
+        match reader
+            .check()
+            .and_then(|()| ReadLimit::during_stage(what, work))
+        {
             Ok(value) => Some(value),
             Err(StoreError::ReadDeadlineExceeded) => {
                 self.late.push(what);
@@ -494,11 +534,9 @@ impl<'a> Fitter<'a> {
         for section in sections.iter_mut().filter(|section| section.newest_whole) {
             section.fit_newest_whole(&mut left)?;
         }
-        let keep = left / 2;
+        let keep = if self.names_first { 0 } else { left / 2 };
         for keep in [keep, 0] {
-            for section in sections.iter_mut().filter(|section| !section.newest_whole) {
-                section.admit(&mut left, keep)?;
-            }
+            admit_all(sections, &mut left, keep)?;
             if sections
                 .iter()
                 .any(|section| section.shown.iter().any(Option::is_some))
@@ -522,9 +560,7 @@ impl<'a> Fitter<'a> {
                 break;
             }
         }
-        for section in sections.iter_mut().filter(|section| !section.newest_whole) {
-            section.admit(&mut left, 0)?;
-        }
+        admit_all(sections, &mut left, 0)?;
 
         let mut refs = self.refs;
         let mut maps = String::new();

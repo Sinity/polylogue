@@ -4,10 +4,11 @@ use query_language::catalog::{Catalog, FieldKind, OutputSource, SourceOutput};
 
 pub(crate) fn catalog(options: &Bindings) -> std::sync::Arc<Catalog> {
     let mut shared = crate::catalog::catalog(&options.origins);
-    if options.saved_results.is_empty() {
+    if options.saved_results.is_empty() && options.asked.is_empty() {
         return shared;
     }
     let catalog = std::sync::Arc::make_mut(&mut shared);
+    crate::catalog::with_asked(catalog, &options.asked);
     for (id, saved_result) in &options.saved_results {
         for part in [ResultPart::Rows, ResultPart::Matches] {
             let schema = saved_result.output_schema(part);
@@ -62,7 +63,7 @@ impl Expansion<'_> {
                     &name,
                     &arguments,
                     position,
-                    self.options,
+                    &self.options.saved,
                     &catalog(self.options),
                     &self.stack,
                 )?;
@@ -266,7 +267,7 @@ pub(crate) fn saved_body<'o>(
     name: &str,
     arguments: &[Argument],
     position: usize,
-    definitions: &'o impl Definitions,
+    definitions: &'o Definitions,
     catalog: &Catalog,
     expanding: &[String],
 ) -> Result<(Query, &'o SavedQuery), QueryError> {
@@ -276,11 +277,7 @@ pub(crate) fn saved_body<'o>(
         object: Some(object),
         ..
     } = &definition.body
-        && definition.hash != object.id
-        && !object
-            .definitions
-            .iter()
-            .any(|node| node.query_id == definition.hash)
+        && !object.defines(definition.hash)
     {
         return Err(QueryError::invalid(
             "saved query differs from its declared hash",

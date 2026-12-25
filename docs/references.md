@@ -27,6 +27,7 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 | `result:<name>` | the newest saved result saved under that name ([saved-queries.md](saved-queries.md#save)) |
 | `run:<id>` | one run of a query, by the lowercase UUID the daemon gave it ([saved-queries.md](saved-queries.md#runs)) |
 | `page:<name>`, `page:<root>[@<rev>]` | a page by name (resolved to its root), by root, or one revision of its page record ([pages.md](pages.md#the-model)). A name the page carried before a rename still resolves to it ([pages.md](pages.md#names-and-renames)) |
+| `study:<name>`, `study:<root>[@<rev>]` | a study by name, by root, or one revision of its question ([studies.md](studies.md)) |
 | `@<alias>` | the session a member alias resolves to when the line runs ([pages.md](pages.md#members)); `@` and a name starting with a letter, `all` excepted |
 | `delivery:<id>` | one delivery of a brief, message or notice to a session ([agent-context.md](agent-context.md#deliveries)) |
 | `file:<path>@<commit>` | a file at a commit, read through git |
@@ -41,8 +42,8 @@ Designs not built are in [unbuilt.md](unbuilt.md#references).
 The shared `references::local` codec reads and writes these stored forms.
 Polylogue declares each kind's form and checks its domain, including typed
 provider IDs and run IDs, which kinds can hold a span, and which revisions
-and parts can be read. The shared global catalog retains its own web-route
-and locator normalization. In particular, a Polylogue `url:` retains the
+and parts can be read. The shared global catalog retains its own
+locator normalization. In particular, a Polylogue `url:` retains the
 supplied link verbatim, and the tail of a Git `file:` reference keeps the
 commit and any line suffix spelling.
 
@@ -62,7 +63,7 @@ reference   = kind ":" body
 session id  = origin ":" native            ; origin has no ':', so both split at the first ':'
 message:    = msg-id [ ".." msg-id ]       ; msg-id escapes a '.' followed by '.' or ending the ID
 tool:       = session-id{#} "#" call-id    ; call-id as written
-annotation: = root{@#} [ "@" rev{#} ]      ; also page:, role:
+annotation: = root{@#} [ "@" rev{#} ]      ; also page:, study:, role:
 alternate:  = root{@#} [ "@" rev{#} ] [ "#" n ]
 query:      = key{(} [ "(" name{=,} "=" value{,} *( "," name{=,} "=" value{,} ) ")" ]
 result:     = id{#} [ "#" n ]
@@ -98,7 +99,7 @@ For a local socket caller, `here` includes a shell's logical checkout path when 
 
 ## Text coordinates
 
-Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instructions` for rubrics and roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the current pairing to the original block in the message that holds the recorded result.
+Span offsets count in the original stored text, before view filtering or alternates. A message's or document's text is its text bodies (recorded text, thinking and textual tool results) in stored order, joined by two line feeds; a block names only its own body, a tool call names its output text, and an exact annotation revision or alternate part names its own text (an annotation's string value or `text` member; `instruction` for fields, `instructions` for roles; `reason` for judgments). Bounds are half-open, `[a,b)`. A byte or UTF-16 bound that splits a character is refused, as is an out-of-range bound. Empty text is text; a missing or unavailable source is not, and never hashes as the empty string. Text hashes are BLAKE3 of the UTF-8 text, separate from a message's source hash. For a tool output span, the mark and trace follow the current pairing to the original block in the message that holds the recorded result.
 
 ## Rules
 

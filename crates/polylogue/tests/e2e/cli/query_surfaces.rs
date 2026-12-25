@@ -132,12 +132,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
     let shared = directory.path().join("shared-runtime");
     let fixture = |name| {
         let root = directory.path().join(name);
-        crate::Fixture::new(
-            &root.join("archive"),
-            &root.join("home"),
-            &root.join("config"),
-        )
-        .with_runtime(shared.clone())
+        crate::Fixture::under(&root).with_runtime(shared.clone())
     };
     let first = fixture("first");
     let second = fixture("second");
@@ -204,11 +199,7 @@ fn running_managed_mcp_reads_each_daemon_after_an_archive_cutover() {
 #[test]
 fn mcp_and_socket_briefs_are_the_same_and_record_no_delivery() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["messages"] == 0);
     let archive = polylogue_store::paths::HomePaths::of(env.archive());
@@ -323,8 +314,6 @@ fn same_query(actual: &str, expected: &str) {
 fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-query");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -332,7 +321,7 @@ fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
         line("q1", "query", "synthetic walrus prompt"),
     )
     .unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
     let status = value(cli_answer(&env, "status")).unwrap();
@@ -358,8 +347,6 @@ fn the_command_line_passes_query_words_to_the_daemon_unchanged() {
 fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let archive = dir.path().join("archive");
-    let config = dir.path().join("config");
     let project = home.join(".claude/projects/-query");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
@@ -367,7 +354,7 @@ fn a_degraded_answer_keeps_its_outcome_and_notes_on_every_surface() {
         line("q1", "query", "synthetic walrus prompt"),
     )
     .unwrap();
-    let env = crate::Fixture::new(archive.as_path(), home.as_path(), config.as_path());
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     wait_status(&env, |s| s["store"]["messages"].as_u64() == Some(1));
     let mut mcp = Mcp::start(&env);

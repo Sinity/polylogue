@@ -12,8 +12,8 @@ mod objects;
 mod values;
 pub(crate) use diagnostics::Diagnostics;
 pub use objects::{
-    catalog_fingerprint, query_id_from_reference, referenced_query_ids, referenced_saved_names,
-    referenced_saved_results, rerun, rerun_binding, saved_query_bindings, validate_object,
+    CheckedQuery, catalog_fingerprint, query_id_from_reference, referenced_query_ids,
+    referenced_saved_names, referenced_saved_results, rerun, rerun_binding,
 };
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ pub struct ResolvedDefinition {
 }
 #[derive(Clone, Debug)]
 pub struct Plan {
-    saved_object: Option<polylogue_model::query_objects::QueryObject>,
+    saved_object: Option<Arc<polylogue_model::query_objects::QueryObject>>,
     original: Arc<BoundQuery>,
     expanded: Arc<BoundQuery>,
     expanded_text: String,
@@ -51,6 +51,12 @@ impl Plan {
         let produced = self.output_schema()?;
         crate::compile::schema::relation_scope(&self.expanded, &produced)
     }
+    /// This plan with the asked fields its reader wants as columns: the
+    /// query, and so its identity, stay the same.
+    pub fn with_columns(mut self, asked: crate::asked::AskedFields) -> Result<Self, QueryError> {
+        crate::asked::merge(&mut self.bindings.asked, asked)?;
+        Ok(self)
+    }
     pub fn bindings(&self) -> &Bindings {
         &self.bindings
     }
@@ -64,6 +70,29 @@ impl Plan {
         options: &crate::Options,
     ) -> Result<crate::bound::QueryBinding, QueryError> {
         self.bind_execution(&self.expanded, options)
+    }
+
+    /// Whether the query may rank by `similar:`. A saved condition's own body
+    /// is not read here, so one counts as if it might.
+    pub fn may_rank_by_similarity(&self) -> bool {
+        let mut found = false;
+        walk(
+            &mut self.expanded.query().clone(),
+            &mut |_| Ok(()),
+            &mut |condition, _| {
+                found |= matches!(
+                    condition.kind,
+                    ConditionKind::Saved { .. }
+                        | ConditionKind::Rank {
+                            list: RankList::Similar,
+                            ..
+                        }
+                );
+                Ok(())
+            },
+        )
+        .expect("looking for a ranking is infallible");
+        found
     }
 
     /// The optional match output belongs to this exact expanded question.
@@ -108,6 +137,7 @@ impl Plan {
             clock: &options.clock,
             conversation_session: options.conversation_session,
             saved: &self.bindings.saved,
+            asked: &self.bindings.asked,
             catalog: &self.catalog,
             expanding: &[],
             fields: &options.fields,
@@ -206,7 +236,16 @@ fn prepare_inner(
                 }
                 Ok(())
             },
-            &mut |_, _| Ok(()),
+            &mut |condition, _| {
+                if let ConditionKind::Reference { reference } = &mut condition.kind
+                    && let Some(id) = reference
+                        .strip_prefix(crate::filter::IN_RESULT)
+                        .and_then(|name| options.saved_result_names.get(name))
+                {
+                    *reference = format!("{}{id}", crate::filter::IN_RESULT);
+                }
+                Ok(())
+            },
         )?;
         let mut definitions = Vec::new();
         let mut saved_definitions: Vec<polylogue_model::query_objects::SavedQueryDefinition> =
@@ -267,14 +306,14 @@ fn prepare_inner(
                 continue;
             }
             crate::compile::source::refuse_cycle(&name, stack, 0)?;
-            let definition = crate::compile::saved_definition(&name, options)?;
+            let definition = crate::compile::saved_definition(&name, &options.saved)?;
             if let crate::SavedQueryBody::Available {
                 object: Some(object),
                 ..
             } = &definition.body
             {
                 let (node, dependency_nodes) =
-                    objects::definition_with_dependencies(object, definition.hash)?;
+                    object.definition_with_dependencies(definition.hash)?;
                 for node in std::iter::once(node).chain(dependency_nodes) {
                     if !saved_definitions
                         .iter()
@@ -360,9 +399,7 @@ fn prepare_inner(
                 }
             }
         }
-        let query_id =
-            query_language::identity::query_id(&identity, &identity_catalog, &BTreeMap::new())
-                .map_err(|e| QueryError::language(e, text))?;
+        let query_id = objects::query_id(&identity, &identity_catalog, &options.asked)?;
         let mut diagnostics = Diagnostics::new(text);
         let (expanded, expanded_text) = if splices_saved_source {
             let expanded = expand_bound(original.query(), &catalog, options, &mut diagnostics)?;
@@ -465,6 +502,7 @@ pub fn named_references(mut query: Query) -> Vec<polylogue_model::Reference> {
         let Some(unit) = scope.and_then(Unit::from_name) else {
             return Ok(());
         };
+        // No field defined in the archive takes a session by its ID.
         let id = fields::lookup_with_session(unit, field);
         let target = match id {
             Some(FieldId::SessionsParent | FieldId::ToolCallsChild) => Some(Unit::Sessions),
@@ -504,7 +542,17 @@ pub(crate) fn walk(
                 }
             }
         }
+        // A share reads the rows entering the grouping before it.
+        let mut grouped = None;
         for stage in &mut query.transforms {
+            if let TransformKind::Aggregate { aggregates } = &mut stage.kind {
+                for aggregate in aggregates {
+                    if let AggregateFunction::Share(c) = &mut aggregate.function {
+                        visit_condition(c, grouped.unwrap_or(scope), on_query, on_condition)?;
+                    }
+                }
+            }
+            grouped = matches!(stage.kind, TransformKind::Group { .. }).then_some(scope);
             match &mut stage.kind {
                 TransformKind::Where { condition } => {
                     visit_condition(condition, scope, on_query, on_condition)?

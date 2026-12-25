@@ -19,9 +19,13 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
+pub(crate) mod arms;
 pub(crate) mod current_revisions;
+pub(crate) mod fields;
+pub(crate) use fields::wording;
+pub use fields::{AuthorCoverage, FieldCoverage};
+mod forecasts;
 mod methods;
-pub(crate) mod rubrics;
 mod saved;
 pub(crate) mod sql;
 pub(crate) use saved::{
@@ -193,72 +197,10 @@ pub(crate) fn canonical_fact(fact: &AnnotationFact) -> Result<AnnotationFact> {
     fact.canonicalized().map_err(crate::StoreError::internal)
 }
 
-/// The exact rubric revision an annotation was derived from: the one
-/// `derived_from` link to a stored rubric.
-pub(crate) fn rubric_of<'a>(
-    conn: &Connection,
-    links: impl IntoIterator<Item = (LinkRole, &'a Reference)>,
-) -> Result<Option<Reference>> {
-    let mut rubrics = BTreeSet::new();
-    for (role, reference) in links {
-        if role != LinkRole::DerivedFrom {
-            continue;
-        }
-        let Reference::Annotation(RevisionReference {
-            root,
-            revision: Some(id),
-        }) = reference
-        else {
-            continue;
-        };
-        if get(conn, id)?
-            .is_some_and(|row| row.fact.root == *root && row.fact.kind == AnnotationKind::Rubric)
-        {
-            rubrics.insert(reference.clone());
-        }
-    }
-    if rubrics.len() > 1 {
-        return Err(StoreError::Ambiguous {
-            reference: "annotation rubric".into(),
-            candidates: rubrics.iter().map(ToString::to_string).collect(),
-        });
-    }
-    Ok(rubrics.pop_first())
-}
-
 /// The uniqueness slots a stored fact occupies.
-fn slots_of(conn: &Connection, fact: &AnnotationFact) -> Result<Vec<UniqueSlot>> {
-    let rubric = if fact.kind == AnnotationKind::RubricValue {
-        // A stored fact was validated when written, and its rubric may arrive
-        // later (a bundle, the confirmed stream): with no stored rubric, the
-        // one exact annotation it was derived from is the rubric.
-        match rubric_of(
-            conn,
-            fact.links.iter().map(|link| (link.role, &link.reference)),
-        )? {
-            Some(rubric) => Some(rubric),
-            None => {
-                let mut derived = fact.links.iter().filter(|link| {
-                    link.role == LinkRole::DerivedFrom
-                        && matches!(
-                            link.reference,
-                            Reference::Annotation(RevisionReference {
-                                revision: Some(_),
-                                ..
-                            })
-                        )
-                });
-                match (derived.next(), derived.next()) {
-                    (Some(link), None) => Some(link.reference.clone()),
-                    _ => None,
-                }
-            }
-        }
-    } else {
-        None
-    };
+fn slots_of(fact: &AnnotationFact) -> Result<Vec<UniqueSlot>> {
     Ok(fact
-        .unique(rubric.as_ref())
+        .unique()
         .map_err(crate::StoreError::stored_data)?
         .map(|unique| unique.slots)
         .unwrap_or_default())
@@ -433,7 +375,7 @@ pub(crate) fn apply_revisions(
             continue;
         }
         let record = header(&annotation);
-        let slots = slots_of(conn, &annotation)?;
+        let slots = slots_of(&annotation)?;
         insert(conn, &annotation, &record, &slots, counter)?;
         written.push(record);
     }
@@ -837,5 +779,5 @@ pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<SlotHolderRow>();
 
     saved::declared_rows(check);
-    rubrics::declared_rows(check);
+    fields::declared_rows(check);
 }

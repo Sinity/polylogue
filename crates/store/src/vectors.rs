@@ -30,8 +30,10 @@ use crate::archive::{Archive, OpenState};
 use crate::row::{Rows as _, Statement, row};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
-use rusqlite::{Connection, ToSql, Transaction, TransactionBehavior, params};
-use serde::Serialize;
+use rusqlite::{
+    Connection, OptionalExtension as _, ToSql, Transaction, TransactionBehavior, params,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
@@ -151,6 +153,16 @@ pub struct KeyStatus {
     pub texts: u64,
     pub vectors: u64,
     pub failures: u64,
+}
+
+/// How far the background fill has looked at every text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Filled {
+    /// The index whose text IDs `text` counts in.
+    pub index_instance: String,
+    /// The models and chunk length the texts were looked up under.
+    pub space: String,
+    pub text: i64,
 }
 
 row! {
@@ -462,6 +474,36 @@ impl Vectors {
             "SELECT value FROM vectors.meta WHERE key = 'archive_id'",
             [],
         )
+    }
+
+    /// What the background fill last recorded with [`Self::record_filled`].
+    pub fn filled(&self) -> Result<Option<Filled>> {
+        let _read = self.read_transaction()?;
+        let recorded: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM vectors.meta WHERE key = 'filled'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // One this version does not read is as good as none: the fill walks.
+        Ok(recorded.and_then(|value| serde_json::from_str(&value).ok()))
+    }
+
+    /// Records that every prose text up to `filled.text` has its vectors or
+    /// a recorded refusal. Beside the vectors, so that an older copy of this
+    /// file brings its own record back with it.
+    pub fn record_filled(&self, filled: &Filled) -> Result<()> {
+        let value = serde_json::to_string(filled)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO vectors.meta(key, value) VALUES ('filled', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [value],
+            )?;
+            Ok(())
+        })
     }
 
     /// The stored vector of a query text (NFC) under an embedding key

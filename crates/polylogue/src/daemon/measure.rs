@@ -91,7 +91,7 @@ pub static MEASURES: &[Measure] = &[
     },
     Measure {
         name: "agreement",
-        help: "Agreement of current rubric values with a reference judge, by field and overall",
+        help: "Agreement of answers with a reference judge, by field and overall",
         whole_archive: false,
         grain: Grain::Annotations,
         argument: Some("judge"),
@@ -413,7 +413,7 @@ fn time_page(
     let sessions = measure::time::times(reader, input.selection)?;
     let ids: Vec<String> = sessions.iter().map(|s| s.session.clone()).collect();
     Ok(json!({
-        "commands": measure::time::command_times(reader, &ids)?,
+        "commands": measure::time::command_times(reader, &ids, None)?,
         "sessions": sessions,
         "pending": measure::time::pending(reader, input.selection)?,
         "together": measure::time::together(reader, input.selection)?,

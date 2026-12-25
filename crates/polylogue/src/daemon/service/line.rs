@@ -459,6 +459,7 @@ fn named(text: &str) -> Option<Reference> {
                     | Reference::File { .. }
                     | Reference::Page(_)
                     | Reference::Role(_)
+                    | Reference::Study(_)
                     | Reference::Alternate { .. }
                     | Reference::ToolCall(..)
                     | Reference::Attachment { .. }
@@ -732,15 +733,12 @@ fn check(rows: &Rows, given: &LineSubject) -> Result<(), Failure> {
         }
         return Ok(());
     }
-    if rows
-        .steps
-        .iter()
-        .any(|step| matches!(step, Step::ImportLines(_)))
-    {
+    if let Some(step) = rows.steps.iter().find(|step| step.names_its_rows()) {
         if *given != LineSubject::None || rows.steps.len() != 1 {
-            return Err(Failure::bad_request(
-                "import-lines takes its targets from its lines and runs alone",
-            ));
+            return Err(Failure::bad_request(format!(
+                "{} takes no selection and runs alone",
+                step.verb()
+            )));
         }
         return Ok(());
     }
@@ -844,6 +842,12 @@ fn prepare<'a>(
         if let [Step::ImportLines(input)] = rows.steps.as_slice() {
             request.arguments["steps"][0]["lines"] = serde_json::Value::String(
                 polylogue_model::BlobHash::of(input.lines.as_bytes()).to_string(),
+            );
+        }
+        if let [Step::Fill(_)] = rows.steps.as_slice() {
+            let answers = &mut request.arguments["steps"][0]["answers"];
+            *answers = serde_json::Value::String(
+                polylogue_model::BlobHash::of(answers.to_string().as_bytes()).to_string(),
             );
         }
         Some(UserWrite::ResolveLine {
@@ -960,7 +964,7 @@ fn live_page_slots(steps: &[Step]) -> bool {
 }
 
 /// Resolves the rows when the line has two or more steps, a step that
-/// writes or acts, or a one-row step. A single read-only step is not
+/// writes or acts, a one-row step or a sheet, which picks among them. A single read-only step is not
 /// resolved: it reads the selection as it streams.
 fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection, Failure> {
     let steps = rows.steps.as_slice();
@@ -1009,18 +1013,19 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         LineSubject::Query(text) => Some(text.clone()),
         _ => None,
     };
-    // Fixed placements and rubric runs name the kept result itself.
+    // Fixed placements name the kept result itself.
     let binds_result = matches!(
         &given,
         LineSubject::Reference(Reference::Result { row: None, .. })
-    ) && (matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live)
-        || matches!(steps,[Step::Note(note)] if note.kind.as_deref()==Some("rubric_run")));
+    ) && matches!(steps, [Step::Save(save)] if save.places() && save.fixed && !save.live);
     let compare=steps.iter().any(|step|matches!(step,Step::Read(read) if read.options.view==polylogue_model::read::View::Compare));
     let result_rows = matches!(&given, LineSubject::Reference(Reference::Result { .. }))
         && !binds_result
         && (compare
             || steps.len() > 1
-            || steps.iter().any(|step| step.access() > ToolAccess::Read));
+            || steps
+                .iter()
+                .any(|step| step.access() > ToolAccess::Read || matches!(step, Step::Sheet(_))));
     // Keeping rows as a saved result retains them; placing them on a page
     // takes their references only.
     let keeps_rows = steps
@@ -1033,6 +1038,7 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
             (step.access() > ToolAccess::Read
                 && !matches!(step, Step::Save(save) if save.places() && save.live))
                 || verbs::rows(step) == RowRule::One
+                || matches!(step, Step::Sheet(_))
         });
     let fixed = match &given {
         LineSubject::Reference(Reference::Result { .. }) if capture => None,
@@ -1085,7 +1091,8 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         call.invocation.allows_model_calls(),
         |identity, near| {
             let mut ask = QueryRequest::new(&text, call.context()?).ranked(identity, near);
-            if pick {
+            // Kept rows hold the columns that were asked for.
+            if capture {
                 ask.fields = &rows.fields;
             }
             accept_selection(&reader, &ask, history, usage)
@@ -1241,12 +1248,17 @@ impl Stream<'_> {
             let marks = super::follow::run(call, self.context, &target, None, self.output)?;
             return Ok(Answer::ok(StepAnswer::Followed(Box::new(marks))).into());
         }
-        let answer = verbs::read::stream(
-            verbs::read::request(read.clone(), selection)?,
-            call,
-            self.context,
-            self.output,
-        )?;
+        let answer = match verbs::study::selected(selection) {
+            Some(study) => {
+                verbs::study::stream(read.clone(), study, call, self.context, self.output)?
+            }
+            None => verbs::read::stream(
+                verbs::read::request(read.clone(), selection)?,
+                call,
+                self.context,
+                self.output,
+            )?,
+        };
         Ok(answer
             .map(|complete| StepAnswer::Streamed(Box::new(complete)))
             .into())

@@ -25,12 +25,7 @@ fn archive() -> (tempfile::TempDir, crate::Fixture, Daemon) {
         polylogue_testkit::codex::observations(THREAD),
     )
     .unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &home,
-        &dir.path().join("config"),
-    )
-    .with_runtime(dir.path().join("runtime"));
+    let env = crate::Fixture::under(dir.path()).with_runtime(dir.path().join("runtime"));
     let daemon = start_daemon(&env);
     wait_status(&env, |status| status["store"]["sessions"] == 3);
     (dir, env, daemon)

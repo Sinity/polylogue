@@ -13,7 +13,8 @@ use polylogue_query::bound::QueryBinding;
 pub use polylogue_query::search::SnippetTerms;
 use polylogue_query::selection::{FieldSelection, Order, Selection, contains_order};
 pub use polylogue_query::{
-    ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedResultSource, Shape,
+    Bindings, ColKind, Column, ColumnReference, Definition, Options, SavedQuery, SavedResultSource,
+    Shape,
 };
 use serde::Serialize;
 
@@ -197,6 +198,9 @@ pub struct Program {
     pub counts_near: bool,
     /// Saved-query revisions and result-name IDs resolved for this execution.
     pub definitions: Vec<Definition>,
+    /// The fields defined in the archive that the query names.
+    #[serde(skip)]
+    pub asked: Vec<String>,
     /// The instant and zone the times were resolved against.
     pub clock: query_language::time::Clock,
     /// Shared expression resolutions carried unchanged by every continuation.
@@ -212,13 +216,27 @@ pub struct Program {
     /// recorded times and identity, so a row never moves in the listing.
     #[serde(skip)]
     pub order_fixed: bool,
+    /// The files outside the index its rows and count depend on.
+    #[serde(skip)]
+    pub(crate) reads: Reads,
+}
+
+/// The separately committed files a selection reads, recorded where the
+/// compiler writes each reference to them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reads {
+    /// The full-text files.
+    pub postings: bool,
+    /// Their relevance scores, which any change to the files can move.
+    pub ranks: bool,
+    /// The query archive (queries.db).
+    pub queries: bool,
 }
 
 impl Program {
     /// Whether changes to the full-text files can change this population.
     pub fn uses_search_postings(&self) -> bool {
-        let reads = crate::search::publication::reads_postings;
-        reads(&self.statements.selected) || self.statements.count.as_deref().is_some_and(reads)
+        self.reads.postings
     }
 
     /// Whether a cursor must keep the original full-text publication.
@@ -227,8 +245,7 @@ impl Program {
             // A relation can consume rank through an earlier cut, a renamed
             // column, a predicate or a nested operand. The final output order
             // alone cannot establish independence.
-            || (self.statements.hydration.is_none()
-                && crate::search::publication::ranks_postings(&self.statements.selected))
+            || (self.statements.hydration.is_none() && self.reads.ranks)
     }
 }
 
@@ -313,34 +330,77 @@ pub fn in_second_part(order: &[OrderKey], values: &[serde_json::Value]) -> bool 
             .is_some_and(|value| value.as_i64() == Some(1) || value.as_bool() == Some(true))
 }
 
-/// Splits an ORDER BY term into its expression and direction.
-fn order_term(term: &str) -> (&str, bool) {
-    match term.strip_suffix(" DESC") {
-        Some(expr) => (expr, true),
-        None => (term.strip_suffix(" ASC").unwrap_or(term), false),
+/// One term of the order a selection's rows are read in, before it has a
+/// column.
+#[derive(Debug, Clone)]
+struct OrderTerm {
+    sql: String,
+    descending: bool,
+    role: OrderRole,
+}
+
+/// What an order term's value is, where a page reads it by that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderRole {
+    Value,
+    /// Whether the next term has no value ([`OrderKey::partition`]).
+    Missing,
+    /// The ranking, which a ranked row carries as `_rank`.
+    Rank,
+    /// A message's session order, which is bytes ([`OrderKey::bytes`]).
+    SessionOrder,
+}
+
+impl OrderTerm {
+    fn new(sql: String, descending: bool, role: OrderRole) -> Self {
+        Self {
+            sql,
+            descending,
+            role,
+        }
+    }
+
+    fn value(sql: String, descending: bool) -> Self {
+        Self::new(sql, descending, OrderRole::Value)
+    }
+
+    /// `value` with the rows that have none after those that do, in either
+    /// direction.
+    fn missing_last(value: Self) -> [Self; 2] {
+        let missing = format!("{} IS NULL", value.sql);
+        [Self::new(missing, false, OrderRole::Missing), value]
+    }
+
+    fn session_order(message: &str, descending: bool) -> Self {
+        let sql = format!("{message}.session_order");
+        Self::new(sql, descending, OrderRole::SessionOrder)
     }
 }
 
-/// One hidden column `{prefix}{i}` per ORDER BY term, to select beside the
+/// An ORDER BY list over order terms.
+fn order_terms(order: &[OrderTerm]) -> String {
+    order
+        .iter()
+        .map(|term| format!("{}{}", term.sql, if term.descending { " DESC" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One hidden column `{prefix}{i}` per order term, to select beside the
 /// row, and the order keys over them.
-fn hidden_order(order: &[String], prefix: &str) -> (Vec<String>, Vec<OrderKey>) {
+fn hidden_order(order: &[OrderTerm], prefix: &str) -> (Vec<String>, Vec<OrderKey>) {
     order
         .iter()
         .enumerate()
         .map(|(i, term)| {
-            let (expr, descending) = order_term(term);
             let column = format!("{prefix}{i}");
-            let partition = i == 0
-                && order
-                    .get(1)
-                    .is_some_and(|next| expr == format!("{} IS NULL", order_term(next).0));
             (
-                format!("{expr} AS {column}"),
+                format!("{} AS {column}", term.sql),
                 OrderKey {
                     column,
-                    descending,
-                    partition,
-                    bytes: expr.ends_with(".session_order"),
+                    descending: term.descending,
+                    partition: i == 0 && term.role == OrderRole::Missing,
+                    bytes: term.role == OrderRole::SessionOrder,
                     not_null: false,
                 },
             )
@@ -404,8 +464,12 @@ pub fn lower_bound(
     bound: Option<&QueryBinding>,
     opts: &Options,
 ) -> Result<Program, QueryError> {
-    lower_with_methods(plan, bound, opts, Methods::Unavailable)
+    let saved_results = &plan.bindings().saved_results;
+    lower_with_methods(plan, bound, opts, saved_results, Methods::Unavailable)
 }
+
+/// Saved results by ID.
+pub(crate) type SavedResults = std::collections::BTreeMap<String, SavedResultSource>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Methods<'a> {
@@ -414,13 +478,16 @@ pub(crate) enum Methods<'a> {
     Condition(&'a str),
 }
 
+/// Lowers `plan` over `saved_results`, the saved results it names as this
+/// read holds them.
 pub(crate) fn lower_with_methods(
     plan: &polylogue_query::plan::Plan,
     bound: Option<&QueryBinding>,
     opts: &Options,
+    saved_results: &SavedResults,
     methods: Methods<'_>,
 ) -> Result<Program, QueryError> {
-    compile_plan(plan, bound, opts, methods, false).map(|(program, _)| program)
+    compile_plan(plan, bound, opts, saved_results, methods, false).map(|(program, _)| program)
 }
 
 /// The counts that explain the answer `plan` gives under `opts`.
@@ -428,24 +495,23 @@ pub(crate) fn explanations(
     plan: &polylogue_query::plan::Plan,
     bound: Option<&QueryBinding>,
     opts: &Options,
+    saved_results: &SavedResults,
     methods: Methods<'_>,
 ) -> Result<Explanations, QueryError> {
-    compile_plan(plan, bound, opts, methods, true).map(|(_, explanations)| explanations)
+    compile_plan(plan, bound, opts, saved_results, methods, true)
+        .map(|(_, explanations)| explanations)
 }
 
 fn compile_plan(
     plan: &polylogue_query::plan::Plan,
     bound: Option<&QueryBinding>,
     opts: &Options,
+    saved_results: &SavedResults,
     methods: Methods<'_>,
     explains: bool,
 ) -> Result<(Program, Explanations), QueryError> {
-    let mut captured = opts.clone();
-    captured.saved = plan.bindings().saved.clone();
-    captured.saved_results = plan.bindings().saved_results.clone();
-    for (id, saved_result) in &mut captured.saved_results {
-        let current = opts
-            .saved_results
+    for (id, saved_result) in &plan.bindings().saved_results {
+        let current = saved_results
             .get(id)
             .ok_or_else(|| QueryError::Unavailable {
                 reason: format!("saved result {id:?} is absent from this read"),
@@ -458,9 +524,7 @@ fn compile_plan(
                 reason: format!("saved result {id:?} differs from its bound columns"),
             });
         }
-        *saved_result = current.clone();
     }
-    let opts = &captured;
     let owned;
     let bound = match bound {
         Some(bound) => bound,
@@ -469,15 +533,18 @@ fn compile_plan(
             &owned
         }
     };
-    let mut compiler = Compiler::new(plan.diagnostic_text(), opts);
+    let mut compiler = Compiler::new(plan.diagnostic_text(), opts, plan.bindings());
+    compiler.saved_results = saved_results;
     compiler.methods = methods;
     compiler.counts = true;
     compiler.explains = explains;
-    let relation = compiler
+    let mut relation = compiler
         .lower_relation(bound, RowPurpose::answer())
         .map_err(|error| plan.locate_diagnostic(error))?;
+    relation.show_kept(&opts.fields)?;
     let (clauses, of, defaults) = std::mem::take(&mut compiler.why);
     let mut program = compiler.finish_answer(relation);
+    program.asked = plan.bindings().asked.keys().cloned().collect();
     let mut used: Vec<Definition> = plan
         .definitions()
         .iter()
@@ -558,6 +625,10 @@ pub(crate) struct Compiler<'a> {
     resolved_times: std::cell::RefCell<Vec<query_language::time::ResolvedTime>>,
     text: &'a str,
     opts: &'a Options,
+    /// The definitions the plan holds.
+    bindings: &'a Bindings,
+    /// The saved results the plan names, as this read holds them.
+    saved_results: &'a SavedResults,
     // A statement and its embedded operands share one positional namespace.
     // Attachments use a separate compiler and parameter list.
     params: std::rc::Rc<std::cell::RefCell<Vec<Param>>>,
@@ -597,17 +668,21 @@ pub(crate) struct Compiler<'a> {
     /// Session aliases whose rows are logical sessions: their time is the
     /// activity of the whole logical session (docs/sessions.md).
     logical_sessions: std::cell::RefCell<Vec<String>>,
+    reads: std::cell::Cell<Reads>,
 }
 
 impl<'a> Compiler<'a> {
-    fn new(text: &'a str, opts: &'a Options) -> Self {
+    fn new(text: &'a str, opts: &'a Options, bindings: &'a Bindings) -> Self {
         Self {
             text,
             opts,
+            bindings,
+            saved_results: &bindings.saved_results,
             methods: Methods::Unavailable,
             params: Default::default(),
             ctes: vec![],
             logical_sessions: Default::default(),
+            reads: Default::default(),
             notes: vec![],
             incomplete: vec![],
             snippet_terms: vec![],
@@ -637,7 +712,8 @@ impl<'a> Compiler<'a> {
     where
         'a: 'b,
     {
-        let mut nested = Compiler::new(text, self.opts);
+        let mut nested = Compiler::new(text, self.opts, self.bindings);
+        nested.saved_results = self.saved_results;
         nested.methods = self.methods;
         nested.slots = self.slots.clone();
         nested
@@ -653,6 +729,33 @@ impl<'a> Compiler<'a> {
                 resolved.push(time);
             }
         }
+    }
+
+    /// Takes over a part whose rows this query's rows depend on: what it
+    /// recorded, its snippet terms and the files it reads.
+    fn absorb_operand(&mut self, mut part: Compiler<'_>) {
+        join(&mut self.snippet_terms, &mut part.snippet_terms);
+        let theirs = part.reads.get();
+        self.record_reads(|reads| {
+            reads.postings |= theirs.postings;
+            reads.ranks |= theirs.ranks;
+            reads.queries |= theirs.queries;
+        });
+        self.absorb(part);
+    }
+
+    fn record_reads(&self, record: impl FnOnce(&mut Reads)) {
+        let mut reads = self.reads.get();
+        record(&mut reads);
+        self.reads.set(reads);
+    }
+
+    /// The FROM clause of a unit's rows, which this query reads.
+    fn base_from(&self, unit: Unit, a: &Aliases) -> String {
+        if units::in_query_archive(unit) {
+            self.record_reads(|reads| reads.queries = true);
+        }
+        units::spec(unit).from(a)
     }
 
     /// A fresh relation column name.
@@ -771,11 +874,13 @@ impl<'a> Compiler<'a> {
             near: self.similar_text,
             counts_near: relation.counts_near,
             definitions: self.definitions,
+            asked: Vec::new(),
             clock: self.opts.clock.clone(),
             resolved_times: self.resolved_times.into_inner(),
             measure: relation.measure,
             order_fixed: relation.fixed_order.as_ref() == Some(&relation.order),
             order: relation.order,
+            reads: self.reads.get(),
         }
     }
 }
@@ -808,17 +913,18 @@ fn like_prefix(s: &str) -> String {
     format!("{}%", like_escape(s))
 }
 
-/// The FROM clause of a unit over the given aliases.
-fn base_from(unit: Unit, a: &Aliases) -> String {
-    units::spec(unit).from(a)
-}
-
 /// The expression naming a row's session key.
 fn child_session_column(unit: Unit, a: &Aliases) -> String {
     a.expand(units::spec(unit).session_pk)
 }
 
-type RowColumn = (String, String, ColKind, Option<ColumnReference>, String);
+/// A column read from a unit's own rows: what it shows, its value's SQL and
+/// the field that value is.
+struct RowColumn {
+    column: Column,
+    sql: String,
+    field: String,
+}
 
 /// The key and default columns of each unit's rows.
 fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
@@ -827,17 +933,18 @@ fn row_columns(unit: Unit, a: &Aliases, now: i64) -> (String, Vec<RowColumn>) {
         .columns
         .iter()
         .map(|(name, e, k)| {
-            (
-                (*name).to_owned(),
-                e.render(a, now),
-                *k,
-                if *k == ColKind::Text {
-                    polylogue_query::fields::column_reference(unit, name)
-                } else {
-                    None
+            let reference = (*k == ColKind::Text)
+                .then(|| polylogue_query::fields::column_reference(unit, name))
+                .flatten();
+            RowColumn {
+                column: Column {
+                    name: (*name).to_owned(),
+                    kind: *k,
+                    reference,
                 },
-                (*name).to_owned(),
-            )
+                sql: e.render(a, now),
+                field: (*name).to_owned(),
+            }
         })
         .collect();
     (a.expand(spec.key), cols)
@@ -849,7 +956,7 @@ fn relation_sql(template: &str, a: &Aliases, n: &Aliases, target: Unit, cond: &s
     units::expand_pair(template, a, n)
         .replace("{next}", &units::adjacent_call(a, false))
         .replace("{previous}", &units::adjacent_call(a, true))
-        .replace("{from}", &base_from(target, n))
+        .replace("{from}", &units::spec(target).from(n))
         .replace("{cond}", cond)
 }
 

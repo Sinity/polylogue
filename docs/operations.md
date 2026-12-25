@@ -135,7 +135,7 @@ The read-class `internal advisory` operation has a stricter preparation cap of 2
 
 Pure writes, including imports, await their committed result without a read deadline. Mixed operations keep deadlines for their read preparation and end that phase when they hand the mutation to the writer: a preparation that has run out refuses the handoff, and a handed-over write replies with its committed result however long the commit takes, never a timeout. Classification follows the accepted arguments, so showing a setting stays bounded while writing it keeps its result. A line has one class, from its steps as above, and every step shares the line's read deadline. After a write step, a reader waits for the index to take in that write before opening its snapshot. If the wait runs out, the line reports the read's timeout alongside the completed write.
 
-**A listing's count** runs after its page, on the request's own reader, and never holds a ready page past its class. Under the default deadline it runs until the line's optional work ends ([above](#latency-classes)), and for 25 ms at least, so a late page still gets a count that is cached or cheap; under a deadline the caller chose, or when `--why` asked for explanation counts, until that deadline less the time the reply needs (a fifth of what is left, at most a second); with the deadline lifted, to its end. A count that runs out answers the page with `count deferred` and the command that counts without a deadline.
+**A listing's count** is the page's own when the first page holds every row. Otherwise it runs after the page, on the request's own reader, and never holds a ready page past its class. Under the default deadline it runs until the line's optional work ends ([above](#latency-classes)), and for 25 ms at least, so a late page still gets a count that is cached or cheap; under a deadline the caller chose, or when `--why` asked for explanation counts, until that deadline less the time the reply needs (a fifth of what is left, at most a second); with the deadline lifted, to its end. A count that runs out answers the page with `count deferred` and the command that counts without a deadline.
 
 **Deadlines are interactive defaults.** A read whose row declares no latency class, called with the default deadline, stops after 30 seconds; `--deadline none` lifts it. The CLI's socket timeout is the deadline plus 50 ms, so a hung daemon never hangs a shell. Any caller lifts a deadline (`--deadline MS`, `--deadline none`; `deadline: null` over MCP and HTTP); cancellation is in [query.md](query.md#deadlines).
 
@@ -265,7 +265,7 @@ The overall estimate takes the longest of the overlapping stages, soonest agains
 
 `--line` cannot be combined with `--vectors` or `--verify`. `--manifest` and `--index` require `--verify` and exclude each other. MCP and HTTP accept ordinary status and explicit vector counts, but refuse verification before reading stored bytes or creating a manifest.
 
-**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words (with `(+N more)` after the first of several problems), the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). It is the reply's `headline.line`, which every surface's status reply carries. A window not measured is left out of the line; `--json` carries it with its reason.
+**`--line`** prints one line for status bars, within its 30 ms budget and with no read at answer time: the headline's words (with `(+N more)` after the first of several problems), the running and waiting counts with the longest wait, and each measured subscription window grouped by tool (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`). It is the reply's `headline.line`, which every surface's status reply carries. A reading an hour old or older says its age (`codex 7d 100% (2d 15h ago)`), because the use may have changed since. A window not measured is left out of the line; `--json` carries it with its reason.
 
 **`--wait D`** returns once the reply's `missing` list is empty or the time passes; `--after-changes N` first waits for N committed changes.
 
@@ -304,24 +304,17 @@ What is Polylogue's:
 - **Imports only:** a rule whose query reads only imported exports can fire no earlier than the next import, and writing it says so.
 - **Incomplete:** a rule is `incomplete` while `status` does not say "up to date" for the data it reads.
 - **Outlets:** `status` (count and latest), the next session-start brief whose scope the notice concerns, a desktop notification for interrupting notices, the change feed, and the built-in saved query `notices` (`polylogue notices`). Notices addressed to sessions reach them at their next context-accepting hook event ([session-control.md#notices-to-sessions](session-control.md#notices-to-sessions)).
-- **One deliverer per host.** Standalone, Polylogue's daemon shows its own desktop notifications. In primary mode its evaluator sends its reports (firings, cleared conditions, rule revisions and progress) to Sinex, whose deliverer routes them under the one interrupt budget and quiet hours; Polylogue notifies directly only for `Sinex blocked`.
+- **One deliverer per host.** Standalone, Polylogue's daemon shows its own desktop notifications. In primary mode its evaluator sends its reports (firings, cleared conditions, rule revisions and progress) to Sinex, whose deliverer routes them under the one interrupt budget and quiet hours; Polylogue notifies directly only when it cannot reach Sinex.
 - **Value and action deliveries** run only targets and commands the deployment configured. No rule starts or resumes an agent session ([session-control.md](session-control.md#send)).
 
 **What interrupts.** A notice interrupts only when the operator would want to stop what he is doing for it; everything else is passive (status, briefs, the feed). "Agent waiting on you" is passive unless the operator makes it interrupting.
 
-**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`.
+**Built-in rules.** Built-in rules are data in the code, listed and read like authored rules, with no author record; they count as the operator's for the interrupt budget. An authored rule with the same name replaces the built-in one, withdrawing it brings the built-in one back, and disabling is an authored revision with `enabled: false`. There are three; more are designed ([unbuilt.md](unbuilt.md#built-in-notice-rules)).
 
 | Rule | Condition | Fires | Default channel |
 |---|---|---|---|
-| daemon stalled | a unit has work pending and no committed step | `on_new`, `for: 10m` | interrupting |
-| source unreadable | a declared location cannot be read | `on_new`, `for: 1h` | interrupting |
-| capture stalled | a watched input has appended bytes not committed | `on_new`, `for: 10m` | interrupting |
-| Sinex blocked | primary mode: Sinex unreachable or refusing this producer | `on_new`, `for: 10m` | interrupting |
+| capture stalled | a watched file has grown and the archive has not committed it for 10 minutes, checked once a minute beside the capture loop; tool databases, which are copied by rows, are not checked. One notice when it starts and one when it ends, and `status` leads with it; a restart during a stall forgets it, so its end is not told | `on_new` | interrupting |
 | agent waiting on you | a session in live state `waiting` | `on_new`, `for: 5m` | passive |
-| unit halted | a unit entered its halt state | `on_new` | passive |
-| stored bytes mismatch | a read or `status --verify` found a hash mismatch | `on_new` | passive |
-| new parse failures | chains failing that did not fail at the previous parser version | `on_change` (`membership`) | passive |
-| Claude Code cleanup short | Claude Code's transcript cleanup period would delete transcripts before collection | `on_new` | passive |
 | brief lost | a prepared brief ended `not_sent` | `on_new` | passive, and to the session at its next hook |
 
 Sinex's own notices are Sinex's and reach the operator through Sinex's deliverer; Polylogue does not repeat them. A refused archive (exit 78) and a dead process are reported by the service manager's failure notification.

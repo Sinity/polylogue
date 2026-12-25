@@ -272,54 +272,6 @@ fn an_expired_request_prepares_nothing_where_a_live_one_prepares_the_judged_file
 }
 
 #[test]
-#[ignore = "measures the real hook deadline on an idle runner"]
-fn advisory_deadline_workload() {
-    let (w, _) = fixture();
-    let judged = statement(
-        &w,
-        "advice",
-        AnnotationKind::Decision,
-        "file:src/parser.rs@fixture-commit",
-        Some("cwd:/synthetic/repo"),
-        true,
-    );
-    let mut useful = 0;
-    for attempt in 0..11 {
-        // Distinct recipients keep the cooldown and delivery history out of the timing.
-        let id = format!("advice-{attempt}");
-        let request = test_daemon::Call::new(
-            "internal advisory",
-            json!({
-                "prompt": "Inspect src/parser.rs", "cwd": CWD,
-                "session": SessionId::parse(&format!("codex:recipient-{attempt}")).unwrap(),
-            }),
-        )
-        .id(&id)
-        .channel(command_surface::Via::Hook);
-        let started = std::time::Instant::now();
-        let answer = request.answer(&w.daemon);
-        let elapsed = started.elapsed();
-        let value = crate::test_answers::ok(answer);
-        let delivered = value["delivery"] == id;
-        eprintln!("attempt={attempt} hook_elapsed={elapsed:?} prepared={delivered}");
-        if delivered {
-            useful += 1;
-            assert_eq!(
-                value["prepared"]["refs"],
-                json!([
-                    Reference::Annotation(judged.clone()).to_string(),
-                    "file:src/parser.rs@fixture-commit"
-                ])
-            );
-        } else {
-            assert!(value["delivery"].is_null());
-            assert_eq!(value["prepared"]["refs"], json!([]));
-        }
-    }
-    assert!(useful > 0, "no useful advisory within the hook budget");
-}
-
-#[test]
 fn pending_pair_is_suppressed_without_assuming_history_application() {
     let (w, _) = fixture();
     let reference = statement(

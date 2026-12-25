@@ -1,12 +1,13 @@
 //! Closed value shapes. Dynamic annotation and setting values still require
-//! their resolved rubric or catalog at the accepting snapshot.
+//! their resolved field or catalog at the accepting snapshot.
+use super::fields::{Field, FieldValue, valid_name};
 use crate::JsonExt;
 use crate::{BlobHash, Json, Origin, Reference, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
-mod number;
+pub(super) mod number;
 pub(super) mod schema;
 
 macro_rules! record {
@@ -44,7 +45,6 @@ record!(Setting {machine:Option<String>,value:crate::settings::Value});
 pub fn text(value: &Json) -> Option<&str> {
     value.as_str().or_else(|| value.str("text"))
 }
-record!(RubricValue {value:Json,confidence:Option<Probability>,rationale:Option<String>});
 record!(Member {});
 record!(Seen {
     position: SeenPosition
@@ -60,6 +60,10 @@ record!(CheckOutcome {
     observation: String,
     implies: String
 });
+// The question an analysis answers and what would count as an answer.
+record!(Study {question:String,answer_shape:Option<String>});
+// One time that work was done over a population, and the fields it answers.
+record!(Run {text:String,fields:Vec<String>});
 record!(Claim {text:String,check:Option<Check>,outcomes:Option<Vec<CheckOutcome>>});
 record!(Decision {text:String,alternatives:Option<Vec<String>>,constraints:Option<Vec<String>>,reverse_if:Option<String>});
 record!(ForecastCheck { query: Reference });
@@ -71,10 +75,7 @@ record!(Forecast {
 });
 record!(Judgment {reason:Option<String>});
 record!(BlindComparison {result:Reference,seed:u64,labels:BTreeMap<String,Reference>,hidden:Vec<String>});
-record!(Comparison {verdict:Verdict,rubric:Option<Reference>,blind:Option<BlindComparison>,reason:Option<String>});
-record!(Rubric {instructions:String,unit_query:String,fields:Vec<Field>,abstain:bool,confidence:bool,rationale:Option<bool>});
-record!(Field {name:String,value_type:FieldType,enum_values:Option<Vec<Json>>,minimum:Option<serde_json::Number>,maximum:Option<serde_json::Number>,required:Option<bool>,description:Option<String>});
-record!(RubricRun {rubric:Option<Reference>,population:Option<Reference>,counts:BTreeMap<String,u64>});
+record!(Comparison {verdict:Verdict,blind:Option<BlindComparison>,reason:Option<String>});
 record!(Condition {
     name: String,
     check: Check
@@ -123,16 +124,6 @@ pub struct SentMessage {
     pub hosted_before: Option<Timestamp>,
 }
 
-crate::stored_names! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FieldType {
-        String => "string",
-        Integer => "integer",
-        Number => "number",
-        Boolean => "boolean",
-        Enum => "enum",
-    }
-}
 crate::stored_names! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Layout {
@@ -333,65 +324,6 @@ impl schemars::JsonSchema for Probability {
     }
 }
 
-impl Field {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.name.is_empty() {
-            return Err("rubric field name cannot be empty".into());
-        }
-        let numeric = matches!(self.value_type, FieldType::Integer | FieldType::Number);
-        if !numeric && (self.minimum.is_some() || self.maximum.is_some()) {
-            return Err(format!(
-                "field {} has a range on a nonnumeric type",
-                self.name
-            ));
-        }
-        if let (Some(minimum), Some(maximum)) = (&self.minimum, &self.maximum)
-            && number::compare(minimum, maximum).is_gt()
-        {
-            return Err(format!("field {} has minimum above maximum", self.name));
-        }
-        match (self.value_type, &self.enum_values) {
-            (FieldType::Enum, Some(values)) if !values.is_empty() => {
-                for (i, value) in values.iter().enumerate() {
-                    if values[..i].iter().any(|prior| equal(value, prior)) {
-                        return Err(format!("field {} has duplicate enum values", self.name));
-                    }
-                }
-            }
-            (FieldType::Enum, _) => return Err(format!("field {} needs enum values", self.name)),
-            (_, Some(_)) => {
-                return Err(format!(
-                    "field {} has enum values on a non-enum type",
-                    self.name
-                ));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    pub fn allows(&self, value: &Json) -> bool {
-        let valid = match self.value_type {
-            FieldType::String => value.is_string(),
-            FieldType::Boolean => value.is_boolean(),
-            FieldType::Integer => value.as_number().is_some_and(number::integer),
-            FieldType::Number => value.is_number(),
-            FieldType::Enum => self
-                .enum_values
-                .as_ref()
-                .is_some_and(|values| values.iter().any(|allowed| equal(allowed, value))),
-        };
-        valid
-            && value.as_number().is_none_or(|value| {
-                self.minimum
-                    .as_ref()
-                    .is_none_or(|minimum| !number::compare(value, minimum).is_lt())
-                    && self
-                        .maximum
-                        .as_ref()
-                        .is_none_or(|maximum| !number::compare(value, maximum).is_gt())
-            })
-    }
-}
 /// One text per value under [`equal`]: object keys sorted and numbers in one
 /// spelling, so two values give the same text exactly when they are equal.
 pub fn canonical(value: &Json) -> String {
@@ -454,22 +386,6 @@ pub(super) fn equal(left: &Json, right: &Json) -> bool {
     true
 }
 
-impl Rubric {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.instructions.is_empty() || self.unit_query.is_empty() {
-            return Err("rubric instructions and unit_query cannot be empty".into());
-        }
-        let mut names = BTreeSet::new();
-        for field in &self.fields {
-            field.validate()?;
-            if !names.insert(&field.name) {
-                return Err(format!("duplicate rubric field {}", field.name));
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -489,13 +405,11 @@ impl Setting {
     }
 }
 
-record!(Assignment {units:Reference,arms:Vec<String>,method:String,assignment:BTreeMap<String,String>});
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DecisionValue {
     Text(String),
     Detail(Decision),
-    Assignment(Assignment),
 }
 
 impl PartialEq for DecisionValue {
@@ -518,14 +432,12 @@ impl PartialEq for DecisionValue {
                         == b.constraints.as_deref().unwrap_or(&[])
                     && a.reverse_if == b.reverse_if
             }
-            (Self::Assignment(a), Self::Assignment(b)) => a == b,
-            _ => false,
         }
     }
 }
 
 /// A checked shape keeps structured values needed by the accepting store's
-/// reference, rubric, configuration and stale-base checks.
+/// reference, field, configuration and stale-base checks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Absent,
@@ -537,10 +449,11 @@ pub enum Value {
     Forecast(Box<Forecast>),
     Judgment(Box<Judgment>),
     Comparison(Box<Comparison>),
-    Rubric(Box<Rubric>),
-    RubricRun(Box<RubricRun>),
-    /// The field type is supplied by the linked rubric revision.
-    RubricValue(Box<RubricValue>),
+    Field(Box<Field>),
+    /// Whether it fits is decided by the field revision it links.
+    FieldValue(Box<FieldValue>),
+    Study(Box<Study>),
+    Run(Box<Run>),
     Method(Box<Method>),
     SavedQuery(Box<SavedQuery>),
     Signal(Box<shared_signals::Rule>),
@@ -585,6 +498,13 @@ impl Comparison {
             ));
         }
         Ok(())
+    }
+}
+
+fn field_name(key: Option<&str>) -> Result<(), String> {
+    match key {
+        Some(name) if valid_name(name) => Ok(()),
+        _ => Err("a field is named group/name, as in delegation/scope_control".into()),
     }
 }
 
@@ -639,36 +559,6 @@ pub fn decode(
             }
             ValueShape::Decision => {
                 let decision: DecisionValue = parse(required()?)?;
-                if let DecisionValue::Assignment(value) = &decision {
-                    let assignment = &value;
-                    if !matches!(assignment.units, Reference::Result { row: None, .. }) {
-                        return Err("assignment units must name a saved result".into());
-                    }
-                    let arms: BTreeSet<_> = assignment.arms.iter().map(String::as_str).collect();
-                    if arms.len() < 2
-                        || arms.len() != assignment.arms.len()
-                        || arms.iter().any(|arm| arm.is_empty())
-                    {
-                        return Err(
-                            "assignment needs at least two distinct nonempty arm names".into()
-                        );
-                    }
-                    if assignment.method != "list"
-                        && !assignment
-                            .method
-                            .strip_prefix("seeded:")
-                            .is_some_and(|seed| !seed.is_empty())
-                    {
-                        return Err("assignment method must be list or seeded:<seed>".into());
-                    }
-                    if assignment
-                        .assignment
-                        .values()
-                        .any(|arm| !arms.contains(arm.as_str()))
-                    {
-                        return Err("assignment names an undeclared arm".into());
-                    }
-                }
                 Value::Decision(Box::new(decision))
             }
             ValueShape::Forecast => {
@@ -703,47 +593,50 @@ pub fn decode(
                         return Err("ranking needs at least two distinct references".into());
                     }
                 }
-                if comparison.rubric.as_ref().is_some_and(|reference| {
-                    !matches!(
-                        reference,
-                        Reference::Annotation(crate::RevisionReference {
-                            revision: Some(_),
-                            ..
-                        })
-                    )
-                }) {
-                    return Err("comparison rubric must name an exact annotation revision".into());
-                }
                 Value::Comparison(Box::new(comparison))
             }
-            ValueShape::Rubric => {
-                let rubric: Rubric = parse(required()?)?;
-                rubric.validate()?;
-                Value::Rubric(Box::new(rubric))
+            ValueShape::Field => {
+                field_name(key)?;
+                let field: Field = parse(required()?)?;
+                field.validate()?;
+                Value::Field(Box::new(field))
             }
-            ValueShape::RubricRun => {
-                let rubric_run: RubricRun = parse(required()?)?;
-                if rubric_run.rubric.as_ref().is_some_and(|reference| {
-                    !matches!(
-                        reference,
-                        Reference::Annotation(crate::RevisionReference {
-                            revision: Some(_),
-                            ..
-                        })
-                    )
-                }) {
+            ValueShape::FieldValue => {
+                field_name(key)?;
+                let value: FieldValue = parse(required()?)?;
+                if let FieldValue::Abstained { abstain } = &value
+                    && abstain.trim().is_empty()
+                {
+                    return Err("say why there is no answer".into());
+                }
+                Value::FieldValue(Box::new(value))
+            }
+            ValueShape::Study => {
+                let study: Study = parse(required()?)?;
+                if study.question.trim().is_empty() {
+                    return Err("a study needs its question".into());
+                }
+                if !key.is_some_and(valid_page_name) {
                     return Err(
-                        "a rubric run's rubric must name an exact annotation revision".into(),
+                        "a study is named in lowercase words joined by `-`, grouped by `/`".into(),
                     );
                 }
-                if rubric_run.population.as_ref().is_some_and(|reference| {
-                    !matches!(reference, Reference::Result { row: None, .. })
-                }) {
-                    return Err("a rubric run's population must name a saved result".into());
-                }
-                Value::RubricRun(Box::new(rubric_run))
+                Value::Study(Box::new(study))
             }
-            ValueShape::RubricValue => Value::RubricValue(Box::new(parse(required()?)?)),
+            ValueShape::Run => {
+                let run: Run = parse(required()?)?;
+                if run.text.trim().is_empty() {
+                    return Err("a run says what was done".into());
+                }
+                let mut names = BTreeSet::new();
+                for name in &run.fields {
+                    field_name(Some(name))?;
+                    if !names.insert(name) {
+                        return Err(format!("a run names the field {name} twice"));
+                    }
+                }
+                Value::Run(Box::new(run))
+            }
             ValueShape::Method => {
                 let method: Method = parse(required()?)?;
                 let mut names = BTreeSet::new();

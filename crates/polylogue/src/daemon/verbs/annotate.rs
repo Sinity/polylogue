@@ -16,8 +16,9 @@ use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference, Timestamp};
 use serde_json::Value;
 
+mod fields;
 mod lines;
-mod rubric;
+pub(crate) use fields::{Field, Fill, Set, Sheet};
 pub(crate) use lines::ImportLines;
 
 pub(crate) struct Note;
@@ -25,8 +26,23 @@ impl Verb for Note {
     type Step = NoteStep;
     const ROWS: RowRule = RowRule::Things;
     fn run(step: NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
-        if step.kind.as_deref() == Some("rubric_run") {
-            return rubric::start(&step, selection, call);
+        if step.kind.as_deref() == Some("study") {
+            return study(&step, selection, call);
+        }
+        if step.kind.as_deref() == Some("run") {
+            let annotation = run_of(&step, selection)?;
+            return write_once(call, |reader| {
+                for name in &step.fields {
+                    if reader.field(name)?.is_none() {
+                        return Err(Failure::refusal(
+                            polylogue_model::Reason::UnknownAnswerField { name: name.clone() },
+                        ));
+                    }
+                }
+                Ok(UserWrite::Assert {
+                    annotations: vec![annotation.clone()],
+                })
+            });
         }
         match on_page(&step, selection)? {
             OnPage::Record(page) => super::page::write_record(&step, page, call),
@@ -38,9 +54,13 @@ impl Verb for Note {
         }
     }
     fn would(step: &NoteStep, selection: &Selection, _: &Call<'_>) -> Result<String, Failure> {
-        if step.kind.as_deref() == Some("rubric_run") {
-            let result = rubric::population(step, selection)?;
-            return Ok(format!("would start rubric {} on {result}", step.text));
+        if step.kind.as_deref() == Some("study") {
+            study_named(selection)?;
+            return Ok(format!("would ask {}", selection.described()));
+        }
+        if step.kind.as_deref() == Some("run") {
+            run_of(step, selection)?;
+            return Ok(format!("would open a run in {}", selection.described()));
         }
         Ok(match on_page(step, selection)? {
             OnPage::Record(_) => format!("would write the page record {}", selection.described()),
@@ -61,6 +81,85 @@ impl Verb for Note {
             ),
         })
     }
+}
+
+/// The name of the study a line selects to write its record.
+fn study_named(selection: &Selection) -> Result<&str, Failure> {
+    super::study::selected(selection)
+        .filter(|study| study.revision.is_none())
+        .map(|study| study.root.as_str())
+        .ok_or_else(|| {
+            Failure::bad_request(
+                "a study is written by its name: study:NAME note 'QUESTION' --as study",
+            )
+        })
+}
+
+/// A run in the selected study: what is done, over which rows, answering
+/// which fields.
+fn run_of(step: &NoteStep, selection: &Selection) -> Result<NewAnnotation, Failure> {
+    let usage = || {
+        Failure::bad_request(
+            "a run is opened in a study: study:NAME note 'WHAT IS DONE' --as run --population result:ID --fields GROUP/NAME",
+        )
+    };
+    let study = super::study::selected(selection)
+        .filter(|study| study.revision.is_none())
+        .ok_or_else(usage)?;
+    let population = step.population.as_deref().ok_or_else(usage)?;
+    let mut run = note(step)?;
+    run.value = Some(serde_json::json!({"text": step.text, "fields": step.fields}));
+    for (role, reference) in [
+        (
+            LinkRole::About,
+            Reference::parse(population).map_err(Failure::bad_value)?,
+        ),
+        (LinkRole::Scope, Reference::Study(study.clone())),
+    ] {
+        if !run
+            .links
+            .iter()
+            .any(|link| link.role == role && link.reference == reference)
+        {
+            run.links.push(NewAnnotationLink { role, reference });
+        }
+    }
+    Ok(run)
+}
+
+/// Asks a study's question, or words it anew: the record keeps its root, so
+/// everything written into the study stays in it.
+fn study(step: &NoteStep, selection: &Selection, call: &Call<'_>) -> Result<StepDone, Failure> {
+    let asked = study_named(selection)?;
+    let mut record = note(step)?;
+    write_once(call, |reader| {
+        let existing = reader.study_at(
+            &RevisionReference {
+                root: asked.to_owned(),
+                revision: None,
+            },
+            None,
+        )?;
+        record.key = Some(
+            existing
+                .as_ref()
+                .map_or(asked, |found| found.name())
+                .to_owned(),
+        );
+        // Words that say nothing of the answer leave what was said before.
+        if step.answer_shape.is_none()
+            && let Some(shape) = existing
+                .and_then(|found| found.current)
+                .and_then(|current| current.fact.value)
+                .and_then(|value| value.get("answer_shape").cloned())
+            && let Some(Value::Object(fields)) = &mut record.value
+        {
+            fields.insert("answer_shape".into(), shape);
+        }
+        Ok(UserWrite::Assert {
+            annotations: vec![record.clone()],
+        })
+    })
 }
 
 /// What a note step writes: the page record, a heading or a note placed in
@@ -96,6 +195,12 @@ fn on_page<'a>(step: &'a NoteStep, selection: &'a Selection) -> Result<OnPage<'a
             "pages.md#writing",
         )
         .into()),
+        _ if step.population.is_some() || !step.fields.is_empty() => Err(Failure::bad_request(
+            "--population and --fields belong to note --as run",
+        )),
+        _ if step.answer_shape.is_some() => Err(Failure::bad_request(
+            "--answer-shape belongs to note --as study",
+        )),
         _ if step.level.is_some() || step.layout.is_some() || step.brief.is_some() => {
             Err(Failure::bad_request(
                 "--level belongs to note --as heading, --layout and --brief to note --as page",
@@ -127,6 +232,9 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
         level: _,
         layout: _,
         brief: _,
+        answer_shape,
+        population: _,
+        fields: _,
     } = step;
     let kind = match kind.as_deref() {
         None => AnnotationKind::Note,
@@ -189,6 +297,10 @@ fn note(step: &NoteStep) -> Result<NewAnnotation, Failure> {
                 (None, None) if kind == AnnotationKind::Method => {
                     serde_json::from_str(text).map_err(Failure::bad_value)?
                 }
+                (None, None) if kind == AnnotationKind::Study => match answer_shape {
+                    Some(shape) => serde_json::json!({"question":text,"answer_shape":shape}),
+                    None => serde_json::json!({"question":text}),
+                },
                 (None, None) => Value::String(text.clone()),
                 (Some(query), Some(expect)) => {
                     let check = polylogue_model::annotation::values::Check {
@@ -510,10 +622,13 @@ pub(super) fn edited_value(fact: &AnnotationFact, text: &str) -> Result<Value, F
                 ValueShape::Claim
                 | ValueShape::Finding
                 | ValueShape::Question
+                | ValueShape::Run
                 | ValueShape::Message => "text",
                 ValueShape::Decision if fields.contains_key("text") => "text",
                 ValueShape::Judgment => "reason",
-                ValueShape::Rubric | ValueShape::Role => "instructions",
+                ValueShape::Study => "question",
+                ValueShape::Field => "instruction",
+                ValueShape::Role => "instructions",
                 ValueShape::SavedQuery => {
                     return Err(Failure::bad_value("use save to change a saved query"));
                 }

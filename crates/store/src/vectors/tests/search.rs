@@ -569,13 +569,16 @@ fn provider_totals_follow_committed_calls_across_handles_without_rescanning_hist
     let other = Vectors::writer(&archive, 256).unwrap();
     other.record_call(&call, &clock()).unwrap();
     // Even a small fraction of the history would exceed this work bound.
-    let bounded = |v: &Vectors| {
-        v.conn.progress_handler(2000, Some(|| true)).unwrap();
+    let sent = |v: &Vectors| {
+        let (sent, steps) = crate::fixture::steps(&v.conn, |_| v.sent(0).unwrap());
+        assert!(steps < 2_000, "{steps} steps");
+        sent
     };
-    bounded(&writer);
-    writer.record_call(&call, &clock()).unwrap();
+    let (recorded, steps) =
+        crate::fixture::steps(&writer.conn, |_| writer.record_call(&call, &clock()));
+    recorded.unwrap();
+    assert!(steps < 2_000, "{steps} steps");
     let latest = Vectors::snapshot(&archive, 256).unwrap();
-    bounded(&latest);
     let expected = ModelSent {
         provider: "synthetic".into(),
         model: "small".into(),
@@ -585,9 +588,9 @@ fn provider_totals_follow_committed_calls_across_handles_without_rescanning_hist
         month_tokens: 10,
         month_cost_nusd: 60,
     };
-    assert_eq!(latest.sent(0).unwrap(), std::slice::from_ref(&expected));
+    assert_eq!(sent(&latest), std::slice::from_ref(&expected));
     assert_eq!(old.sent(0).unwrap()[0].tokens, 10000);
-    assert_eq!(writer.sent(0).unwrap(), std::slice::from_ref(&expected));
+    assert_eq!(sent(&writer), std::slice::from_ref(&expected));
     // A cold read after reopening derives the same totals from the archive.
     drop((latest, old, other, writer, archive, _lock));
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
@@ -607,12 +610,10 @@ fn a_large_page_checks_only_its_own_refusals_and_chunks() {
     ).unwrap();
     v.fail(key, &[1; 32], "refused", &clock()).unwrap();
     v.put(key, &[vector(2, &[1., 0.])], &clock()).unwrap();
-    v.conn.progress_handler(2000, Some(|| true)).unwrap();
-    assert_eq!(
-        v.rejected(key, &[&[1; 32], &[2; 32]]).unwrap(),
-        HashSet::from([vec![1; 32]])
-    );
-    v.conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+    let (rejected, steps) =
+        crate::fixture::steps(&v.conn, |_| v.rejected(key, &[&[1; 32], &[2; 32]]).unwrap());
+    assert_eq!(rejected, HashSet::from([vec![1; 32]]));
+    assert!(steps < 2_000, "{steps} steps");
     let mut hashes: Vec<&[u8]> = vec![&[0; 32]; 1024];
     hashes.extend([&[1u8; 32][..], &[2u8; 32][..]]);
     assert_eq!(

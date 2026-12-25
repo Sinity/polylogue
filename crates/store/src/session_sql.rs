@@ -106,6 +106,18 @@ pub static LIVE_CANDIDATES: std::sync::LazyLock<String> = std::sync::LazyLock::n
     )
 });
 
+/// The sessions that can be waiting at `now`: a live root holds the state
+/// until an event ends it, hook events alone hold it for the live window
+/// ([`polylogue_model::live::view`]).
+pub(crate) fn can_wait(now: i64) -> String {
+    format!(
+        "SELECT id FROM session INDEXED BY session_live WHERE live_last_at >= {}
+         UNION SELECT id FROM session r INDEXED BY session_live_root WHERE {}",
+        now.saturating_sub(polylogue_model::live::LIVE_WINDOW_MS),
+        live_root("r")
+    )
+}
+
 pub fn unanswered_prompt(session_pk: &str) -> String {
     format!(
         "coalesce((SELECT m.written_by='human' AND coalesce(m.prompt_kind,'prose')<>'command' FROM message m WHERE {} ORDER BY m.session_order DESC,m.id DESC LIMIT 1),0)",
@@ -358,10 +370,14 @@ fn about_session(a: &str, s: &str) -> String {
     )
 }
 
+// These rules start from the links that name the record, few of any number.
+// The archive keeps no statistics, and without the fixed order (CROSS JOIN)
+// SQLite walks every current revision instead, for each row it asks about.
+
 /// A current reply names the question's root or one exact revision.
 pub fn answered(r: &str) -> String {
     format!(
-        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al JOIN authored.annotation aa ON aa.id=al.annotation JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
+        "({r}.kind='question' AND EXISTS(SELECT 1 FROM authored.annotation_link al CROSS JOIN authored.annotation aa ON aa.id=al.annotation CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=aa.id AND ar.state='current' WHERE al.role='replies_to' AND {}))",
         names_record("al.ref", &format!("pl_reference('annotation',{r}.root)"))
     )
 }
@@ -373,10 +389,10 @@ pub fn open_annotation(r: &str) -> String {
     let blocks = names_record("bl.ref", &root);
     let blocker_answered = names_record("repl.ref", "pl_reference('annotation',ba.root)");
     let closed = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link rl JOIN authored.annotation ra ON ra.id=rl.annotation JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' JOIN authored.revision_standing jr ON jr.kind='annotation' AND jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link rl CROSS JOIN authored.annotation ra ON ra.id=rl.annotation CROSS JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=ra.id AND rr.state='current' WHERE {reply} AND ((rl.role='about' AND ra.kind='decision') OR (rl.role ='replies_to' AND EXISTS(SELECT 1 FROM authored.annotation_link jl CROSS JOIN authored.annotation ja ON ja.id=jl.annotation AND ja.kind='judgment' AND ja.author='operator' AND ja.key='accepted' CROSS JOIN authored.revision_standing jr ON jr.kind='annotation' AND jr.id=ja.id AND jr.state='current' WHERE jl.role='about' AND (jl.ref=pl_reference('annotation',ra.root) OR jl.ref=pl_reference('annotation',ra.root,ra.id))))))"
     );
     let blocked = format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link bl JOIN authored.annotation ba ON ba.id=bl.annotation JOIN authored.revision_standing br ON br.kind='annotation' AND br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl JOIN authored.revision_standing repls ON repls.kind='annotation' AND repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
+        "EXISTS(SELECT 1 FROM authored.annotation_link bl CROSS JOIN authored.annotation ba ON ba.id=bl.annotation CROSS JOIN authored.revision_standing br ON br.kind='annotation' AND br.id=ba.id AND br.state='current' WHERE bl.role='blocks' AND {blocks} AND NOT EXISTS(SELECT 1 FROM authored.annotation_link repl CROSS JOIN authored.revision_standing repls ON repls.kind='annotation' AND repls.id=repl.annotation AND repls.state='current' WHERE repl.role ='replies_to' AND {blocker_answered}))"
     );
     format!(
         "(EXISTS(SELECT 1 FROM authored.revision_standing os WHERE os.kind='annotation' AND os.id={r}.id AND os.state='current') AND (({r}.kind IN ('question','goal','problem') AND NOT {} AND NOT {closed}) OR {blocked}))",
@@ -392,7 +408,7 @@ pub fn ends_open(s: &str) -> String {
     );
     let replied = names_record("reply.ref", "pl_reference('annotation',a.root)");
     format!(
-        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
+        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a CROSS JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply CROSS JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
         partial = polylogue_model::annotation::values::Outcome::Partial.as_str(),
     )
 }
@@ -601,9 +617,13 @@ pub(crate) fn response_boundary_unknown(m: &str) -> String {
 /// The responses whose boundaries are known: model-written assistant
 /// messages, duplicates included.
 pub(crate) fn response_rows() -> String {
+    response_row("m")
+}
+
+fn response_row(m: &str) -> String {
     format!(
-        "m.role = 'assistant' AND m.written_by = 'model' AND NOT {}",
-        response_boundary_unknown("m")
+        "{m}.role = 'assistant' AND {m}.written_by = 'model' AND NOT {}",
+        response_boundary_unknown(m)
     )
 }
 
@@ -611,7 +631,12 @@ pub(crate) fn response_rows() -> String {
 /// response once, its shown version, on and off the active path. Every
 /// cost and token figure sums over it.
 pub(crate) fn own_responses() -> String {
-    format!("m.duplicate_of IS NULL AND {}", response_rows())
+    own_response("m")
+}
+
+/// Whether the message `m` is in the `own` population.
+pub(crate) fn own_response(m: &str) -> String {
+    format!("{m}.duplicate_of IS NULL AND {}", response_row(m))
 }
 
 pub(crate) fn response_unpriced() -> String {
@@ -626,11 +651,11 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     )
 }
 
-/// Whether an own response of the sessions `sessions` has no price: the
-/// session cost is then a lower bound.
+/// How many own responses of the sessions `sessions` have no price: above
+/// zero, their cost is a lower bound.
 pub(crate) fn unpriced_in(sessions: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
+        "(SELECT count(*) FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
         response_unpriced()
     )
 }

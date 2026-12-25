@@ -1,9 +1,10 @@
 mod annotation_edits;
 mod compare;
+mod fields;
+mod outside_tables;
 mod paging;
 mod query_words;
 mod read_after_write;
-mod rubrics;
 mod saved_queries;
 mod saved_word;
 mod sends;

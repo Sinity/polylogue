@@ -729,14 +729,15 @@ pub(crate) fn save_selection(
     let reader = call.reader()?;
     let selected_scope = reader.scope_token();
     let mut save = polylogue_model::user::Save {
-        name: step.name,
+        origin: None,
+        name: step.name.clone(),
         query,
-        denominator: step.denominator,
+        denominator: step.denominator.clone(),
         rows_json: String::new(),
         read_position: String::new(),
         outcomes: None,
         watch: step.watch.then_some(polylogue_model::user::SaveWatch {
-            hold: step.hold,
+            hold: step.hold.clone(),
             notify: step.notify,
         }),
     };
@@ -762,16 +763,21 @@ pub(crate) fn save_selection(
         }
         kept["run"] = serde_json::json!(polylogue_model::Reference::Run(run));
     }
+    crate::daemon::verbs::save::arms::deal(&step, &mut kept)?;
     drop(reader);
     let read_position =
         serde_json::json!({ "now": kept["now"], "position":kept["read_position"] }).to_string();
     save.rows_json = kept.to_string();
     save.read_position = read_position;
-    Ok(super::answers::submit_step_result(
-        call,
-        UserWrite::Save(Box::new(save)),
-        Some(selected_scope),
-    ))
+    Ok(submit_save(save, selected_scope, call))
+}
+
+pub(crate) fn submit_save(
+    save: polylogue_model::user::Save,
+    scope: polylogue_store::ReadScopeToken,
+    call: &Call<'_>,
+) -> Answer<Committed<WriteResult>> {
+    super::answers::submit_step_result(call, UserWrite::Save(Box::new(save)), Some(scope))
 }
 
 /// A setting request with a value writes; without one it reads.

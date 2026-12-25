@@ -175,7 +175,8 @@ pub(crate) fn check_present(
 }
 
 /// Trailing window verified on same-inode appends to Polylogue's own
-/// append-only spool files.
+/// append-only spool files, and on those to a long file between two
+/// comparisons of all of it.
 pub(crate) const OWNED_APPEND_TAIL_BYTES: u64 = 4096;
 
 /// One imported blob, verified once and decoded forward. Only an incomplete

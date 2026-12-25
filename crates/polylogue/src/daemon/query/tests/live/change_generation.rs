@@ -34,6 +34,7 @@ fn an_old_change_cursor_after_a_rebuild_lists_the_index_side_again() {
                 machine: "synthetic".into(),
                 at: Timestamp::from_unix_ms(T0).unwrap(),
                 write: UserWrite::Save(Box::new(polylogue_model::user::Save {
+                    origin: None,
                     name: Some("old-feed".into()),
                     query: format!("feed where after:{cursor}"),
                     denominator: None,

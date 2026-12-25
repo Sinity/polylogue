@@ -99,10 +99,15 @@ pub(crate) fn recompute(conn: &Connection, roots: BTreeSet<String>) -> Result<()
          ON CONFLICT(kind,id) DO UPDATE SET state=excluded.state
          WHERE revision_standing.state<>excluded.state",
     )?;
+    let mut annotations = Vec::new();
     standings(conn, roots, |entity, root, id, state| {
         write.execute(params![entity.name(), id, root, state.as_str()])?;
+        if entity == Entity::Annotation && annotations.last().is_none_or(|last| last != root) {
+            annotations.push(root.to_owned());
+        }
         Ok(())
-    })
+    })?;
+    super::fields::refresh(conn, &annotations)
 }
 
 /// Format 6 copied the previous annotation answers in the same transaction.

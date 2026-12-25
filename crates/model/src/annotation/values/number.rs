@@ -10,11 +10,11 @@ fn decimal(number: &Number) -> Decimal {
     Decimal::parse(&number.to_string()).expect("a JSON number is a decimal lexeme")
 }
 
-pub(super) fn compare(left: &Number, right: &Number) -> Ordering {
+pub(in crate::annotation) fn compare(left: &Number, right: &Number) -> Ordering {
     decimal(left).cmp(&decimal(right))
 }
 
-pub(super) fn integer(number: &Number) -> bool {
+pub(in crate::annotation) fn integer(number: &Number) -> bool {
     decimal(number).is_integer()
 }
 

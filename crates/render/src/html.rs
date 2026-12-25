@@ -213,6 +213,7 @@ pub fn reference_url(reference: &str) -> Option<String> {
                     | Reference::Request(_)
                     | Reference::Query { .. }
                     | Reference::Page(_)
+                    | Reference::Study(_)
                     | Reference::Delivery(_)
             ) =>
         {
@@ -313,9 +314,6 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
             }
             @if let Some(state)=data["resolutions"][id]["state"].as_str(){
                 p class="meta" { "Calibration · " (state) }
-            }
-            @if let Some(remaining)=data["rubric_progress"][id]["remaining"].as_u64() {
-                p { (data["rubric_progress"][id]["answered"]) " answered · " (remaining) " remaining" }
             }
             @if let Ok(registration) = serde_json::from_value::<polylogue_model::saved_queries::Registration>(data["registrations"][id].clone()) {
                 p class="meta" { (registration) }
@@ -442,6 +440,15 @@ fn item_markup(
     rendering: &Rendering<'_>,
     controls: Option<Markup>,
 ) -> Result<Markup, Failure> {
+    Ok(
+        html! { section class="read-item" data-row="" tabindex="-1" data-reference=(&item.source.reference) data-block=[item.source.block] { (item_content(item, rendering, controls)?) } },
+    )
+}
+fn item_content(
+    item: &ReadItem,
+    rendering: &Rendering<'_>,
+    controls: Option<Markup>,
+) -> Result<Markup, Failure> {
     let (zone, commands) = (rendering.zone, rendering.commands);
     // Where the web reader shows what a collapsed item holds.
     let expanded = |option: &str| {
@@ -452,7 +459,8 @@ fn item_markup(
             .map(|message| message_url(message, option))
     };
     Ok(
-        html! { section class="read-item" data-row="" tabindex="-1" data-reference=(&item.source.reference) data-block=[item.source.block] { @match &item.kind {
+        // `item_markup` puts the section around it.
+        html! { @match &item.kind {
             // The web reader's header reads as time, who, model: the time's
             // recorded quality is its title, and the message's reference is
             // in its controls, where an export prints both.
@@ -485,11 +493,11 @@ fn item_markup(
             ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { (crate::encode::omission(&crate::encode::value_text(count), unit, why)) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, rendering)?) },
             ItemKind::Slot { slot } => { (page::slot(item, slot, rendering)?) },
-            ItemKind::Raw { record } => { p { (&record.reference) " · " (&record.input) " · " (&record.media_type) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
+            ItemKind::Raw { record } => { p { (crate::encode::raw_line(record)) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
             // A piece that starts inside a code fence or a table is read after the lines that opened it.
-            ItemKind::TextPiece { text,position,until,total,opens_inside } => { @if position.character > 0 { p class="fragment-position" { (crate::encode::text_came_before(position.character)) } } div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } @if until < total { p class="fragment-position" { (crate::encode::text_follows(total - until)) } } },
-            ItemKind::Fragment { text,position,until,total } => { p class="fragment-position" { (crate::encode::fragment_heading(position, *until, *total)) } pre class="archived-text" { (crate::encode::fragment_text(text, position.character == 0)) } },
-        } } },
+            ItemKind::TextPiece { text,position,until,total,opens_inside,heading } => { @if let Some(heading) = heading { (item_content(&ReadItem { source: item.source.clone(), kind: (**heading).clone() }, &Rendering { reader: false, ..*rendering }, None)?) } @if position.character > 0 { p class="fragment-position" { (crate::encode::text_came_before(position.character)) } } @if !crate::encode::piece_is_markdown(heading.as_deref()) { pre class="archived-text" { (text) } } @else { div class="archived-text" { @match opens_inside { Some(opening) => { (markdown(&format!("{opening}{text}"))) }, None => { (markdown(text)) } } } } @if until < total { p class="fragment-position" { (crate::encode::text_follows(total - until)) } } },
+            ItemKind::Fragment { position,until,total,.. } => { p class="fragment-position" { (crate::encode::fragment_heading(position, *until, *total)) } },
+        } },
     )
 }
 /// What the reading left out and what cites it. Paging links are the
@@ -524,7 +532,12 @@ fn message_text(items: &[ReadItem], at: usize) -> String {
         .iter()
         .take_while(|item| !matches!(item.kind, ItemKind::MessageHeader { .. }))
         .filter_map(|item| match &item.kind {
-            ItemKind::Text { text } | ItemKind::TextPiece { text, .. } => Some(text.as_str()),
+            ItemKind::Text { text }
+            | ItemKind::TextPiece {
+                text,
+                heading: None,
+                ..
+            } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

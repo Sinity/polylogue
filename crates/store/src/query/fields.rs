@@ -1,6 +1,7 @@
 //! Field expressions and product-specific predicate rules.
 use super::ast::Unit;
 use super::compile::custom_fields::{self as custom, CustomFieldRule};
+use super::orders;
 use crate::annotations::sql as annotation_sql;
 use crate::content::EVENT_DATA_SQL;
 use crate::{alternates, session_sql};
@@ -455,7 +456,14 @@ macro_rules! field_rules {
     ($($(#[$doc:meta])* $id:ident = $declaration:expr => $rule:expr,)*) => {
         /// How the store reads each published field.
         pub fn rule(id: FieldId) -> Rule {
-            match id { $(FieldId::$id => $rule,)* }
+            match id {
+                $(FieldId::$id => $rule,)*
+                // [`expr`] gives its SQL.
+                FieldId::Asked(asked) if asked.declaration().kind == Kind::Special => {
+                    Rule::NONE.custom(super::compile::custom_fields::one_of_several)
+                }
+                FieldId::Asked(_) => Rule::NONE,
+            }
         }
     };
 }
@@ -463,6 +471,64 @@ macro_rules! field_rules {
 polylogue_query::polylogue_field_declarations!(field_rules);
 
 pub use polylogue_query::fields::lookup;
+
+/// The SQL of a field's value.
+pub fn expr(id: FieldId, a: &Aliases, now: i64) -> Option<String> {
+    match id {
+        FieldId::Asked(asked) => {
+            let field = asked.declaration();
+            answer(field.unit, field.name, a)
+        }
+        id => rule(id).expr(a, now),
+    }
+}
+
+/// The settled answer to the archive's field `name` for a row of `unit`, or
+/// for `name.why` the reason it has one or none. The row's cells are found
+/// by the reference an answer is stored under.
+pub(crate) fn answer(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
+    let target = a.expand(match unit {
+        Unit::Sessions => "'session:' || {s}.id",
+        Unit::Messages => "pl_reference('message', {m}.id)",
+        Unit::Orders => "pl_reference('message', {r}.id)",
+        Unit::ToolCalls => "pl_reference('block', {m}.id, {cb}.position)",
+        Unit::Blocks => "pl_reference('block', {m}.id, {b}.position)",
+        Unit::Documents => "pl_reference('document', {r}.id)",
+        Unit::Annotations => "pl_reference('annotation', {r}.root)",
+        Unit::Deliveries => "pl_reference('delivery', {r}.id)",
+        _ => return None,
+    });
+    let base = name
+        .strip_suffix(polylogue_query::asked::WHY)
+        .unwrap_or(name);
+    debug_assert!(polylogue_model::annotation::fields::valid_name(base));
+    let cells = format!("c.field = '{base}' AND c.target = {target}");
+    Some(if base == name {
+        crate::annotations::fields::settled(&cells)
+    } else {
+        crate::annotations::fields::standing(&cells)
+    })
+}
+
+/// The rows of `unit` that have an answer to the archive's field `name`, as
+/// a condition an index of the row's table serves. None for a unit whose
+/// rows are few or have no such index.
+pub(crate) fn answered(unit: Unit, name: &str, a: &Aliases) -> Option<String> {
+    let base = name
+        .strip_suffix(polylogue_query::asked::WHY)
+        .unwrap_or(name);
+    let answers = |read: &str| {
+        format!("SELECT {read}(ac.target) FROM authored.value_cell ac WHERE ac.field='{base}'")
+    };
+    let messages = answers("pl_reference_message");
+    Some(a.expand(&match unit {
+        Unit::Sessions => format!("{{s}}.id IN ({})", answers("pl_reference_session")),
+        Unit::Messages => format!("{{m}}.id IN ({messages})"),
+        Unit::Orders => format!("{{r}}.id IN ({messages})"),
+        Unit::Blocks | Unit::ToolCalls => format!("{{m}}.id IN ({messages})"),
+        _ => return None,
+    }))
+}
 
 /// SQL over the aliases a unit's row is read through.
 #[derive(Debug, Clone)]
@@ -613,6 +679,10 @@ fn sessions_output_tokens(a: &Aliases) -> String {
     own_sum(&a.s, "output_tokens")
 }
 
+fn sessions_reasoning_tokens(a: &Aliases) -> String {
+    own_sum(&a.s, "reasoning_tokens")
+}
+
 fn sessions_cache_read_tokens(a: &Aliases) -> String {
     own_sum(&a.s, "cache_read_tokens")
 }
@@ -625,8 +695,16 @@ fn sessions_cost(a: &Aliases) -> String {
     crate::measure::cost_of(&format!("{}.pk", a.s))
 }
 
+fn sessions_unpriced_responses(a: &Aliases) -> String {
+    crate::measure::unpriced_in(&format!("{}.pk", a.s))
+}
+
 fn sessions_tree_cost(a: &Aliases) -> String {
     crate::measure::cost_of(&spawn_tree(&a.s))
+}
+
+fn sessions_tree_unpriced_responses(a: &Aliases) -> String {
+    crate::measure::unpriced_in(&spawn_tree(&a.s))
 }
 
 fn sessions_live(a: &Aliases, now: i64) -> String {
@@ -879,6 +957,20 @@ pub fn descendants(s: &str) -> String {
          JOIN session lp ON lp.id = l.parent_id JOIN tr ON tr.pk = lp.pk \
          JOIN session lc ON lc.id = l.child_id \
          WHERE l.kind IN ({STRUCTURAL_KINDS})) SELECT pk FROM tr"
+    )
+}
+
+/// Every session that shows one of the texts in the JSON array `texts`,
+/// itself or in a session below it, as pairs `(text_id, pk)`:
+/// [`descendants`] read from below.
+pub fn sessions_showing(texts: &str) -> String {
+    format!(
+        "WITH RECURSIVE up(text_id, pk) AS (\
+         SELECT hb.text_id, hb.session_pk FROM json_each({texts}) ht \
+         CROSS JOIN block hb ON hb.text_id = ht.value \
+         UNION SELECT up.text_id, lp.pk FROM up CROSS JOIN session lc ON lc.pk = up.pk \
+         CROSS JOIN session_link l ON l.child_id = lc.id CROSS JOIN session lp ON lp.id = l.parent_id \
+         WHERE l.kind IN ({STRUCTURAL_KINDS})) SELECT text_id, pk FROM up"
     )
 }
 

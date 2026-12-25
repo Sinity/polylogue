@@ -207,6 +207,30 @@ pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
         },
     })
 }
+/// `--program FILE` of an outside table: the daemon gets the file's name and
+/// the hash of its content, never the file.
+pub(crate) fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
+    for step in &mut parsed.steps {
+        let Some(given) = step.step.get("program").and_then(Value::as_str) else {
+            continue;
+        };
+        if given
+            .parse::<polylogue_model::saved_result::Program>()
+            .is_ok()
+        {
+            continue;
+        }
+        let path = std::path::Path::new(given);
+        let content = std::fs::read(path)
+            .map_err(|error| io::Error::new(error.kind(), format!("--program {given}: {error}")))?;
+        let name = path
+            .file_name()
+            .map_or_else(|| given.into(), |name| name.to_string_lossy());
+        let named = format!("{name}@{}", polylogue_model::BlobHash::of(&content));
+        step.step["program"] = named.into();
+    }
+    Ok(())
+}
 /// Consume only the input the parser marked, and clear that intent after reading.
 pub(crate) fn read_stdin(parsed: &mut ParsedLine, input: &mut impl Read) -> io::Result<()> {
     if !matches!(parsed.selection, Some(SelectionWord::Stdin))
@@ -288,7 +312,9 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
     {
         return refusal(error, client, json);
     }
-    if let Err(error) = read_stdin(&mut parsed, &mut io::stdin().lock()) {
+    if let Err(error) =
+        name_programs(&mut parsed).and_then(|()| read_stdin(&mut parsed, &mut io::stdin().lock()))
+    {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
     let mut request = match request(&parsed) {
@@ -787,10 +813,17 @@ fn deliver(
             output_state,
         ));
     }
+    let printed;
+    let sent = if json {
+        request
+    } else {
+        printed = crate::protocol::printing(request, polylogue_render::Format::Terminal);
+        &printed
+    };
     let send = |connection: &crate::client::Connection| {
         let exchange = crate::client::Exchange {
             connection: Some(connection),
-            ..crate::client::Exchange::new(request)
+            ..crate::client::Exchange::new(sent)
         };
         match socket {
             Some(path) => crate::client::answer_with_deadline(exchange.call(path)),
@@ -942,6 +975,18 @@ pub(crate) fn output(
                             StepAnswer::Streamed(_) | StepAnswer::Followed(_) => Ok(()),
                             StepAnswer::Attachment(page) => text_output(
                                 &crate::print::json(page, super::style(client.output)),
+                                to,
+                                client,
+                            )
+                            .map(drop),
+                            // The rows to answer are what was asked for, not a report of a write.
+                            sheet @ StepAnswer::Sheet(_) => text_output(
+                                &crate::print::step_reply(
+                                    sheet,
+                                    &report.verb,
+                                    super::style(client.output),
+                                    command_surface::Via::Cli,
+                                ),
                                 to,
                                 client,
                             )

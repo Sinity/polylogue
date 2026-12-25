@@ -147,6 +147,33 @@ impl Reader<'_> {
         })
     }
 
+    /// The rows a program selects, as references, each once and in order;
+    /// `None` when it does not select rows of a unit.
+    pub fn query_references(
+        &self,
+        program: &Program,
+    ) -> Result<Option<Vec<polylogue_model::Reference>>, StoreError> {
+        self.validate_selection(program)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut found = Some(Vec::new());
+        self.with_query_context(program, None, || {
+            self.visit_page(program, None, None, false, -1, |row| {
+                let Some(reference) = crate::selection::row_reference(program, &row) else {
+                    found = None;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                };
+                if let Some(found) = &mut found
+                    && seen.insert(reference.to_string())
+                {
+                    found.push(reference);
+                }
+                Ok::<_, StoreError>(std::ops::ControlFlow::Continue(()))
+            })
+            .map(drop)
+        })?;
+        Ok(found)
+    }
+
     pub fn query_page(
         &self,
         program: &Program,
@@ -404,12 +431,11 @@ impl Reader<'_> {
     fn count_key(&self, program: &Program) -> Result<(blake3::Hash, String), StoreError> {
         let mut position = self.read_position()?;
         let sql = program.statements.count(program.counts_near);
-        // The compiler qualifies every reference to the query archive.
-        // Recording a run only changes counts whose SQL reads that archive.
-        if !sql.contains("queries.") {
+        // Recording a run only changes the counts that read that archive.
+        if !program.reads.queries {
             position.queries = 0;
         }
-        let search = if crate::search::publication::reads_postings(&sql) {
+        let search = if program.reads.postings {
             self.search_position()?
         } else {
             None
@@ -450,6 +476,19 @@ impl Reader<'_> {
         let counted = self.with_clock(&program.clock, || {
             self.query_counts(&sql, &values(&program.params))
         })?;
+        self.keep_count(key, counted)?;
+        Ok(counted)
+    }
+
+    /// Keeps the count of a query whose first page held every row, as
+    /// [`Self::query_count`] would have found it, for
+    /// [`Self::counted_query`]. The program ranks nothing by similarity.
+    pub fn page_counted(&self, program: &Program, count: u64) -> Result<(), StoreError> {
+        let (key, _) = self.count_key(program)?;
+        self.keep_count(key, (count, 0))
+    }
+
+    fn keep_count(&self, key: blake3::Hash, counted: (u64, u64)) -> Result<(), StoreError> {
         let mut cache = self
             .count_cache()
             .lock()
@@ -460,7 +499,7 @@ impl Reader<'_> {
             }
             cache.entries.push_back((key, counted));
         }
-        Ok(counted)
+        Ok(())
     }
 
     /// Visit the rows of one page in order: at most `limit` rows (all for
@@ -1040,8 +1079,11 @@ impl Reader<'_> {
     ) -> Result<(), E> {
         let scope = self.scope_token();
         scope.check()?;
-        let (projection, params) = super::compile::native_projection(unit, paths, columns, options)
-            .map_err(StoreError::from)?;
+        let conn = self.conn()?;
+        let asked = crate::annotations::fields::named_in(conn, &paths.join(" "))?;
+        let (projection, params) =
+            super::compile::native_projection(unit, paths, columns, options, asked)
+                .map_err(StoreError::from)?;
         let mut values = values(&params);
         self.with_clock(&options.clock, || {
             for (ordinal, reference) in references.iter().enumerate() {
@@ -1553,9 +1595,7 @@ pub fn options_from_snapshot(
         seen_marks_of: options.seen_marks_of.clone(),
         embeddings: options.embeddings,
         self_session: options.self_session.as_ref().map(ToString::to_string),
-        saved: Default::default(),
         fields: options.fields.clone(),
-        saved_results: Default::default(),
         conversation_session: None,
     }
 }

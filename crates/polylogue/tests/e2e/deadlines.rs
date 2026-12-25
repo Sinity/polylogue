@@ -159,7 +159,7 @@ fn read_stream() -> (Vec<u8>, polylogue_model::read::ReadDocument) {
     let begin = ReadHeader {
         options: Some(Box::new(ReadOptions::default())),
         snapshot: Some(Box::new(polylogue_model::bundle::ReadSnapshot {
-            selection: polylogue_model::bundle::SelectionProof::Query {
+            selection: polylogue_model::bundle::BundleSelection::Query {
                 query: polylogue_model::BlobHash([170; 32]),
             },
             execution: None,
@@ -301,11 +301,7 @@ fn a_typed_import_keeps_its_write_reply_beyond_the_aggregate_read_default() {
 #[test]
 fn a_read_deadline_does_not_cancel_a_real_typed_import() {
     let directory = tempfile::tempdir().unwrap();
-    let fixture = crate::Fixture::new(
-        &directory.path().join("archive"),
-        &directory.path().join("home"),
-        &directory.path().join("config"),
-    );
+    let fixture = crate::Fixture::under(directory.path());
     let _daemon: crate::cli::Daemon = crate::cli::start_daemon(&fixture);
     let path = directory.path().join("conversations.json");
     std::fs::write(

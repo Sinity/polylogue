@@ -1073,24 +1073,12 @@ fn ranked_pages(
     text: &str,
     similarity: &Arc<Similarity>,
 ) -> (Vec<String>, Vec<String>, u64) {
-    use std::sync::atomic::{AtomicU64, Ordering};
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
     let mut options = ranked_options();
     options.page_size = Some(50);
     let program = crate::query::compile(text, &options).unwrap();
     let near = |_: &str| Ok(Arc::clone(similarity));
-    let steps = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&steps);
-    let conn = reader.conn().unwrap();
-    conn.progress_handler(
-        1,
-        Some(move || {
-            counted.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )
-    .unwrap();
     let ids = |page: &crate::query::execute::QueryPage| -> Vec<String> {
         page.rows
             .iter()
@@ -1103,8 +1091,8 @@ fn ranked_pages(
             })
             .collect()
     };
-    let (first, second) = reader
-        .with_query_context(&program, Some(&near), || {
+    let (pages, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+        reader.with_query_context(&program, Some(&near), || {
             let first = reader.query_page(&program, None)?;
             let last = first.rows.last().unwrap();
             let after: Vec<serde_json::Value> = program
@@ -1115,9 +1103,9 @@ fn ranked_pages(
             let second = reader.query_page(&program, Some(&after))?;
             Ok::<_, crate::StoreError>((ids(&first), ids(&second)))
         })
-        .unwrap();
-    conn.progress_handler(0, None::<fn() -> bool>).unwrap();
-    (first, second, steps.load(Ordering::Relaxed))
+    });
+    let (first, second) = pages.unwrap();
+    (first, second, steps)
 }
 
 /// Without other conditions, a page ranked by similarity is read from the
@@ -1449,6 +1437,46 @@ fn both_plans_of_a_ranked_selection_give_the_same_pages() {
     }
 }
 
+/// A session ranks by the best text of its whole family, so its page too
+/// can be read from the best texts: families of three, a child and the
+/// child's own child, whose best text may be anywhere in them.
+#[test]
+fn both_plans_rank_sessions_by_the_best_text_of_their_family() {
+    let mut f = equivalence_archive(60);
+    let id = |n: usize| format!("claude-code:many-{n}");
+    let links = (0..60)
+        .filter(|n| n % 3 != 0)
+        .map(|n| crate::fixture::writer::link(polylogue_model::LinkKind::Spawn, &id(n - 1), &id(n)))
+        .collect();
+    f.write_output(
+        "input-links",
+        "claude-code",
+        "/p/links",
+        polylogue_model::Output {
+            links,
+            ..Default::default()
+        },
+        1,
+    );
+    for (text, answered) in [
+        ("sessions where similar:\"near\"", 20),
+        ("sessions where similar:\"near\" | first 11", 11),
+    ] {
+        let (whole, scored) = every_page(&f, text, 1 << 40);
+        assert!(!scored, "{text}");
+        assert_eq!(whole.len(), answered, "{text}: {whole:?}");
+        for from in [0, 179] {
+            let (best, by_texts) = every_page(&f, text, from);
+            assert!(by_texts, "{text} from {from}");
+            assert_eq!(best, whole, "{text} from {from}");
+        }
+        // The size that decides is that of the families' messages.
+        let (at_size, by_texts) = every_page(&f, text, 180);
+        assert!(!by_texts, "{text}");
+        assert_eq!(at_size, whole, "{text}");
+    }
+}
+
 /// A page read from the best texts answers only once its last row ranks
 /// above every text not taken: here the texts it took first, re-scored in
 /// f32, rank below texts it left out.
@@ -1487,6 +1515,38 @@ fn counting_a_ranked_selection_scores_nothing() {
     // 90 messages; the answers have vectors (one text shared by three).
     assert_eq!(counted, (90, 60));
     assert_eq!(similarity.vectors_scored(), 0);
+}
+
+/// More records than one thread takes at a time: each is scored once, the
+/// order is the one of the scores, and a stop leaves a later read to finish.
+#[test]
+fn records_scored_on_several_threads_are_each_scored_once() {
+    let records = 300_000_i64;
+    let mut loading = super::search::LoadedVectors::empty(&Space::default())
+        .extended(1)
+        .unwrap();
+    // One vector points along the query; the others stand across it.
+    let nearest = 212_345;
+    for id in 1..=records {
+        let values = if id == nearest {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        loading.push(id, &id.to_be_bytes(), &values).unwrap();
+    }
+    let similarity = Arc::new(loading.finish()).similarity(&[1.0, 0.0]).unwrap();
+    let left = std::cell::Cell::new(1);
+    let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
+        0 => Err(StoreError::ReadDeadlineExceeded),
+        _ => Ok(()),
+    });
+    assert!(matches!(stopped, Err(StoreError::ReadDeadlineExceeded)));
+    for _ in 0..2 {
+        let best = similarity.best_texts(1, &|| Ok(())).unwrap();
+        assert_eq!(*best.texts[0].0, nearest.to_be_bytes());
+        assert_eq!(similarity.vectors_scored() as i64, records);
+    }
 }
 
 /// Vectors stored between pages change no later page, on either plan: a
@@ -1550,7 +1610,6 @@ fn a_chunk_stored_between_pages_moves_no_row() {
 /// those rows stay flat as the selection grows.
 #[test]
 fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
-    use std::sync::atomic::{AtomicU64, Ordering};
     let mut steps = vec![];
     for sessions in [300, 900] {
         // The same hundred answers have vectors whatever the selection.
@@ -1573,35 +1632,18 @@ fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
         let reader = pool.reader().unwrap();
         let similarity = loaded_similarity(&f, &[1.0, 0.0]);
         let near = |_: &str| Ok(Arc::clone(&similarity));
-        let counted = Arc::new(AtomicU64::new(0));
-        let counter = Arc::clone(&counted);
-        reader
-            .conn()
-            .unwrap()
-            .progress_handler(
-                1,
-                Some(move || {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                    false
-                }),
-            )
-            .unwrap();
-        reader
-            .with_query_context(&program, Some(&near), || {
+        let (read, taken) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            reader.with_query_context(&program, Some(&near), || {
                 reader.query_page(&program, None)?;
                 let page = reader.query_page_at(&program, Some(&after), None)?;
                 assert_eq!(page.rows.len(), 7);
                 Ok::<_, crate::StoreError>(())
             })
-            .unwrap();
-        reader
-            .conn()
-            .unwrap()
-            .progress_handler(0, None::<fn() -> bool>)
-            .unwrap();
+        });
+        read.unwrap();
         crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
         assert!(similarity.driven_from().is_some());
-        steps.push(counted.load(Ordering::Relaxed));
+        steps.push(taken);
     }
     assert!(
         steps[1] <= steps[0] + steps[0] / 2,

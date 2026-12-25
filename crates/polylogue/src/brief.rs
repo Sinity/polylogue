@@ -327,8 +327,15 @@ pub fn prepare(
             }
             if !unresolved.is_empty() {
                 prepared.left_out.extend(unresolved.iter().cloned());
-                if prepared.empty {
-                    prepared.text = match unresolved.as_slice() {
+                // A bare run of hexadecimal digits is as often a commit or
+                // a task as a session, so one that names no session says
+                // nothing; a full reference was meant as one.
+                let named: Vec<_> = unresolved
+                    .iter()
+                    .filter(|left| !polylogue_query::defaults::id_shaped(&left.item))
+                    .collect();
+                if prepared.empty && !named.is_empty() {
+                    prepared.text = match named.as_slice() {
                         [only] => escape(&only.reason),
                         _ => "The pasted references did not name unique sessions in the archive."
                             .into(),
@@ -343,14 +350,19 @@ pub fn prepare(
             cwd,
             for_session,
             continuation,
-        } => rows::rows(
-            &brief,
-            references,
-            cwd.as_deref(),
-            for_session.as_ref(),
-            continuation.as_ref(),
-            budget,
-        ),
+        } => {
+            if let [Reference::Study(asked)] = references.as_slice() {
+                return study::study(&brief, asked, budget);
+            }
+            rows::rows(
+                &brief,
+                references,
+                cwd.as_deref(),
+                for_session.as_ref(),
+                continuation.as_ref(),
+                budget,
+            )
+        }
         BriefRequest::Words {
             text,
             cwd,
@@ -419,6 +431,7 @@ mod recall;
 mod rows;
 mod search;
 mod session;
+mod study;
 
 pub(crate) use session::missing_session;
 

@@ -6,7 +6,9 @@
 pub(crate) mod pages;
 
 use super::*;
-use polylogue_model::{CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, query_objects::RunOutcome};
+use polylogue_model::{
+    CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, Reference, query_objects::RunOutcome,
+};
 use polylogue_query::filter::{
     FieldTest, Filter, SpecialCondition, Test, TimeTest, closed_set_message,
 };
@@ -98,6 +100,27 @@ impl Call<'_, '_, '_> {
     }
 }
 
+/// `F:VALUE` on a field that takes several values: one of the answers is it.
+pub(crate) fn one_of_several(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let answer = fields::answer(x.unit, x.name, &x.scope.a)
+        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
+    if let Some(presence) = x.presence(|| format!("{answer} IS NULL")) {
+        return Ok(presence);
+    }
+    let wanted: Vec<String> = x.values().iter().map(|value| c.text_param(value)).collect();
+    if wanted.is_empty() {
+        return Err(x.need_value());
+    }
+    // No answer is unknown, neither the condition nor its opposite.
+    Ok(format!(
+        "(SELECT CASE WHEN fa.answer IS NOT NULL THEN EXISTS (SELECT 1 FROM json_each(fa.answer) fv WHERE fv.value IN ({})) END FROM (SELECT {answer} AS answer) fa)",
+        wanted.join(", ")
+    ))
+}
+
 /// `physical:true` lifts logical-session folding; false is the default form.
 pub(crate) fn physical(_: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     match x.test {
@@ -165,7 +188,7 @@ impl Compiler<'_> {
         where_sql: &[String],
     ) -> ranking::Similarity {
         let a = &scope.a;
-        let base = base_from(scope.unit, a);
+        let base = self.base_from(scope.unit, a);
         let wh = and_all(where_sql);
         let selected = format!("{base} WHERE {wh}");
         // A message's similarity is its best text's.
@@ -192,14 +215,39 @@ impl Compiler<'_> {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
                 let sessions = format!("n{}", self.next_number());
+                let distinct = format!("SELECT DISTINCT {}.pk AS pk FROM {selected}", a.s);
+                // A page takes a session only while its score is above every
+                // text left out, so its best text is among those given.
+                let showing = fields::sessions_showing("{texts}");
+                let prefix = ranking::SimilarPrefix {
+                    cte: Some((
+                        self.ctes.len(),
+                        format!(
+                            "{sessions} AS MATERIALIZED (SELECT DISTINCT held.pk AS p, held.s AS s \
+                             FROM (SELECT up.pk AS pk, max(pl_similarity(xt.hash)) AS s \
+                             FROM ({showing}) up JOIN text xt ON xt.id = up.text_id GROUP BY up.pk) held \
+                             CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh})",
+                            a.s
+                        ),
+                    )),
+                    selected_texts: format!(
+                        "SELECT DISTINCT held.text_id FROM ({showing}) held \
+                         CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh}",
+                        a.s
+                    ),
+                    // One session shows the texts of all its messages.
+                    selected: format!(
+                        "SELECT 1 FROM ({distinct}) xs CROSS JOIN message sm WHERE sm.session_pk IN ({})",
+                        fields::descendants("xs")
+                    ),
+                    holds: format!("{}.pk IN (SELECT p FROM {sessions})", a.s),
+                };
                 self.ctes.push(format!(
-                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s \
-                     FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
+                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s FROM ({distinct}) xs)",
                     best(&format!(
                         "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
                         fields::descendants("xs")
                     )),
-                    a.s
                 ));
                 (
                     "-near_s.s".to_owned(),
@@ -207,7 +255,7 @@ impl Compiler<'_> {
                         "LEFT JOIN {sessions} near_s ON near_s.p = {}.pk",
                         a.s
                     )),
-                    None,
+                    Some(prefix),
                 )
             }
             Unit::Messages => {
@@ -533,7 +581,15 @@ pub(crate) fn live(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
 }
 
 pub(crate) fn waiting(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    live_flag(c, x, "('waiting')")
+    let waiting = live_flag(c, x, "('waiting')")?;
+    // A rule asks this after every commit: only sessions that can wait are
+    // read, not every session's live facts.
+    Ok(if x.value()?.eq_ignore_ascii_case("true") {
+        let can_wait = crate::session_sql::can_wait(c.opts.clock.now.as_millisecond());
+        format!("({}.id IN ({can_wait}) AND {waiting})", x.s())
+    } else {
+        waiting
+    })
 }
 
 pub(crate) fn running(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
@@ -967,7 +1023,7 @@ pub(crate) fn tool_call_text(
     // from starting at the named calls, or from sorting every call because
     // it takes them to be few.
     let testing = format!("(CASE WHEN {t}.{name} IS NOT NULL THEN {holds} END)");
-    if x.cx.requires_match() {
+    if x.cx.answer().is_some() {
         c.candidates.push(Candidates {
             named,
             testing: testing.clone(),
@@ -1072,10 +1128,83 @@ pub(crate) fn annotation_about(
             message: error.to_string(),
             position: x.span.start,
         })?;
-    let p = c.text_param(&reference.to_string());
+    let p = stored_form(c, &reference);
     Ok(format!(
         "EXISTS(SELECT 1 FROM authored.annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
         r = x.row()
+    ))
+}
+
+/// `reference` in SQL as a link stores it: a study by its root and a saved
+/// result by its ID, since a link outlives their names.
+fn stored_form(c: &mut Compiler<'_>, reference: &polylogue_model::Reference) -> String {
+    let text = c.text_param(&reference.to_string());
+    match reference {
+        polylogue_model::Reference::Study(study) => {
+            let name = c.text_param(&study.root);
+            format!(
+                "coalesce((SELECT pl_reference('study',st.root) FROM authored.annotation st \
+                 JOIN authored.revision_standing sts ON sts.kind='annotation' AND sts.id=st.id AND sts.state='current' \
+                 WHERE st.kind='study' AND st.key={name} LIMIT 1),{text})"
+            )
+        }
+        polylogue_model::Reference::Result { id, row: None } => {
+            let name = c.text_param(id);
+            format!(
+                "coalesce((SELECT 'result:'||kept.id FROM authored.saved_result kept \
+                 WHERE kept.name={name} ORDER BY kept.ran_at DESC,kept.id DESC LIMIT 1),{text})"
+            )
+        }
+        _ => text,
+    }
+}
+
+/// The value's reference, and [`stored_form`] of it.
+fn stored_reference(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<(polylogue_model::Reference, String), QueryError> {
+    let input = x.value()?;
+    let reference = polylogue_model::Reference::parse(&input)
+        .map_err(|error| x.bad(input.clone(), error.to_string()))?;
+    let stored = stored_form(c, &reference);
+    Ok((reference, stored))
+}
+
+/// `scope:study:NAME`: the record belongs to the study, or to any other
+/// scope named the same way.
+pub(crate) fn scope(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (_, target) = stored_reference(c, x)?;
+    Ok(format!(
+        "EXISTS(SELECT 1 FROM authored.annotation_link sc WHERE sc.annotation={}.id AND sc.role='scope' AND sc.ref={target})",
+        x.row()
+    ))
+}
+
+pub(crate) fn rests_on(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    let names = match &reference {
+        polylogue_model::Reference::Annotation(root) if root.revision.is_none() => {
+            crate::session_sql::names_record("l.ref", &target)
+        }
+        _ => format!("l.ref={target}"),
+    };
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::built_on(&names)
+    ))
+}
+
+pub(crate) fn basis_of(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (reference, target) = stored_reference(c, x)?;
+    if !matches!(reference, polylogue_model::Reference::Annotation(_)) {
+        return Err(x.bad(reference.to_string(), "basis_of takes an annotation".into()));
+    }
+    Ok(format!(
+        "{}.id IN ({})",
+        x.row(),
+        crate::annotations::sql::basis_of(&target)
     ))
 }
 
@@ -1120,13 +1249,56 @@ pub(crate) fn event_text(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<S
     any_of(x, parts)
 }
 
+/// A tool call by its own reference.
+pub(crate) fn tool_call_id(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::ToolCall(session, call)) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a tool call is tool:SESSION#CALL; session: names the session of the call".into(),
+            ));
+        };
+        let chatgpt = session.origin().as_str() == "chatgpt";
+        let (session, call) = (c.text_param(&session.to_string()), c.text_param(&call));
+        clauses.push(format!(
+            "{}.pk IN ({})",
+            x.scope.a.t,
+            crate::session_sql::tool_call_membership(&session, &call, chatgpt)
+        ));
+    }
+    any_of(x, clauses)
+}
+
+/// A block by its own reference.
+pub(crate) fn block_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let mut clauses = Vec::new();
+    for value in x.values() {
+        let Ok(Reference::Block { message, n }) = Reference::parse(&value) else {
+            return Err(x.bad(
+                value,
+                "a block is block:MESSAGE#N; message: names the message of the block".into(),
+            ));
+        };
+        let message = c.text_param(&message.to_string());
+        clauses.push(format!(
+            "({r}.message_pk=(SELECT id_message.pk FROM message id_message WHERE id_message.id={message}) AND {r}.position={n})",
+            r = x.scope.a.b
+        ));
+    }
+    any_of(x, clauses)
+}
+
 /// All references made by this annotation, excluding what it is about.
 pub(crate) fn links_to(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
     let mut clauses = Vec::new();
     for value in x.values() {
         let reference = polylogue_model::Reference::parse(&value)
             .map_err(|error| x.bad(value.clone(), error.to_string()))?;
-        let p = c.text_param(&reference.to_string());
+        let p = stored_form(c, &reference);
         // A root names its record's revisions too; any other reference only itself.
         let names = match &reference {
             polylogue_model::Reference::Annotation(root)

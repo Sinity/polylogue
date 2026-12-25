@@ -25,8 +25,10 @@
 //! and constructs every `ReadyCall` through the command table.
 //!
 //! Transcript text splits at Unicode scalar positions in the original text.
-//! Other items split in their complete, control-safe JSON encoding. Both
-//! forms carry that encoding's digest. The indexed entry supplies one charge
+//! In the formats a person reads, a tool call, thinking or a stored record
+//! splits in its text too, under its own heading. Other items split in their
+//! complete, control-safe JSON encoding. Every form carries that encoding's
+//! digest. The indexed entry supplies one charge
 //! for its whole layout. A row item or authored slot has its own charge.
 //! `finish_with` fits the entire compact `ReadPage`, including snapshot and
 //! signed calls, after numbering rows in reading order. Only the unanchored
@@ -52,6 +54,7 @@ mod encode;
 pub mod html;
 mod layout;
 pub mod measures;
+mod note;
 pub mod pager;
 pub mod ready;
 pub mod results;

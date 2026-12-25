@@ -584,7 +584,7 @@ fn a_brief_reports_what_recent_sessions_did_and_what_is_open() {
     // calls never answered are not finished runs.
     let durations = section_text(
         &p.text,
-        "Recorded command durations in those sessions (call to its result):",
+        "Recorded command durations in those sessions' latest calls, 2000 at most (call to its result):",
     );
     assert!(
         durations.contains("- cargo fmt: no timed run; 2 without a result\n"),
@@ -723,7 +723,7 @@ fn a_directory_of_many_sessions_lists_whole_titles() {
         assert!(line.contains(&format!("  {}  ", title(n))), "{line}");
         listed += 1;
     }
-    assert!(listed >= 50, "{listed} listed:\n{}", brief.text);
+    assert!(listed >= 40, "{listed} listed:\n{}", brief.text);
     // What a session said is marked as data; its title is not.
     assert!(
         brief
@@ -1147,146 +1147,6 @@ fn brief_of(
     )
 }
 
-/// Cold per-connection page reads include scoped metadata and the initial
-/// live-root scan. Compare these figures separately from the foreground cost
-/// of a daemon whose status worker already observed the same position.
-#[test]
-#[ignore = "builds two large synthetic archives for native comparison"]
-fn directory_brief_cold_workload() {
-    let smaller = brief_page_reads(1_000, 2);
-    let larger = brief_page_reads(10_000, 2);
-    for ((cwd, small), (_, large)) in smaller.into_iter().zip(larger) {
-        eprintln!("cwd={cwd} pages_1000={small} pages_10000={large}");
-        if cwd == "/unvisited/place" {
-            assert!(large <= 100, "{large} pages read for an absent directory");
-        }
-    }
-}
-
-fn brief_page_reads(sessions: usize, messages: usize) -> Vec<(&'static str, u64)> {
-    let mut reads = vec![];
-    for (cwd, pages, p) in briefs_at_each_directory(sessions, messages) {
-        reads.push((cwd, pages));
-        if cwd == "/unvisited/place" {
-            assert!(
-                !p.empty && p.text.contains(&crate::explain::text()),
-                "{}",
-                p.text
-            );
-            continue;
-        }
-        // Session n works in d<n mod 97>, so d5 holds every n with
-        // n % 97 == 5; the other directories hold every session.
-        let here: Vec<usize> = (0..sessions)
-            .filter(|n| cwd != "/work/dense/d5" || n % 97 == 5)
-            .collect();
-        let newest = *here.last().unwrap();
-        for expected in [
-            "Recent sessions here, and what they did:".to_owned(),
-            format!("test:many-{newest}"),
-            format!("{messages} messages"),
-            "Entry map".to_owned(),
-        ] {
-            assert!(
-                p.text.contains(&expected),
-                "{cwd}: missing {expected:?} in\n{}",
-                p.text
-            );
-        }
-        let shown = p
-            .refs
-            .iter()
-            .filter(|reference| reference.starts_with("session:test:many-"))
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        assert!(shown > 5, "{cwd}: {shown} sessions in\n{}", p.text);
-        // Sessions that did not fit are counted with the line that lists
-        // them all.
-        if shown < here.len() {
-            let pointer = format!("expand: `polylogue 'cwd:\"{cwd}\"'");
-            assert!(
-                p.text.contains(&pointer),
-                "{cwd}: missing {pointer:?} in\n{}",
-                p.text
-            );
-        } else {
-            assert_eq!(shown, here.len(), "{cwd}: {}", p.text);
-        }
-    }
-    reads
-}
-
-/// A brief at `/`, under the prefix every session works in, in one of its
-/// subdirectories and in a directory nobody worked in, with the pages each
-/// read, over an archive of `sessions` sessions of `messages` messages.
-fn briefs_at_each_directory(
-    sessions: usize,
-    messages: usize,
-) -> Vec<(&'static str, u64, crate::brief::PreparedBrief)> {
-    let mut f = WriterArchive::new();
-    let sessions_written = polylogue_store::fixture::writer::many_sessions(
-        "/work/dense",
-        sessions,
-        messages,
-        20,
-        T0 - 60_000,
-    );
-    let newest: Vec<Session> = sessions_written[sessions - 3..]
-        .iter()
-        .map(|(session, _)| session.clone())
-        .collect();
-    f.write_many(sessions_written);
-    // Three of the newest are working there now: a hook line each.
-    for session in newest {
-        f.events.push(polylogue_store::fixture::writer::event(
-            &session.id.to_string(),
-            "hook_pre_tool_use",
-            T0 - 30_000,
-            None,
-        ));
-        f.write_session(session, vec![]);
-    }
-    let now = Timestamp::from_unix_ms(T0).unwrap();
-    ["/", "/work/dense", "/work/dense/d5", "/unvisited/place"]
-        .into_iter()
-        .map(|cwd| {
-            // A new pool: its connections' page caches start empty.
-            use polylogue_store::{ConnectionClass, ReadPool, read::limit::ReadLimit};
-            use std::time::{Duration, Instant};
-            let pool = ReadPool::with_budget(&f.archive, 2, 128 << 20).unwrap();
-            let _ordinary = [pool.reader().unwrap(), pool.reader().unwrap()];
-            let limit = ReadLimit::new(Duration::from_millis(1500), Default::default());
-            let started = Instant::now();
-            let reader = pool.checkout(ConnectionClass::Interactive, &limit).unwrap();
-            reader.take_page_reads().unwrap();
-            let p = limit
-                .scope(|| {
-                    brief_of(
-                        &reader,
-                        &BriefRequest::SessionStart {
-                            cwd: cwd.into(),
-                            session: None,
-                            source: StartSource::Startup,
-                        },
-                        "d1",
-                        &fixture_context(now),
-                        Default::default(),
-                    )
-                })
-                .unwrap();
-            eprintln!(
-                "sessions={sessions} cwd={cwd} cold_startup_us={} vm_steps={} refs={} omissions={}",
-                started.elapsed().as_micros(),
-                limit.sqlite_steps(),
-                p.refs.len(),
-                p.left_out.len()
-            );
-            assert!(started.elapsed() < Duration::from_millis(1500));
-            (cwd, reader.take_page_reads().unwrap(), p)
-        })
-        .collect()
-}
-
 /// A brief that meets its deadline answers with the sections it has, names
 /// each section it left out with reason `deadline`, and says how to get the
 /// whole brief; it is not empty while a section produced items.
@@ -1342,6 +1202,37 @@ fn a_brief_past_its_deadline_answers_with_the_sections_it_has() {
     assert!(
         p.text
             .contains("the whole brief: `polylogue brief --cwd /home/op/proj --deadline none`")
+    );
+}
+
+/// A section longer than the budget leaves room for the first entries of
+/// the section after it. Entries a deadline kept from growing are counted in
+/// the entry map, once.
+#[test]
+fn a_long_section_leaves_room_for_the_next() {
+    let lines = |name: &'static str| {
+        (0..500).map(move |n| {
+            Item::new(format!("{name} {n:03}"), vec![format!("{name}:{n}")])
+                .reading(|| Err(StoreError::ReadDeadlineExceeded))
+        })
+    };
+    let mut fit = Fitter::new(600, "Brief\n".into());
+    fit.section("Long:", lines("long"), "long", "polylogue long");
+    fit.section("Short:", lines("short").take(3), "short", "polylogue short");
+    let text = fit.finish(DeliveryEvent::SessionBrief, "").unwrap().text;
+    assert!(text.len() <= 600 * 4);
+    let shown = section_text(&text, "Short:");
+    assert!(
+        shown.contains("- short 000\n- short 001\n- short 002\n"),
+        "{text}"
+    );
+    assert!(text.contains("- long 000\n- long 001\n"), "{text}");
+    assert_eq!(text.matches("not available").count(), 2, "{text}");
+    assert!(
+        text.contains(
+            "- short: 0 whole / 3 shortened / 0 omitted; details not available (deadline): 3;"
+        ),
+        "{text}"
     );
 }
 

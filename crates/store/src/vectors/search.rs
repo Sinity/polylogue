@@ -385,6 +385,11 @@ impl TextIds {
 /// Records scored between two deadline checks: a few milliseconds' work.
 const SCORED_BETWEEN_CHECKS: usize = 65_536;
 
+/// Threads that score every record. The search file is seldom in memory
+/// when a query comes, and one thread takes its pages one read after the
+/// other.
+const SCORING_THREADS: usize = 4;
+
 /// Best score first, then the record's number, so equal scores have one
 /// order in every plan.
 fn best_first(a: &(f32, usize), b: &(f32, usize)) -> std::cmp::Ordering {
@@ -470,6 +475,12 @@ impl Similarity {
         if known != UNSCORED {
             return f32::from_bits(known);
         }
+        self.vectors_scored.fetch_add(1, Ordering::Relaxed);
+        self.score_first(record)
+    }
+
+    /// Scores a record not scored yet, leaving the count to the caller.
+    fn score_first(&self, record: usize) -> f32 {
         let stored = self.loaded.record(record);
         let dot: i32 = stored
             .values
@@ -479,8 +490,49 @@ impl Similarity {
             .sum();
         let score = dot as f32 * stored.scale * self.leading_scale;
         self.scores[record].store(score.to_bits(), Ordering::Relaxed);
-        self.vectors_scored.fetch_add(1, Ordering::Relaxed);
         score
+    }
+
+    /// Scores every record this ranking reads, on [`SCORING_THREADS`]
+    /// threads, this one among them. It calls `check` between its blocks of
+    /// records, and the others stop with it.
+    fn score_all(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let records = self.records();
+        let next = AtomicUsize::new(0);
+        let score_block = || -> bool {
+            let start = next.fetch_add(SCORED_BETWEEN_CHECKS, Ordering::Relaxed);
+            let mut first = 0;
+            for record in start..(start + SCORED_BETWEEN_CHECKS).min(records) {
+                if self.scores[record].load(Ordering::Relaxed) == UNSCORED {
+                    self.score_first(record);
+                    first += 1;
+                }
+            }
+            self.vectors_scored.fetch_add(first, Ordering::Relaxed);
+            start < records
+        };
+        let helpers = records
+            .div_ceil(SCORED_BETWEEN_CHECKS)
+            .min(SCORING_THREADS)
+            .saturating_sub(1);
+        std::thread::scope(|scope| {
+            for _ in 0..helpers {
+                // Without a helper the others score its share.
+                std::thread::Builder::new()
+                    .name("polylogue-score".into())
+                    .spawn_scoped(scope, || while score_block() {})
+                    .ok();
+            }
+            loop {
+                if let Err(stopped) = check() {
+                    next.store(records, Ordering::Relaxed);
+                    return Err(stopped);
+                }
+                if !score_block() {
+                    return Ok(());
+                }
+            }
+        })
     }
 
     /// The best similarity of a text's chunks.
@@ -573,20 +625,16 @@ impl Similarity {
 
     /// The `n` best texts of every loaded vector by compact score, best
     /// first, and the compact score of the next best text. Every record is
-    /// scored once, the first time, calling `check` between blocks of
-    /// records so a read past its deadline stops; only as much of the order
+    /// scored once, the first time ([`Self::score_all`]), calling `check`
+    /// so that a read past its deadline stops; only as much of the order
     /// as asked for is sorted.
     pub fn best_texts(&self, n: usize, check: &dyn Fn() -> Result<()>) -> Result<BestTexts> {
         let mut ranked = self.ranked.locked();
         if !ranked.scored {
-            let records = self.records();
-            let mut order = Vec::with_capacity(records);
-            for start in (0..records).step_by(SCORED_BETWEEN_CHECKS) {
-                check()?;
-                let end = (start + SCORED_BETWEEN_CHECKS).min(records);
-                order.extend((start..end).map(|record| (self.score(record), record)));
-            }
-            ranked.order = order;
+            self.score_all(check)?;
+            ranked.order = (0..self.records())
+                .map(|record| (self.score(record), record))
+                .collect();
             ranked.scored = true;
         }
         let Ranked {

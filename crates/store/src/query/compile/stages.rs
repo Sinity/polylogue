@@ -51,15 +51,13 @@ impl<'a> Compiler<'a> {
     ) -> Result<(String, ColKind), QueryError> {
         query_language::depth::deeper(|| {
             self.note_field(field);
-            expression::expression(
-                self.text,
-                scope.unit,
-                scope.a.clone(),
-                field,
-                self.opts.clock.now.as_millisecond(),
-                at,
-                &mut self.aliases,
-            )
+            expression::Expressions {
+                text: self.text,
+                now: self.opts.clock.now.as_millisecond(),
+                asked: &self.bindings.asked,
+                aliases: &mut self.aliases,
+            }
+            .expr(field, scope, at)
         })
     }
 
@@ -68,7 +66,7 @@ impl<'a> Compiler<'a> {
             Unit::Sessions => {
                 session_derivation(field).is_some() || matches!(field, "cost" | "tree_cost")
             }
-            Unit::Turns => field == "cost",
+            Unit::Turns | Unit::Orders | Unit::Messages => field == "cost",
             _ => false,
         }
     }
@@ -104,20 +102,23 @@ impl<'a> Compiler<'a> {
                 ColKind::Number,
             ));
         }
-        // Partly priced rows contribute a lower bound. A tree cost is
-        // also partial when a spawning call names an unstored child.
-        if matches!(scope.unit, Unit::Sessions | Unit::Turns)
-            && matches!(function, AggregateFunction::Sum | AggregateFunction::Avg)
-        {
+        // Partly priced rows contribute a lower bound, and the responses
+        // without a price say by how much of the work. A tree cost is also
+        // partial when a spawning call names an unstored child.
+        if matches!(function, AggregateFunction::Sum | AggregateFunction::Avg) {
             let s = &scope.a.s;
             let unpriced = |sessions: &str| crate::measure::unpriced_in(sessions);
             let partial = match (scope.unit, field) {
                 (Unit::Turns, "cost") => Some(scope.a.expand("NOT {r}.cost_complete")),
-                (Unit::Sessions, "cost") => Some(unpriced(&format!("SELECT {s}.pk"))),
+                (Unit::Orders, "cost") => Some(format!(
+                    "NOT {}",
+                    crate::query::orders::cost_complete(&scope.a)
+                )),
+                (Unit::Sessions, "cost") => Some(format!("{} > 0", unpriced(&format!("{s}.pk")))),
                 (Unit::Sessions, "tree_cost") => {
                     let tree = fields::spawn_tree(s);
                     Some(format!(
-                        "({} OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
+                        "({} > 0 OR EXISTS (SELECT 1 FROM session_link xl JOIN session xs ON xs.id = xl.parent_id \
                      WHERE xl.kind = 'spawn' AND NOT EXISTS (SELECT 1 FROM session xc WHERE xc.id = xl.child_id) AND xs.pk IN ({tree})))",
                         unpriced(&tree)
                     ))
@@ -131,16 +132,37 @@ impl<'a> Compiler<'a> {
                     ColKind::Number,
                 ));
             }
+            let responses = match (scope.unit, field) {
+                (Unit::Turns, "cost") => Some(scope.a.expand("{r}.unpriced_responses")),
+                (Unit::Orders, "cost") => Some(crate::query::orders::unpriced_responses(&scope.a)),
+                (Unit::Sessions, "cost") => Some(unpriced(&format!("{s}.pk"))),
+                (Unit::Sessions, "tree_cost") => Some(unpriced(&fields::spawn_tree(s))),
+                (Unit::Messages, "cost") => Some(format!(
+                    "({} AND ({expr}) IS NULL)",
+                    crate::session_sql::own_response(&scope.a.m)
+                )),
+                _ => None,
+            };
+            if let Some(responses) = responses {
+                out.push((
+                    format!("unpriced_{flat_field}"),
+                    format!("coalesce(sum({responses}),0)"),
+                    ColKind::Number,
+                ));
+            }
         }
         out
     }
 
+    /// One aggregate's columns: its value, then what qualifies it.
+    /// `rows_count` counts the rows entering the grouping.
     pub(super) fn agg_with<F>(
         &mut self,
         f: &Aggregate,
         at: usize,
         field: &mut F,
         evidence: Option<(&RowContext, &str)>,
+        rows_count: &str,
     ) -> Result<Vec<(String, String, ColKind)>, QueryError>
     where
         F: FnMut(&mut Self, &str, usize) -> Result<(String, ColKind), QueryError>,
@@ -156,7 +178,7 @@ impl<'a> Compiler<'a> {
             });
         }
         if f.arguments.is_empty() {
-            return Ok(vec![(col, "count(*)".into(), ColKind::Number)]);
+            return Ok(vec![(col, rows_count.into(), ColKind::Number)]);
         }
         let inputs = f
             .arguments
@@ -240,6 +262,11 @@ impl<'a> Compiler<'a> {
                 format!("pl_correlation({expr}, {})", inputs[1].0),
                 ColKind::Number,
             ),
+            // Its operand is a condition, not an argument: the relation
+            // compiles it to its own columns.
+            AggregateFunction::Share(_) => {
+                return Err(not_built("a share outside an aggregate stage"));
+            }
             AggregateFunction::Histogram => (
                 format!("pl_histogram({expr}, '{}')", column_kind_name(kind)),
                 ColKind::Json,
@@ -349,18 +376,14 @@ impl<'a> Compiler<'a> {
                 format!("_ordinal <= {first} AND _ordinal > min(_sibling_count, {first}) - {last}")
             }
         };
-        let order = self.default_order(&sc, None).join(", ");
+        let order = order_terms(&self.default_order(&sc, None));
         let n = self.parameter_count() + 1;
         if child.fields.is_empty() {
             // No field list attaches the unit's own columns.
             let (_, own) = row_columns(unit, &sc.a, self.opts.clock.now.as_millisecond());
-            for (name, expression, kind, reference, _) in own {
-                select.push(format!("{expression} AS {}", column_sql(&name)));
-                columns.push(Column {
-                    name,
-                    kind,
-                    reference,
-                });
+            for row in own {
+                select.push(format!("{} AS {}", row.sql, column_sql(&row.column.name)));
+                columns.push(row.column);
             }
         }
         let select = select.join(", ");
@@ -376,7 +399,7 @@ impl<'a> Compiler<'a> {
              row_number() OVER (PARTITION BY _parents.value ORDER BY {order}) AS _ordinal, \
              count(*) OVER (PARTITION BY _parents.value) AS _sibling_count \
              FROM json_each(?{n}) _parents CROSS JOIN {} WHERE {}) WHERE {kept} ORDER BY _parent, _ordinal",
-            base_from(unit, &sc.a),
+            self.base_from(unit, &sc.a),
             and_all(&w),
         );
         Ok(AttachedRowsPlan {

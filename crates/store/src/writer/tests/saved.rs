@@ -28,6 +28,7 @@ fn save(id: &str, name: &str, text: &str) -> UserRequest {
     request(
         id,
         UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some(name.into()),
             query: text.into(),
             denominator: None,
@@ -100,7 +101,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
             reader.conn().unwrap(),
             reader.conn().unwrap(),
             "query:beta",
-            &bindings(),
+            &bindings().origins,
             None,
         )
         .unwrap()
@@ -122,7 +123,7 @@ fn saved_acceptance_keeps_objects_and_dependencies() {
         reader.conn().unwrap(),
         reader.conn().unwrap(),
         "query:beta",
-        &bindings(),
+        &bindings().origins,
         None,
     )
     .unwrap();
@@ -291,6 +292,7 @@ fn saved_figure_keeps_its_denominator_as_a_separate_question() {
             request: request(
                 "figure",
                 UserWrite::Save(Box::new(polylogue_model::user::Save {
+                    origin: None,
                     name: Some("total".into()),
                     query: "sessions | count".into(),
                     denominator: Some("sessions".into()),
@@ -358,7 +360,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
             reader.conn().unwrap(),
             reader.conn().unwrap(),
             text,
-            &bindings(),
+            &bindings().origins,
             None,
         )
         .unwrap()
@@ -396,7 +398,7 @@ fn kept_names_follow_run_time_and_exact_opaque_ids_stay_addressable() {
         reader.conn().unwrap(),
         reader.conn().unwrap(),
         "result:chronological",
-        &bindings(),
+        &bindings().origins,
         None,
     )
     .unwrap();

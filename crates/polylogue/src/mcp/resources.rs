@@ -6,7 +6,7 @@ use rmcp::model::{ReadResourceResult, ResourceContents, ResourceTemplate};
 pub(super) const MANUAL: &str = "polylogue://manual";
 
 pub(super) fn templates() -> Vec<ResourceTemplate> {
-    ["session", "annotation", "result"]
+    ["session", "annotation", "study", "result"]
         .into_iter()
         .map(|kind| {
             ResourceTemplate::new(format!("polylogue://{kind}/{{id}}"), kind)
@@ -34,7 +34,9 @@ fn arguments(uri: &str) -> Option<Value> {
         .ok()?;
     let reference = Reference::parse(&format!("{kind}:{id}")).ok()?;
     match (kind, &reference) {
-        ("session", Reference::Session(_)) | ("annotation", Reference::Annotation(_)) => {
+        ("session", Reference::Session(_))
+        | ("annotation", Reference::Annotation(_))
+        | ("study", Reference::Study(_)) => {
             Some(json!({"references":[reference.to_string()],"steps":[{"verb":"read"}]}))
         }
         ("page", Reference::Page(_)) => Some(
@@ -65,11 +67,7 @@ pub(super) async fn read(
             Map::from_iter([("arguments".into(), rows)]),
             deadline_ms(&context),
             &context.ct,
-            context
-                .meta
-                .get("claudecode/toolUseId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
+            super::tool_call_id(&context.meta),
             &connection,
         )
         .await

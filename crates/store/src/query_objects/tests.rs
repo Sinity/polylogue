@@ -103,6 +103,7 @@ pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     },
                     access_fingerprint: None,
                     original_text: "sessions".into(),
+                    asked: Default::default(),
                 },
             }),
         },
@@ -371,6 +372,7 @@ fn result_output_schemas_require_the_kept_columns() {
         at: Timestamp::from_unix_ms(1).unwrap(),
         authorship: Authorship { author: Author::Unattributed, via: Channel::Cli },
         write: polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: None,
             query: "sessions | select title".into(),
             read_position: "synthetic-read".into(),
@@ -444,6 +446,7 @@ fn result_output_schemas_require_the_kept_columns() {
     let request = crate::fixture::authored::operator_request(
         "dependent".into(),
         polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
+            origin: None,
             name: Some("dependent".into()),
             query: "result:kept".into(),
             read_position: "synthetic-read".into(),

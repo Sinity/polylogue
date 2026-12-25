@@ -50,7 +50,6 @@ pub mod price;
 pub mod query_objects;
 mod quota;
 mod reference;
-pub mod rubrics;
 pub mod saved_queries;
 pub use reference::{
     Reference, ReferenceError, ReferenceKind, RevisionReference, SINEX_LOCAL_KINDS, SpanBounds,
@@ -94,7 +93,7 @@ pub mod reports;
 pub use authorship::Author;
 pub use message::{
     ApiError, Attribution, Message, Production, PromptKind, Role, ServerToolUse, WrittenBy,
-    is_harness_message, is_prompt,
+    from_peer, is_harness_message, is_prompt,
 };
 pub use reports::{QuotaReport, UsageReport};
 pub use session::{Session, SessionKind, Title, TitleSource};

@@ -357,6 +357,9 @@ impl ArchiveLock {
                     file.schema.name()
                 )));
             }
+            if recorded == 0 && file.schema == crate::source::ArchiveSchema::Authored {
+                create_checksummed(&file.schema.path(&archive.paths))?;
+            }
             let conn = Connection::open_in_memory()?;
             // Closing the check must not copy a serving archive's committed
             // log into its file; the writers checkpoint between turns.
@@ -483,12 +486,32 @@ fn clear_directory(dir: &Path) -> Result<()> {
 
 /// Turns copy-on-write off for a new, empty directory on btrfs, so files
 /// created in it inherit the flag (SQLite and blob files fragment badly
-/// under copy-on-write). Best effort: other filesystems ignore it.
+/// under copy-on-write). Such files are without btrfs's checksums: use it for
+/// what can be computed again and for bytes named by their hash, which a read
+/// can check. Best effort: other filesystems ignore it.
 pub(crate) fn no_cow(dir: &Path) {
-    // chattr may be absent. Copy-on-write affects throughput only.
+    copy_on_write("+C", dir);
+}
+
+/// Creates the empty file of a new `authored.db` with copy-on-write on, in a
+/// directory that has it off. What a person wrote exists nowhere else and no
+/// hash names its rows, so btrfs's checksums are the only thing that notices
+/// a changed byte. The file is small, and its log keeps the directory's flag:
+/// SQLite checks every frame of it.
+fn create_checksummed(path: &Path) -> Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => copy_on_write("-C", path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn copy_on_write(flag: &str, path: &Path) {
+    // chattr may be absent, and other filesystems have no such flag.
     std::process::Command::new("chattr")
-        .arg("+C")
-        .arg(dir)
+        .arg(flag)
+        .arg(path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -562,12 +585,7 @@ pub(crate) fn restart_full_log(
     if size <= limit.saturating_mul(page) as u64 {
         return Ok(false);
     }
-    let _doing: crate::activity::ActivityGuard =
-        crate::activity::doing("checkpointing the SQLite log");
-    conn.busy_timeout(wait)?;
-    let busy = conn.scalar::<i64>(&format!("PRAGMA {schema}.wal_checkpoint(TRUNCATE)"), []);
-    conn.busy_timeout(BUSY_TIMEOUT)?;
-    Ok(busy? == 0)
+    copy_and_truncate_log(conn, schema, wait)
 }
 
 thread_local! {

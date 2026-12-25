@@ -19,7 +19,7 @@ use serde_json::Value;
 mod execution;
 pub use execution::bind_execution;
 mod prepare;
-pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on};
+pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id};
 mod shipped;
 pub use shipped::shipped_bindings;
 
@@ -93,7 +93,7 @@ impl PreparedSelection<'_> {
         self.program.ranking(reader, near)
     }
 
-    /// Transfer the executable root and its witnessed context to a paged listing.
+    /// Transfer the executable root and what its context read to a paged listing.
     pub fn into_execution(self) -> (Plan, Program, CursorContext) {
         (self.plan, self.program, self.context)
     }
@@ -243,13 +243,24 @@ impl RowIdentity {
 pub const PRICES_VERSION: &str = "prices";
 
 impl Reader<'_> {
+    /// The ID of the saved result that `name`, an ID or a name, means now.
+    pub fn saved_result_id(&self, name: &str) -> crate::Result<String> {
+        prepare::saved_result_id(self.conn()?, name)
+    }
+
     /// Bind a query at its declared grain using this Reader's immutable definitions.
     /// Execution options and the captured clock stay outside the query's identity.
     pub fn prepare_query_plan(&self, text: &str, options: &Options) -> Result<Plan, StoreError> {
         let conn = self.conn()?;
-        let plan = prepare_query_plan_on(conn, conn, text, &options.bindings(), None);
+        let plan = prepare_query_plan_on(conn, conn, text, &options.origins, None);
         self.conn()?;
-        plan
+        self.with_columns(plan?, options)
+    }
+    /// `plan` with the asked fields among the columns `options` names.
+    fn with_columns(&self, plan: Plan, options: &Options) -> Result<Plan, StoreError> {
+        let columns =
+            crate::annotations::fields::named_in(self.conn()?, &options.fields.join(" "))?;
+        Ok(plan.with_columns(columns)?)
     }
     /// A query always runs at the stated grain, including atomic ranges.
     pub fn prepare_query_selection<'read>(
@@ -304,7 +315,7 @@ impl Reader<'_> {
                 .map(ReadInput::Address);
         }
         let plan = polylogue_query::plan::prepare_parsed(text, syntax, &bindings)?;
-        self.prepare_plan_selection(plan, options)
+        self.prepare_plan_selection(self.with_columns(plan, options)?, options)
             .map(|query| ReadInput::Query(Box::new(query)))
     }
 
@@ -490,6 +501,30 @@ impl Reader<'_> {
         })
     }
 
+    /// What the values of `program`'s answer are computed under: a kept
+    /// result carries it, so that two of them can say why they differ.
+    pub fn basis(&self, program: &Program) -> crate::Result<BTreeMap<String, String>> {
+        let conn = self.conn()?;
+        let mut basis =
+            BTreeMap::from([("prices".to_owned(), self.archive().price_hash().to_owned())]);
+        for name in &program.asked {
+            if let Some(wording) = crate::annotations::wording(conn, name)? {
+                basis.insert(format!("the wording of {name}"), wording);
+            }
+        }
+        for recorded in ["group_versions", "summary_versions"] {
+            let versions: BTreeMap<String, serde_json::Value> =
+                match crate::meta_get(conn, recorded)? {
+                    Some(json) => serde_json::from_str(&json)?,
+                    None => BTreeMap::new(),
+                };
+            for (name, version) in versions {
+                basis.insert(format!("derivation {name}"), version.to_string());
+            }
+        }
+        Ok(basis)
+    }
+
     /// One session's values of these fields of the sessions unit, exactly
     /// as a listing of that session shows them: a reader that states a
     /// session's figures reads them here, not from SQL of its own. Empty
@@ -512,9 +547,7 @@ impl Reader<'_> {
             self_session: None,
             here: None,
             seen_marks_of: None,
-            saved: Default::default(),
             fields: fields.iter().map(|field| (*field).to_owned()).collect(),
-            saved_results: Default::default(),
             conversation_session: None,
         };
         let prepared = match self.prepare_query_selection(
@@ -557,6 +590,9 @@ impl Reader<'_> {
             .program()
             .columns
             .iter()
+            // An answer adds the unpriced count behind a cost; the caller
+            // gets the fields it named.
+            .take(fields.len())
             .map(|column| SessionField {
                 value: row[&column.name].clone(),
                 unit: match column.kind {
@@ -1010,11 +1046,12 @@ impl Reader<'_> {
         plan: &Plan,
         options: &Options,
     ) -> Result<Option<crate::query::Explanations>, StoreError> {
-        let compiled = self.with_saved_results(plan, options).and_then(|options| {
+        let compiled = self.current_saved_results(plan).and_then(|saved_results| {
             Ok(crate::query::compile::explanations(
                 plan,
                 None,
-                &options,
+                options,
+                &saved_results,
                 crate::query::compile::Methods::Read(self),
             )?)
         });
@@ -1048,24 +1085,28 @@ impl Reader<'_> {
         bound: Option<&polylogue_query::bound::QueryBinding>,
         options: &Options,
     ) -> Result<Program, StoreError> {
-        let options = self.with_saved_results(plan, options)?;
+        let saved_results = self.current_saved_results(plan)?;
         Ok(crate::query::compile::lower_with_methods(
             plan,
             bound,
-            &options,
+            options,
+            &saved_results,
             crate::query::compile::Methods::Read(self),
         )?)
     }
 
-    fn with_saved_results(&self, plan: &Plan, options: &Options) -> Result<Options, StoreError> {
+    /// The saved results `plan` names, as this snapshot holds them.
+    fn current_saved_results(
+        &self,
+        plan: &Plan,
+    ) -> Result<crate::query::compile::SavedResults, StoreError> {
         let conn = self.conn()?;
-        let mut options = options.clone();
-        options.saved_results = saved_results_named(
+        let saved_results = saved_results_named(
             conn,
             plan.bindings().saved_results.keys().map(String::as_str),
         )?;
         self.conn()?;
-        Ok(options)
+        Ok(saved_results)
     }
 }
 /// The saved results with these ids, read from their stored columns; an id
@@ -1360,7 +1401,8 @@ fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
     let text = |at: usize| values.get(at)?.as_str();
     match unit {
         Unit::Sessions => SessionId::parse(text(0)?).ok().map(ReadTarget::Session),
-        Unit::Messages => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
+        // An order is the message that gave it.
+        Unit::Messages | Unit::Orders => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
         Unit::Documents => DocumentId::parse(text(0)?).ok().map(ReadTarget::Document),
         Unit::Events => Some(ReadTarget::Event(text(0)?.to_owned())),
         // A slot is an annotation, so its row is read and withdrawn as one.

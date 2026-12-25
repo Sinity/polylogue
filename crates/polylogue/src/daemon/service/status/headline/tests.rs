@@ -174,3 +174,50 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     status.caught_up = true;
     assert_eq!(of(&status, [note.clone(), denied], 0).words, note);
 }
+
+/// Capture that stands still leads the headline, and nothing is up to date.
+#[test]
+fn stalled_capture_leads_the_headline() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let since = daemon.daemon.clock.now_ms() - 62 * 60_000;
+    daemon.daemon.status.update(|status| {
+        status.capture_stalled = Some(polylogue_engine::CaptureStall {
+            since: polylogue_model::Timestamp::from_unix_ms(since).unwrap(),
+            files: 14,
+            path: "/synthetic/session.jsonl".into(),
+        });
+    });
+    let status = status_of(&daemon);
+    assert!(!status.caught_up && !status.caught_up_recently);
+    assert_eq!(status.headline.state, HeadlineState::Problem);
+    assert!(
+        status.headline.words.starts_with("capture stalled since ")
+            && status.headline.words.contains("14 files have grown"),
+        "{}",
+        status.headline.words
+    );
+}
+
+/// A tool reports its quota only while it works: a reading of yesterday is
+/// not the use of today.
+#[test]
+fn an_old_quota_reading_says_its_age_in_the_line() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let mut status = status_of(&daemon);
+    let now = 1_798_100_000_000;
+    let window = |tool: &str, ago_ms: i64| {
+        serde_json::from_value(serde_json::json!({
+            "tool": tool, "limit": "seven_day", "window_minutes": 10_080, "state": "measured",
+            "used_percent": 40.0, "measured_at": polylogue_model::Timestamp::from_unix_ms(now - ago_ms),
+        }))
+        .unwrap()
+    };
+    status.quota = vec![
+        window("codex", 59 * 60_000),
+        window("claude-code", 27 * 3_600_000),
+    ];
+    assert_eq!(
+        super::line(&status, "up to date".into(), now),
+        "up to date · codex 7d 40% · claude-code 7d 40% (1d 3h ago)"
+    );
+}

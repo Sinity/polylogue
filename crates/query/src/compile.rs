@@ -25,15 +25,9 @@ pub struct Options {
     pub here: Option<polylogue_model::query_objects::HereScope>,
     /// The computed author whose private reading marks this execution uses.
     pub seen_marks_of: Option<String>,
-    /// Saved queries by name: the current revision of each `saved_query`
-    /// annotation family with that name (`query:NAME`). Two families with one
-    /// name are an ambiguity the query refuses.
-    pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
     /// The columns to show instead of the unit's defaults (`--fields`):
     /// field names, `prefix.field` paths included.
     pub fields: Vec<String>,
-    /// SavedResultSource results by ID (`result:<id>`): what their stored rows hold.
-    pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
     /// Resolves provider conversation URLs when this caller accepts them.
     pub conversation_session: Option<fn(&str) -> Option<polylogue_model::SessionId>>,
 }
@@ -63,9 +57,9 @@ pub enum SavedQueryBody {
             skip_serializing_if = "Option::is_none",
             serialize_with = "serialize_saved_object"
         )]
-        object: Option<std::sync::Arc<polylogue_model::query_objects::QueryObject>>,
-        /// `syntax` parsed once, under the stored object's catalog, so its
-        /// spans are positions in `syntax`; `None` without an object.
+        object: Option<std::sync::Arc<crate::plan::CheckedQuery>>,
+        /// The tree `syntax` prints, read once with the definition; `None`
+        /// when only the text is known.
         #[serde(skip)]
         parsed: Option<std::sync::Arc<query_language::ast::Query>>,
     },
@@ -74,10 +68,13 @@ pub enum SavedQueryBody {
     },
 }
 fn serialize_saved_object<S: serde::Serializer>(
-    object: &Option<std::sync::Arc<polylogue_model::query_objects::QueryObject>>,
+    object: &Option<std::sync::Arc<crate::plan::CheckedQuery>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    object.as_deref().serialize(serializer)
+    object
+        .as_ref()
+        .map(|checked| checked.object())
+        .serialize(serializer)
 }
 impl SavedQuery {
     pub fn executable_text(&self) -> Result<&str, QueryError> {
@@ -214,32 +211,29 @@ pub fn definition_parameters(
 pub fn columns_schema(unit: &str, columns: &[Column]) -> query_language::catalog::OutputSchema {
     saved_result::physical_schema(unit, columns)
 }
-impl Options {
-    pub fn definition_parameters(&self, text: &str) -> Result<Vec<String>, QueryError> {
-        definition_parameters(text, &self.catalog())
-    }
-    pub fn catalog(&self) -> std::sync::Arc<query_language::catalog::Catalog> {
-        source::catalog(&self.bindings())
-    }
-    pub fn output_schema(
-        &self,
-        text: &str,
-    ) -> Result<query_language::catalog::OutputSchema, QueryError> {
-        self.bindings().output_schema(text)
-    }
-}
+/// Prepares a query that names no saved query or saved result. One that
+/// may is prepared with the definitions it names ([`crate::plan::prepare`]).
 pub fn compile(text: &str, options: &Options) -> Result<crate::plan::Plan, QueryError> {
     crate::plan::prepare(text, &options.bindings())
 }
+
+/// Saved queries by name or query identity.
+pub type Definitions = std::collections::BTreeMap<String, Vec<SavedQuery>>;
 
 /// Immutable definition metadata, usable without a configured execution clock.
 #[derive(Debug, Clone, Default)]
 pub struct Bindings {
     pub origins: Vec<String>,
-    pub saved: std::collections::BTreeMap<String, Vec<SavedQuery>>,
+    /// Saved queries by name: the current revision of each `saved_query`
+    /// annotation family with that name (`query:NAME`). Two families with one
+    /// name are an ambiguity the query refuses.
+    pub saved: Definitions,
+    /// Saved results by ID (`result:<id>`): what their stored rows hold.
     pub saved_results: std::collections::BTreeMap<String, SavedResultSource>,
     /// Names resolved in this snapshot, before the query is identified.
     pub saved_result_names: std::collections::BTreeMap<String, String>,
+    /// The archive's fields this query names, by name.
+    pub asked: crate::asked::AskedFields,
 }
 impl Bindings {
     /// Add an accepted query object under a saved annotation's name.
@@ -252,9 +246,9 @@ impl Bindings {
         revision: &str,
         root: &str,
     ) -> Result<(), QueryError> {
-        let object = plan.query_object()?;
-        let saved = crate::plan::saved_query_bindings(&object)?;
-        let mut definition = saved[&object.id.to_string()][0].clone();
+        let checked = crate::plan::CheckedQuery::check(plan.query_object()?)?;
+        let saved = checked.saved_queries()?;
+        let mut definition = saved[&plan.query_id().to_string()][0].clone();
         definition.revision = revision.into();
         definition.root = root.into();
         for (id, nodes) in saved {
@@ -290,24 +284,6 @@ impl Bindings {
         definition_parameters(text, &self.catalog())
     }
 }
-pub trait Definitions {
-    fn saved_queries(&self) -> &std::collections::BTreeMap<String, Vec<SavedQuery>>;
-}
-impl Definitions for Options {
-    fn saved_queries(&self) -> &std::collections::BTreeMap<String, Vec<SavedQuery>> {
-        &self.saved
-    }
-}
-impl Definitions for std::collections::BTreeMap<String, Vec<SavedQuery>> {
-    fn saved_queries(&self) -> &std::collections::BTreeMap<String, Vec<SavedQuery>> {
-        self
-    }
-}
-impl Definitions for Bindings {
-    fn saved_queries(&self) -> &std::collections::BTreeMap<String, Vec<SavedQuery>> {
-        &self.saved
-    }
-}
 impl Options {
     /// Options with only a clock and origin names, for binding in tests.
     #[cfg(any(test, feature = "fixture"))]
@@ -321,18 +297,15 @@ impl Options {
             self_session: None,
             here: None,
             seen_marks_of: None,
-            saved: Default::default(),
             fields: vec![],
-            saved_results: Default::default(),
             conversation_session: None,
         }
     }
+    /// Bindings that name no saved query or saved result.
     pub fn bindings(&self) -> Bindings {
         Bindings {
             origins: self.origins.clone(),
-            saved: self.saved.clone(),
-            saved_results: self.saved_results.clone(),
-            saved_result_names: Default::default(),
+            ..Bindings::default()
         }
     }
 }

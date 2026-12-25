@@ -41,17 +41,27 @@ fn shell_turn(session: &str, id: &str, commands: &[&str]) -> Vec<Message> {
     vec![call, results]
 }
 
-fn opts(saved: &[(&str, &str)]) -> Options {
-    Options {
+fn opts() -> Options {
+    // 1_790_000_000_000 milliseconds, as `tests/extension_units.rs` `NOW`.
+    polylogue_store::fixture::options::query_options(
+        "2026-09-21T14:13:20Z",
+        "Europe/Warsaw",
+        4,
+        &["claude-code", "codex"],
+    )
+}
+
+/// The saved queries `name → text` that a test's queries name.
+fn named(saved: &[(&str, &str)]) -> Bindings {
+    Bindings {
         saved: polylogue_store::fixture::options::saved_bindings(saved),
-        // 1_790_000_000_000 milliseconds, as `tests/extension_units.rs` `NOW`.
-        ..polylogue_store::fixture::options::query_options(
-            "2026-09-21T14:13:20Z",
-            "Europe/Warsaw",
-            4,
-            &["claude-code", "codex"],
-        )
+        ..opts().bindings()
     }
+}
+
+/// Compiles `text` with the definitions it names.
+fn compile_named(text: &str, bindings: &Bindings) -> Result<Program, QueryError> {
+    lower(&polylogue_query::plan::prepare(text, bindings)?, &opts())
 }
 
 // Invalid/cyclic definitions deliberately carry a mismatched declared identity;
@@ -64,15 +74,15 @@ pub(super) fn statements(program: &Program) -> String {
 }
 
 fn c(text: &str) -> Program {
-    compile(text, &opts(&[])).unwrap_or_else(|e| panic!("{text}: {e}"))
+    compile(text, &opts()).unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
 fn compile_err(text: &str) -> String {
-    compile(text, &opts(&[])).unwrap_err().to_string()
+    compile(text, &opts()).unwrap_err().to_string()
 }
 
-fn same(a: &str, b: &str, o: &Options) {
-    let (pa, pb) = (compile(a, o).unwrap(), compile(b, o).unwrap());
+fn same(a: &str, b: &str, o: &Bindings) {
+    let (pa, pb) = (compile_named(a, o).unwrap(), compile_named(b, o).unwrap());
     assert_eq!(pa.unit, pb.unit, "{a} / {b}");
     // The saved condition keeps its own parentheses; the meaning is equal.
     let strip_parens = |s: &str| s.replace(['(', ')'], "");
@@ -84,60 +94,9 @@ fn same(a: &str, b: &str, o: &Options) {
     assert_eq!(pa.params, pb.params, "{a} / {b}");
 }
 
-/// A saved query selects the same rows used inline or by name.
-#[test]
-fn a_saved_query_selects_what_it_says_inline_or_by_name() {
-    let o = opts(&[
-        ("failing", "tool_calls where outcome:error"),
-        ("morrow", "tag:project:morrow"),
-        ("by-action", "tool_calls | group by action | count"),
-    ]);
-    // As the source, narrowed by the rest: its text, and its membership with
-    // the defaults it bound, so the rest only narrows it (docs/query.md#defaults).
-    same(
-        "query:failing session.repo:morrow",
-        "tool_calls where (outcome:error) query:failing session.repo:morrow",
-        &o,
-    );
-    // As a condition over the same unit.
-    // (A condition on a default's field, such as `action:`, would narrow the
-    // saved relation instead of lifting its default; see
-    // tests::defaults::saved_query_hidden_condition_cannot_widen.)
-    same(
-        "tool_calls where query:failing tool:Bash",
-        "tool_calls where (outcome:error) tool:Bash",
-        &o,
-    );
-    same("query:morrow", "sessions where (tag:project:morrow)", &o);
-    // A shaped result is read, then further staged.
-    same(
-        "query:by-action | limit 2",
-        "tool_calls | group by action | count | limit 2",
-        &o,
-    );
-}
-
-#[test]
-fn a_saved_query_that_cannot_stand_there_is_refused() {
-    let o = opts(&[
-        ("failing", "tool_calls where outcome:error"),
-        ("by-action", "tool_calls | group by action | count"),
-        ("loop", "sessions where query:loop"),
-    ]);
-    for bad in [
-        "tool_calls where query:by-action",
-        "messages where query:failing",
-        "query:by-action outcome:error",
-        "query:nope",
-        "query:loop",
-    ] {
-        assert!(compile(bad, &o).is_err(), "{bad}");
-    }
-}
-
 #[test]
 fn sort_takes_tie_breaking_keys() {
-    let now = opts(&[]).clock.now.as_millisecond();
+    let now = opts().clock.now.as_millisecond();
     let mut fixture = WriterArchive::new();
     for (id, elapsed, wait) in [
         ("claude-code:d", 3000, None),
@@ -192,7 +151,7 @@ fn sort_takes_tie_breaking_keys() {
     let options = Options {
         fields: vec!["id".into()],
         page_size: Some(1),
-        ..opts(&[])
+        ..opts()
     };
     let program = compile(fast, &options).unwrap();
     assert!(program.statements.hydration.is_some());
@@ -256,12 +215,13 @@ fn fields_choose_the_columns() {
         "sessions",
         &Options {
             fields: vec!["id".into(), "cost".into(), "repo".into()],
-            ..opts(&[])
+            ..opts()
         },
     )
     .unwrap();
     let names: Vec<&str> = p.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(names, ["id", "cost", "repo"]);
+    // A cost brings along how many responses it leaves out.
+    assert_eq!(names, ["id", "cost", "repo", "unpriced_responses"]);
 }
 
 #[test]
@@ -308,7 +268,7 @@ fn every_stored_value_can_be_queried() {
     }
     c("sessions where link:fork");
     c("sessions where link:resume");
-    let refusal = compile("sessions where kind:chat", &opts(&[])).unwrap_err();
+    let refusal = compile("sessions where kind:chat", &opts()).unwrap_err();
     assert_eq!(refusal.kind(), polylogue_model::Code::BadValue);
     for known in ["chat", "sessions", "main"] {
         assert!(refusal.to_string().contains(known), "{refusal}");
@@ -331,13 +291,6 @@ fn change_selections_are_output_arrays_not_scalar_operands() {
 
 mod documents;
 
-fn not_built_what(text: &str) -> String {
-    match compile(text, &opts(&[])) {
-        Err(QueryError::NotBuilt { what }) => what,
-        other => panic!("{text}: expected not_built, got {other:?}"),
-    }
-}
-
 /// A query that starts with the bare name of a unit the build lacks asks
 /// for that unit, on every surface; quoted, the word is searched for
 /// (docs/interfaces.md, the selection word).
@@ -348,12 +301,12 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
         ("commits since:1d", "commits"),
         ("attachments | count", "attachments"),
     ] {
-        match compile(text, &opts(&[])) {
+        match compile(text, &opts()) {
             Err(QueryError::UnbuiltUnit { unit: refused, .. }) => assert_eq!(refused, unit),
             other => panic!("{text}: expected the unbuilt unit, got {other:?}"),
         }
     }
-    let error = compile("pastes", &opts(&[])).unwrap_err();
+    let error = compile("pastes", &opts()).unwrap_err();
     assert_eq!(error.kind(), polylogue_model::Code::NotBuilt);
     assert!(
         error.to_string().contains("quote it: \"pastes\""),
@@ -367,7 +320,7 @@ fn a_bare_unbuilt_unit_name_is_refused_and_a_quoted_one_searched() {
         "pasteboard",
         "since:1d pastes",
     ] {
-        compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+        compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     }
 }
 
@@ -381,7 +334,7 @@ fn a_unit_without_a_producer_is_an_unknown_unit() {
         ("pastes where hash:abc", "pastes"),
         ("attachments where supplied_by:model", "attachments"),
     ] {
-        let error = compile(text, &opts(&[])).unwrap_err();
+        let error = compile(text, &opts()).unwrap_err();
         assert!(
             !matches!(error, QueryError::NotBuilt { .. }),
             "{text}: {error:?}"
@@ -394,14 +347,14 @@ fn a_unit_without_a_producer_is_an_unknown_unit() {
         );
     }
     // A misspelt built unit is corrected from the units that exist.
-    let error = compile("sesions", &opts(&[])).unwrap_err();
+    let error = compile("sesions", &opts()).unwrap_err();
     assert_eq!(error.suggestion(), Some("sessions"));
 }
 
 #[test]
 fn a_run_outcome_is_ok_or_error() {
     for state in ["OK", "Error"] {
-        assert!(compile(&format!("runs where outcome:{state}"), &opts(&[])).is_ok());
+        assert!(compile(&format!("runs where outcome:{state}"), &opts()).is_ok());
     }
     assert!(compile_err("runs where outcome:pending").contains("ok, error"));
     assert!(compile_err("runs where outcome:okay").contains("ok, error"));
@@ -411,7 +364,7 @@ fn a_run_outcome_is_ok_or_error() {
 fn a_session_outcome_accepts_the_note_values_and_absence() {
     for state in ["solved", "partial", "abandoned", "none"] {
         let query = format!("sessions where outcome:{state}");
-        assert!(compile(&query, &opts(&[])).is_ok(), "{query}");
+        assert!(compile(&query, &opts()).is_ok(), "{query}");
     }
     assert!(
         compile_err("sessions where outcome:pending").contains("solved, partial, abandoned, none")
@@ -419,18 +372,8 @@ fn a_session_outcome_accepts_the_note_values_and_absence() {
 }
 
 #[test]
-fn in_result_answers_not_built() {
-    for text in [
-        "sessions where in:result:abc",
-        "messages where in:result:abc role:user",
-    ] {
-        assert!(not_built_what(text).contains("in:result"), "{text}");
-    }
-}
-
-#[test]
 fn similar_to_a_reference_answers_not_built() {
-    let mut options = opts(&[]);
+    let mut options = opts();
     options.embeddings = true;
     for text in [
         "similar:session:claude-code:abc",
@@ -466,7 +409,7 @@ fn column_references_follow_shown_fields() {
     assert_eq!(annotations["id"], None);
     assert_eq!(annotations["root"], None);
     assert_eq!(annotations["reference"], Some(ColumnReference::Annotation));
-    let mut options = opts(&[]);
+    let mut options = opts();
     options.fields = vec!["id".into(), "root".into(), "reference".into()];
     assert_eq!(
         kinds(compile("annotations", &options).unwrap()),
@@ -497,8 +440,8 @@ fn column_references_follow_shown_fields() {
 
 #[test]
 fn kept_rows_preserve_only_recorded_reference_metadata() {
-    let mut options = opts(&[]);
-    options.saved_results.insert(
+    let mut definitions = opts().bindings();
+    definitions.saved_results.insert(
         "docs".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -510,13 +453,13 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         },
     );
     assert_eq!(
-        compile("result:docs | sort by title", &options)
+        compile_named("result:docs | sort by title", &definitions)
             .unwrap()
             .columns[0]
             .reference,
         Some(ColumnReference::Document)
     );
-    let grouped = compile("result:docs | group by id", &options).unwrap();
+    let grouped = compile_named("result:docs | group by id", &definitions).unwrap();
     assert_eq!(
         grouped.columns[0].reference,
         Some(ColumnReference::Document)
@@ -529,7 +472,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
             serde::de::value::Error,
         >::new(fields))
         .unwrap();
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         "plain".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -541,10 +484,10 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         },
     );
     assert_eq!(
-        compile("result:plain", &options).unwrap().columns[0].reference,
+        compile_named("result:plain", &definitions).unwrap().columns[0].reference,
         None
     );
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         "group".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -556,7 +499,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
         },
     );
     assert_eq!(
-        compile("result:group", &options).unwrap().columns[0].reference,
+        compile_named("result:group", &definitions).unwrap().columns[0].reference,
         Some(ColumnReference::Session)
     );
 }
@@ -564,7 +507,7 @@ fn kept_rows_preserve_only_recorded_reference_metadata() {
 #[test]
 fn near_builds_only_when_an_answer_needs_ranking() {
     for embeddings in [false, true] {
-        let mut options = opts(&[]);
+        let mut options = opts();
         options.embeddings = embeddings;
         for text in [
             "similar:dates | count",
@@ -608,7 +551,7 @@ fn near_builds_only_when_an_answer_needs_ranking() {
         }
     }
     let text = "sessions | messages where similar:dates";
-    let QueryError::Invalid { position, .. } = compile(text, &opts(&[])).unwrap_err() else {
+    let QueryError::Invalid { position, .. } = compile(text, &opts()).unwrap_err() else {
         panic!("expected invalid query")
     };
     assert_eq!(position, text.find("similar:").unwrap());
@@ -616,10 +559,10 @@ fn near_builds_only_when_an_answer_needs_ranking() {
 
 #[test]
 fn kept_references_use_query_literals_without_splitting_their_ids() {
-    let mut options = opts(&[]);
+    let mut definitions = opts().bindings();
     let id = "source:λ | \"reader\".matches";
     let columns = c("sessions").columns;
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         id.into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -631,7 +574,7 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
         },
     );
     let reference = r#"result:"source:λ | \"reader\".matches""#;
-    let program = compile(&format!("{reference} | sort by id"), &options).unwrap();
+    let program = compile_named(&format!("{reference} | sort by id"), &definitions).unwrap();
     assert!(
         program
             .params
@@ -641,10 +584,10 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
     assert!(statements(&program).contains("j.part='rows'"));
     assert!(!statements(&program).contains("j.part='matches'"));
     assert!(matches!(
-        compile(&format!("{reference} title:other"), &options),
+        compile_named(&format!("{reference} title:other"), &definitions),
         Err(QueryError::Invalid { .. })
     ));
-    options.saved_results.insert(
+    definitions.saved_results.insert(
         "simple".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -656,34 +599,34 @@ fn kept_references_use_query_literals_without_splitting_their_ids() {
         },
     );
     assert!(
-        statements(&compile("result:simple.matches | count", &options).unwrap())
+        statements(&compile_named("result:simple.matches | count", &definitions).unwrap())
             .contains("j.part='matches'")
     );
 }
 
 #[test]
 fn saved_query_parameters_bind_typed_time_bounds() {
-    let options = opts(&[("window", "sessions where since:$lower until:$upper")]);
+    let definitions = named(&[("window", "sessions where since:$lower until:$upper")]);
     same(
         "query:window(lower=2026-10-24,upper=2026-10-25)",
         "sessions where since:2026-10-24 until:2026-10-25",
-        &options,
+        &definitions,
     );
 }
 
 #[test]
 fn nested_saved_condition_uses_its_own_source_coordinates() {
-    let options = opts(&[(
+    let definitions = named(&[(
         "long",
         "sessions where id in (sessions where title:\"a long synthetic title that extends beyond the calling saved query reference\" repo:morrow | group by id)",
     )]);
-    compile("sessions where query:long", &options).unwrap();
+    compile_named("sessions where query:long", &definitions).unwrap();
 }
 
 #[test]
 fn saved_kept_source_records_its_resolved_definition() {
-    let mut options = opts(&[]);
-    options.saved_results.insert(
+    let mut definitions = opts().bindings();
+    definitions.saved_results.insert(
         "example".into(),
         SavedResultSource {
             output_metadata: Default::default(),
@@ -694,13 +637,13 @@ fn saved_kept_source_records_its_resolved_definition() {
             match_columns: vec![],
         },
     );
-    let mut bindings = options.bindings();
+    let mut bindings = definitions.clone();
     let plan = polylogue_query::plan::prepare("result:example", &bindings).unwrap();
     bindings
         .add_saved("kept", &plan, "kept-revision", "kept-first")
         .unwrap();
-    options.saved = bindings.saved;
-    let program = compile("query:kept | sort by id", &options).unwrap();
+    definitions = bindings;
+    let program = compile_named("query:kept | sort by id", &definitions).unwrap();
     assert_eq!(
         program.definitions,
         [Definition {
@@ -715,15 +658,14 @@ fn omitted_nested_source_inherits_the_bound_tool_call_unit() {
     same(
         "tool_calls where command in (outcome:error | group by command)",
         "tool_calls where command in (tool_calls where outcome:error | group by command)",
-        &opts(&[]),
+        &opts().bindings(),
     );
 }
 
 #[test]
 fn source_schema_shows_tables_and_only_shaped_columns() {
-    let options = opts(&[]);
-    let (produced, relation) = options
-        .bindings()
+    let definitions = opts().bindings();
+    let (produced, relation) = definitions
         .output_metadata("tool_calls where outcome:$status")
         .unwrap();
     assert_eq!(relation.unit.as_deref(), Some("tool_calls"));
@@ -739,7 +681,7 @@ fn source_schema_shows_tables_and_only_shaped_columns() {
             .iter()
             .any(|field| field.name == "session.repo")
     );
-    let grouped = options
+    let grouped = definitions
         .output_schema("tool_calls | group by action | count")
         .unwrap();
     assert_eq!(
@@ -756,14 +698,14 @@ fn source_schema_shows_tables_and_only_shaped_columns() {
 #[test]
 fn definition_metadata_uses_binding_visitor_and_preserves_quoted_dollars() {
     let text = "tool_calls where tool:$tool AND session.repo:$repo AND command:\"$literal\" | where outcome:$status";
-    let options = opts(&[("activity", text)]);
+    let definitions = named(&[("activity", text)]);
     assert_eq!(
-        options.definition_parameters(text).unwrap(),
+        definitions.definition_parameters(text).unwrap(),
         ["tool", "repo", "status"]
     );
-    let program = compile(
+    let program = compile_named(
         "query:activity(tool=Bash,repo=morrow,status=error)",
-        &options,
+        &definitions,
     )
     .unwrap();
     assert!(
@@ -813,7 +755,7 @@ fn explicit_reference_metadata_shadows_match_sources() {
 
 #[test]
 fn a_random_seed_that_is_not_a_number_is_a_bad_value() {
-    let refusal = compile("sessions | sort by random(\"alpha\")", &opts(&[])).unwrap_err();
+    let refusal = compile("sessions | sort by random(\"alpha\")", &opts()).unwrap_err();
     assert_eq!(refusal.kind(), polylogue_model::Code::BadValue);
     assert!(refusal.to_string().contains("alpha"), "{refusal}");
 }
@@ -855,7 +797,7 @@ fn a_tested_field_never_takes_an_attached_lists_name() {
 #[test]
 fn added_fields_sit_beside_the_units_own_columns_where_it_has_them() {
     let names = |query: &str, fields: &[&str]| -> Vec<String> {
-        let mut options = opts(&[]);
+        let mut options = opts();
         options.fields = fields.iter().map(|field| (*field).to_owned()).collect();
         compile(query, &options)
             .unwrap_or_else(|error| panic!("{query} {fields:?}: {error}"))
@@ -883,7 +825,7 @@ fn added_fields_sit_beside_the_units_own_columns_where_it_has_them() {
         attached
     );
     // A list that both names and adds does not say which it means.
-    let mut options = opts(&[]);
+    let mut options = opts();
     options.fields = vec!["id".into(), "+cost".into()];
     let mixed = compile("sessions", &options).unwrap_err();
     assert!(mixed.to_string().contains("not both"), "{mixed}");

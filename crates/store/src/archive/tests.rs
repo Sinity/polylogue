@@ -40,6 +40,29 @@ fn opening_a_fresh_archive_reports_initial_index_setup_separately() {
     assert!(!steps.contains(&"creating an empty index"), "{steps:?}");
 }
 
+/// On a file system with the flag, everything new in a home is without
+/// copy-on-write except `authored.db`, which keeps its checksums.
+#[test]
+fn a_new_home_keeps_checksums_for_what_people_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("home");
+    let (archive, _lock) = Archive::open_or_create(&root).unwrap();
+    let off = |path: &Path| {
+        let listed = std::process::Command::new("lsattr")
+            .arg("-d")
+            .arg(path)
+            .output();
+        let flags = listed.ok().filter(|output| output.status.success())?;
+        let flags = String::from_utf8(flags.stdout).unwrap();
+        Some(flags.split_whitespace().next()?.contains('C'))
+    };
+    if off(&root) != Some(true) {
+        return; // Not btrfs, or without its tools.
+    }
+    assert_eq!(off(&archive.paths.inputs_db()), Some(true));
+    assert_eq!(off(&archive.paths.authored_db()), Some(false));
+}
+
 /// A new home: `archive.json` names every archive file at this build's
 /// format, and every file and the index record the archive's identity.
 #[test]

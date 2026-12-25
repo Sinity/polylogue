@@ -12,7 +12,7 @@ use super::send::{message_text, new_instance_message_text, previous_send, reply_
 use super::*;
 use crate::hosting::SendFailure;
 use crate::live_acts::ResumeRun;
-use crate::protocol::acts::{ActOutcome, DeliveredSession, NotSentReason};
+use crate::protocol::acts::{ActOutcome, DeliveredSession, NotSentReason, SendReply};
 use crate::test_daemon;
 use polylogue_model::authored::DeliveryRecord;
 use polylogue_model::delivery::Control;
@@ -20,7 +20,7 @@ use polylogue_model::live::channel::Channel;
 use polylogue_model::user::{Delivery, UserWrite};
 use polylogue_model::{DeliveryEvent, DeliverySender, SessionId};
 use polylogue_reading::operation::{Invocation, Wake};
-use polylogue_store::user_writes::Mailbox;
+use polylogue_store::user_writes::{Mailbox, new_request_id};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 
@@ -41,32 +41,63 @@ fn invocation(d: &test_daemon::TestDaemon) -> Invocation {
         .with_wake(polylogue_reading::operation::Wake::Operator)
 }
 
+/// An act on `session` with no channel chosen, as it is recorded before
+/// anything is sent.
+fn delivery_to(session: impl ToString, event: DeliveryEvent, text: &str) -> Delivery {
+    Delivery {
+        recipient_kind: "session".into(),
+        recipient_id: Some(session.to_string()),
+        sender: DeliverySender::Act,
+        event,
+        cwd: None,
+        text: text.into(),
+        refs: vec![],
+        left_out: vec![],
+        read_position: None,
+        channel: None,
+        control: None,
+        chat: None,
+    }
+}
+
+fn deliver(d: &test_daemon::TestDaemon, id: &str, delivery: Delivery) {
+    let write = UserWrite::Deliver(delivery);
+    author(&d.daemon, &invocation(d), id.into(), write).unwrap();
+}
+
+/// `send` of `text` by the caller `by`; `live` refuses a session that does
+/// not run.
+fn send_text(
+    d: &test_daemon::TestDaemon,
+    by: &Invocation,
+    request: &str,
+    target: &str,
+    text: &str,
+    live: bool,
+) -> Result<Answer<SendReply>, Failure> {
+    super::send(&d.daemon, by, request, target, text, live, None, None)
+}
+
+/// The one recipient's row of a send's answer.
+fn sent_row(answer: Result<Answer<SendReply>, Failure>) -> Value {
+    crate::test_answers::json(answer.unwrap())["deliveries"][0].clone()
+}
+
 /// A prepared message to `s1`, as a message to a running session leaves it.
 fn prepared(d: &test_daemon::TestDaemon, id: &str, text: &str) {
     prepared_on(d, id, text, Channel::Hook);
 }
 
 fn prepared_on(d: &test_daemon::TestDaemon, id: &str, text: &str, channel: Channel) {
-    author(
-        &d.daemon,
-        &invocation(d),
-        id.into(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some("claude-code:s1".into()),
+    deliver(
+        d,
+        id,
+        Delivery {
             sender: DeliverySender::Send,
-            event: DeliveryEvent::Message,
-            cwd: None,
-            text: text.into(),
-            refs: vec![],
-            left_out: vec![],
-            read_position: None,
             channel: Some(channel),
-            control: None,
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to("claude-code:s1", DeliveryEvent::Message, text)
+        },
+    );
 }
 
 /// [`queued_run`] with a reader of its own, taken after `state` was read.
@@ -223,15 +254,13 @@ fn a_lost_claim_reply_is_never_answered_with_the_text_again() {
 fn a_message_with_no_channel_is_refused_and_recorded() {
     let send = |d: &test_daemon::TestDaemon, live: bool| {
         crate::test_answers::json(
-            super::send(
-                &d.daemon,
+            send_text(
+                d,
                 &invocation(d),
-                &polylogue_store::user_writes::new_request_id(),
+                &new_request_id(),
                 "@[claude-code:s1]",
                 "rebase after my commit",
                 live,
-                None,
-                None,
             )
             .unwrap(),
         )
@@ -267,15 +296,13 @@ fn a_message_with_no_channel_is_refused_and_recorded() {
 fn a_broadcast_resolves_its_recipients_when_sent() {
     let d = test_daemon::start_with_clock("broadcast", at("2026-03-02T10:00:00Z"));
     let answer = crate::test_answers::json(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &invocation(&d),
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             "@[sessions]",
             "pause pushes",
             true,
-            None,
-            None,
         )
         .unwrap(),
     );
@@ -292,7 +319,7 @@ fn an_answer_needs_a_pending_request() {
     let answer = super::answer(
         &d.daemon,
         &invocation(&d),
-        &polylogue_store::user_writes::new_request_id(),
+        &new_request_id(),
         &s1(),
         true,
         None,
@@ -381,7 +408,7 @@ fn resume_in_starts_a_new_session_briefed_from_the_source() {
     let d = test_daemon::start_with_clock("hand-off source text", at("2026-03-01T10:05:00Z"));
     let fixture = hosted_codex(&d);
     let work = tempfile::tempdir().unwrap();
-    let request_id = polylogue_store::user_writes::new_request_id();
+    let request_id = new_request_id();
     let source = s1();
     let continuation = |harness| Continuation {
         request_id: &request_id,
@@ -472,15 +499,13 @@ fn role_addresses_and_role_starts() {
     let work = tempfile::tempdir().unwrap();
     let send = |target: &str| {
         serde_json::to_value(
-            super::send(
-                &d.daemon,
+            send_text(
+                &d,
                 &invocation(&d),
-                &polylogue_store::user_writes::new_request_id(),
+                &new_request_id(),
                 target,
                 "review my diff",
                 false,
-                None,
-                None,
             )
             .unwrap_or_else(|failure| failure.answer()),
         )
@@ -490,7 +515,7 @@ fn role_addresses_and_role_starts() {
     author(
         &d.daemon,
         &invocation(&d),
-        polylogue_store::user_writes::new_request_id(),
+        new_request_id(),
         UserWrite::Assert {
             annotations: vec![NewAnnotation {
                 kind: AnnotationKind::Role,
@@ -525,15 +550,13 @@ fn role_addresses_and_role_starts() {
     // The instance runs on its hosted connection (no live events have
     // arrived yet), so a message reaches it rather than starting another.
     let pinged = crate::test_answers::json(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &invocation(&d),
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             "@[role:reviewer]",
             "review my diff",
             false,
-            None,
-            None,
         )
         .unwrap(),
     );
@@ -547,15 +570,13 @@ fn role_addresses_and_role_starts() {
         .acts
         .release_host(&SessionId::parse("codex:t1").unwrap());
     let restarted = crate::test_answers::json(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &invocation(&d),
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             "@[role:reviewer]",
             "one more",
             false,
-            None,
-            None,
         )
         .unwrap(),
     );
@@ -580,7 +601,7 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
     author(
         &d.daemon,
         &invocation(&d),
-        polylogue_store::user_writes::new_request_id(),
+        new_request_id(),
         UserWrite::Assert {
             annotations: vec![NewAnnotation {
                 kind: AnnotationKind::Role,
@@ -605,7 +626,7 @@ fn retrying_a_role_send_repeats_the_instance_it_started() {
     d.daemon
         .acts
         .release_host(&SessionId::parse("codex:t1").unwrap());
-    let request = polylogue_store::user_writes::new_request_id();
+    let request = new_request_id();
     let send = || {
         let answer = crate::test_daemon::Call::new(
             "rows",
@@ -756,15 +777,13 @@ fn an_authored_finding_replies_to_the_message() {
     use polylogue_model::annotation::LinkRole;
     let d = test_daemon::start_with_clock("answer through rows", at("2026-03-02T10:00:00Z"));
     let sent = crate::test_answers::json(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &invocation(&d),
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             "@[claude-code:s1]",
             "is the rebase done?",
             true,
-            None,
-            None,
         )
         .unwrap(),
     );
@@ -877,17 +896,7 @@ fn resume_with_missing_directory_is_refused_by_name() {
     let reason = |session: &str, request: &str| {
         let send = || {
             crate::test_answers::ok(
-                super::send(
-                    &d.daemon,
-                    &invocation(&d),
-                    request,
-                    session,
-                    "rebase",
-                    false,
-                    None,
-                    None,
-                )
-                .unwrap(),
+                send_text(&d, &invocation(&d), request, session, "rebase", false).unwrap(),
             )
             .deliveries[0]
                 .clone()
@@ -965,20 +974,11 @@ fn only_the_operator_or_the_starter_allows_a_request() {
 /// A standing answer to `s1` for `tool` with `input`, as `answer --standing`
 /// records it.
 fn standing_answer(d: &test_daemon::TestDaemon, id: &str, tool: &str, input: Value) {
-    author(
-        &d.daemon,
-        &invocation(d),
-        id.into(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some("claude-code:s1".into()),
-            sender: DeliverySender::Act,
-            event: DeliveryEvent::Control,
-            cwd: None,
-            text: String::new(),
+    deliver(
+        d,
+        id,
+        Delivery {
             refs: vec!["request:claude-code:s1#1".into()],
-            left_out: vec![],
-            read_position: None,
             channel: Some(Channel::Hook),
             control: Some(Control::Answer {
                 request: "request:claude-code:s1#1".into(),
@@ -988,10 +988,9 @@ fn standing_answer(d: &test_daemon::TestDaemon, id: &str, tool: &str, input: Val
                 tool: Some(tool.into()),
                 input,
             }),
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to("claude-code:s1", DeliveryEvent::Control, "")
+        },
+    );
 }
 
 fn decision(d: &test_daemon::TestDaemon, tool: &str, input: Value) -> Value {
@@ -1163,17 +1162,8 @@ fn send_as(
     target: &str,
     text: &str,
 ) -> Result<Value, Value> {
-    let answer = super::send(
-        &d.daemon,
-        &invocation(d),
-        request,
-        target,
-        text,
-        false,
-        None,
-        None,
-    )
-    .unwrap_or_else(|failure| failure.answer());
+    let answer = send_text(d, &invocation(d), request, target, text, false)
+        .unwrap_or_else(|failure| failure.answer());
     let value = serde_json::to_value(&answer).unwrap();
     if value.get("error").is_some() {
         Err(value)
@@ -1289,26 +1279,56 @@ fn a_request_id_used_for_a_changed_act_is_a_conflict() {
     }
 }
 
+/// Mail to a session is not a mark on it: reading the session, or one of its
+/// messages, opens with the notes about it and without the letters.
+#[test]
+fn a_reading_opens_without_the_mail_sent_to_its_session() {
+    let d = test_daemon::start_with_clock("mail", at("2026-03-01T10:05:00Z"));
+    let call = |id: &str, target: &str, step: Value| {
+        serde_json::to_value(
+            crate::test_daemon::Call::new("rows", json!({"references": [target], "steps": [step]}))
+                .id(id)
+                .authorship(invocation(&d).authorship)
+                .wake(polylogue_reading::operation::Wake::Operator)
+                .answer(&d.daemon),
+        )
+        .unwrap()
+    };
+    let session = "session:claude-code:s1";
+    call(
+        "letter",
+        session,
+        json!({"verb": "send", "text": "the ferry timetable"}),
+    );
+    call(
+        "mark",
+        session,
+        json!({"verb": "note", "text": "keep the harbour plan"}),
+    );
+    let sent = call(
+        "listed",
+        "annotation:letter-0-0-message",
+        json!({"verb": "read"}),
+    );
+    for target in [session, "message:claude-code:u1"] {
+        let read = call("read", target, json!({"verb": "read"})).to_string();
+        assert!(read.contains("keep the harbour plan"), "{target}: {read}");
+        assert!(
+            !read.contains("the ferry timetable"),
+            "{target}: {read}\n{sent}"
+        );
+    }
+}
+
 /// The sender is never its own recipient.
 #[test]
 fn a_session_never_sends_to_itself() {
     let d = test_daemon::start_with_clock("self", at("2026-03-01T10:05:00Z"));
     let mut me = invocation(&d);
     me.authorship.author = polylogue_model::Author::Agent(Some(s1()));
-    let answer = serde_json::to_value(
-        super::send(
-            &d.daemon,
-            &me,
-            "to-self",
-            "claude-code:s1",
-            "hi",
-            false,
-            None,
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let answer =
+        serde_json::to_value(send_text(&d, &me, "to-self", "claude-code:s1", "hi", false).unwrap())
+            .unwrap();
     assert_eq!(answer["error"]["kind"], "refused", "{answer}");
     assert_eq!(
         answer["error"]["message"],
@@ -1384,7 +1404,7 @@ fn a_role_start_repeats_after_the_role_is_edited() {
         author(
             &d.daemon,
             &invocation(&d),
-            polylogue_store::user_writes::new_request_id(),
+            new_request_id(),
             UserWrite::Assert {
                 annotations: vec![NewAnnotation {
                     kind: AnnotationKind::Role,
@@ -1551,7 +1571,7 @@ fn a_live_recompute_ends_no_message_or_host_of_a_running_session() {
     });
     // Hosting `codex:t1`: the fixture app-server's first thread is `t1`.
     let fixture = hosted_codex(&d);
-    let request_id = polylogue_store::user_writes::new_request_id();
+    let request_id = new_request_id();
     let work = tempfile::tempdir().unwrap();
     let source = s1();
     let started = crate::test_answers::json(
@@ -1907,15 +1927,13 @@ fn send_to_s1(
     request: &str,
 ) -> (Option<Channel>, Option<NotSentReason>) {
     let answer = crate::test_answers::ok(
-        super::send(
-            &d.daemon,
+        send_text(
+            d,
             &invocation(d),
             request,
             "claude-code:s1",
             "rebase",
             false,
-            None,
-            None,
         )
         .unwrap(),
     );
@@ -2208,7 +2226,7 @@ fn a_live_recompute_starts_no_second_instance_of_a_running_role() {
     author(
         &d.daemon,
         &invocation(&d),
-        polylogue_store::user_writes::new_request_id(),
+        new_request_id(),
         UserWrite::Assert {
             annotations: vec![NewAnnotation {
                 kind: AnnotationKind::Role,
@@ -2304,26 +2322,14 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
         "{}",
         refused.error.message
     );
-    author(
-        &d.daemon,
-        &invocation(&d),
-        "message-to-s2".into(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some(s2.to_string()),
+    deliver(
+        &d,
+        "message-to-s2",
+        Delivery {
             sender: DeliverySender::Send,
-            event: DeliveryEvent::Message,
-            cwd: None,
-            text: "pending".into(),
-            refs: vec![],
-            left_out: vec![],
-            read_position: None,
-            channel: None,
-            control: None,
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to(&s2, DeliveryEvent::Message, "pending")
+        },
+    );
     crate::mailbox::raise(d.daemon.acts.mail(), &s2).unwrap();
     super::finish_ended(&d.daemon, now, false);
     let reader = d.daemon.reads.reader().unwrap();
@@ -2415,15 +2421,13 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
             received
         }
     });
-    let answer = super::send(
-        &d.daemon,
+    let answer = send_text(
+        &d,
         &invocation(&d),
         "seen",
         "claude-code:s1",
         "pick up the release notes",
         false,
-        None,
-        None,
     )
     .unwrap();
     let row = crate::test_answers::json(answer)["deliveries"][0].clone();
@@ -2455,20 +2459,14 @@ fn an_inbox_send_reports_what_the_session_showed_within_the_wait() {
         .acts
         .set_inbox_seen_wait(std::time::Duration::from_millis(200));
     let started = std::time::Instant::now();
-    let row = crate::test_answers::json(
-        super::send(
-            &d.daemon,
-            &invocation(&d),
-            "unseen",
-            "claude-code:s1",
-            "and the changelog",
-            false,
-            None,
-            None,
-        )
-        .unwrap(),
-    )["deliveries"][0]
-        .clone();
+    let row = sent_row(send_text(
+        &d,
+        &invocation(&d),
+        "unseen",
+        "claude-code:s1",
+        "and the changelog",
+        false,
+    ));
     received
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
@@ -2496,20 +2494,14 @@ fn only_callers_allowed_to_wake_reach_a_session_through_its_inbox() {
     let d = test_daemon::start_with_clock("inbox", at("2026-03-01T10:05:00Z"));
     let (_fixture, received) = inbox_fixture(&d);
     let send = |wake: Wake| {
-        crate::test_answers::json(
-            super::send(
-                &d.daemon,
-                &invocation(&d).with_wake(wake),
-                &polylogue_store::user_writes::new_request_id(),
-                "claude-code:s1",
-                "pick up the release notes",
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-        )["deliveries"][0]
-            .clone()
+        sent_row(send_text(
+            &d,
+            &invocation(&d).with_wake(wake),
+            &new_request_id(),
+            "claude-code:s1",
+            "pick up the release notes",
+            false,
+        ))
     };
     let operator = send(Wake::Operator);
     assert_eq!(operator["channel"], "inbox", "{operator}");
@@ -2565,20 +2557,14 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
     let work = tempfile::tempdir().unwrap();
     let refused = invocation(&d).with_wake(Wake::Refused("the caller is a script".into()));
     // `s1` ended long ago: a send would resume it headlessly.
-    let resumed = crate::test_answers::json(
-        super::send(
-            &d.daemon,
-            &refused,
-            &polylogue_store::user_writes::new_request_id(),
-            "claude-code:s1",
-            "rebase",
-            false,
-            None,
-            None,
-        )
-        .unwrap(),
-    )["deliveries"][0]
-        .clone();
+    let resumed = sent_row(send_text(
+        &d,
+        &refused,
+        &new_request_id(),
+        "claude-code:s1",
+        "rebase",
+        false,
+    ));
     assert_eq!(resumed["channel"], Value::Null, "{resumed}");
     assert_eq!(resumed["outcome"], "not_sent", "{resumed}");
     assert_eq!(resumed["reason"]["kind"], "unsupported", "{resumed}");
@@ -2598,7 +2584,7 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
         super::start(
             &d.daemon,
             &refused,
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             Some("codex"),
             None,
             work.path(),
@@ -2609,7 +2595,7 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
     author(
         &d.daemon,
         &invocation(&d),
-        polylogue_store::user_writes::new_request_id(),
+        new_request_id(),
         UserWrite::Assert {
             annotations: vec![NewAnnotation {
                 kind: AnnotationKind::Role,
@@ -2622,19 +2608,17 @@ fn a_caller_that_may_not_wake_starts_and_resumes_nothing() {
     )
     .unwrap();
     unsupported(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &refused,
-            &polylogue_store::user_writes::new_request_id(),
+            &new_request_id(),
             "@[role:reviewer]",
             "review my diff",
             false,
-            None,
-            None,
         )
         .map(|answer| serde_json::to_value(answer).unwrap()),
     );
-    let request_id = polylogue_store::user_writes::new_request_id();
+    let request_id = new_request_id();
     let source = s1();
     unsupported(
         super::resume_in(
@@ -2670,20 +2654,14 @@ fn the_harnesss_live_record_chooses_the_inbox() {
     assert!(!reach.state.running(), "{:?}", reach.state);
     let (fixture, received) = inbox_fixture(&d);
     let send = |request: &str| {
-        crate::test_answers::json(
-            super::send(
-                &d.daemon,
-                &invocation(&d),
-                request,
-                "claude-code:s1",
-                "pick up the release notes",
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-        )["deliveries"][0]
-            .clone()
+        sent_row(send_text(
+            &d,
+            &invocation(&d),
+            request,
+            "claude-code:s1",
+            "pick up the release notes",
+            false,
+        ))
     };
     let idle = send("to-idle");
     assert_eq!(
@@ -2734,20 +2712,14 @@ fn the_daemon_settles_what_an_inbox_took() {
     let (fixture, received) = inbox_fixture(&d);
     let transcript = fixture.path().join("projects/-home-op-fresh/s1.jsonl");
     let send = |request: &str| {
-        let row = crate::test_answers::json(
-            super::send(
-                &d.daemon,
-                &invocation(&d),
-                request,
-                "claude-code:s1",
-                "pick up the release notes",
-                false,
-                None,
-                None,
-            )
-            .unwrap(),
-        )["deliveries"][0]
-            .clone();
+        let row = sent_row(send_text(
+            &d,
+            &invocation(&d),
+            request,
+            "claude-code:s1",
+            "pick up the release notes",
+            false,
+        ));
         let written = received
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
@@ -2829,27 +2801,15 @@ fn a_live_record_keeps_a_session_from_being_resumed_or_replaced() {
         queued(&d.daemon, &s1(), state().as_ref(), now),
         QueuedRun::Resume
     );
-    let first_turn = polylogue_store::user_writes::new_request_id();
-    author(
-        &d.daemon,
-        &invocation(&d),
-        first_turn.clone(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some("claude-code:s1".into()),
-            sender: DeliverySender::Act,
-            event: DeliveryEvent::FirstTurn,
-            cwd: None,
-            text: "Review diffs.".into(),
+    let first_turn = new_request_id();
+    deliver(
+        &d,
+        &first_turn,
+        Delivery {
             refs: vec!["role:reviewer".into()],
-            left_out: vec![],
-            read_position: None,
-            channel: None,
-            control: None,
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to("claude-code:s1", DeliveryEvent::FirstTurn, "Review diffs.")
+        },
+    );
     record_outcome(
         &d.daemon,
         &invocation(&d),
@@ -2898,20 +2858,14 @@ fn send_to_inbox(
     d: &test_daemon::TestDaemon,
     received: &std::sync::mpsc::Receiver<String>,
 ) -> (String, String) {
-    let row = crate::test_answers::json(
-        super::send(
-            &d.daemon,
-            &invocation(d),
-            &polylogue_store::user_writes::new_request_id(),
-            "claude-code:s1",
-            "pick up the release notes",
-            false,
-            None,
-            None,
-        )
-        .unwrap(),
-    )["deliveries"][0]
-        .clone();
+    let row = sent_row(send_text(
+        d,
+        &invocation(d),
+        &new_request_id(),
+        "claude-code:s1",
+        "pick up the release notes",
+        false,
+    ));
     let written = received
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
@@ -3044,18 +2998,8 @@ fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
         signal: None,
         id: "old-act".into(),
         prepared: Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some("claude-code:s1".into()),
-            sender: DeliverySender::Act,
-            event: DeliveryEvent::Control,
-            cwd: None,
-            text: String::new(),
-            refs: Vec::new(),
-            left_out: Vec::new(),
-            read_position: None,
-            channel: None,
             control,
-            chat: None,
+            ..delivery_to("claude-code:s1", DeliveryEvent::Control, "")
         },
         at,
         events: vec![polylogue_model::authored::DeliveryEvent {
@@ -3165,28 +3109,16 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     });
     let session = SessionId::parse("codex:t9").unwrap();
     let send = |text: &str| {
-        let delivery = polylogue_store::user_writes::new_request_id();
+        let delivery = new_request_id();
         let pack = format!("delivery:{delivery}\n{text}");
-        author(
-            &d.daemon,
-            &invocation(&d),
-            delivery.clone(),
-            UserWrite::Deliver(Delivery {
-                recipient_kind: "session".into(),
-                recipient_id: Some(session.to_string()),
-                sender: DeliverySender::Act,
-                event: DeliveryEvent::Message,
-                cwd: None,
-                text: pack.clone(),
-                refs: Vec::new(),
-                left_out: Vec::new(),
-                read_position: None,
+        deliver(
+            &d,
+            &delivery,
+            Delivery {
                 channel: Some(Channel::Inbox),
-                control: None,
-                chat: None,
-            }),
-        )
-        .unwrap();
+                ..delivery_to(&session, DeliveryEvent::Message, &pack)
+            },
+        );
         codex_queue_send(&d.daemon, &invocation(&d), &session, &delivery, &pack).unwrap();
         let row = previous_send(&d.daemon, &invocation(&d), &delivery, &session)
             .unwrap()
@@ -3323,26 +3255,14 @@ fn a_hosted_message_waiting_at_restart_is_never_sent_twice() {
     assert!(d.daemon.acts.is_hosted(&host.session));
     let send = |d: &test_daemon::TestDaemon, delivery: &str, text: &str| {
         let pack = format!("delivery:{delivery}\n{text}");
-        author(
-            &d.daemon,
-            &invocation(d),
-            delivery.into(),
-            UserWrite::Deliver(Delivery {
-                recipient_kind: "session".into(),
-                recipient_id: Some(host.session.to_string()),
-                sender: DeliverySender::Act,
-                event: DeliveryEvent::Message,
-                cwd: None,
-                text: pack.clone(),
-                refs: vec![],
-                left_out: vec![],
-                read_position: None,
+        deliver(
+            d,
+            delivery,
+            Delivery {
                 channel: Some(Channel::Protocol),
-                control: None,
-                chat: None,
-            }),
-        )
-        .unwrap();
+                ..delivery_to(&host.session, DeliveryEvent::Message, &pack)
+            },
+        );
         protocol_send(
             &d.daemon,
             &invocation(d),
@@ -3422,26 +3342,14 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
     // as a start gives it, then a message through the send verb, which
     // waits behind it on the same exact session.
     let pack = "delivery:first\nfirst";
-    author(
-        &d.daemon,
-        &invocation(&d),
-        "first".into(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some(target.clone()),
-            sender: DeliverySender::Act,
-            event: DeliveryEvent::FirstTurn,
-            cwd: None,
-            text: pack.into(),
-            refs: vec![],
-            left_out: vec![],
-            read_position: None,
+    deliver(
+        &d,
+        "first",
+        Delivery {
             channel: Some(Channel::Protocol),
-            control: None,
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to(&target, DeliveryEvent::FirstTurn, pack)
+        },
+    );
     assert_eq!(
         protocol_send(
             &d.daemon,
@@ -3456,17 +3364,7 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
     );
     until(&d, || settled(&d));
     let sent = crate::test_answers::ok(
-        super::send(
-            &d.daemon,
-            &invocation(&d),
-            "send-1",
-            &target,
-            "second",
-            true,
-            None,
-            None,
-        )
-        .unwrap(),
+        send_text(&d, &invocation(&d), "send-1", &target, "second", true).unwrap(),
     );
     let row = &sent.deliveries[0];
     assert_eq!(row.session, host.session, "the exact receiver");
@@ -3483,20 +3381,11 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
         .expect("the reattached host shows the pending request");
     // An earlier answer known never to have reached the host.
     let reference = shown.reference(&host.session);
-    author(
-        &d.daemon,
-        &invocation(&d),
-        "answer-unsent".into(),
-        UserWrite::Deliver(Delivery {
-            recipient_kind: "session".into(),
-            recipient_id: Some(target.clone()),
-            sender: DeliverySender::Act,
-            event: DeliveryEvent::Control,
-            cwd: None,
-            text: String::new(),
+    deliver(
+        &d,
+        "answer-unsent",
+        Delivery {
             refs: vec![reference.clone()],
-            left_out: vec![],
-            read_position: None,
             channel: Some(Channel::Protocol),
             control: Some(Control::Answer {
                 request: reference,
@@ -3506,10 +3395,9 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
                 tool: None,
                 input: Value::Null,
             }),
-            chat: None,
-        }),
-    )
-    .unwrap();
+            ..delivery_to(&target, DeliveryEvent::Control, "")
+        },
+    );
     record_outcome(
         &d.daemon,
         &invocation(&d),
@@ -3559,15 +3447,13 @@ fn a_surviving_host_is_reached_and_answered_exactly_across_restart() {
 fn an_unreachable_answer_is_refused_for_the_reason_a_send_records() {
     let d = test_daemon::start_with_clock("ended", at("2026-03-02T10:00:00Z"));
     let sent = crate::test_answers::json(
-        super::send(
-            &d.daemon,
+        send_text(
+            &d,
             &invocation(&d),
             "send-ended",
             "@[claude-code:s1]",
             "rebase",
             true,
-            None,
-            None,
         )
         .unwrap(),
     );

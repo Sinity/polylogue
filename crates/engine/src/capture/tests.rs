@@ -78,7 +78,7 @@ fn a_watched_side_recording_can_be_read_by_importing_its_exact_revision() {
         let mut report = Report::default();
         let Some(file) = engine
             .capture
-            .compare_file(&found, facts, false, &mut report)
+            .compare_file(&found, facts, false, false, &mut report)
             .unwrap()
         else {
             panic!("the predecessor's observation should capture a side file");
@@ -384,7 +384,7 @@ fn a_path_named_during_a_walk_is_looked_at_ahead_of_the_walks_files() {
     engine.capture.changed.insert(home.file("now.jsonl"));
     engine.capture.look(&mut report, &mut phases).unwrap();
     assert_eq!(engine.capture.found.len(), 41);
-    assert_eq!(engine.capture.found[0].0.path, home.file("now.jsonl"));
+    assert_eq!(engine.capture.found[0].file.path, home.file("now.jsonl"));
     assert!(engine.capture.walked.is_some(), "the walk goes on");
     assert!(engine.capture.changed.is_empty());
 }
@@ -455,67 +455,9 @@ fn large_session(home: &polylogue_testkit::ClaudeHome, name: &str, bytes: usize)
     std::fs::write(home.file(name), body).unwrap();
 }
 
-/// Appends to a large and a small session, then drives the loop until the
-/// small one's append is stored: how long that took, and whether the
-/// large one's comparison was still going on then.
-fn small_append_beside_a_large_one(bytes: usize) -> (Duration, bool, Duration) {
-    let home = polylogue_testkit::ClaudeHome::new();
-    large_session(&home, "big.jsonl", bytes);
-    home.append(
-        "small.jsonl",
-        &polylogue_testkit::claude_user("s0", "small", "first"),
-    );
-    let (mut engine, _lock) = engine_of(&home);
-    assert!(engine.run_until_idle().unwrap().errors.is_empty());
-    let (big, small) = (home.file("big.jsonl"), home.file("small.jsonl"));
-    home.append(
-        "big.jsonl",
-        &polylogue_testkit::claude_user("b1", "big", "appended"),
-    );
-    home.append(
-        "small.jsonl",
-        &polylogue_testkit::claude_user("s1", "small", "appended"),
-    );
-    let small_size = std::fs::metadata(&small).unwrap().len();
-    let big_size = std::fs::metadata(&big).unwrap().len();
-    let mut report = Report::default();
-    let started = Instant::now();
-    engine.capture.walk();
-    engine
-        .drive(&mut report, None, |engine| {
-            engine.capture.locations[&small].stored >= small_size
-        })
-        .unwrap();
-    let small_at = started.elapsed();
-    let big_input = engine.capture.locations[&big].input_id.clone();
-    let big_running = engine.capture.locations[&big].stored < big_size;
-    engine
-        .drive(&mut report, None, |engine| {
-            engine.capture.locations[&big].stored >= big_size
-                && !engine.capture.in_flight.contains_key(&big_input)
-        })
-        .unwrap();
-    assert!(report.errors.is_empty(), "{report:?}");
-    (small_at, big_running, started.elapsed())
-}
-
-/// The latency of a small file's append while a 100 MB transcript's
-/// prefix is compared.
-#[test]
-#[ignore]
-fn measure_small_append_beside_a_large_comparison() {
-    for _ in 0..3 {
-        let (small, big_running, all) = small_append_beside_a_large_one(100 << 20);
-        eprintln!(
-            "MEASURE small append stored after {:.3}s (large still comparing: {big_running}); both after {:.3}s",
-            small.as_secs_f64(),
-            all.as_secs_f64()
-        );
-    }
-}
-
-/// An append behind a long stored prefix is long work, so short captures go
-/// beside it, and it is stored once the whole prefix matched.
+/// An append behind a long stored prefix that is compared whole is long
+/// work, so short captures go beside it, and it is stored once the whole
+/// prefix matched.
 #[test]
 fn an_append_behind_a_long_prefix_is_long_work() {
     let home = polylogue_testkit::ClaudeHome::new();
@@ -533,9 +475,11 @@ fn an_append_behind_a_long_prefix_is_long_work() {
     };
     let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
     let mut report = Report::default();
+    // As after a restart: nothing says how far the file was compared.
+    engine.capture.locations.get_mut(&path).unwrap().compared = None;
     let queued = engine
         .capture
-        .compare_file(&found, facts, false, &mut report)
+        .compare_file(&found, facts, false, false, &mut report)
         .unwrap();
     assert!(
         queued.is_some_and(|capture| capture.one_long_part()),
@@ -548,7 +492,7 @@ fn an_append_behind_a_long_prefix_is_long_work() {
 }
 
 /// A same-size change inside a long prefix, coalesced with an append, is
-/// found by the worker's whole comparison and stored as a rewrite.
+/// stored as a rewrite by the whole comparison a restarted engine makes.
 #[test]
 fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     use std::io::{Seek as _, Write as _};
@@ -558,6 +502,7 @@ fn a_long_prefix_changed_with_an_append_is_stored_as_a_rewrite() {
     let (mut engine, _lock) = engine_of(&home);
     assert!(engine.run_until_idle().unwrap().errors.is_empty());
     let chain = engine.capture.locations[&path].chain;
+    engine.capture.locations.get_mut(&path).unwrap().compared = None;
     {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(std::io::SeekFrom::Start(1 << 20)).unwrap();

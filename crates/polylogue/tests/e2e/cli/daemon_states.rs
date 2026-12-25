@@ -68,11 +68,7 @@ fn agree(env: &crate::Fixture, mcp: &mut Mcp, reason: Value, sentence: &str) {
 #[test]
 fn every_client_describes_a_daemon_it_cannot_reach_by_its_published_phase() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let socket = env.socket().display().to_string();
     let mut mcp = Mcp::start(&env);
     agree(
@@ -122,11 +118,7 @@ fn every_client_describes_a_daemon_it_cannot_reach_by_its_published_phase() {
 #[test]
 fn a_deadline_passed_while_the_daemon_opens_names_its_step() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     // The daemon's order: the archive lock first, the socket last.
     let (_, _lock) = polylogue_store::Archive::open_or_create(env.archive()).unwrap();
     publish(
@@ -152,11 +144,7 @@ fn a_deadline_passed_while_the_daemon_opens_names_its_step() {
 #[test]
 fn a_managed_mcp_server_reads_the_phase_beside_the_socket_its_link_names() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let endpoint = dir.path().join("runtime").join("polylogue-mcp.sock");
     std::fs::create_dir_all(endpoint.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(env.socket(), &endpoint).unwrap();
@@ -193,11 +181,7 @@ fn socket_answer_to(env: &crate::Fixture, line: &Value) -> Value {
 #[test]
 fn the_daemon_refuses_a_client_of_another_protocol_by_its_identity() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let status = |protocol: Option<&str>| {
         let mut line = json!({"operation":"status","arguments":{},"request_id":"protocol-check"});
@@ -369,11 +353,7 @@ fn relaunched(pid: u32) -> bool {
 #[test]
 fn an_mcp_server_older_than_the_daemon_relaunches_and_answers_each_request_once() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
@@ -456,19 +436,10 @@ fn a_custom_mcp_launcher_keeps_the_explicit_archive() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("archive");
-    let env = crate::Fixture::new(
-        &archive,
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let relay = Downgrading::start(&env, dir.path(), 1);
-    let client = crate::Fixture::new(
-        &archive,
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    )
-    .with_runtime(dir.path().join("client"));
+    let client = crate::Fixture::under(dir.path()).with_runtime(dir.path().join("client"));
     std::fs::create_dir_all(client.socket().parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&relay.socket, client.socket()).unwrap();
     let launcher = dir.path().join("installed");
@@ -506,11 +477,7 @@ fn a_handoff_to_a_different_endpoint_stops_before_replay() {
 
 fn refuses_other_socket(previous: &std::path::Path) {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let out = env
         .native_command()
         .arg("mcp")
@@ -533,11 +500,7 @@ fn refuses_other_socket(previous: &std::path::Path) {
 #[test]
 fn an_inline_mcp_call_survives_a_daemon_upgrade() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
@@ -576,11 +539,7 @@ fn an_inline_mcp_call_survives_a_daemon_upgrade() {
 #[test]
 fn a_first_completion_after_a_daemon_upgrade_relaunches() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), 1);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
@@ -609,11 +568,7 @@ fn a_first_completion_after_a_daemon_upgrade_relaunches() {
 #[test]
 fn mcp_request_ids_belong_to_the_client() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let mut mcp = Mcp::start(&env);
     mcp.write_raw(b"{\"jsonrpc\":\"2.0\",\"id\":\"polylogue-relaunch\",\"method\":\"ping\"}\n");
     let reply = mcp.next_message();
@@ -627,11 +582,7 @@ fn mcp_request_ids_belong_to_the_client() {
 #[test]
 fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     // No `polylogue` on its PATH.
@@ -653,15 +604,12 @@ fn an_older_mcp_server_that_cannot_relaunch_writes_the_refusal() {
 
 /// A relaunch that brings up a program the daemon still refuses happens
 /// once: the relaunched server, now the installed program, says the daemon
-/// is not the installed build, on every later call too.
+/// is not the installed build, on every later call too. Once another program
+/// is installed it relaunches again, in the same session.
 #[test]
-fn an_mcp_server_relaunches_at_most_once() {
+fn an_mcp_server_relaunches_once_as_each_installed_program() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let _daemon: crate::cli::Daemon = start_daemon(&env);
     let downgrading = Downgrading::start(&env, dir.path(), usize::MAX);
     let installed = std::fs::canonicalize(crate::BIN).unwrap();
@@ -688,6 +636,30 @@ fn an_mcp_server_relaunches_at_most_once() {
     // Relaunched once, then refused twice by the relaunched server.
     assert!(relaunched(older.pid()));
     assert_eq!(downgrading.downgraded(), 3);
+
+    // The next activation installs another file under the same name.
+    let next = dir.path().join("next-polylogue");
+    std::fs::copy(&installed, &next).unwrap();
+    let link = downgrading
+        .socket
+        .with_file_name("installed")
+        .join("polylogue");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&next, &link).unwrap();
+    let reply = older.request(
+        "tools/call",
+        json!({"name":"polylogue_read","arguments":{"operation":"status","arguments":{},"format":"json"}}),
+    );
+    assert_eq!(
+        reply["result"]["structuredContent"]["error"]["reason"]["name"], "daemon_not_installed",
+        "{reply}"
+    );
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{}/exe", older.pid())).unwrap(),
+        next
+    );
+    // Refused once as the program replaced, and once as the new one.
+    assert_eq!(downgrading.downgraded(), 5);
 }
 
 /// A relaunched server that cannot read what was handed over exits at once
@@ -696,11 +668,7 @@ fn an_mcp_server_relaunches_at_most_once() {
 #[test]
 fn a_relaunched_server_without_its_handed_over_session_exits() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let out = env
         .native_command()
         .arg("mcp")
@@ -726,11 +694,7 @@ fn a_relaunched_server_without_its_handed_over_session_exits() {
 #[test]
 fn status_shows_how_the_previous_run_ended() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     let previous = |env: &crate::Fixture| {
         let out = cli(env, &["--json", "status"]);
         assert!(out.status.success(), "{out:?}");
@@ -762,11 +726,7 @@ fn status_shows_how_the_previous_run_ended() {
 #[test]
 fn mcp_tools_list_answers_with_daemon_stopped() {
     let dir = tempfile::tempdir().unwrap();
-    let env = crate::Fixture::new(
-        &dir.path().join("archive"),
-        &dir.path().join("home"),
-        &dir.path().join("config"),
-    );
+    let env = crate::Fixture::under(dir.path());
     assert!(!env.socket().exists(), "no daemon serves this archive");
     let mut mcp = Mcp::start(&env);
     let list = mcp.request("tools/list", json!({}));

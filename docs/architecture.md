@@ -100,6 +100,9 @@ words keep their ordinary sense and are explained where they are used.
 - **Unit**: what a query's rows are (`sessions`, `messages`, `tool_calls`, ...) ([query](query.md)).
 - **Saved query** and **saved result**: a query kept under a name and re-run on use; the rows of one run kept as they were (`result:<id>`) ([saved queries](saved-queries.md)).
 - **Annotation**: anything a person or agent wrote about the archive: notes, tags, judgments, settings ([annotations](annotations.md)).
+- **Receipt**: the record that something was accepted, kept with what it did, so a repeated request gets the same answer: an authored step's, a browser capture's, a hook delivery's ([annotations](annotations.md), [browser host](capture.md#browser-host), [agent context](agent-context.md)).
+- **Settled**: with nothing left to compute: a settled index has taken in every stored input and written its summaries and search entries; a session's settled live state follows its last stored event.
+- **Resident set**: the sessions the daemon keeps decoded in memory because they are likely to be read next ([the daemon's cache](operations.md#the-daemons-cache)).
 - **Page** and **slot**: a named arrangement of the archive, and one placed item on it ([pages](pages.md)).
 - **Brief**: context packaged under a token budget for an agent ([agent context](agent-context.md)).
 
@@ -196,6 +199,11 @@ The archive files, each written by exactly one writer
 | `authored.db` | everything people and agents wrote: requests, annotations and their links, alternates, saved results, deliveries, notices and import jobs | the authored writer |
 | `queries.db` | query objects, their dependencies, and every query run | the query writer |
 | `vectors.db` | paid embedding vectors, the texts a provider refused and the requests sent to paid providers | the vector writer |
+
+On btrfs a new home has copy-on-write off, which also turns the file system's
+checksums off: segments and `inputs.db` are read against the hashes they are
+named by, and the index can be computed again. `authored.db` alone is created
+with copy-on-write on, because nothing else would notice a changed byte in it.
 
 Each archive file has its own commit counter (meta `commit_number`), raised
 once by each committed transaction; every row records the number of the

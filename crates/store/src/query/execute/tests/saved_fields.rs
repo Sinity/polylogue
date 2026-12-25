@@ -1409,6 +1409,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                     },
                     access_fingerprint: None,
                     original_text: "sessions where since:1d".into(),
+                    asked: Default::default(),
                 },
             }),
         },

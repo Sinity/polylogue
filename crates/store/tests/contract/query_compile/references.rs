@@ -4,7 +4,7 @@ use super::*;
 use serde_json::{Value, json};
 
 fn rows(fixture: &WriterArchive, text: &str) -> Vec<Value> {
-    let program = compile(text, &opts(&[])).unwrap_or_else(|error| panic!("{text}: {error}"));
+    let program = compile(text, &opts()).unwrap_or_else(|error| panic!("{text}: {error}"));
     let reads = fixture.reads().unwrap();
     let reader = reads.reader().unwrap();
     let mut rows = reader.query_rows(&program).unwrap();
@@ -120,7 +120,7 @@ fn a_reference_in_another_case_names_no_session() {
     ] {
         assert_eq!(ids(text), [json!("claude-code:1ABCdef0-0000")], "{text}");
         let other_case = text.replace("1ABC", "1abc");
-        let program = compile(&other_case, &opts(&[])).unwrap();
+        let program = compile(&other_case, &opts()).unwrap();
         let reads = fixture.reads().unwrap();
         let reader = reads.reader().unwrap();
         // A reference is refused as naming nothing; a condition matches nothing.

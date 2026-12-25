@@ -85,6 +85,7 @@ impl<'a> Compiler<'a> {
                 )?,
                 Filter::SessionWord { word, span } => self.reference_word(word, scope, *span)?,
                 Filter::Session { id, span } => self.session_ref(id, scope, *span)?,
+                Filter::Kept { result, .. } => self.kept_rows(result, scope),
                 Filter::Rows { reference, span } => {
                     self.reference_membership(reference, scope, *span)?
                 }
@@ -456,6 +457,10 @@ impl<'a> Compiler<'a> {
         };
         let posting_matches = format!("{cte} AS MATERIALIZED ({})", leg.hits("", false, None));
         let mut matching = vec![];
+        self.record_reads(|reads| {
+            reads.postings = true;
+            reads.ranks |= top.is_some();
+        });
         if top.is_some() {
             matching.push(posting_matches);
             matching.extend(hits_relation.matching);
@@ -593,7 +598,7 @@ impl<'a> Compiler<'a> {
         // sort every session; other conditions keep their own access path.
         let from = match &within {
             None => format!("session {n} INDEXED BY session_last_active"),
-            Some(_) => base_from(Unit::Sessions, inner),
+            Some(_) => self.base_from(Unit::Sessions, inner),
         };
         conditions.extend(within);
         format!(
@@ -767,8 +772,39 @@ impl<'a> Compiler<'a> {
         Ok(format!("{key} IN ({members})"))
     }
 
-    /// A condition on one declared field.
+    /// A condition on one declared field. Where only matches count, one on
+    /// a field of the archive reads the rows that have an answer first: few
+    /// rows of a unit do.
     fn field(
+        &mut self,
+        t: &FieldTest,
+        scope: &RowContext,
+        cx: LoweringContext<'_>,
+    ) -> Result<String, QueryError> {
+        let condition = self.field_condition(t, scope, cx)?;
+        let def = t.field.declaration();
+        let of_answers = match &t.test {
+            Test::Any | Test::Unknown => false,
+            Test::OneOf { values, unknown } => {
+                !unknown && !values.iter().any(|value| value == "not_asked")
+            }
+            // Every row has a reason, so any other test of `.why` can hold
+            // for a row without an answer.
+            _ => !def.name.ends_with(polylogue_query::asked::WHY),
+        };
+        let answered = match t.field {
+            polylogue_query::fields::FieldId::Asked(_) if of_answers && cx.requires_match() => {
+                fields::answered(def.unit, def.name, &scope.a)
+            }
+            _ => None,
+        };
+        Ok(match answered {
+            Some(answered) => format!("({answered} AND {condition})"),
+            None => condition,
+        })
+    }
+
+    fn field_condition(
         &mut self,
         t: &FieldTest,
         scope: &RowContext,
@@ -797,8 +833,7 @@ impl<'a> Compiler<'a> {
             };
             return compile(self, &call);
         }
-        let expr = rule
-            .expr(&a, self.opts.clock.now.as_millisecond())
+        let expr = fields::expr(t.field, &a, self.opts.clock.now.as_millisecond())
             .expect("non-special fields have SQL");
         if cx.answer().is_some() && t.test.is_comparison() {
             self.show(def.name, &expr, def.column_kind(), def.column_reference());
@@ -1048,10 +1083,17 @@ impl<'a> Compiler<'a> {
         kind: ColKind,
         reference: Option<ColumnReference>,
     ) {
-        let n = column_name(name);
-        if !self.shown.iter().any(|(x, _, _, _, _)| *x == n) {
-            let e = Self::display_value(expr, kind);
-            self.shown.push((n, e, kind, reference, name.to_owned()));
+        let column = Column {
+            name: column_name(name),
+            kind,
+            reference,
+        };
+        if !self.shown.iter().any(|row| row.column.name == column.name) {
+            self.shown.push(RowColumn {
+                column,
+                sql: Self::display_value(expr, kind),
+                field: name.to_owned(),
+            });
         }
     }
 

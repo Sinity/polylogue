@@ -200,6 +200,7 @@ impl Compiler<'_> {
             relation,
             counting.keys,
             counting.aggregates,
+            &[],
             counting.at,
             "coalesce(sum(r._count), 0)",
         )
@@ -214,7 +215,7 @@ fn count_field(
     at: usize,
 ) -> Result<(String, ColKind), QueryError> {
     let session_field = name.strip_prefix("session.").or_else(|| {
-        polylogue_query::fields::lookup_with_session(Unit::ToolCalls, name)
+        polylogue_query::asked::field_with_session(&compiler.bindings.asked, Unit::ToolCalls, name)
             .filter(|id| id.declaration().unit == Unit::Sessions)
             .map(|_| name)
     });
