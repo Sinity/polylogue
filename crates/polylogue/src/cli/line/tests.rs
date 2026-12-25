@@ -80,6 +80,14 @@ fn leading_options_accept_the_equals_spelling() {
     assert_eq!(rows.fields, ["id", "at"]);
     assert!(rows.why);
     assert!(!parsed(&["--why=false", "sessions"]).request.arguments.why);
+    assert_eq!(
+        parsed(&["--fields", "id", "--fields", "at", "sessions"])
+            .request
+            .arguments
+            .fields,
+        ["id", "at"]
+    );
+    crate::fuzz::line("\x07,sesi\n--fields\n-,");
 }
 
 #[test]

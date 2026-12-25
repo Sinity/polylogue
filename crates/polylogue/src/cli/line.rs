@@ -255,7 +255,10 @@ fn line_option(name: &str) -> Option<(bool, Set)> {
         "--fields" => (
             true,
             Value(|line, text| {
-                line.request.arguments.fields = text.split(',').map(str::to_owned).collect();
+                line.request
+                    .arguments
+                    .fields
+                    .extend(text.split(',').map(str::to_owned));
                 Ok(())
             }),
         ),

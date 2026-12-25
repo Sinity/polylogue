@@ -301,3 +301,31 @@ fn a_bundled_compaction_with_an_empty_evicted_list_imports_as_not_recorded() {
         .collect();
     assert_eq!(evicted, [json!(null), json!(["codex:gone"])]);
 }
+
+#[test]
+fn unsupported_stored_bundle_record_reports_malformed_not_callback() {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "record": "manifest",
+        "data": {
+            "format": "polylogue-bundle",
+            "version": 2,
+            "query": "query:synthetic"
+        }
+    }))
+    .unwrap();
+    let mut sink = crate::export::fixture::Counter::default();
+    let error = Bundle
+        .scan("synthetic", &mut std::io::Cursor::new(bytes), &mut sink)
+        .unwrap_err();
+    assert!(matches!(error, ScanError::Malformed(_)), "{error:?}");
+    assert!(error.to_string().contains("query"), "{error}");
+    let valid = serde_json::to_vec(&Record::Message(Box::new(message_record("m1", 1)))).unwrap();
+    let callback = visit(&mut std::io::Cursor::new(valid), |_, _, _| {
+        Err("sink failed".into())
+    })
+    .unwrap_err();
+    assert!(
+        matches!(callback, ScanError::Callback(ref message) if message == "sink failed"),
+        "{callback:?}"
+    );
+}

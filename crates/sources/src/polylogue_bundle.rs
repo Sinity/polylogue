@@ -24,11 +24,24 @@ pub fn visit(
     reader: &mut dyn std::io::BufRead,
     mut accept: impl FnMut(Range<u64>, Record, &[u8]) -> Result<(), String>,
 ) -> Result<ScanStats, ScanError> {
-    crate::export::scan_array_or_values(reader, |range, raw| {
-        let record: Record = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
-        record.validate().map_err(|error| error.to_string())?;
+    let mut malformed = None;
+    match crate::export::scan_array_or_values(reader, |range, raw| {
+        let record: Record = match serde_json::from_str(raw.get()) {
+            Ok(record) => record,
+            Err(error) => {
+                malformed = Some(ScanError::json(error));
+                return Err(String::new());
+            }
+        };
+        if let Err(error) = record.validate() {
+            malformed = Some(ScanError::malformed(error));
+            return Err(String::new());
+        }
         accept(range, record, raw.get().as_bytes())
-    })
+    }) {
+        Err(ScanError::Callback(error)) => Err(malformed.unwrap_or(ScanError::Callback(error))),
+        other => other,
+    }
 }
 
 /// Recognize the manifest envelope before decoding its versioned body.
