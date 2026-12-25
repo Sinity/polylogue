@@ -294,11 +294,13 @@ fn stored_unsupported_bundle_is_refused_until_reader_changes() {
     let path = w.dir.path().join("legacy-bundle.jsonl");
     fs::write(&path, &raw).unwrap();
     let (mut engine, _lock) = engine(&w, 64);
-    let captured =
-        StagedImport::stream(&engine.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+    let captured = engine
+        .archive
+        .prepare_bytes(&mut fs::File::open(&path).unwrap())
+        .unwrap();
     let origin = polylogue_sources::origin::by_name("polylogue-bundle").unwrap();
     let due = engine
-        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
     let input_id = due.input.id.clone();

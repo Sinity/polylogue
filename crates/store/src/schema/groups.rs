@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // `schema::tests::evolution::every_recorded_schema_snapshot_opens_with_this_build`
 // refuses an SQL change under the same rule.
 /// `schema.rs`: a change starts the index empty.
-pub const BASE_VERSION: u32 = 1;
+pub const BASE_VERSION: u32 = 2;
 /// `writer/parses.rs`, `content.rs`, `writer/compose.rs`, `writer/session_rows.rs`:
 /// the layout of parse rows and content groups, and how session rows are
 /// composed, including active paths, duplicates and transcript layout.
