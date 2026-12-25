@@ -1,49 +1,34 @@
-//! Not committed: the record frames of bundles, written once and compared.
+//! A transcript bundle preserves the kind and identity of its selected records.
 use super::*;
+
 #[test]
-fn bundle_frames_are_those_written_before() {
+fn transcript_bundles_include_the_selected_originals() {
     let (_archive, runtime) = morrow();
-    let mut out = Vec::new();
-    for target in [
-        "sessions",
-        "tool_calls",
-        "messages | limit 60",
-        "events | limit 9",
-        "documents",
+    for (target, kind) in [
+        ("sessions", "session"),
+        ("tool_calls", "message"),
+        ("messages | limit 60", "message"),
+        ("events | limit 9", "event"),
     ] {
-        for view in [
+        let (bytes, answer) = read_call(request(
+            target,
             View::Transcript,
-            View::Dialogue,
-            View::Overview,
-            View::Changes,
-        ] {
-            let (bytes, answer) = read_call(request(
-                target,
-                view,
-                ReadDelivery::Bundle,
-                ReadBudget::Default,
-            ))
-            .answer_with_events(&runtime.daemon);
-            out.push(format!("== {target} {view} {}", answer.is_error()));
-            for frame in command_surface::SseDecoder::new().push(&bytes).unwrap() {
-                if frame.event == "record" || frame.event == "blob" {
-                    out.push(frame.data);
-                }
-            }
+            ReadDelivery::Bundle,
+            ReadBudget::Default,
+        ))
+        .answer_with_events(&runtime.daemon);
+        assert!(!answer.is_error(), "{target}: {answer:?}");
+        let frames = command_surface::SseDecoder::new().push(&bytes).unwrap();
+        let records = frames
+            .iter()
+            .filter(|frame| frame.event == "record")
+            .map(|frame| serde_json::from_str::<serde_json::Value>(&frame.data).unwrap());
+        let originals: Vec<_> = records
+            .filter(|row| row["kind"] == "original" && row["record"]["record"] == kind)
+            .collect();
+        assert!(!originals.is_empty(), "{target}");
+        for row in originals {
+            assert!(row["record"]["data"]["ref"].is_string(), "{target}: {row}");
         }
-    }
-    let out = out.join("\n");
-    let dir = "/mnt/nvme-1tb/development/scratch/claude-1000/s/057782621361/scratchpad/h/";
-    let before = format!("{dir}bundles.before");
-    if let Ok(old) = std::fs::read_to_string(&before) {
-        std::fs::write(format!("{dir}bundles.after"), &out).unwrap();
-        assert!(
-            old == out,
-            "bundle frames differ: {} and {} bytes",
-            old.len(),
-            out.len()
-        );
-    } else {
-        std::fs::write(before, &out).unwrap();
     }
 }

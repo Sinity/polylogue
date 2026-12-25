@@ -36,6 +36,11 @@ pub(crate) fn visit_rows(
     footer: &mut ReadFooter,
     emit: &mut EmitRecord<'_>,
 ) -> Result<(), Error> {
+    if rendering.options.view == View::Context && !matches!(rows, Rows::Object(..)) {
+        return Err(Error::invalid_query(
+            "--view context reads one session or one message; select it by reference",
+        ));
+    }
     if start.direction == ReadDirection::Past {
         return Err(Error::invalid_query(
             "a row reading continues forward or backward only",

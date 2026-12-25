@@ -1699,7 +1699,7 @@ fn a_further_row_of_a_session_costs_the_same_in_any_session() {
         (rows, limit.sqlite_steps())
     };
     let further = sessions.map(|(id, ..)| {
-        let ((few, before), (many, after)) = (read(id, 600), read(id, 6_000));
+        let ((few, before), (many, after)) = (read(id, 100), read(id, 6_000));
         assert!(many >= few + 10, "{id}: {few} and {many} rows");
         (after - before) / (many - few)
     });
@@ -1707,63 +1707,4 @@ fn a_further_row_of_a_session_costs_the_same_in_any_session() {
         further[1] < 2 * further[0] + 100,
         "SQLite steps for a further row, in the small session and in the large: {further:?}"
     );
-}
-
-/// Not committed: what a bundle of tool calls costs.
-#[test]
-fn diagnostic_bundle_of_calls() {
-    const LONG: &str = "3e5f6a7b-0000-4000-8000-000000000008";
-    let d = test_daemon::start_with_sources_and_workers(
-        "first prompt",
-        &|home| session_with_calls(&home.join(".claude/projects/-p"), LONG, 4_000),
-        8_001,
-        2,
-    );
-    let mut out = String::new();
-    for (n, from) in [1, 3, 6, 12].into_iter().flat_map(|n| {
-        [
-            (n, format!("session:claude-code:{LONG}")),
-            (n, "outcome:ok since:2020-01-01".into()),
-        ]
-    }) {
-        let selection = format!("tool_calls where {from} | limit {n}");
-        for delivery in [
-            None,
-            Some(polylogue_model::read::ReadDelivery::Bundle),
-            Some(polylogue_model::read::ReadDelivery::Stream),
-        ] {
-            let limit = polylogue_store::read::limit::ReadLimit::new(
-                std::time::Duration::from_secs(60),
-                Default::default(),
-            );
-            match delivery {
-                None => {
-                    crate::test_daemon::Call::new("rows", json!({"selection": selection}))
-                        .within(&limit)
-                        .answer(&d.daemon);
-                }
-                Some(delivery) => {
-                    let mut request =
-                        polylogue_reading::ReadRequest::new(&selection, ReadOptions::default());
-                    request.delivery = delivery;
-                    request.format = polylogue_model::read::Format::Jsonl;
-                    let _ = crate::test_daemon::read_call(request)
-                        .within(&limit)
-                        .answer_with_events(&d.daemon);
-                }
-            }
-            out.push_str(&format!(
-                "{n} calls {from} {delivery:?}: {} steps\n",
-                limit.sqlite_steps()
-            ));
-        }
-    }
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open("/mnt/nvme-1tb/development/scratch/claude-1000/s/057782621361/scratchpad/h/bundle_steps.txt")
-        .unwrap()
-        .write_all(format!("{out}\n").as_bytes())
-        .unwrap();
 }
