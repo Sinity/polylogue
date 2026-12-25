@@ -57,6 +57,7 @@ CREATE TABLE stored_chain (
   waits             INTEGER NOT NULL GENERATED ALWAYS AS (parsed_to < seen_to) VIRTUAL,
   PRIMARY KEY (input, chain)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX stored_chain_unread ON stored_chain(input, chain) WHERE seen_to < stored;
 
 -- How many chains are alike in everything that decides how they are shown,
 -- with their bytes: some tens of rows whatever the archive's size.

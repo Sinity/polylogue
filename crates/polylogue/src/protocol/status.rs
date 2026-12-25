@@ -1,6 +1,5 @@
 //! Status answer types shared by discovery, transports and rendering.
 mod sources;
-pub mod time_left;
 
 pub use sources::{DriveRevisions, SourceCoverage, SourceWalks};
 
@@ -93,14 +92,21 @@ pub struct Headline {
     /// are no figures yet, or `up to date`.
     pub words: String,
     /// What needs attention, the first being `words` when the state is a
-    /// problem: the reply's degraded reasons and notes less the unfinished
-    /// work, which `missing` and `work` report with their progress.
+    /// problem: the reply's degraded reasons and notes. Work still to do is
+    /// no problem and is in `work`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub problems: Vec<String>,
     /// `status --line`: the headline's words, the running and waiting
     /// counts, and each measured subscription window by tool
     /// (`up to date · 2 running · 1 waiting 7m · claude-code 5h 61% 7d 20%`).
     pub line: String,
+}
+
+impl Answer {
+    /// What replies lack until the work in hand ends.
+    pub(crate) fn missing(&self) -> impl Iterator<Item = &polylogue_model::missing::Missing> {
+        self.work.iter().flat_map(|row| &row.missing)
+    }
 }
 
 impl Headline {
@@ -152,26 +158,12 @@ pub struct Answer {
     /// pending. A caller waiting for the daemon reads this and no other
     /// field.
     pub caught_up: bool,
-    /// Caught up but for commits made since a snapshot read moments ago.
-    /// Live sessions commit continuously, so the headline counts this as
-    /// up to date; `caught_up` does not.
-    #[serde(skip)]
-    pub(crate) caught_up_recently: bool,
     /// Evidence about the sources themselves, separate from stored archive totals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<SourceCoverage>,
-    /// The work the daemon has not finished, each item with its count and
-    /// time left; empty when caught up.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub missing: Vec<polylogue_model::missing::Missing>,
-    /// How long the pending work will take, computed by status: per kind
-    /// of work in the unit it is paid in, with a range from the spread of
-    /// the recent rate, and overall (the longest kind, since they run at
-    /// once). Absent when nothing is pending.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub time_left: Option<time_left::TimeLeft>,
-    /// The long work running now and what ended in the last minute: name,
-    /// unit, done of total, rate, time left, and the stages inside it.
+    /// The work in hand and what ended in the last minute: name, unit, done
+    /// of total, rate, time left, what replies lack until it ends, and the
+    /// stages inside it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<polylogue_store::activity::Stage>,
     /// Every stored file's state by origin, from the latest count.

@@ -358,45 +358,6 @@ impl WriterSender {
             crate::log!(warning, "writer: index start: the writer has stopped");
         }
     }
-
-    /// Stores finished stages' rates for later estimates (`stage_run`),
-    /// keeping the latest 20 of each stage. Sent without waiting.
-    pub fn record_stage_runs(&self, runs: Vec<crate::activity::StageRun>) {
-        if runs.is_empty() {
-            return;
-        }
-        if self
-            .index
-            .send(IndexWriterMessage::StageRuns(runs))
-            .is_err()
-        {
-            crate::log!(warning, "writer: stage runs: the writer has stopped");
-        }
-    }
-}
-
-/// Stores stage runs, keeping the latest 20 of each stage.
-pub(super) fn write_stage_runs(tx: &Connection, runs: &[crate::activity::StageRun]) -> Result<()> {
-    let mut insert = tx.prepare_cached(
-        "INSERT INTO stage_run(name, unit, done, seconds, ended_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-    )?;
-    for run in runs {
-        insert.execute(params![
-            run.name,
-            polylogue_model::StoredName::as_str(run.unit),
-            i64::try_from(run.done).unwrap_or(i64::MAX),
-            run.seconds,
-            run.ended_at
-        ])?;
-    }
-    drop(insert);
-    tx.execute(
-        "DELETE FROM stage_run WHERE id IN (
-             SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY name ORDER BY ended_at DESC, id DESC) AS n
-                             FROM stage_run) WHERE n > 20)",
-        [],
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]

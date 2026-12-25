@@ -1091,7 +1091,8 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         call.invocation.allows_model_calls(),
         |identity, near| {
             let mut ask = QueryRequest::new(&text, call.context()?).ranked(identity, near);
-            if pick {
+            // Kept rows hold the columns that were asked for.
+            if capture {
                 ask.fields = &rows.fields;
             }
             accept_selection(&reader, &ask, history, usage)
@@ -1247,12 +1248,17 @@ impl Stream<'_> {
             let marks = super::follow::run(call, self.context, &target, None, self.output)?;
             return Ok(Answer::ok(StepAnswer::Followed(Box::new(marks))).into());
         }
-        let answer = verbs::read::stream(
-            verbs::read::request(read.clone(), selection)?,
-            call,
-            self.context,
-            self.output,
-        )?;
+        let answer = match verbs::study::selected(selection) {
+            Some(study) => {
+                verbs::study::stream(read.clone(), study, call, self.context, self.output)?
+            }
+            None => verbs::read::stream(
+                verbs::read::request(read.clone(), selection)?,
+                call,
+                self.context,
+                self.output,
+            )?,
+        };
         Ok(answer
             .map(|complete| StepAnswer::Streamed(Box::new(complete)))
             .into())

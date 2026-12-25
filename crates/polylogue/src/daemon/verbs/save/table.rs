@@ -76,7 +76,12 @@ impl Table {
             .input
             .iter()
             .map(|input| {
-                let reference = Reference::parse(input).map_err(bad)?;
+                let mut reference = Reference::parse(input).map_err(bad)?;
+                // The name goes to a newer result later; the table was made
+                // from this one.
+                if let Reference::Result { id, row: None } = &mut reference {
+                    *id = reader.saved_result_id(id)?;
+                }
                 if matches!(
                     reference,
                     Reference::Result { row: None, .. }
@@ -187,6 +192,9 @@ impl Table {
             "shape": shape,
             "columns": self.columns,
             "rows": self.rows,
+            "output_metadata": {"basis": {
+                format!("program {}", self.origin.program.name): self.origin.program.blake3,
+            }},
         });
         if let Some(ids) = identities {
             body["identities"] = json!(ids);

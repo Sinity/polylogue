@@ -367,7 +367,7 @@ fn a_zstd_append_and_its_observation_survive_interruption_together() {
             let facts = FileFacts::of(&std::fs::metadata(&path).unwrap());
             let work = e
                 .capture
-                .compare_file(&found, facts, false, &mut Report::default())
+                .compare_file(&found, facts, false, false, &mut Report::default())
                 .unwrap()
                 .expect("the append is seen");
             fault::arm(point, "", Action::Fail, 0, 1);
@@ -1163,7 +1163,7 @@ fn a_rollout_that_moved_while_it_was_read_is_looked_at_again() {
     let mut pass = Report::default();
     let first = engine
         .capture
-        .compare_file(&moving, facts, false, &mut pass)
+        .compare_file(&moving, facts, false, false, &mut pass)
         .unwrap()
         .expect("a new rollout is captured");
     // Invalidate the compared sample without a size increase: the changed

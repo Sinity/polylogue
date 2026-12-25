@@ -216,14 +216,39 @@ impl Compiler<'_> {
             Unit::Sessions => {
                 // Each selected session's best message across its logical session.
                 let sessions = format!("n{}", self.next_number());
+                let distinct = format!("SELECT DISTINCT {}.pk AS pk FROM {selected}", a.s);
+                // A page takes a session only while its score is above every
+                // text left out, so its best text is among those given.
+                let showing = fields::sessions_showing("{texts}");
+                let prefix = ranking::SimilarPrefix {
+                    cte: Some((
+                        self.ctes.len(),
+                        format!(
+                            "{sessions} AS MATERIALIZED (SELECT DISTINCT held.pk AS p, held.s AS s \
+                             FROM (SELECT up.pk AS pk, max(pl_similarity(xt.hash)) AS s \
+                             FROM ({showing}) up JOIN text xt ON xt.id = up.text_id GROUP BY up.pk) held \
+                             CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh})",
+                            a.s
+                        ),
+                    )),
+                    selected_texts: format!(
+                        "SELECT DISTINCT held.text_id FROM ({showing}) held \
+                         CROSS JOIN {base} WHERE {}.pk = held.pk AND {wh}",
+                        a.s
+                    ),
+                    // One session shows the texts of all its messages.
+                    selected: format!(
+                        "SELECT 1 FROM ({distinct}) xs CROSS JOIN message sm WHERE sm.session_pk IN ({})",
+                        fields::descendants("xs")
+                    ),
+                    holds: format!("{}.pk IN (SELECT p FROM {sessions})", a.s),
+                };
                 self.ctes.push(format!(
-                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s \
-                     FROM (SELECT DISTINCT {}.pk AS pk FROM {selected}) xs)",
+                    "{sessions} AS MATERIALIZED (SELECT xs.pk AS p, {} AS s FROM ({distinct}) xs)",
                     best(&format!(
                         "IN (SELECT xm.pk FROM message xm WHERE xm.session_pk IN ({}))",
                         fields::descendants("xs")
                     )),
-                    a.s
                 ));
                 (
                     "-near_s.s".to_owned(),
@@ -231,7 +256,7 @@ impl Compiler<'_> {
                         "LEFT JOIN {sessions} near_s ON near_s.p = {}.pk",
                         a.s
                     )),
-                    None,
+                    Some(prefix),
                 )
             }
             Unit::Messages => {
@@ -1168,15 +1193,38 @@ pub(crate) fn annotation_about(
             message: error.to_string(),
             position: x.span.start,
         })?;
-    let p = c.text_param(&reference.to_string());
+    let p = stored_form(c, &reference);
     Ok(format!(
         "EXISTS(SELECT 1 FROM authored.annotation_link nt WHERE nt.annotation={r}.id AND nt.role='about' AND nt.ref={p})",
         r = x.row()
     ))
 }
 
-/// The value as a stored reference is written: a study by its root, since a
-/// link outlives the study's name.
+/// `reference` in SQL as a link stores it: a study by its root and a saved
+/// result by its ID, since a link outlives their names.
+fn stored_form(c: &mut Compiler<'_>, reference: &polylogue_model::Reference) -> String {
+    let text = c.text_param(&reference.to_string());
+    match reference {
+        polylogue_model::Reference::Study(study) => {
+            let name = c.text_param(&study.root);
+            format!(
+                "coalesce((SELECT pl_reference('study',st.root) FROM authored.annotation st \
+                 JOIN authored.revision_standing sts ON sts.kind='annotation' AND sts.id=st.id AND sts.state='current' \
+                 WHERE st.kind='study' AND st.key={name} LIMIT 1),{text})"
+            )
+        }
+        polylogue_model::Reference::Result { id, row: None } => {
+            let name = c.text_param(id);
+            format!(
+                "coalesce((SELECT 'result:'||kept.id FROM authored.saved_result kept \
+                 WHERE kept.name={name} ORDER BY kept.ran_at DESC,kept.id DESC LIMIT 1),{text})"
+            )
+        }
+        _ => text,
+    }
+}
+
+/// The value's reference, and [`stored_form`] of it.
 fn stored_reference(
     c: &mut Compiler<'_>,
     x: &Call<'_, '_, '_>,
@@ -1184,19 +1232,8 @@ fn stored_reference(
     let input = x.value()?;
     let reference = polylogue_model::Reference::parse(&input)
         .map_err(|error| x.bad(input.clone(), error.to_string()))?;
-    if let polylogue_model::Reference::Study(study) = &reference {
-        let name = c.text_param(&study.root);
-        return Ok((
-            reference,
-            format!(
-                "coalesce((SELECT pl_reference('study',st.root) FROM authored.annotation st \
-                 JOIN authored.revision_standing sts ON sts.kind='annotation' AND sts.id=st.id AND sts.state='current' \
-                 WHERE st.kind='study' AND st.key={name} LIMIT 1),'study:'||{name})"
-            ),
-        ));
-    }
-    let text = c.text_param(&reference.to_string());
-    Ok((reference, text))
+    let stored = stored_form(c, &reference);
+    Ok((reference, stored))
 }
 
 /// `scope:study:NAME`: the record belongs to the study, or to any other
@@ -1326,7 +1363,7 @@ pub(crate) fn links_to(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Str
     for value in x.values() {
         let reference = polylogue_model::Reference::parse(&value)
             .map_err(|error| x.bad(value.clone(), error.to_string()))?;
-        let p = c.text_param(&reference.to_string());
+        let p = stored_form(c, &reference);
         // A root names its record's revisions too; any other reference only itself.
         let names = match &reference {
             polylogue_model::Reference::Annotation(root)

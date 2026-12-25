@@ -21,8 +21,6 @@ use std::path::Path;
 const SKIPPED_TABLES: &[&str] = &[
     // The index's own identity, secrets and commit positions.
     "meta",
-    // Durations of the run.
-    "stage_run",
     // Saved fold states sit where each summary run ended; the summaries they
     // produce are compared.
     "summary_resume",

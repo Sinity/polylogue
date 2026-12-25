@@ -139,7 +139,7 @@ pub(crate) fn terminal() -> bool {
 }
 /// `--program FILE` of an outside table: the daemon gets the file's name and
 /// the hash of its content, never the file.
-fn name_programs(parsed: &mut Line) -> io::Result<()> {
+pub(crate) fn name_programs(parsed: &mut Line) -> io::Result<()> {
     let steps = &mut parsed.request.arguments.steps;
     for (step, written) in steps.iter_mut().zip(&mut parsed.written) {
         let Step::Save(save) = step else { continue };
@@ -912,6 +912,18 @@ pub(crate) fn output(
                             StepAnswer::Streamed(_) | StepAnswer::Followed(_) => Ok(()),
                             StepAnswer::Attachment(page) => text_output(
                                 &crate::print::json(page, super::style(client.output)),
+                                to,
+                                client,
+                            )
+                            .map(drop),
+                            // The rows to answer are what was asked for, not a report of a write.
+                            sheet @ StepAnswer::Sheet(_) => text_output(
+                                &crate::print::step_reply(
+                                    sheet,
+                                    &report.verb,
+                                    super::style(client.output),
+                                    command_surface::Via::Cli,
+                                ),
                                 to,
                                 client,
                             )

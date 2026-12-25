@@ -1062,8 +1062,11 @@ impl Reader<'_> {
     ) -> Result<(), E> {
         let scope = self.scope_token();
         scope.check()?;
-        let (projection, params) = super::compile::native_projection(unit, paths, columns, options)
-            .map_err(StoreError::from)?;
+        let conn = self.conn()?;
+        let asked = crate::annotations::fields::named_in(conn, &paths.join(" "))?;
+        let (projection, params) =
+            super::compile::native_projection(unit, paths, columns, options, asked)
+                .map_err(StoreError::from)?;
         let mut values = values(&params);
         self.with_clock(&options.clock, || {
             for (ordinal, reference) in references.iter().enumerate() {

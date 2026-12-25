@@ -5,33 +5,25 @@
 use crate::protocol::status::{Answer, Headline, HeadlineState};
 use command_surface::Outcome;
 use polylogue_model::missing::{Missing, MissingKind, stages, time_left};
+use polylogue_store::activity::Stage;
 
-/// `status`'s missing work as a reply says it: folded across origins, and
-/// into the fill's one item while the index is filled from empty. The
-/// reply's typed `missing` keeps the items by origin.
-pub(super) fn said_missing(status: &Answer) -> Vec<Missing> {
-    let filling =
-        filling(status).then(|| crate::daemon::service::state::walk_reached(&status.work));
-    polylogue_model::missing::folded(status.missing.clone(), filling)
-}
+const NO_TIME: &str = "not enough yet to say how long";
 
-/// Whether the headline says the daemon is up to date: caught up, or
-/// caught up but for commits made since a snapshot read moments ago, as
-/// live sessions keep making.
+/// Whether the daemon has nothing in hand and no reply lacks anything. The
+/// figures can be a few seconds older than the last commit
+/// ([`super::REFRESH_GAP`]); `caught_up` says whether they are not.
 fn up_to_date(status: &Answer) -> bool {
-    status.caught_up || status.caught_up_recently
+    super::at_rest(&status.loop_status) && status.missing().next().is_none()
 }
 
-/// Whether the index is being filled from empty, as `status` shows it:
-/// the index records why it started empty until the fill ends. The record
-/// is removed without a commit status follows, so a snapshot read before
-/// can still hold it; a status up to date has no fill running.
-fn filling(status: &Answer) -> bool {
-    !up_to_date(status)
-        && status
-            .store
-            .as_ref()
-            .is_some_and(|store| store.index_start.is_some())
+/// The time left of all of `rows`, which run at once: the longest, soonest
+/// bound against soonest and latest against latest. None when one of them has
+/// none.
+fn longest<'a>(mut rows: impl Iterator<Item = &'a Stage>) -> Option<[u64; 2]> {
+    rows.try_fold([0, 0], |[soonest, latest], row| {
+        row.left_seconds
+            .map(|[s, l]| [soonest.max(s), latest.max(l)])
+    })
 }
 
 /// The headline of a reply before its reasons are known; [`set`] replaces
@@ -58,24 +50,17 @@ pub(super) fn set(answer: &mut command_surface::Answer<Answer>, now_ms: i64) {
 }
 
 /// The headline of `status`, whose degraded reasons and notes are
-/// `reasons`. The unfinished work among them is said by `missing` with its
-/// progress, and a reply without figures says so itself; what is left is
-/// what needs attention.
+/// `reasons`. A reply without figures says so itself; what is left is what
+/// needs attention.
 pub(crate) fn of(
     status: &Answer,
     reasons: impl IntoIterator<Item = String>,
     now_ms: i64,
 ) -> Headline {
-    let said: Vec<String> = status
-        .missing
-        .iter()
-        .chain(&said_missing(status))
-        .map(Missing::sentence)
-        .collect();
     let figures = status.figures_from.words();
     let problems: Vec<String> = reasons
         .into_iter()
-        .filter(|problem| !said.contains(problem) && Some(problem.as_str()) != figures)
+        .filter(|problem| Some(problem.as_str()) != figures)
         .collect();
     let (state, words) = state(status, &problems);
     let mut headline = Headline {
@@ -131,30 +116,14 @@ fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
     if let Some(first) = problems.first() {
         return (HeadlineState::Problem, first.clone());
     }
-    let gaps: Vec<&Missing> = status.missing.iter().collect();
+    let gaps: Vec<&Missing> = status.missing().collect();
     if !gaps.is_empty() {
-        let mut words = working_words(status, &gaps);
-        // Status's own estimate, the longest kind since they run at
-        // once; without one, the longest stage.
-        match &status.time_left {
-            Some(left) => words.push_str(&format!(
-                " · {}",
-                if left.left_seconds.is_some() {
-                    left.words.as_str()
-                } else {
-                    "not enough yet to say how long"
-                }
-            )),
-            None => {
-                if let Some(latest) = gaps.iter().try_fold([0, 0], |[soonest, latest], gap| {
-                    gap.left_seconds
-                        .map(|[s, l]| [soonest.max(s), latest.max(l)])
-                }) {
-                    words.push_str(&format!(" · {}", time_left(latest)));
-                }
-            }
-        }
-        return (HeadlineState::Working, words);
+        let lacking = status.work.iter().filter(|row| !row.missing.is_empty());
+        let left = longest(lacking).map_or_else(|| NO_TIME.to_owned(), time_left);
+        return (
+            HeadlineState::Working,
+            format!("{} · {left}", working_words(status, &gaps)),
+        );
     }
     if !up_to_date(status) {
         return (
@@ -202,40 +171,39 @@ fn needs_hands(status: &Answer) -> Vec<String> {
 /// before that in files, once this run has counted them; before that in
 /// messages indexed so far.
 fn rebuilding_words(status: &Answer) -> Option<String> {
-    use crate::protocol::status::time_left::WorkKind;
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
-    if !filling(status) {
-        return None;
-    }
-    let store = status.store.as_ref()?;
+    // The record of why the index started empty is removed without a commit
+    // status follows: with nothing left to do no fill is running.
+    let store = status.store.as_ref().filter(|_| !up_to_date(status))?;
     let doing = match store.index_start.as_ref()? {
         IndexStart::NoIndex => "building the index",
         _ => "rebuilding the index",
     };
-    let kinds = status
-        .time_left
-        .as_ref()
-        .map_or(&[][..], |left| left.kinds.as_slice());
+    let row = |name: &str| {
+        let mut rows = status.work.iter();
+        rows.find(|row| row.name == name && row.ended.is_none())
+    };
+    // Counted in messages, not in the files of its stage.
+    let parsing = row(stages::PARSING).filter(|row| row.estimated);
     let files_left: u64 = status
-        .missing
-        .iter()
+        .missing()
         .filter(|m| {
             matches!(
                 m.kind,
-                MissingKind::FilesNotRead | MissingKind::NewLinesNotRead
+                MissingKind::IndexBuilding
+                    | MissingKind::FilesNotRead
+                    | MissingKind::NewLinesNotRead
             )
         })
         .filter_map(|m| m.count)
         .sum();
     let progress = match (
-        kinds
-            .iter()
-            .find(|kind| kind.kind == WorkKind::Parsing && kind.pending > 0 && !kind.at_least),
+        parsing.and_then(|row| Some(row.total? - row.done)),
         status.files.as_ref().filter(|files| !files.counting),
     ) {
-        (Some(parsing), _) => {
-            let total = store.messages + parsing.pending;
+        (Some(pending), _) if pending > 0 => {
+            let total = store.messages + pending;
             format!(
                 "{} of about {} messages ({})",
                 thousands(store.messages),
@@ -243,7 +211,7 @@ fn rebuilding_words(status: &Answer) -> Option<String> {
                 share(store.messages, total)
             )
         }
-        (None, Some(files)) if files_left > 0 => {
+        (_, Some(files)) if files_left > 0 => {
             let parsed = files.total(polylogue_store::read::FileState::Read);
             format!(
                 "{} of {} files parsed",
@@ -253,23 +221,14 @@ fn rebuilding_words(status: &Answer) -> Option<String> {
         }
         _ => format!("{} messages so far", thousands(store.messages)),
     };
-    let left = |kind| {
-        kinds
-            .iter()
-            .find(|k| k.kind == kind)
-            .map(|k| k.left_seconds)
-    };
     // A hook queue without an estimate does not hide the conversations'.
-    let hooks = left(WorkKind::ParsingHooks).flatten();
-    let left = match left(WorkKind::Parsing) {
-        Some(parsing) => parsing.map(|[soonest, latest]| {
-            hooks.map_or([soonest, latest], |[s, l]| [soonest.max(s), latest.max(l)])
-        }),
-        None => hooks,
-    };
+    let hooks = row(stages::PARSING_HOOKS).filter(|row| row.left_seconds.is_some());
+    let left = parsing
+        .or(hooks)
+        .and_then(|_| longest(parsing.into_iter().chain(hooks)));
     Some(format!(
         "{doing}: {progress} · {}",
-        left.map_or_else(|| "not enough yet to say how long".to_owned(), time_left)
+        left.map_or_else(|| NO_TIME.to_owned(), time_left)
     ))
 }
 
@@ -322,6 +281,11 @@ fn working_words(status: &Answer, gaps: &[&Missing]) -> String {
     "catching up".into()
 }
 
+/// From this age on a quota reading says when it was taken. A tool at work
+/// reports its use with every response, so an older one is of a time
+/// before a pause, and the use may have been reset since.
+const QUOTA_IS_OLD_MS: u64 = 3_600_000;
+
 /// The one-line form: `first`, the running and waiting counts, and each
 /// measured subscription window, grouped by tool. A window not measured is
 /// left out; the reply's `quota` says why.
@@ -333,10 +297,20 @@ fn line(status: &Answer, first: String, now_ms: i64) -> String {
     }
     let mut tools: Vec<(&str, Vec<String>)> = Vec::new();
     for window in &status.quota {
-        let CurrentUse::Measured { used_percent, .. } = window.state else {
+        let CurrentUse::Measured {
+            used_percent,
+            measured_at,
+            ..
+        } = window.state
+        else {
             continue;
         };
-        let used = format!("{} {used_percent:.0}%", window_name(window.window_minutes));
+        let mut used = format!("{} {used_percent:.0}%", window_name(window.window_minutes));
+        let age = u64::try_from(now_ms.saturating_sub(measured_at.unix_ms())).unwrap_or(0);
+        if age >= QUOTA_IS_OLD_MS {
+            let age = polylogue_render::duration(age, polylogue_render::DurationUnit::Minute);
+            used.push_str(&format!(" ({age} ago)"));
+        }
         match tools.iter_mut().find(|(tool, _)| *tool == window.tool) {
             Some((_, windows)) => windows.push(used),
             None => tools.push((&window.tool, vec![used])),

@@ -253,6 +253,10 @@ CREATE INDEX message_parent ON message(session_pk, parent_id) WHERE duplicate_of
 CREATE INDEX message_time ON message(at, session_order, id);
 CREATE INDEX message_period ON message(at_until - at) WHERE at_until IS NOT NULL;
 CREATE INDEX message_copy ON message(copy_of, session_pk) WHERE copy_of IS NOT NULL;
+-- What was said to an agent, few messages of a session: where its orders
+-- (query/orders.rs) begin and end.
+CREATE INDEX message_told ON message(session_pk, session_order)
+  WHERE role='user' AND written_by IN ('human','model') AND duplicate_of IS NULL;
 CREATE INDEX message_marked ON message(session_pk) WHERE on_active_path IS NOT NULL OR duplicate_of IS NOT NULL;
 
 -- The selected prose containing a marker, ordered by its source coordinates.

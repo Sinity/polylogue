@@ -4,37 +4,10 @@ use super::*;
 fn units_keep_their_status_words() {
     assert_eq!(
         Unit::ALL.map(Unit::word),
-        ["files", "bytes", "sessions", "texts", "records", "indexes"]
+        [
+            "files", "bytes", "sessions", "texts", "messages", "records", "indexes"
+        ]
     );
-}
-
-#[test]
-fn earlier_runs_estimate_a_stage_without_a_recent_rate() {
-    let run = |seconds: f64, ended_at| StageRun {
-        name: "computing session details".into(),
-        unit: Unit::Sessions,
-        done: 1_000,
-        seconds,
-        ended_at,
-    };
-    // Two runs within a fifth of each other: one figure, the median.
-    let close = [run(100., 1), run(110., 2)];
-    assert_eq!(
-        earlier_estimate("computing session details", &close, Some(500)),
-        Some([55, 55])
-    );
-    // Apart: the range of their rates applied to what is left.
-    let apart = [run(100., 1), run(300., 2)];
-    assert_eq!(
-        earlier_estimate("computing session details", &apart, Some(500)),
-        Some([50, 150])
-    );
-    // A stage to come takes their durations.
-    assert_eq!(
-        earlier_estimate("computing session details", &apart, None),
-        Some([100, 300])
-    );
-    assert_eq!(earlier_estimate("filling search", &apart, Some(500)), None);
 }
 
 #[test]
@@ -62,9 +35,4 @@ fn a_handle_reports_its_children_and_the_ones_to_come() {
     );
     child.finish();
     stage.finish();
-    let runs = take_finished_runs();
-    assert!(
-        runs.iter()
-            .any(|run| run.name == "opening the index" && run.done == 4)
-    );
 }

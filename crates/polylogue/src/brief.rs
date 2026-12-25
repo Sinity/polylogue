@@ -324,8 +324,15 @@ pub fn prepare(
             }
             if !unresolved.is_empty() {
                 prepared.left_out.extend(unresolved.iter().cloned());
-                if prepared.empty {
-                    prepared.text = match unresolved.as_slice() {
+                // A bare run of hexadecimal digits is as often a commit or
+                // a task as a session, so one that names no session says
+                // nothing; a full reference was meant as one.
+                let named: Vec<_> = unresolved
+                    .iter()
+                    .filter(|left| !polylogue_query::defaults::id_shaped(&left.item))
+                    .collect();
+                if prepared.empty && !named.is_empty() {
+                    prepared.text = match named.as_slice() {
                         [only] => escape(&only.reason),
                         _ => "The pasted references did not name unique sessions in the archive."
                             .into(),

@@ -62,6 +62,12 @@ fn sheet(
     *sheet
 }
 
+/// Answers as the lines `fill` takes.
+fn lines(answers: Value) -> String {
+    let answers = answers.as_array().unwrap().iter();
+    answers.map(|answer| format!("{answer}\n")).collect()
+}
+
 fn answer(session: &str, value: &str) -> Value {
     json!({"target":format!("session:claude-code:{session}"),"field":"work/done","value":value})
 }
@@ -95,13 +101,13 @@ fn two_agents_differ_and_the_operator_settles_it() {
         &d,
         agent("codex"),
         "fill",
-        json!({"steps":[{"verb":"fill","answers":[
+        json!({"steps":[{"verb":"fill","lines":lines(json!([
             answer("s1", "yes"),
             answer("s2", "perhaps"),
             {"target":"message:claude-code:u1","field":"work/done","value":"yes"},
             {"target":"session:claude-code:s2","field":"work/other","value":"yes"},
             {"target":"session:claude-code:s2","field":"work/done"},
-        ]}]}),
+        ]))}]}),
     )
     else {
         panic!("expected answers")
@@ -123,6 +129,11 @@ fn two_agents_differ_and_the_operator_settles_it() {
     let theirs = sheet(&d, agent("claude-code"), "theirs", json!({}));
     assert_eq!(theirs.left, 2, "each author answers for themselves");
     assert!(theirs.rows.iter().all(|row| row.answers.is_empty()));
+    let material = serde_json::to_string(&theirs).unwrap();
+    assert!(
+        !material.contains("work/done=") && !material.contains("codex:"),
+        "{material}"
+    );
     let shown = sheet(
         &d,
         agent("claude-code"),
@@ -132,12 +143,11 @@ fn two_agents_differ_and_the_operator_settles_it() {
     let shown: Vec<_> = shown.rows.iter().flat_map(|row| &row.answers).collect();
     assert_eq!(shown.len(), 1);
 
-    let lines = [answer("s1", "no"), answer("s2", "no")].map(|line| line.to_string());
     by(
         &d,
         agent("claude-code"),
         "fill-lines",
-        json!({"steps":[{"verb":"fill","answers":lines.join("\n")}]}),
+        json!({"steps":[{"verb":"fill","lines":lines(json!([answer("s1", "no"), answer("s2", "no")]))}]}),
     );
     assert_eq!(
         ids(&d, "sessions where work/done.why:disagree"),
@@ -181,7 +191,7 @@ fn new_words_say_whether_earlier_answers_still_count() {
         &d,
         agent("codex"),
         "fill",
-        json!({"steps":[{"verb":"fill","answers":[answer("s1","yes")]}]}),
+        json!({"steps":[{"verb":"fill","lines":lines(json!([answer("s1","yes")]))}]}),
     );
     let silent = define(&d, "silent", json!({"instruction":"Is the work finished?"}));
     let refused = crate::test_answers::refusal(silent);
@@ -249,5 +259,189 @@ fn a_saved_query_keeps_the_field_it_was_written_over() {
     assert!(
         refused.message.contains("save the query again"),
         "{refused:?}"
+    );
+}
+
+/// One session of one priced response, as its log holds it.
+fn priced(session: &str) -> String {
+    let mut record: Value = serde_json::from_str(
+        polylogue_testkit::claude_assistant(&format!("{session}-reply"), session, "done").trim(),
+    )
+    .unwrap();
+    record["message"]["model"] = json!("synthetic-price");
+    record["message"]["usage"] = json!({"input_tokens": 10, "output_tokens": 2});
+    format!("{record}\n")
+}
+
+fn save_costs(d: &TestDaemon, id: &str) -> String {
+    let saved = &steps(
+        d,
+        id,
+        json!({"selection":"sessions where model:synthetic-price | sort by id",
+               "fields":["id","cost","work/done"],"steps":[{"verb":"save"}],"all":true}),
+    )[0];
+    saved["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{saved}"))
+        .to_owned()
+}
+
+#[test]
+fn two_kept_results_name_the_new_row_the_changed_answer_and_the_new_price() {
+    let write = |home: &std::path::Path, session: &str| {
+        let file = home.join(format!(".claude/projects/-p/{session}.jsonl"));
+        std::fs::write(file, priced(session)).unwrap();
+    };
+    let price = |config: &mut crate::config::Config, input: u64| {
+        let rows = json!({"synthetic-price": {"input": input, "output": 2}});
+        config.prices = Ok(std::sync::Arc::new(
+            polylogue_model::Catalog::builtin()
+                .with_overrides(serde_json::from_value(rows).unwrap()),
+        ));
+    };
+    let mut d = test_daemon::start_with_sources_and_workers(
+        "first prompt",
+        &|home| ["p1", "p2"].iter().for_each(|session| write(home, session)),
+        2,
+        2,
+    );
+    d.restart_deployed(|| {}, |config| price(config, 1));
+    asked(&d);
+    let fill = |d: &TestDaemon, id: &str, answers: Value| {
+        by(
+            d,
+            agent("codex"),
+            id,
+            json!({"steps":[{"verb":"fill","lines":lines(answers)}]}),
+        )
+    };
+    fill(
+        &d,
+        "fill",
+        json!([answer("p1", "yes"), answer("p2", "yes")]),
+    );
+    let before = save_costs(&d, "before");
+    let kept = crate::test_answers::ok(line(
+        &d,
+        "chosen",
+        json!({"selection": before, "fields": ["work/done"]}),
+    ));
+    assert_eq!(
+        kept["reply"]["rows"],
+        json!([{"work/done":"yes"}, {"work/done":"yes"}]),
+        "a kept result has the columns its listing had and shows those asked for"
+    );
+    let same = save_costs(&d, "same");
+    let compared = |d: &TestDaemon, after: &str, before: &str| {
+        let answer = line(
+            d,
+            &format!("{after}-{before}"),
+            json!({"selection": format!("{after} | diff ({before})")}),
+        );
+        let text = format!("{answer:?}");
+        let rows: Vec<Value> = match answer.outcome {
+            command_surface::Outcome::Ok(value) => {
+                value["reply"]["rows"].as_array().unwrap().clone()
+            }
+            command_surface::Outcome::Empty(_) => Vec::new(),
+            other => panic!("{other:?}"),
+        };
+        (rows, text)
+    };
+    let (rows, text) = compared(&d, &same, &before);
+    assert!(rows.is_empty(), "{rows:?}");
+    assert!(
+        text.contains("the same prices, wordings and derivations"),
+        "{text}"
+    );
+
+    // One answer changes, and nothing else.
+    fill(&d, "again", json!([answer("p2", "no")]));
+    let answered = save_costs(&d, "answered");
+    let (rows, _) = compared(&d, &answered, &before);
+    let changes = |rows: &[Value]| -> Vec<Value> {
+        rows.iter()
+            .map(|row| json!([row["id"], row["change"], row["changed_fields"]]))
+            .collect()
+    };
+    assert_eq!(
+        changes(&rows),
+        [json!(["claude-code:p2", "changed", "work/done"])],
+        "{rows:?}"
+    );
+
+    // One session is new, and the price is another.
+    let home = d.home.clone();
+    d.restart_deployed(|| write(&home, "p3"), |config| price(config, 3));
+    d.wait_for(|status| status["store"]["messages"].as_u64() == Some(4));
+    let after = save_costs(&d, "after");
+    let (rows, text) = compared(&d, &after, &answered);
+    assert_eq!(
+        changes(&rows),
+        [
+            json!(["claude-code:p1", "changed", "cost"]),
+            json!(["claude-code:p2", "changed", "cost"]),
+            json!(["claude-code:p3", "joined", null]),
+        ],
+        "{rows:?}"
+    );
+    assert!(
+        text.contains("computed under different: prices\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn kept_groups_are_compared_by_what_names_them() {
+    let d = two_sessions();
+    asked(&d);
+    let fill = |id: &str, answers: Value| {
+        by(
+            &d,
+            agent("codex"),
+            id,
+            json!({"steps":[{"verb":"fill","lines":lines(answers)}]}),
+        )
+    };
+    let save = |id: &str| {
+        let saved = &steps(
+            &d,
+            id,
+            json!({"selection":"sessions | group by work/done | count","steps":[{"verb":"save"}],"all":true}),
+        )[0];
+        saved["outcome"]["reply"]["reply"]["saved_rows"]["result"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{saved}"))
+            .to_owned()
+    };
+    fill("fill", json!([answer("s1", "yes")]));
+    let before = save("before");
+    fill("more", json!([answer("s2", "yes")]));
+    let after = save("after");
+    let listed = crate::test_answers::ok(line(
+        &d,
+        "compare",
+        json!({"selection": format!("{after} | diff ({before})")}),
+    ));
+    let changes: Vec<Value> = listed["reply"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            json!([
+                row["work/done"],
+                row["count"],
+                row["change"],
+                row["changed_fields"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            json!(["yes", 2, "changed", "count"]),
+            json!([null, 1, "left", null])
+        ],
+        "{listed}"
     );
 }

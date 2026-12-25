@@ -46,6 +46,16 @@ fn current(conn: &Connection, name: &str) -> Result<Option<Field>> {
     }
 }
 
+/// The current wording of `name`, by the hash of its definition.
+pub(crate) fn wording(conn: &Connection, name: &str) -> Result<Option<String>> {
+    current(conn, name)?
+        .map(|field| {
+            let text = serde_json::to_vec(&field)?;
+            Ok(polylogue_model::BlobHash::of(&text).to_string())
+        })
+        .transpose()
+}
+
 /// What a query has to know of the field `name`.
 pub(crate) fn shape(conn: &Connection, name: &str) -> Result<Option<Shape>> {
     Ok(current(conn, name)?.as_ref().map(Shape::from))

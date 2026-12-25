@@ -6,7 +6,7 @@ use super::lines::write_checked;
 use super::*;
 use crate::daemon::verbs::{LineSubject, read};
 use crate::protocol::line::{OtherAnswer, Sheet as SheetAnswer, SheetField, SheetRow};
-use crate::protocol::steps::{Answers, FieldStep, FillStep, ReadStep, SetStep, SheetStep};
+use crate::protocol::steps::{FieldStep, FillStep, ReadStep, SetStep, SheetStep};
 use polylogue_model::annotation::fields::Field as Definition;
 
 fn answer(
@@ -147,23 +147,18 @@ fn statement(
 fn answers(step: &FillStep, call: &Call<'_>) -> Result<Vec<super::lines::Read>, Failure> {
     let reader = call.reader()?;
     let read = |line: serde_json::Result<AnswerLine>| {
-        line.map_err(|error| error.to_string())
-            .and_then(|line| statement(line, &reader))
+        super::lines::Input::Statement(
+            line.map_err(|error| error.to_string())
+                .and_then(|line| statement(line, &reader)),
+        )
     };
-    Ok(match &step.answers {
-        Answers::Lines(text) => text
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(index, line)| (index + 1, read(serde_json::from_str(line))))
-            .collect(),
-        Answers::One(answer) => vec![(1, read(serde_json::from_value(answer.clone().into())))],
-        Answers::Each(answers) => answers
-            .iter()
-            .enumerate()
-            .map(|(index, answer)| (index + 1, read(serde_json::from_value(answer.clone()))))
-            .collect(),
-    })
+    Ok(step
+        .lines
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| (index + 1, read(serde_json::from_str(line))))
+        .collect())
 }
 
 impl Verb for Fill {
@@ -362,28 +357,38 @@ impl Verb for Sheet {
         if chosen.is_empty() {
             return Ok(command_surface::Answer::empty(StepAnswer::Sheet(Box::new(sheet))).into());
         }
+        // What others said of a row, in fields or notes, would steer the answer.
         let material = ReadStep {
             options: polylogue_model::read::ReadOptions {
                 view: step.view.unwrap_or_default(),
+                hide: vec!["annotations".into()],
                 ..Default::default()
             },
             ..Default::default()
         };
-        let handed_out = Selection {
-            given: LineSubject::References(chosen.clone()),
-            resolved: Some(chosen),
-            query: None,
-            retained: None,
-        };
-        let done = <read::Read as Verb>::run(material, &handed_out, call)?;
-        Ok(done
-            .answer
-            .map(|reading| {
+        // Answers are asked for only of rows that the page holds.
+        loop {
+            let handed_out = Selection {
+                given: LineSubject::References(chosen.clone()),
+                resolved: Some(chosen.clone()),
+                query: None,
+                retained: None,
+            };
+            let done = <read::Read as Verb>::run(material.clone(), &handed_out, call)?;
+            let mut goes_on = false;
+            let answer = done.answer.map(|reading| {
                 if let StepAnswer::Read(page) = reading {
+                    goes_on = page.document.footer.next.is_some();
                     sheet.reading = Some(page);
                 }
-                StepAnswer::Sheet(Box::new(sheet))
-            })
-            .into())
+            });
+            if goes_on && chosen.len() > 1 {
+                let fewer = chosen.len() * 2 / 3;
+                chosen.truncate(fewer);
+                sheet.rows.truncate(fewer);
+                continue;
+            }
+            return Ok(answer.map(|()| StepAnswer::Sheet(Box::new(sheet))).into());
+        }
     }
 }

@@ -274,12 +274,21 @@ pub(super) fn wait_status(
 /// ([`polylogue_testkit::daemon::caught_up`]): the status once the daemon
 /// has caught up, after the change numbered `after` when one is given.
 fn caught_up_status(env: &crate::Fixture, after: Option<u64>) -> serde_json::Value {
-    let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, after)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(
-        status["caught_up"], true,
-        "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
-    );
+    let until = Instant::now() + READY_DEADLINE;
+    let mut since = after;
+    let status = loop {
+        let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, since)
+            .unwrap_or_else(|error| panic!("{error}"));
+        // The wait also ends over lines written after it began.
+        if status["caught_up"] == true {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
+        );
+        since = status["changes"].as_u64();
+    };
     let changes = status["changes"].as_u64().unwrap();
     assert!(
         after.is_none_or(|after| changes > after),
@@ -1329,6 +1338,35 @@ fn ordered_read_destinations_receive_their_own_steps() {
     );
     assert!(!before.contains("delivery-after-first-read"), "{before}");
     assert!(after.contains("delivery-after-first-read"), "{after}");
+    let study = dir.path().join("study.md");
+    for line in [
+        &[
+            "study:morrow/tides",
+            "note",
+            "What moves the gauge?",
+            "--as",
+            "study",
+        ][..],
+        &[
+            "study:morrow/tides",
+            "note",
+            "The moon moves it",
+            "--as",
+            "claim",
+        ],
+        &[
+            "study:morrow/tides",
+            "read",
+            "--to",
+            study.to_str().unwrap(),
+        ],
+    ] {
+        let written = cli(&env, line);
+        assert!(written.status.success(), "{written:?}");
+    }
+    let study = std::fs::read_to_string(study).unwrap();
+    assert!(study.contains("What moves the gauge?"), "{study}");
+    assert!(study.contains("The moon moves it"), "{study}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(
         stdout.contains("Synthetic ordered delivery body"),

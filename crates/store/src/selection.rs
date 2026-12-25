@@ -19,7 +19,7 @@ use serde_json::Value;
 mod execution;
 pub use execution::bind_execution;
 mod prepare;
-pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on};
+pub(crate) use prepare::{ProvisionalQueries, prepare_query_plan_on, saved_result_id};
 mod shipped;
 pub use shipped::shipped_bindings;
 
@@ -244,13 +244,24 @@ impl RowIdentity {
 pub const PRICES_VERSION: &str = "prices";
 
 impl Reader<'_> {
+    /// The ID of the saved result that `name`, an ID or a name, means now.
+    pub fn saved_result_id(&self, name: &str) -> crate::Result<String> {
+        prepare::saved_result_id(self.conn()?, name)
+    }
+
     /// Bind a query at its declared grain using this Reader's immutable definitions.
     /// Execution options and the captured clock stay outside the query's identity.
     pub fn prepare_query_plan(&self, text: &str, options: &Options) -> Result<Plan, StoreError> {
         let conn = self.conn()?;
         let plan = prepare_query_plan_on(conn, conn, text, &options.origins, None);
         self.conn()?;
-        plan
+        self.with_columns(plan?, options)
+    }
+    /// `plan` with the asked fields among the columns `options` names.
+    fn with_columns(&self, plan: Plan, options: &Options) -> Result<Plan, StoreError> {
+        let columns =
+            crate::annotations::fields::named_in(self.conn()?, &options.fields.join(" "))?;
+        Ok(plan.with_columns(columns)?)
     }
     /// A query always runs at the stated grain, including atomic ranges.
     pub fn prepare_query_selection<'read>(
@@ -305,7 +316,7 @@ impl Reader<'_> {
                 .map(ReadInput::Address);
         }
         let plan = polylogue_query::plan::prepare_parsed(text, syntax, &bindings)?;
-        self.prepare_plan_selection(plan, options)
+        self.prepare_plan_selection(self.with_columns(plan, options)?, options)
             .map(|query| ReadInput::Query(Box::new(query)))
     }
 
@@ -489,6 +500,30 @@ impl Reader<'_> {
             execution_options: crate::query::execute::options_snapshot(options, false, None)?,
             options: options.clone(),
         })
+    }
+
+    /// What the values of `program`'s answer are computed under: a kept
+    /// result carries it, so that two of them can say why they differ.
+    pub fn basis(&self, program: &Program) -> crate::Result<BTreeMap<String, String>> {
+        let conn = self.conn()?;
+        let mut basis =
+            BTreeMap::from([("prices".to_owned(), self.archive().price_hash().to_owned())]);
+        for name in &program.asked {
+            if let Some(wording) = crate::annotations::wording(conn, name)? {
+                basis.insert(format!("the wording of {name}"), wording);
+            }
+        }
+        for recorded in ["group_versions", "summary_versions"] {
+            let versions: BTreeMap<String, serde_json::Value> =
+                match crate::meta_get(conn, recorded)? {
+                    Some(json) => serde_json::from_str(&json)?,
+                    None => BTreeMap::new(),
+                };
+            for (name, version) in versions {
+                basis.insert(format!("derivation {name}"), version.to_string());
+            }
+        }
+        Ok(basis)
     }
 
     /// One session's values of these fields of the sessions unit, exactly
@@ -1345,7 +1380,8 @@ fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
     let text = |at: usize| values.get(at)?.as_str();
     match unit {
         Unit::Sessions => SessionId::parse(text(0)?).ok().map(ReadTarget::Session),
-        Unit::Messages => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
+        // An order is the message that gave it.
+        Unit::Messages | Unit::Orders => MessageId::parse(text(0)?).ok().map(ReadTarget::Message),
         Unit::Documents => DocumentId::parse(text(0)?).ok().map(ReadTarget::Document),
         Unit::Events => Some(ReadTarget::Event(text(0)?.to_owned())),
         // A slot is an annotation, so its row is read and withdrawn as one.

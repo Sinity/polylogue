@@ -219,11 +219,11 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
             .map(|v| vec![("claude-code".into(), v.into())])
             .unwrap_or_default();
         let reader = pool.reader().unwrap();
-        let through = reader.read_position().unwrap().inputs as u64;
+        let inputs = reader.pending_at_start(&versions).unwrap().unwrap();
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let mut chains: Vec<_> = reader
-            .pending_chains(&versions, None, through, 100)
+            .pending_chains_for(&inputs, &versions)
             .unwrap()
-            .chains
             .into_iter()
             .map(|c| (c.input, c.parse_from))
             .collect();

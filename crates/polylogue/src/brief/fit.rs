@@ -342,6 +342,9 @@ pub(super) struct Fitter<'a> {
     pub pointers: Vec<String>,
     /// The line that prints this brief without a deadline.
     pub without_deadline: Option<String>,
+    /// Entries take all the room on their shortest forms before any grows,
+    /// so that a brief whose point is the list names as many as it can.
+    pub names_first: bool,
     late: Vec<&'static str>,
     sections: Vec<Section<'a>>,
 }
@@ -355,6 +358,7 @@ impl<'a> Fitter<'a> {
             left_out: Vec::new(),
             pointers: Vec::new(),
             without_deadline: None,
+            names_first: false,
             late: Vec::new(),
             sections: Vec::new(),
         }
@@ -494,7 +498,7 @@ impl<'a> Fitter<'a> {
         for section in sections.iter_mut().filter(|section| section.newest_whole) {
             section.fit_newest_whole(&mut left)?;
         }
-        let keep = left / 2;
+        let keep = if self.names_first { 0 } else { left / 2 };
         for keep in [keep, 0] {
             for section in sections.iter_mut().filter(|section| !section.newest_whole) {
                 section.admit(&mut left, keep)?;

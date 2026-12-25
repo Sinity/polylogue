@@ -28,7 +28,8 @@ pub(crate) enum Named {
     Location {
         /// It was seen here before, and not seen gone since.
         seen: bool,
-        /// A file only Polylogue appends to, grown since it was seen: the
+        /// Grown since it was seen, and either a file only Polylogue
+        /// appends to or a long one all of which was compared lately: the
         /// end of its stored bytes is compared, not all of them.
         tail: bool,
         /// Each version is a whole document, which never extends another.

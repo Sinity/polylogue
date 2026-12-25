@@ -188,7 +188,8 @@ impl Client {
 /// One `status --wait`: `command` is the client with its archive and
 /// environment, and any status arguments; the answer comes once the
 /// daemon has caught up after the change numbered `after` (any change,
-/// without it), or when `wait` has passed. Caught up means the index has
+/// without it) with what the archive held when the wait began, or when
+/// `wait` has passed. Caught up means the index has
 /// taken in the archive's latest commit and nothing is pending, so a
 /// caller reads `caught_up` and no other field to know it. Each answer
 /// follows something the daemon did; nothing is polled. The status is
