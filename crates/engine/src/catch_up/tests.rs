@@ -374,7 +374,7 @@ fn a_chain_lost_with_a_refused_unit_is_read_again_at_once() {
     drop(engine);
     drop(lock);
     let (mut engine, _lock) = crate::import::tests::engine_with_workers(&home, 1 << 20, 1);
-    let before = polylogue_store::writer::record();
+    let before = polylogue_store::writer::facts().log;
     let mut report = Report::default();
     engine.catch_up.begin_walk().unwrap();
     // Hold the first unit after it wrote its rows until the second chain's
@@ -393,7 +393,7 @@ fn a_chain_lost_with_a_refused_unit_is_read_again_at_once() {
     release.join().unwrap();
     let units = fault::recorded("write.unit_rows");
     fault::clear();
-    let after = polylogue_store::writer::record();
+    let after = polylogue_store::writer::facts().log;
     assert_eq!(after.batches_lost - before.batches_lost, 1);
     let innocent = &units[0].0;
     assert!(

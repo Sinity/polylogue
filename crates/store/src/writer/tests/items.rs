@@ -485,6 +485,108 @@ fn hook_event(at: i64, range: (u64, u64)) -> polylogue_model::Event {
     }
 }
 
+/// An event moves with the message it names: when another reading gives the
+/// message another time, when a repeat hides it and when the repeat is
+/// withdrawn. The transcript's lines and the stored orders agree each time.
+#[test]
+fn an_event_moves_with_the_message_it_names() {
+    let w = test_archive();
+    let said = |id: &str, text: &str, at| {
+        let mut m = message(id, Role::User, text);
+        m.at = Timestamp::from_unix_ms(at);
+        m
+    };
+    let units = || -> Vec<String> {
+        assert_matches_rows(&w, "s");
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let ids = |sql: &str| -> Vec<String> {
+            let conn = reader.conn().unwrap();
+            let mut statement = conn.prepare(sql).unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let lines = ids("SELECT coalesce(m.id, e.id) FROM transcript_line l
+             LEFT JOIN message m ON m.pk = l.message_pk LEFT JOIN event e ON e.pk = l.event_pk
+             WHERE l.source_key IS NOT NULL ORDER BY l.position");
+        let stored = ids(
+            "SELECT id FROM (SELECT id, session_order FROM message WHERE duplicate_of IS NULL
+                             UNION ALL SELECT id, session_order FROM event)
+             ORDER BY session_order, id",
+        );
+        assert_eq!(lines, stored);
+        lines
+            .iter()
+            .map(|id| id.trim_start_matches("claude-code:").to_owned())
+            .collect()
+    };
+    let store = |read: Batch| {
+        let stored = w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        stored
+    };
+    let mut captured = batch(
+        "capture",
+        Route::Capture,
+        0,
+        vec![
+            row(10, said("named", "plan the work", 10_000)),
+            row(20, said("next", "and then test it", 20_000)),
+        ],
+        &["s"],
+    );
+    captured.input.format = "browser-capture".into();
+    let mut event = hook_event(50_000, (1, 2));
+    event.after = Some(MessageId::parse("claude-code:named").unwrap());
+    let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
+    events.parse[0].output.push_event(event);
+    events.parse[0].output.events[0].id = Some("event".into());
+    store(captured);
+    store(events);
+    // Its own time is later than both messages.
+    assert_eq!(units(), ["named", "event", "next"]);
+
+    let earlier = batch(
+        "earlier",
+        Route::Live,
+        0,
+        vec![row(10, said("next", "and then test it", 5_000))],
+        &["s"],
+    );
+    store(earlier);
+    assert_eq!(units(), ["next", "named", "event"]);
+
+    let repeat = batch(
+        "repeat",
+        Route::Live,
+        0,
+        vec![row(10, said("other", "plan the work", 60_000))],
+        &["s"],
+    );
+    let stored = store(repeat.clone());
+    // The event names a hidden message, so it goes by its own time.
+    assert_eq!(units(), ["next", "event", "other"]);
+
+    let mut withdrawn = repeat.parse[0].clone();
+    withdrawn.output.messages.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(withdrawn).unwrap();
+    w.writer
+        .replace_chain(
+            repeat.input.clone(),
+            stored.chain,
+            repeat.length,
+            replacement,
+        )
+        .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(units(), ["next", "named", "event"]);
+}
+
 #[test]
 fn long_session_append_visits_only_suffix() {
     let w = test_archive();
@@ -520,9 +622,9 @@ fn long_session_append_visits_only_suffix() {
         w.writer.flush().unwrap()
     });
     assert!(report.errors.is_empty(), "{report:?}");
-    // The last earlier message and its hook line, then the two new units.
-    // Layout reuses the earlier lines and the fresh message's composition.
-    assert_eq!(counted[1..], [4, 0, 3], "{counted:?}");
+    // The two new units alone: the unit before them gives the line they
+    // start at, and layout reuses the fresh message's composition.
+    assert_eq!(counted[1..], [2, 0, 3], "{counted:?}");
     let after = stored(&w, "s");
     assert_eq!(after.rewrite_version, before.rewrite_version);
     assert_eq!(after.append_seq, before.append_seq + 1);
@@ -809,11 +911,10 @@ fn an_append_reads_no_event_rows_of_stored_history() {
     );
 }
 
-/// An event without a time of its own is placed by the order time of the
-/// message it follows, whichever of the two arrives first: it never sorts
-/// before the session's timed rows (docs/sessions.md, order).
+/// An event goes right after the message it names, whichever of the two
+/// arrives first (docs/sessions.md, messages).
 #[test]
-fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_order() {
+fn an_untimed_event_goes_after_the_message_it_names_in_either_arrival_order() {
     let orders = |event_first: bool| -> (Vec<u8>, Vec<u8>) {
         let w = test_archive();
         let mut followed = message("m1", Role::Assistant, "work");
@@ -850,12 +951,9 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
         )
     };
     let (message_order, event_order) = orders(false);
-    assert_eq!(
-        crate::encoding::order_time_of(&event_order),
-        Some(7_000),
-        "the event takes its message's order time"
-    );
-    assert_eq!(crate::encoding::order_time_of(&message_order), Some(7_000));
+    use polylogue_model::session_order::{event_order as placed, order_time};
+    assert_eq!(event_order, placed(Some(&message_order), None, 20, 20));
+    assert_eq!(order_time(&message_order), Some(7_000));
     assert_eq!(
         orders(true),
         (message_order, event_order),

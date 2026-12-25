@@ -234,11 +234,11 @@ impl StatusSnapshot {
             let measured = super::time_left::measure(
                 snapshot.files.as_ref().ok(),
                 store.map(|store| store.messages),
-                polylogue_store::writer::record().messages,
+                polylogue_store::writer::facts().messages,
                 snapshot.missing.as_ref().ok().map(|missing| {
                     (
                         session_details(missing),
-                        polylogue_store::writer::record().summaries_finished,
+                        polylogue_store::writer::facts().summaries_finished,
                     )
                 }),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),

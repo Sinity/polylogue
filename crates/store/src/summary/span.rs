@@ -124,6 +124,37 @@ impl UnsettledRow {
     }
 }
 
+/// A message as the time calculation reads it.
+pub(super) fn timed_message(m: &MessageRow) -> Message {
+    let last = m.blocks.last();
+    Message {
+        id: m.id.clone(),
+        at: m.at,
+        author: m.written_by.clone(),
+        prompt: m.prompt_kind.clone(),
+        stop: m.stop_reason.clone(),
+        last_block: last.map(|b| b.kind.clone()),
+        open_call: last.is_some_and(|b| m.calls.iter().any(|c| c.block_pk == b.pk && !c.paired)),
+    }
+}
+
+/// A call of the message at `message_index` as the time calculation reads it.
+pub(super) fn timed_call(call: &CallRow, message_index: usize) -> Tool {
+    Tool {
+        message_index,
+        key: tool_time_key(
+            call.action.as_deref(),
+            call.tool.as_deref(),
+            call.command.as_deref(),
+            call.command_norm.as_deref(),
+        ),
+        start: call.at,
+        end: call.result.as_ref().and_then(|r| r.own_at),
+        paired: call.paired,
+        failed: call.outcome == "error",
+    }
+}
+
 impl SpanCalculation {
     /// Adds a message, with the calls `counted` keeps; whether its rows
     /// start before what is settled.
@@ -164,17 +195,6 @@ impl SpanCalculation {
         {
             return ResumeCheck::Restart;
         }
-        let last = m.blocks.last();
-        let message = Message {
-            id: m.id.clone(),
-            at: m.at,
-            author: m.written_by.clone(),
-            prompt: m.prompt_kind.clone(),
-            stop: m.stop_reason.clone(),
-            last_block: last.map(|b| b.kind.clone()),
-            open_call: last
-                .is_some_and(|b| m.calls.iter().any(|c| c.block_pk == b.pk && !c.paired)),
-        };
         let mut placement = CallPlacement::default();
         let tools = m
             .calls
@@ -182,25 +202,13 @@ impl SpanCalculation {
             .filter(|c| counted(c))
             .map(|call| {
                 placement.add(call);
-                Tool {
-                    message_index: 0,
-                    key: tool_time_key(
-                        call.action.as_deref(),
-                        call.tool.as_deref(),
-                        call.command.as_deref(),
-                        call.command_norm.as_deref(),
-                    ),
-                    start: call.at,
-                    end: call.result.as_ref().and_then(|r| r.own_at),
-                    paired: call.paired,
-                    failed: call.outcome == "error",
-                }
+                timed_call(call, 0)
             })
             .collect();
         self.pending.push(UnsettledRow::Clocked {
             key: (m.order.clone(), m.id.clone()),
             earliest_start,
-            message,
+            message: timed_message(m),
             tools,
             placement,
         });

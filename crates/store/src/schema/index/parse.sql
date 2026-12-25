@@ -28,12 +28,12 @@ CREATE TABLE parse_state (
   -- activity time of its input in the catch-up order once it is parsed,
   -- which is its file's time until then.
   stated_activity_at   INTEGER,
-  -- Index unit that supplied this chain's names and parser checkpoint.
-  incarnation       INTEGER NOT NULL DEFAULT 0,
+  commit_number     INTEGER NOT NULL DEFAULT 0, -- the index commit that last wrote this state
   -- A requested reread does not change which parser produced the visible rows.
   force_reparse     INTEGER NOT NULL DEFAULT 0 CHECK (force_reparse IN (0, 1)),
   PRIMARY KEY (input_pk, chain),
   CHECK ((failure_kind IS NULL) = (failure_detail IS NULL)),
+  CHECK ((state = 'failed') = (failure_kind IS NOT NULL)),
   CHECK (resumes = 0 OR state = 'parsed')
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX parse_state_failed ON parse_state(failure_kind) WHERE state = 'failed';
@@ -76,7 +76,7 @@ CREATE TABLE message_alias (
   chain             INTEGER NOT NULL,
   name              TEXT NOT NULL,
   target            TEXT,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   PRIMARY KEY (input_pk, chain, name)
 ) STRICT, WITHOUT ROWID;
@@ -107,7 +107,7 @@ CREATE TABLE document_parse (
   chain             INTEGER NOT NULL,
   document_id       TEXT NOT NULL,
   route             TEXT NOT NULL,
-  source_start      INTEGER NOT NULL,
+  source_start      INTEGER NOT NULL CHECK (source_start >= 0),
   source_length     INTEGER NOT NULL CHECK (source_length >= 0),
   at                INTEGER,
   at_details        BLOB NOT NULL,

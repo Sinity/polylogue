@@ -7,6 +7,7 @@ use super::changes::{Batch, Change, PreparedBatch};
 use crate::staging::{PreparedBytes, StoredInput};
 use crate::writer::{InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
 use crate::{Archive, ReadPool, StoreError, Writer};
+use polylogue_model::LockExt as _;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
     Output, PromptKind, RecordCounts, RecordOutcome, Role, Route, Session, SessionId, SessionKind,
@@ -29,10 +30,24 @@ pub struct WriterArchive {
     pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
+    figures: FiguresChecked,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
     _dir: tempfile::TempDir,
+}
+
+/// The figures compared with the rows after each write, and those left out
+/// at the end.
+#[derive(Default)]
+struct FiguresChecked(std::sync::Mutex<crate::summary::figures::Checked>);
+
+impl Drop for FiguresChecked {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.locked().end();
+        }
+    }
 }
 
 impl Default for WriterArchive {
@@ -599,6 +614,7 @@ impl WriterArchive {
             mid_parse: false,
             directories: vec![],
             requests: Default::default(),
+            figures: FiguresChecked::default(),
         }
     }
 
@@ -954,21 +970,18 @@ impl WriterArchive {
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
         self.assert_statements_apart();
+        if derive {
+            let index = self.archive.paths.index_db();
+            self.figures.0.locked().check(&index);
+        }
     }
 
     /// Each statement's stored `apart` is what its message row says now:
     /// composition finds a session's parent readers by it alone.
     fn assert_statements_apart(&self) {
         let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
-        // A fill from empty sets `apart` at its end.
-        let filling: bool = index
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if filling {
+        // Until the end of a fill nobody reads, its statements belong to no row.
+        if crate::summary::unread_fill::running(&index).unwrap() {
             return;
         }
         let wrong: Vec<(String, String, Option<i64>, Option<i64>)> = index
@@ -1511,7 +1524,7 @@ impl WriterSender {
         chain: i64,
         length: u64,
         parse: Replacement,
-    ) -> crate::Result<u64> {
+    ) -> crate::Result<()> {
         let (reply, wait) = sync_channel(1);
         self.send_chain(input, chain, length, parse, reply)?;
         wait.recv()

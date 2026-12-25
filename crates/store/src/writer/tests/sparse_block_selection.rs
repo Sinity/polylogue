@@ -391,19 +391,16 @@ fn complete_repeated_readings_do_not_reload_historical_message_bodies() {
     replay.change = Change::Reparse {
         chain: w.head("native").unwrap().chain,
     };
-    let before = record();
+    let work = || {
+        (
+            facts().messages,
+            counted::HEADERS_DECODED.get(),
+            counted::VALUES_READ.get(),
+        )
+    };
+    let before = work();
     w.store_reading(replay, None).unwrap();
-    let after = record();
-    assert_eq!(after.messages, before.messages);
-    assert_eq!(after.writer_decodes, before.writer_decodes);
-    assert_eq!(
-        after.message_reads.header_decodes,
-        before.message_reads.header_decodes
-    );
-    assert_eq!(
-        after.message_reads.full_values,
-        before.message_reads.full_values
-    );
+    assert_eq!(work(), before);
     assert_eq!(current(&w, &message.id).0, message);
 }
 
@@ -881,12 +878,11 @@ fn sparse_publication(suppliers: usize, width: usize, distinct: bool) {
         }
         let last = w.commit_source(read, &SOURCE_RECORD).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        let before = record();
+        let before = counted::VALUES_READ.get();
         w.store_reading(last, None).unwrap();
         assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-        let after = record();
         let versions = if distinct { suppliers } else { 1 };
-        let values = after.message_reads.full_values - before.message_reads.full_values;
+        let values = counted::VALUES_READ.get() - before;
         // At most one transient body per version plus the preferred.
         assert!(
             values <= versions as u64 + 1,

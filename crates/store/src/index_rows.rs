@@ -57,12 +57,6 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
     match (table, column) {
         // Commit counters follow how the writes were divided into transactions.
         (_, "commit_number" | "summary_commit_number" | "live_commit_number") => None,
-        // A checkpoint token identifies a commit in this index generation.
-        // Compare the checkpoint and every field it protects, not its local ticket.
-        ("parse_state", "incarnation") => None,
-        // Whether `apart` is set yet follows whether the index was filling
-        // from empty; its value is `statement_apart`'s, checked apart.
-        ("message_parse", "apart") => None,
         // Row IDs are assigned in write order; rows naming one are compared
         // by what it names.
         (_, "pk") => None,

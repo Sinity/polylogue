@@ -405,7 +405,7 @@ impl Drop for Publisher {
 }
 
 /// Authority for one parser continuation. An index counter identifies
-/// a *published* incarnation only within its generation. Before publication
+/// a *published* state only within its generation. Before publication
 /// even the same counter and offset can belong to a different transaction.
 #[derive(Debug, Clone)]
 pub struct ParseCheckpoint {
@@ -446,7 +446,7 @@ impl ParseCheckpoint {
 
     fn state(conn: &Connection, input: &str, chain: i64) -> Result<Option<CheckpointState>> {
         let mut statement = conn.prepare_cached(
-            "SELECT p.incarnation, p.force_reparse, p.parsed_length FROM input_key k
+            "SELECT p.commit_number, p.force_reparse, p.parsed_length FROM input_key k
              JOIN parse_state p ON p.input_pk=k.pk WHERE k.id=?1 AND p.chain=?2",
         )?;
         Ok(statement
@@ -460,8 +460,8 @@ impl ParseCheckpoint {
     }
 
     pub(super) fn accepted(mut self, parse: ParseCommitted, receipt: Option<CommitResult>) -> Self {
-        if self.state.map(|state| state.stamp) != parse.incarnation {
-            self.state = parse.incarnation.map(|stamp| CheckpointState {
+        if self.state.map(|state| state.stamp) != parse.stamp {
+            self.state = parse.stamp.map(|stamp| CheckpointState {
                 stamp,
                 parsed_to: parse.parsed_length,
             });

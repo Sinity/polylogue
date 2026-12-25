@@ -275,12 +275,12 @@ fn a_restating_chain_replaced_by_the_same_records_composes_only_what_it_states()
     for step in again.parse {
         parse.push(step).unwrap();
     }
-    let composed = record().messages;
+    let composed = facts().messages;
     w.writer
         .replace_chain(again.input, receipt.chain, receipt.length, parse)
         .unwrap();
     assert!(
-        record().messages - composed < 4,
+        facts().messages - composed < 4,
         "every message was composed"
     );
     assert_eq!((rows(&w, SHOWN), rows(&w, STATEMENTS)), before);
@@ -313,14 +313,10 @@ fn overlapping_routes_reduce_only_the_id_whose_votes_or_content_changed() {
         .unwrap();
     // Every step composes fewer messages than the session's three.
     let partial = |step: &dyn Fn()| {
-        let before = record();
+        let before = (facts().messages, counted::WHOLE_SESSIONS.get());
         step();
-        let after = record();
-        assert!(after.composed_messages - before.composed_messages < 3);
-        assert_eq!(
-            after.sessions_composed_whole,
-            before.sessions_composed_whole
-        );
+        assert!(facts().messages - before.0 < 3);
+        assert_eq!(counted::WHOLE_SESSIONS.get(), before.1);
     };
     // Distinct versions of three IDs. No statement changes membership
     // or contributes a new parent, including the second route to each ID.
@@ -379,12 +375,12 @@ fn replacement_changes_one_message_in_an_unshared_session() {
         .unwrap();
     w.writer.summarize().unwrap();
     let ranges = rows(&w, STATEMENTS);
-    let composed = record().messages;
+    let composed = facts().messages;
 
     replace(&w, reading("corrected"));
 
     assert!(
-        record().messages - composed < 3,
+        facts().messages - composed < 3,
         "every message was composed"
     );
     assert_eq!(texts(&w), ["first", "corrected", "third"]);
@@ -515,7 +511,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
     let joined = setup();
     let replacements = [first, last];
     fault::arm("write.index_commit", "", Action::Record, 0, 3);
-    let before = record().batches;
+    let before = counted::BATCHES.get();
     let answers = write(&joined, &replacements);
     let units = fault::recorded("write.index_commit").len();
     fault::clear();
@@ -523,7 +519,7 @@ fn joined_resets_withdraw_the_same_competing_statements_as_separate_batches() {
     assert!(answers.into_iter().all(|answer| answer.is_ok()));
     assert_eq!(units, 2, "each reset was admitted once");
     assert_eq!(
-        record().batches - before,
+        counted::BATCHES.get() - before,
         1,
         "both resets published together"
     );
@@ -750,9 +746,9 @@ fn a_large_shared_header_is_read_once_per_selection_without_merging_sources() {
             read
         })
         .collect();
-    let before = record().message_reads;
+    let before = counted::HEADERS_DECODED.get();
     publish(&w, &sources, |_| SOURCE_RECORD.to_vec());
-    let decodes = record().message_reads.header_decodes - before.header_decodes;
+    let decodes = counted::HEADERS_DECODED.get() - before;
     assert!(
         decodes < 3,
         "{decodes} decodes of a header three sources share"

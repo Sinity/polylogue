@@ -93,7 +93,6 @@ impl Drop for LogCopier {
 struct Done<'q> {
     queue: &'q WriterQueue,
     copied: Option<Copied>,
-    started: Instant,
 }
 
 impl Drop for Done<'_> {
@@ -102,7 +101,6 @@ impl Drop for Done<'_> {
         self.queue
             .send(IndexWriterMessage::LogCopied(
                 self.copied.unwrap_or_default(),
-                self.started.elapsed(),
             ))
             .ok();
     }
@@ -120,7 +118,6 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         let mut done = Done {
             queue,
             copied: None,
-            started: Instant::now(),
         };
         match copy(conn, wait) {
             Ok(copied) => done.copied = Some(copied),

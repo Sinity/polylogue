@@ -441,19 +441,7 @@ impl Reducer<'_> {
     /// The event of these statements as it is shown, and where.
     fn resolve_event(&mut self, id: &str, candidates: Vec<Candidate>) -> Result<ResolvedEvent> {
         let statement = self.select_event(candidates)?;
-        let conn = self.conn;
-        let place = self.shown_placement(&statement, |after| {
-            Ok(conn
-                .prepare_cached(
-                    "SELECT p.position,m.session_order FROM message m
-                     JOIN message_parse p ON p.pk=m.statement_pk WHERE m.id=?1",
-                )?
-                .query_row([after], |r| {
-                    Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
-                })
-                .optional()?
-                .unwrap_or_default())
-        })?;
+        let place = self.shown_placement(&statement)?;
         Ok(ResolvedEvent {
             id: id.to_owned(),
             statement,
@@ -490,14 +478,8 @@ impl Reducer<'_> {
     }
 
     /// Where a statement's event is shown: its session and the message it
-    /// follows as shown, its place in its input, and its order key.
-    /// `message` gives the position of the statement a shown message
-    /// selects and its order key.
-    fn shown_placement(
-        &mut self,
-        statement: &Candidate,
-        message: impl FnOnce(&str) -> Result<(Option<i64>, Option<Vec<u8>>)>,
-    ) -> Result<ShownPlacement> {
+    /// follows as shown, its place in its input, and its order.
+    fn shown_placement(&mut self, statement: &Candidate) -> Result<ShownPlacement> {
         let session = match &statement.session {
             Some(stated) => Some(self.ids.session(stated)?),
             None => None,
@@ -507,34 +489,35 @@ impl Reducer<'_> {
             (None, after) => after.map(str::to_owned),
             (_, None) => None,
         };
-        let (after_position, after_order) = match &after {
-            Some(after) if statement.position < 0 || statement.time.at.is_none() => message(after)?,
-            _ => (None, None),
+        // The position of the statement the message shows, and its order
+        // when the event's own session shows it. Marking repeats can hide or
+        // reveal it afterwards (`summary::event_order`).
+        let (after_position, anchor): (Option<i64>, Option<Vec<u8>>) = match &after {
+            Some(after) => self
+                .conn
+                .prepare_cached(
+                    "SELECT p.position,
+                            CASE WHEN m.duplicate_of IS NULL AND s.id=?2 THEN m.session_order END
+                     FROM message m JOIN message_parse p ON p.pk=m.statement_pk
+                     JOIN session s ON s.pk=m.session_pk WHERE m.id=?1",
+                )?
+                .query_row(params![after, session], |r| <(_, _)>::try_from(r))
+                .optional()?
+                .unwrap_or_default(),
+            None => (None, None),
         };
         let position = if statement.position >= 0 {
             statement.position
         } else {
             after_position.unwrap_or(0)
         };
-        // An untimed event follows the order time of the message it follows.
-        let order_time = statement.time.at.or_else(|| {
-            after_order
-                .as_deref()
-                .and_then(crate::encoding::order_time_of)
-        });
-        let order = session.as_ref().map(|_| match (order_time, &after) {
-            // Neither a time nor a message to follow: after every placed row.
-            (None, None) => crate::encoding::unplaced_event_order_key(
-                &statement.input,
+        let order = session.as_ref().map(|_| {
+            polylogue_model::session_order::event_order(
+                anchor.as_deref(),
+                statement.time.at,
                 position,
                 statement.start.unwrap_or(0),
-            ),
-            _ => crate::encoding::message_order_key(
-                order_time,
-                &statement.input,
-                position,
-                statement.start.unwrap_or(0),
-            ),
+            )
         });
         Ok(ShownPlacement {
             session,
@@ -1037,7 +1020,6 @@ pub(in crate::writer) fn withdraw_unrestated(
             |event| {
                 touch(&event.source, event.shown_as.as_deref(), touched);
                 touched.released_groups.insert(event.source.piece.group);
-                touched.withdrawn_events.insert(event.pk);
                 withdrawn.push(event.pk);
                 Ok(())
             },
@@ -1397,18 +1379,11 @@ pub(crate) fn event_parses(conn: &Connection, event_pk: i64) -> Result<Vec<Event
                 event.after = after;
             }
             event.data = Json::Null;
-            let coordinate = |value: Option<i64>| {
-                match value.map(u64::try_from).transpose() {
-                    Ok(position) => Ok(position),
-                    // Every i64 except a negative coordinate is a valid u64.
-                    Err(_) => Err(StoreError::stored(3, "negative event source coordinate")),
-                }
-            };
-            let start = coordinate(statement.start)?;
-            let end = match (start, coordinate(statement.length)?) {
-                (Some(start), Some(length)) => start.checked_add(length),
-                _ => None,
-            };
+            // Neither is negative (the table's rule).
+            let start = statement.start.map(i64::cast_unsigned);
+            let end = start
+                .zip(statement.length.map(i64::cast_unsigned))
+                .and_then(|(start, length)| start.checked_add(length));
             parses.push(EventParse {
                 pk,
                 input: statement.input,

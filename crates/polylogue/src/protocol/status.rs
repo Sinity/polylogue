@@ -599,62 +599,25 @@ pub struct Store {
     pub figures: polylogue_store::Status,
     /// How the index writer's write-ahead log fared since the daemon started.
     #[serde(default)]
-    pub index_log: IndexLog,
+    pub index_log: polylogue_store::writer::IndexLog,
 }
 
 /// The daemon process's work and resources since it started: seconds per
-/// pipeline stage, CPU time per kind of thread, its memory, and what
-/// appends cost the index writer by the size of the session
-/// appended to.
+/// pipeline stage, CPU time per kind of thread, its memory, and the index
+/// writer's work.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Counters {
     #[serde(flatten)]
     pub process: polylogue_store::timing::ProcessCounters,
-    pub append_cost: polylogue_store::writer::AppendCost,
+    /// The index writer's work.
+    pub writer: polylogue_store::writer::WriterFacts,
 }
 
 impl Counters {
     pub fn now() -> Self {
         Self {
             process: polylogue_store::timing::ProcessCounters::now(),
-            append_cost: polylogue_store::writer::append_cost(),
-        }
-    }
-}
-
-/// The index writer's write-ahead log since the daemon started
-/// (docs/architecture.md, index commits): what readers kept from being
-/// copied into the index and truncated, what that cost, and the units the
-/// writer refused and the batches they rolled back.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct IndexLog {
-    /// Copies of the log a reader on an earlier state of it stopped short.
-    pub copies_stopped_short: u64,
-    /// Wholly copied logs a reader kept from being truncated.
-    pub truncations_refused: u64,
-    /// The largest log a committed batch left, in bytes.
-    pub largest_log_bytes: u64,
-    /// Units of parsed rows the writer refused.
-    #[serde(default)]
-    pub units_refused: u64,
-    /// Open batches a unit's failure rolled back; catch-up reads their
-    /// other units again.
-    #[serde(default)]
-    pub batches_lost: u64,
-    /// Seconds the writer held its work back until the log, past its limit,
-    /// was truncated.
-    pub held_seconds: f64,
-}
-
-impl IndexLog {
-    fn of(record: &polylogue_store::writer::WriterRecord) -> Self {
-        Self {
-            copies_stopped_short: record.copies_stopped_short,
-            truncations_refused: record.truncations_refused,
-            largest_log_bytes: record.largest_log_bytes,
-            units_refused: record.units_refused,
-            batches_lost: record.batches_lost,
-            held_seconds: record.log_held.as_secs_f64(),
+            writer: polylogue_store::writer::facts(),
         }
     }
 }
@@ -679,7 +642,7 @@ impl Store {
         }
         Self {
             figures,
-            index_log: IndexLog::of(&polylogue_store::writer::record()),
+            index_log: polylogue_store::writer::facts().log,
         }
     }
 }

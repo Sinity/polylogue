@@ -1837,23 +1837,13 @@ pub fn run(
     counter_figures(&mut figures, &last_status);
     let writer = unit::writer_record(&last_process);
     for (name, value) in &writer {
-        if name.starts_with("time.") {
-            figures.time(format!("writer.{name}_seconds"), Some(*value));
-        } else {
-            figures.work(format!("writer.{name}"), Some(*value));
-        }
+        figures.work(format!("writer.{name}"), Some(*value));
     }
     if let Some(messages) = writer.get("messages").filter(|m| **m > 0.0) {
         for (name, per) in [
             ("statements", "statements_per_message"),
             ("vm_steps", "vm_steps_per_message"),
             ("pages_written", "pages_written_per_message"),
-            ("rows", "rows_per_message"),
-            (
-                "content_groups_decoded_on_the_writer",
-                "writer_decodes_per_message",
-            ),
-            ("on_the_summary_thread", "summary_decodes_per_message"),
         ] {
             figures.work(
                 format!("writer.{per}"),

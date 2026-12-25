@@ -42,7 +42,7 @@ struct Target {
     input: InputKey,
     chain: i64,
     length: u64,
-    reply: std::sync::mpsc::SyncSender<Result<u64>>,
+    reply: std::sync::mpsc::SyncSender<Result<()>>,
 }
 
 impl Replacement {
@@ -77,7 +77,7 @@ impl Replacement {
         input: InputKey,
         chain: i64,
         length: u64,
-    ) -> Result<(Self, std::sync::mpsc::Receiver<Result<u64>>)> {
+    ) -> Result<(Self, std::sync::mpsc::Receiver<Result<()>>)> {
         let (reply, wait) = std::sync::mpsc::sync_channel(1);
         // Staged beside the archive, on its disk: the system's temporary
         // directory may be memory, and a staged chain can be gigabytes.
@@ -334,7 +334,7 @@ impl IndexWriterThread {
         chain: i64,
         length: u64,
         mut replacement: Replacement,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let exists: bool = self.archive_reads.exists(
             "SELECT EXISTS(SELECT 1 FROM inputs.revision WHERE input=?1 AND chain=?2 AND length>=?3)",
             params![input.id, chain, length as i64],
@@ -367,11 +367,11 @@ impl IndexWriterThread {
         }
         let refused_or_failed = facts.failed;
         if refused_or_failed {
-            let written = self.replace_index(input, chain, length, replacement)?;
+            self.replace_index(input, chain, length, replacement)?;
             if let Some(batch) = &mut self.batch {
                 batch.cancellable = false;
             }
-            Ok(written)
+            Ok(())
         } else {
             self.until_stopped(|inner| inner.replace_index(input, chain, length, replacement))?
                 .ok_or(StoreError::Stopped)
@@ -384,7 +384,7 @@ impl IndexWriterThread {
         chain: i64,
         length: u64,
         mut replacement: Replacement,
-    ) -> Result<u64> {
+    ) -> Result<()> {
         let mut compared = replacement.compared.take();
         if let Some(checkpoint) = &replacement.checkpoint {
             checkpoint.check_state(&self.index)?;
@@ -403,7 +403,6 @@ impl IndexWriterThread {
         if let Some(sidecar) = &replacement.sidecar {
             return self.commit_parse_rows(
                 &[input.id.as_str()],
-                Some(&input.id),
                 super::Settling::default(),
                 |_, _| Ok(()),
                 |tx, _, _, _| sidecar.apply(tx, &input.id, chain, length, &replacement.path),
@@ -426,7 +425,6 @@ impl IndexWriterThread {
         };
         self.commit_parse_rows(
             &[input.id.as_str()],
-            Some(&input.id),
             super::Settling::default(),
             preflight,
             |tx, archive, changes, touched| {
@@ -465,7 +463,7 @@ impl IndexWriterThread {
                     committed = Some(source_commit);
                     Ok(true)
                 })?;
-                Ok(())
+                crate::fault::check("reparse.commit", &input.id)
             },
         )
     }

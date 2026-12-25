@@ -117,6 +117,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         },
                         outcome: if c.failed { "error" } else { "ok" }.into(),
                         paired: result.is_some(),
+                        counted: true,
                         result: result.map(|r| ResultRow {
                             order: order(r),
                             id: format!("m{r}"),

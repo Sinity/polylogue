@@ -89,9 +89,7 @@ impl FoldWorkers {
                     }
                     stop.check()
                 })();
-                crate::writer::records_summary(|| {
-                    work(opened.map(|()| &slot.as_ref().expect("opened").2));
-                });
+                work(opened.map(|()| &slot.as_ref().expect("opened").2));
             });
         })
     }

@@ -310,8 +310,6 @@ pub(crate) struct Parsed {
     pub end: End,
     /// Stored bytes read.
     pub bytes_read: u64,
-    /// Messages a re-parse wrote.
-    pub messages: u64,
     /// The writer's answer to the last hand-over, taken off the worker.
     answer: Option<Answer>,
     /// A diagnosis may be submitted once, after the last answer settles.
@@ -322,7 +320,7 @@ type Parts = Receiver<polylogue_store::Result<ParseCheckpoint>>;
 
 enum Answer {
     Parts(Parts),
-    Reparsed(Receiver<polylogue_store::Result<u64>>),
+    Reparsed(Receiver<polylogue_store::Result<()>>),
 }
 
 impl Parsed {
@@ -354,8 +352,7 @@ impl Parsed {
                     Answer::Parts(rx) => receive(rx, wait).map(|result| {
                         result.map(|checkpoint| self.chain.checkpoint = Some(checkpoint))
                     }),
-                    Answer::Reparsed(rx) => receive(rx, wait)
-                        .map(|result| result.map(|messages| self.messages += messages)),
+                    Answer::Reparsed(rx) => receive(rx, wait),
                 };
                 let Some(result) = result else { return false };
                 self.answer = None;
@@ -495,7 +492,7 @@ enum Write {
     /// The whole chain staged for one transaction that replaces its parse.
     Reparse {
         staged: Box<Replacement>,
-        committed: Receiver<polylogue_store::Result<u64>>,
+        committed: Receiver<polylogue_store::Result<()>>,
     },
 }
 
@@ -932,7 +929,6 @@ impl<'p> ChainParse<'p> {
             chain,
             end,
             bytes_read: reached.bytes_read,
-            messages: 0,
             answer,
             diagnosis,
         }
@@ -1271,7 +1267,7 @@ fn replace_with_failure(
     writer: &WriterSender,
     chain: &Pending,
     failure: ChainFailure,
-) -> polylogue_store::Result<Receiver<polylogue_store::Result<u64>>> {
+) -> polylogue_store::Result<Receiver<polylogue_store::Result<()>>> {
     let (staged, committed) =
         Replacement::of(writer, chain.input.clone(), chain.chain, chain.stored)?;
     let mut staged = staged.continuing(chain.checkpoint().clone());

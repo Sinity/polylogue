@@ -5,7 +5,7 @@
 //! is never replaced by this display fallback in exports.
 
 use super::Output;
-use super::ordered::{Context, OrderedSummary, ResumeCheck, SessionRow};
+use super::ordered::{Context, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
 use crate::Result;
 use rusqlite::{Connection, params};
 
@@ -23,6 +23,34 @@ pub(crate) enum State {
     Seen(Option<String>),
 }
 
+impl State {
+    pub(super) fn add(&mut self, conn: &Connection, m: &MessageRow) -> Result<()> {
+        if matches!(self, Self::Seen(_))
+            || m.duplicate
+            || m.written_by != "human"
+            || m.prompt_kind.as_deref().unwrap_or("prose") != "prose"
+        {
+            return Ok(());
+        }
+        let Some(block) = m.blocks.iter().find(|b| b.kind == "text") else {
+            return Ok(());
+        };
+        let prompt = crate::ordered_blocks::one(conn, block.pk)?;
+        *self = Self::Seen(match prompt.text() {
+            Some(text) if !is_fork_instructions(text) => title_of(text),
+            _ => None,
+        });
+        Ok(())
+    }
+
+    pub(super) fn title(&self) -> Option<&str> {
+        match self {
+            Self::Unseen => None,
+            Self::Seen(title) => title.as_deref(),
+        }
+    }
+}
+
 impl OrderedSummary for Title {
     type State = State;
     const NAME: &'static str = "title";
@@ -34,34 +62,14 @@ impl OrderedSummary for Title {
         cx: &Context<'_>,
         _: &mut Output,
     ) -> Result<ResumeCheck> {
-        if matches!(state, State::Seen(_)) {
-            return Ok(ResumeCheck::Continue);
+        if let SessionRow::Message(m) = row {
+            state.add(cx.conn, m)?;
         }
-        let SessionRow::Message(m) = row else {
-            return Ok(ResumeCheck::Continue);
-        };
-        if m.duplicate
-            || m.written_by != "human"
-            || m.prompt_kind.as_deref().unwrap_or("prose") != "prose"
-        {
-            return Ok(ResumeCheck::Continue);
-        }
-        let Some(block) = m.blocks.iter().find(|b| b.kind == "text") else {
-            return Ok(ResumeCheck::Continue);
-        };
-        let prompt = crate::ordered_blocks::one(cx.conn, block.pk)?;
-        *state = State::Seen(match prompt.text() {
-            Some(text) if !is_fork_instructions(text) => title_of(text),
-            _ => None,
-        });
         Ok(ResumeCheck::Continue)
     }
 
     fn end(state: &State, _: &Context<'_>, out: &mut Output) -> Result<()> {
-        out.title = Some(match state {
-            State::Unseen => None,
-            State::Seen(title) => title.clone(),
-        });
+        out.title = Some(state.title().map(str::to_owned));
         Ok(())
     }
 }

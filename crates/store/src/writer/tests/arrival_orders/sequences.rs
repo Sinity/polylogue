@@ -1998,7 +1998,7 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     });
     w.writer.send(gate).unwrap();
     inside.recv().unwrap();
-    let before = record();
+    let before = (facts().messages, counted::WHOLE_SESSIONS.get());
     fault::arm("reparse.commit", "i49", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     let mut replies = Vec::new();
@@ -2016,8 +2016,8 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     }
     open.send(()).unwrap();
     fault::wait_held();
-    let accepted = record();
-    assert_eq!(accepted.composed_messages, before.composed_messages);
+    assert_eq!(facts().messages, before.0);
+    let batches = counted::BATCHES.get();
     assert!(
         replies
             .iter()
@@ -2032,14 +2032,10 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
         reply.recv().unwrap().unwrap();
     }
     fault::clear();
-    let published = record();
-    assert_eq!(published.batches - accepted.batches, 1);
-    assert_eq!(
-        published.sessions_composed_whole,
-        before.sessions_composed_whole
-    );
+    assert_eq!(counted::BATCHES.get() - batches, 1);
+    assert_eq!(counted::WHOLE_SESSIONS.get(), before.1);
     // The session's two hundred messages once, not once for each chain.
-    assert!(published.composed_messages - before.composed_messages <= 200);
+    assert!(facts().messages - before.0 <= 200);
     assert_eq!(
         query(&w, "SELECT count(*) AS n FROM message WHERE words=3"),
         [json!({"n":200})]
@@ -2052,10 +2048,9 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
         text: "corrected".into(),
     }];
-    let before = record();
+    let before = facts().messages;
     w.store_reading(edit, None).unwrap();
-    let after = record();
-    let composed = after.composed_messages - before.composed_messages;
+    let composed = facts().messages - before;
     assert!(
         composed <= 4,
         "{composed} messages composed for one changed"
@@ -2117,9 +2112,10 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let pinned = read();
         pinned.execute_batch("BEGIN").unwrap();
         assert_eq!(count(&pinned), old_rows);
-        let before = crate::writer::record::record();
+        let before = counted::WHOLE_SESSIONS.get();
         if reject_commit {
-            fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+            // The gate's own batch commits first.
+            fault::arm("write.batch_commit", "", Action::Fail, 1, 1);
         }
         if reject_first {
             fault::arm("reparse.commit", "first", Action::Fail, 0, 1);
@@ -2131,11 +2127,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             reject_commit || reject_first
         );
         assert_eq!(second.recv().unwrap().is_err(), reject_commit);
-        let after = crate::writer::record::record();
-        assert_eq!(
-            after.sessions_composed_whole - before.sessions_composed_whole,
-            1
-        );
+        assert_eq!(counted::WHOLE_SESSIONS.get() - before, 1);
         assert_eq!(count(&pinned), old_rows);
         assert_eq!(count(&read()), published_rows);
     }

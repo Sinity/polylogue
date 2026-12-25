@@ -227,17 +227,16 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the snapshot lock.
-pub(super) fn compose(
-    context: &Context<'_>,
-    touched: ChangedNames,
-) -> Result<super::record::MessageWork> {
+/// Reduce the affected destinations once at the snapshot lock. Returns how
+/// many shown message rows changed.
+pub(super) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<u64> {
     let mut work = CompositionWork::new(context);
-    work.counts.sessions_composed_whole = touched.whole.len() as u64;
+    #[cfg(any(test, feature = "fixture"))]
+    super::counted::WHOLE_SESSIONS.add(touched.whole.len() as u64);
     let result = work.run(touched);
-    super::record::message_reads(work.reducer.reads);
+    super::facts::messages_composed(work.composed);
     result?;
-    Ok(work.counts)
+    Ok(work.written)
 }
 
 /// The row of a shown session, when it has one.
@@ -384,7 +383,6 @@ struct Reducer<'c> {
     /// The parents each message's statements state, by shown session and
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
-    reads: super::record::MessageReadWork,
     prepared: messages::PreparedValues,
     reader: crate::content::Reader,
     /// Whether messages are bound with the entries of their transcript lines.
@@ -398,7 +396,6 @@ impl<'c> Reducer<'c> {
             ids: Identities::new(conn),
             facts: ParseFacts::default(),
             stated_parents: HashMap::new(),
-            reads: Default::default(),
             prepared: Default::default(),
             reader: crate::content::Reader::with_group_cache(),
             with_entries,
@@ -436,7 +433,9 @@ struct CompositionWork<'a, 'c> {
     released_texts: BTreeSet<i64>,
     /// Shown IDs whose statement membership moved during composition.
     displaced: Vec<String>,
-    counts: super::record::MessageWork,
+    /// Messages composed, and shown message rows changed.
+    composed: u64,
+    written: u64,
 }
 
 /// What a tool call block states of its call's row.
@@ -547,7 +546,8 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
-            counts: Default::default(),
+            composed: 0,
+            written: 0,
         }
     }
 }
@@ -591,14 +591,11 @@ impl<'c> CompositionWork<'_, 'c> {
             order: _,
             released_texts,
             released_groups,
-            withdrawn_members: _,
-            withdrawn_events: _,
             replaced: _,
             counter: _,
             // Composed with each chain (`rows::Pending::finish_chains`).
             directories: _,
         } = touched;
-        self.reducer.reads.peak_prepared_charge = prepared.charge as u64;
         self.reducer.prepared = prepared;
         self.released_texts = released_texts;
         // Sessions composed whole, by the names given when each was named

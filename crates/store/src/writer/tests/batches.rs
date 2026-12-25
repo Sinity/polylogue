@@ -426,7 +426,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
     let w = test_archive();
     let pending = group(&w, &["first", "refused", "last"]);
     assert!(w.writer.flush_rows().unwrap().errors.is_empty());
-    let before = record();
+    let before = facts().log;
     fault::arm("write.unit_rows", "refused", Action::Refuse, 0, 1);
     let answers = w.writer.store_group(pending).unwrap();
     fault::clear();
@@ -446,7 +446,7 @@ fn a_unit_refused_mid_batch_answers_the_units_before_it_as_stale() {
         read(&w),
         BTreeMap::from([("last".into(), vec!["claude-code:last".into()])])
     );
-    let after = record();
+    let after = facts().log;
     assert_eq!(after.units_refused - before.units_refused, 1);
     assert_eq!(after.batches_lost - before.batches_lost, 1);
 }
@@ -841,9 +841,9 @@ fn a_log_past_its_limit_holds_catch_up_until_the_reader_ends() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let record = crate::writer::record();
-    assert!(record.copies_stopped_short > 0);
-    assert!(record.log_held > Duration::ZERO);
+    let log = facts().log;
+    assert!(log.copies_stopped_short > 0);
+    assert!(log.held_seconds > 0.0);
 }
 
 /// A reader that outlasts the hold does not stop the writer: past the hold
@@ -866,7 +866,7 @@ fn the_writer_goes_on_after_the_hold() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(crate::writer::record().largest_log_bytes > LIMIT);
+    assert!(facts().log.largest_log_bytes > LIMIT);
     reader.execute_batch("COMMIT").unwrap();
 }
 
@@ -893,6 +893,69 @@ fn summarized(w: &TestArchive, session: &str) -> bool {
             return false;
         }
     }
+}
+
+/// The problems status names for the summary worker.
+fn summary_problems() -> Vec<String> {
+    crate::activity::threads(Duration::MAX)
+        .iter()
+        .filter_map(|thread| thread.worker.as_ref()?.problem(&thread.name))
+        .collect()
+}
+
+/// Status says why until a pass succeeds, and the next change of any
+/// session has the refused one summarized too.
+#[test]
+fn a_refused_summary_write_shows_and_is_made_with_the_next_commit() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let refused = group(&w, &["refused"]);
+    let next = group(&w, &["next"]);
+    fault::arm("summary.before_apply", "", Action::Refuse, 0, 1);
+    for answer in w.writer.store_group(refused).unwrap() {
+        answer.unwrap();
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while summary_problems().is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = summary_problems();
+    fault::clear();
+    assert!(
+        matches!(shown.as_slice(), [only] if only.contains("injected refusal")),
+        "{shown:?}"
+    );
+    for answer in w.writer.store_group(next).unwrap() {
+        answer.unwrap();
+    }
+    assert!(summarized(&w, "refused") && summarized(&w, "next"));
+    // Answered once the pass before it has ended.
+    w.writer.summarize().unwrap();
+    assert_eq!(summary_problems(), Vec::<String>::new());
+}
+
+/// Summaries join the open batch, and one that rolls back takes them along.
+#[test]
+fn summaries_in_a_lost_batch_are_made_again_without_new_input() {
+    let w = test_archive();
+    w.writer.index_filled();
+    assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+    let first = group(&w, &["first"]);
+    let second = group(&w, &["second"]);
+    let summary = w.writer.sender().pause_summary_for_test();
+    for answer in w.writer.store_group(first).unwrap() {
+        answer.unwrap();
+    }
+    summary.wait().unwrap();
+    fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+    let written = w.writer.enqueue_group(second, Waits::Nobody).unwrap();
+    written.recv().unwrap();
+    summary.release();
+    let completed = summarized(&w, "first");
+    fault::clear();
+    assert!(completed, "the summaries of the lost batch are still due");
+    assert_eq!(read(&w).len(), 1);
 }
 
 /// A batch can hold a session's summaries and rows that make them due again.

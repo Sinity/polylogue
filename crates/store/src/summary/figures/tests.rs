@@ -1,0 +1,204 @@
+//! Figures against answers worked out by hand.
+use crate::fixture::writer::{WriterArchive, event, message, result_block, sid};
+use polylogue_model::{
+    Block, ErrorReason, Json, Output, Role, Session, SessionKind, ToolAction, ToolOutcome,
+};
+use serde_json::json;
+
+const MINUTE: i64 = 60_000;
+
+fn call(id: &str, tool: &str, action: ToolAction, run_by_script: bool) -> Block {
+    Block::ToolCall {
+        written_text: None,
+        run_by_script,
+        call_id: Some(id.into()),
+        tool: Some(tool.into()),
+        action,
+        input: Json::Null,
+        command: None,
+        path: None,
+    }
+}
+
+/// A code cell counts through the commands it ran, so it does not count
+/// itself; one that ran none before its result, or has no result, does.
+#[test]
+fn a_code_cell_counts_unless_a_command_it_ran_does() {
+    let failed = || ToolOutcome::Error {
+        reason: Some(ErrorReason::ExitCode(1)),
+    };
+    let model = |id: &str, at: i64, block: Block| {
+        message(id, "s", Role::Assistant, at * MINUTE, vec![block])
+    };
+    let results =
+        |id: &str, at: i64, blocks: Vec<Block>| message(id, "s", Role::User, at * MINUTE, blocks);
+    let mut w = WriterArchive::new();
+    w.write(
+        "s",
+        vec![
+            message(
+                "prompt",
+                "s",
+                Role::User,
+                MINUTE,
+                vec![Block::Text { text: "go".into() }],
+            ),
+            // Ran `one` before its result.
+            model("a", 2, call("cell-1", "exec", ToolAction::Code, false)),
+            model("b", 3, call("one", "shell", ToolAction::Shell, true)),
+            results(
+                "c",
+                4,
+                vec![
+                    result_block("cell-1", failed(), "failed"),
+                    result_block("one", failed(), "failed"),
+                ],
+            ),
+            // Its result came before `two` ran.
+            model("d", 5, call("cell-2", "exec", ToolAction::Code, false)),
+            results("e", 6, vec![result_block("cell-2", failed(), "failed")]),
+            model("f", 7, call("two", "shell", ToolAction::Shell, true)),
+            results("g", 8, vec![result_block("two", ToolOutcome::Ok, "fine")]),
+            // Never answered.
+            model("h", 9, call("cell-3", "exec", ToolAction::Code, false)),
+        ],
+    );
+    assert_eq!(
+        w.rows("SELECT tool_call_count, error_count, tool_error_counts FROM session"),
+        [json!({
+            "tool_call_count": 4,
+            "error_count": 2,
+            "tool_error_counts": r#"[["exec",1],["shell",1]]"#,
+        })]
+    );
+    // Completion offers every tool named, whether its calls count or not.
+    assert_eq!(
+        w.rows("SELECT value, count FROM session_field_count WHERE field = 'tool' ORDER BY value"),
+        [
+            json!({"value": "exec", "count": 3}),
+            json!({"value": "shell", "count": 2}),
+        ]
+    );
+    assert_eq!(
+        w.rows("SELECT tool_sum_ms, tool_no_result FROM session_timing"),
+        [json!({"tool_sum_ms": 3 * MINUTE, "tool_no_result": 1})]
+    );
+    assert_eq!(
+        w.rows("SELECT key, ms FROM session_party_time WHERE party = 'tool' ORDER BY key"),
+        [
+            json!({"key": "code", "ms": MINUTE}),
+            json!({"key": "shell", "ms": 2 * MINUTE}),
+        ]
+    );
+}
+
+fn live_lines(w: &mut WriterArchive, lines: &[(&str, i64, Json)]) {
+    let lines = lines.to_vec();
+    w.append_output(
+        "spool",
+        "hook-spool",
+        "/spool",
+        lines.len() as u64,
+        |start| Output {
+            sessions: vec![Session::new(sid("p"), SessionKind::Main)],
+            events: lines
+                .into_iter()
+                .zip(start..)
+                .map(|((kind, at, data), offset)| {
+                    let mut event = event("claude-code:p", kind, at * MINUTE, None);
+                    event.range = Some((offset, offset + 1));
+                    event.data = data;
+                    event.into()
+                })
+                .collect(),
+            ..Output::default()
+        },
+    );
+}
+
+/// A process keeps its first start, its first end and the facts of its
+/// latest start line; the session's end closes only what still ran.
+#[test]
+fn a_process_has_one_row_whatever_its_lines_arrive_in() {
+    let process = |pid: i64, more: Json| {
+        let mut data = json!({"boot_id": "boot-a", "pid": pid, "start": 7});
+        data.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        data
+    };
+    let earlier = [
+        (
+            "process_started",
+            1,
+            process(
+                10,
+                json!({"role": "harness", "comm": "claude", "cwd": "/w", "argv": ["claude", "-c"]}),
+            ),
+        ),
+        (
+            "process_started",
+            2,
+            process(11, json!({"ppid": 10, "comm": "sh"})),
+        ),
+        ("process_ended", 3, process(11, json!({}))),
+        ("process_ended", 4, process(11, json!({}))),
+    ];
+    let later = [
+        // The same process after it replaced its program.
+        (
+            "process_started",
+            5,
+            process(11, json!({"ppid": 10, "comm": "bash"})),
+        ),
+        ("process_ended", 6, process(99, json!({}))),
+        ("process_started", 7, json!({"pid": 13, "start": 7})),
+        ("process_root_gone", 8, process(10, json!({}))),
+        ("process_started", 9, process(12, json!({"ppid": 1}))),
+        ("hook_session_end", 10, json!({})),
+    ];
+    let expected = [
+        json!({"pid": 10, "parent_pid": null, "comm": "claude", "argv": r#"["claude","-c"]"#,
+               "cwd": "/w", "role": "harness", "started": 1, "ended": 8}),
+        json!({"pid": 11, "parent_pid": 10, "comm": "bash", "argv": null,
+               "cwd": null, "role": "child", "started": 2, "ended": 3}),
+        json!({"pid": 12, "parent_pid": 1, "comm": null, "argv": null,
+               "cwd": null, "role": "child", "started": 9, "ended": 10}),
+    ];
+    for steps in [[&earlier[..], &later[..]], [&later[..], &earlier[..]]] {
+        let mut w = WriterArchive::new();
+        for step in steps {
+            live_lines(&mut w, step);
+        }
+        assert_eq!(
+            w.rows(&format!(
+                "SELECT pid, parent_pid, comm, argv, cwd, role, started_at / {MINUTE} AS started,
+                        ended_at / {MINUTE} AS ended
+                 FROM live_process ORDER BY pid"
+            )),
+            expected
+        );
+    }
+}
+
+/// An interval is closed by the next line in time, also when that line was
+/// stored first.
+#[test]
+fn an_interval_ends_at_the_next_line_in_time() {
+    let mut w = WriterArchive::new();
+    live_lines(&mut w, &[("hook_stop", 2, json!({}))]);
+    live_lines(&mut w, &[("hook_permission_request", 1, json!({}))]);
+    assert_eq!(
+        w.rows(&format!(
+            "SELECT aspect, value, started_at / {MINUTE} AS started, ended_at / {MINUTE} AS ended,
+                    closed_by
+             FROM live_interval ORDER BY aspect"
+        )),
+        [
+            json!({"aspect": "activity", "value": "waiting", "started": 1, "ended": 2,
+                   "closed_by": "hook_stop"}),
+            json!({"aspect": "waiting_on", "value": "permission", "started": 1, "ended": 2,
+                   "closed_by": "hook_stop"}),
+        ]
+    );
+}

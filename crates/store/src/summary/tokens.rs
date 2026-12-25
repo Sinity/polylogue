@@ -18,7 +18,7 @@ pub(super) const SUMMARY: Summary = Summary {
 };
 
 /// What one price needs to be the same.
-const KEY: [&str; 7] = [
+pub(super) const KEY: [&str; 7] = [
     "state",
     "model",
     "day",
@@ -27,7 +27,7 @@ const KEY: [&str; 7] = [
     "prompt_band",
     "reported",
 ];
-const SUMS: [&str; 9] = [
+pub(super) const SUMS: [&str; 9] = [
     "responses",
     "input",
     "output",
@@ -45,7 +45,7 @@ const DAY_MS: i64 = 86_400_000;
 pub(crate) type Rows = Vec<Vec<Value>>;
 
 /// The rows of the session `?1`, from its messages.
-fn rows_sql() -> String {
+pub(super) fn rows_sql() -> String {
     let band = PROMPT_BANDS.iter().rev().fold(String::new(), |sql, band| {
         format!("{sql} WHEN prompt > {band} THEN {band}")
     });

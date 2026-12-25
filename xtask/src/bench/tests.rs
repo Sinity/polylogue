@@ -353,7 +353,7 @@ fn status_counters_give_stage_seconds_and_cpu_by_kind_of_thread() {
             {"kind": "polylogue-warm", "started": 1, "running": 0, "seconds": 1.0, "cpu_seconds": null, "run_queue_seconds": null}
         ],
         "cpu_seconds": 41.0,
-        "append_cost": {"buckets": [], "several_sessions": 0, "new_sessions": 0}
+        "writer": {"messages": 0, "statements": 0, "vm_steps": 0, "pages_written": 0}
     }});
     let (stages, threads) = unit::process_timings(&status);
     assert_eq!(
@@ -1413,64 +1413,26 @@ fn traced_files_are_cut_in_place() {
     assert_eq!(fs::metadata(&file).unwrap().ino(), inode);
 }
 
-/// The append cost of a replay is what the writer's record gained between
-/// the statuses before and after it, by session size: means from the
-/// totals, medians from the bins the replay added.
+/// The writer's figures of a replay are what its counters gained between
+/// the statuses before and after it.
 #[test]
-fn append_cost_figures_are_the_replays_share_of_the_record() {
-    let status = |batches: u64, messages: u64, steps: u64, bins: Value, several: u64| {
-        json!({"counters": {"append_cost": {
-            "buckets": [{
-                "session_messages": "1k-10k", "batches": batches, "messages": messages,
-                "vm_steps": {"total": steps, "median": null, "bins": bins},
-                "pages_read": {"total": 0, "median": null, "bins": []},
-                "rows_written": {"total": 0, "median": null, "bins": []},
-            }],
-            "several_sessions": several, "new_sessions": 0,
+fn writer_figures_are_the_replays_share_of_the_counters() {
+    let status = |messages: u64, steps: u64| {
+        json!({"counters": {"writer": {
+            "messages": messages, "statements": 10 * messages, "vm_steps": steps,
+            "pages_written": 0,
         }}})
     };
-    let before = status(2, 3, 6_000, json!([[1000.0, 1090.0, 2]]), 1);
-    let after = status(
-        5,
-        9,
-        24_000,
-        json!([[1000.0, 1090.0, 3], [2900.0, 3100.0, 2]]),
-        4,
-    );
     let mut figures = results::Figures::default();
-    appends::append_cost_figures(&mut figures, &before, &after);
-    assert_eq!(figures.get("append_cost.1k-10k.batches"), Some(3.0));
-    assert_eq!(figures.get("append_cost.1k-10k.messages"), Some(6.0));
-    assert_eq!(
-        figures.get("append_cost.1k-10k.vm_steps_per_message"),
-        Some(3_000.0)
-    );
-    // Of the three new batches, two are in the upper bin.
-    let median = figures
-        .get("append_cost.1k-10k.vm_steps_per_message_median")
-        .unwrap();
-    assert!((2_900.0..3_100.0).contains(&median), "{median}");
-    assert_eq!(
-        figures.get("append_cost.1k-10k.pages_read_per_message_median"),
-        None
-    );
-    assert_eq!(
-        figures.get("append_cost.batches_to_several_sessions"),
-        Some(3.0)
-    );
-    // A bucket nothing was added to gives no figures.
+    appends::writer_figures(&mut figures, &status(3, 6_000), &status(9, 24_000));
+    assert_eq!(figures.get("writer.messages"), Some(6.0));
+    assert_eq!(figures.get("writer.vm_steps"), Some(18_000.0));
+    assert_eq!(figures.get("writer.vm_steps_per_message"), Some(3_000.0));
+    assert_eq!(figures.get("writer.statements_per_message"), Some(10.0));
+    // Nothing composed gives no figure per message.
     let mut unchanged = results::Figures::default();
-    appends::append_cost_figures(&mut unchanged, &after, &after);
-    assert_eq!(unchanged.get("append_cost.1k-10k.batches"), None);
-}
-
-#[test]
-fn the_binned_median_is_the_middle_batchs_bin() {
-    assert_eq!(appends::binned_median(&[]), None);
-    let median =
-        appends::binned_median(&[(0.0, 1.0, 1), (3.0, 15.0, 1), (99.0, 120.0, 5)]).unwrap();
-    assert!((99.0..120.0).contains(&median));
-    assert_eq!(appends::binned_median(&[(3.0, 15.0, 1)]), Some(7.0));
+    appends::writer_figures(&mut unchanged, &status(9, 24_000), &status(9, 24_000));
+    assert_eq!(unchanged.get("writer.vm_steps_per_message"), None);
 }
 
 #[cfg(unix)]
@@ -2025,52 +1987,22 @@ fn the_tail_counts_against_its_band_and_a_session_over_its_share_is_reported() {
 }
 
 #[test]
-fn the_writer_s_record_becomes_named_figures() {
-    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 810 transactions, 391467 messages (28263 new, 363204 reconsidered), 6103288 rows, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message); parse rows 62.959 s, compose 152.364 s, commit 193.243 s; 7085 folds read 618502 session rows; 449 checkpoints copied 1804410 pages in 371.702 s\n";
-    let record = unit::writer_record(log);
-    assert_eq!(record["transactions"], 810.0);
-    assert_eq!(record["messages"], 391_467.0);
-    assert_eq!(record["new_messages"], 28_263.0);
-    assert_eq!(record["reconsidered_messages"], 363_204.0);
-    assert_eq!(record["statements"], 15_265_239.0);
-    assert_eq!(record["vm_steps"], 633_232_716.0);
-    assert_eq!(record["pages_written"], 1_758_893.0);
-    assert_eq!(record["time.parse_rows"], 62.959);
-    assert_eq!(record["time.commit"], 193.243);
-    assert_eq!(record["folds_read"], 7_085.0);
-    assert_eq!(record["session_rows"], 618_502.0);
-    assert_eq!(record["checkpoints_copied"], 449.0);
-    assert_eq!(record["checkpoint_pages"], 1_804_410.0);
-    assert_eq!(record["time.checkpoint"], 371.702);
-    assert!(!record.contains_key("per_message"));
-    assert!(unit::writer_record("no record").is_empty());
-    let newer = unit::writer_record(
-        "<6>polylogue: writer: 3953 transactions, 5 batches (1 lost to a unit's failure), 7 groups of parsed rows (2 refused), 383377 messages (30278 new, 353099 reconsidered), 4729592 rows, 11312770 statements (29.5 per message, 4.7 writing parse rows), 597124120 VM steps (1558 per message, 745 writing parse rows), 1997627 pages written (5.21 per message), 12 sessions composed whole; parse rows 56.396 s; content groups decoded on the writer 897256 (2.34 per message), on the summary thread 898200; 6134 folds read 3463746 session rows; pages by transaction: 998 in 5 batches, 45 in 4 others\n",
-    );
-    assert_eq!(newer["batches"], 5.0);
-    assert_eq!(newer["batches_lost"], 1.0);
-    assert_eq!(newer["groups_refused"], 2.0);
+fn the_writer_s_line_becomes_named_figures() {
+    let log = "<6>polylogue: stopping: started\n<6>polylogue: writer: 391467 messages, 15265239 statements (39.0 per message), 633232716 VM steps (1618 per message), 1758893 pages written (4.49 per message)\n";
+    let figures = unit::writer_record(log);
     assert_eq!(
-        newer["new_messages"] + newer["reconsidered_messages"],
-        newer["messages"]
+        figures,
+        BTreeMap::from(
+            [
+                ("messages", 391_467.0),
+                ("statements", 15_265_239.0),
+                ("vm_steps", 633_232_716.0),
+                ("pages_written", 1_758_893.0),
+            ]
+            .map(|(name, figure)| (name.to_owned(), figure))
+        )
     );
-    assert_eq!(newer["sessions_composed_whole"], 12.0);
-    assert_eq!(newer["rows"], 4_729_592.0);
-    assert_eq!(newer["statements"], 11_312_770.0);
-    assert!(!newer.contains_key("writing_parse_rows"));
-    assert_eq!(newer["content_groups_decoded_on_the_writer"], 897_256.0);
-    assert_eq!(newer["on_the_summary_thread"], 898_200.0);
-    let borrowed = unit::writer_record(
-        "<6>polylogue: writer: 3953 transactions; content groups decoded on the writer 897256 (2.34 per message), for summaries 898200; message headers 256 decoded, 31 reused; 37 full message values read, 260 prepared projections reused, peak charge 9861 bytes; 6134 folds read 3463746 session rows; 4897 borrowed folds read 2349820 rows; 449 checkpoints copied 1804410 pages in 371.702 s\n",
-    );
-    assert_eq!(borrowed["on_the_summary_thread"], 898_200.0);
-    assert_eq!(borrowed["message_values_read"], 37.0);
-    assert_eq!(borrowed["prepared_values"], 260.0);
-    assert_eq!(borrowed["peak_prepared_bytes"], 9861.0);
-    assert_eq!(borrowed["folds_read"], 6_134.0);
-    assert_eq!(borrowed["session_rows"], 3_463_746.0);
-    assert_eq!(borrowed["borrowed_folds"], 4_897.0);
-    assert_eq!(borrowed["borrowed_fold_rows"], 2_349_820.0);
+    assert!(unit::writer_record("no record").is_empty());
 }
 
 #[test]
@@ -2166,33 +2098,19 @@ fn a_reparse_marks_the_chains_of_the_named_formats_or_every_chain() {
 }
 
 #[test]
-fn the_writer_s_record_separates_new_from_reconsidered_messages() {
-    // The shutdown record of a full reindex run, as the writer prints it.
-    let record = unit::writer_record(
-        "<6>polylogue: writer: 789 transactions, 283 batches (0 lost to a unit's failure), 7829 groups of parsed rows (0 refused), 5158030 messages (4207644 new, 950386 reconsidered), 78207020 rows, 139781798 statements (27.1 per message, 4.8 writing parse rows), 19989211367 VM steps (3875 per message, 789 writing parse rows), 20065544 pages written (3.89 per message), 2 sessions composed whole; parse rows 345.413 s, compose 871.680 s, commit 114.310 s; content groups decoded on the writer 5470369 (1.06 per message), for summaries 80241; message headers 1342729 decoded, 5101847 reused; 1223537 full message values read, 3936426 prepared projections reused, peak charge 203062221 bytes; 18845 folds read 5706813 session rows; 107 borrowed folds read 3466 rows; 289 checkpoints copied 40671983 pages in 401.229 s, 156 stopped short by a reader, 8 truncations refused by a reader, largest log 1338249216 bytes, work held 1.319 s for the log; pages by transaction: 19660982 in 283 batches, 2617 in 7 of summaries alone, 1159 in 84 of search settles alone, 183716 in 132 following the archive, 217070 in 283 others; batches ended by: 0 a reader, 10 a request, 0 a sender, 0 nothing coming, 0 no catch-up in them, 271 their size or age, 2 no group arriving\n",
-    );
-    assert_eq!(record["new_messages"], 4_207_644.0);
-    assert_eq!(record["reconsidered_messages"], 950_386.0);
-    assert_eq!(record["messages"], 5_158_030.0);
-    assert_eq!(record["batches"], 283.0);
-    assert_eq!(record["batches_lost"], 0.0);
-    assert_eq!(record["groups_refused"], 0.0);
-}
-
-#[test]
 fn a_log_mark_counts_bytes_and_excludes_an_earlier_daemon() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("daemon.log");
     let mut file = std::fs::File::create(&log).unwrap();
-    writeln!(file, "first → polylogue: writer: 4 transactions").unwrap();
+    writeln!(file, "first → polylogue: writer: 4 messages").unwrap();
     let launch = unit::log_length(&log);
     writeln!(file, "second opening").unwrap();
     assert!(unit::writer_record(&unit::log_after(&log, launch)).is_empty());
-    writeln!(file, "polylogue: writer: 7 transactions").unwrap();
+    writeln!(file, "polylogue: writer: 7 messages").unwrap();
     let stop = unit::log_length(&log);
     assert_eq!(
-        unit::writer_record(&unit::log_after(&log, launch))["transactions"],
+        unit::writer_record(&unit::log_after(&log, launch))["messages"],
         7.0
     );
     assert_eq!(unit::log_after(&log, stop), "");

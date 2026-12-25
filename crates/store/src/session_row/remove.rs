@@ -15,7 +15,7 @@ pub(crate) fn remove(i: &Connection, pk: i64, id: &str, counter: i64) -> Result<
     // A statement belongs to its chain. Retiring a display association
     // must not withdraw the statement or its text and content.
     i.execute(
-        "UPDATE message_parse SET message_pk=NULL WHERE message_pk IN
+        "UPDATE message_parse SET message_pk=NULL, apart=2 WHERE message_pk IN
          (SELECT pk FROM message WHERE session_pk=?1)",
         [pk],
     )?;

@@ -77,12 +77,6 @@ pub(crate) struct ChangedNames {
     /// session rows name the statements present
     /// ([`super::session_rows::defer`] keeps them until then).
     pub released_groups: BTreeSet<i64>,
-    /// Shown messages a withdrawn statement belonged to. Rows that select
-    /// a withdrawn statement cannot outlive the transaction: composition
-    /// replaces them, and deferring composition removes them.
-    pub withdrawn_members: BTreeSet<i64>,
-    /// Withdrawn event statements, which an event row may select.
-    pub withdrawn_events: BTreeSet<i64>,
 }
 
 impl ChangedNames {
@@ -121,8 +115,6 @@ impl ChangedNames {
         debug_assert!(unit.order.is_empty());
         self.released_texts.extend(unit.released_texts);
         self.released_groups.extend(unit.released_groups);
-        self.withdrawn_members.extend(unit.withdrawn_members);
-        self.withdrawn_events.extend(unit.withdrawn_events);
     }
 
     /// Names for whole composition the session statements call `stated`:

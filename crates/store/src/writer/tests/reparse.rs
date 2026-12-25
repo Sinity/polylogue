@@ -363,7 +363,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
 
 /// A replacement as the engine makes it: planned from the parse the index
 /// holds, whose rows the parse worker compares with the new ones.
-fn planned(w: &TestArchive, b: &Batch) -> (Replacement, std::sync::mpsc::Receiver<Result<u64>>) {
+fn planned(w: &TestArchive, b: &Batch) -> (Replacement, std::sync::mpsc::Receiver<Result<()>>) {
     let pool = ReadPool::open(&w.archive).unwrap();
     let checkpoint = pool
         .reader()

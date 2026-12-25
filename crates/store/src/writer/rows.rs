@@ -271,33 +271,35 @@ impl Pending {
     }
 
     /// Resolve the final names and dependencies together, before publication.
+    /// Returns how many message rows changed, and the sessions to summarize
+    /// first.
     pub fn finish(
         self,
         tx: &Connection,
-        work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
-    ) -> Result<std::collections::BTreeSet<i64>> {
+    ) -> Result<(u64, std::collections::BTreeSet<i64>)> {
         let counter = self.names.counter;
         let context = super::session_rows::Context {
             tx,
             counter,
             changes: &self.changes,
         };
-        if !crate::summary::unread_fill::composes(tx)? {
+        if crate::summary::unread_fill::storing(tx)? {
             // The end of the fill composes every session.
             parses::remove_released_texts(tx, &self.names.released_texts)?;
             parses::remove_released_groups(tx, &self.names.released_groups)?;
             return Ok(Default::default());
         }
-        *work = super::session_rows::compose(&context, self.names)?;
+        let messages = super::session_rows::compose(&context, self.names)?;
         finish_summaries(tx, &self.changes, counter)?;
-        crate::summary::settle(
+        let foreground = crate::summary::settle(
             tx,
             &self.settling.settled,
             &self.settling.waiting,
             &self.settling.background,
             foreground,
-        )
+        )?;
+        Ok((messages, foreground))
     }
 }
 

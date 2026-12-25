@@ -841,12 +841,10 @@ fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown()
 }
 
 /// `--details` shows the daemon process since it started: its CPU,
-/// the stages' seconds, CPU per kind of thread and the append cost by the
-/// size of the session appended to.
+/// the stages' seconds, CPU per kind of thread and the index writer's work.
 #[test]
-fn details_show_the_process_counters_and_append_cost() {
+fn details_show_the_process_counters() {
     use polylogue_store::timing::{ProcessCounters, ThreadKind};
-    use polylogue_store::writer::{AppendBucket, AppendCost, PerMessage};
     let thread = |kind: &str, started: u64, cpu: f64| ThreadKind {
         kind: kind.into(),
         started,
@@ -854,11 +852,6 @@ fn details_show_the_process_counters_and_append_cost() {
         seconds: 600.,
         cpu_seconds: Some(cpu),
         run_queue_seconds: None,
-    };
-    let per = |median: f64| PerMessage {
-        total: 0,
-        median: Some(median),
-        bins: Vec::new(),
     };
     let mut status = answer();
     status.counters = Some(crate::protocol::status::Counters {
@@ -877,17 +870,12 @@ fn details_show_the_process_counters_and_append_cost() {
             }),
             index_log_bytes: Some(3 << 29),
         },
-        append_cost: AppendCost {
-            buckets: vec![AppendBucket {
-                session_messages: "100-1k".into(),
-                batches: 3,
-                messages: 7,
-                vm_steps: per(2_971.),
-                pages_read: per(3.4),
-                rows_written: per(25.),
-            }],
-            several_sessions: 2,
-            new_sessions: 0,
+        writer: polylogue_store::writer::WriterFacts {
+            messages: 7,
+            statements: 210,
+            vm_steps: 20_797,
+            pages_written: 14,
+            ..Default::default()
         },
     });
     let mut wide = view(TextStyle::Plain);
@@ -899,8 +887,7 @@ fn details_show_the_process_counters_and_append_cost() {
         "           index log 1.5 GiB · oldest read open 61 s on polylogue-parse-3",
         "           stages parse 22 s",
         "           thread CPU writer 24 s · parse ×12 4.8 s",
-        "           appends to sessions of 100-1k messages: 3 batches, 7 messages; median per message 2971 steps, 3.4 pages read, 25 rows written",
-        "           appends not by session size: 2 batches to several sessions, 0 to new sessions",
+        "           index writer 7 messages, 210 statements (30.0 per message), 20797 VM steps (2971 per message), 14 pages written (2.00 per message)",
     ] {
         assert!(text.contains(expected), "{expected}\nin\n{text}");
     }

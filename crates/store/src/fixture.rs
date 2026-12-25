@@ -39,6 +39,12 @@ pub fn steps<C: Borrow<Connection>, T>(mut conn: C, work: impl FnOnce(&mut C) ->
     (value, steps.load(Ordering::Relaxed))
 }
 
+/// Every session whose summaries are current has the figures that computing
+/// them from its rows gives.
+pub fn assert_figures(paths: &crate::paths::HomePaths) {
+    crate::summary::figures::Checked::default().check(&paths.index_db());
+}
+
 /// The parser version the writer fixtures parse `claude-code` chains under,
 /// as the parse contract status and completeness judge them by.
 pub fn synthetic_contracts() -> Vec<crate::ParserContract> {
