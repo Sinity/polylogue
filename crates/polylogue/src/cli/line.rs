@@ -278,12 +278,9 @@ fn listing_option(
                 )
             })?)
         }
-        "--fields" => {
-            listing.fields = value(args, index, assigned)?
-                .split(',')
-                .map(str::to_owned)
-                .collect()
-        }
+        "--fields" => listing
+            .fields
+            .extend(value(args, index, assigned)?.split(',').map(str::to_owned)),
         "--why" => listing.why = flag_value(word, assigned)?,
         "--to" => listing.to = Some(Destination::parse(&value(args, index, assigned)?)?),
         "--cursor" => listing.cursor = Some(value(args, index, assigned)?),

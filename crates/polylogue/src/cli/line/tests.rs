@@ -71,6 +71,13 @@ fn leading_options_accept_the_equals_spelling() {
     assert_eq!(equals.line.deadline, spaced.line.deadline);
     assert_eq!(equals.listing.page_size.map(|size| size.get()), Some(10));
     assert_eq!(equals.listing.fields, ["id", "at"]);
+    assert_eq!(
+        parsed(&["--fields", "id", "--fields", "at", "sessions"])
+            .listing
+            .fields,
+        ["id", "at"]
+    );
+    crate::fuzz::line("\x07,sesi\n--fields\n-,");
     assert!(equals.listing.why);
     assert!(!parsed(&["--why=false", "sessions"]).listing.why);
 }
