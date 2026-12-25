@@ -969,6 +969,15 @@ fn an_untimed_event_goes_after_the_message_it_names_in_either_arrival_order() {
 /// read only their own rows, not the whole session again each time.
 #[test]
 fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
+    check_open_call(false);
+}
+
+#[test]
+fn a_missing_old_result_does_not_make_later_results_fold_the_session_again() {
+    check_open_call(true);
+}
+
+fn check_open_call(missing_result: bool) {
     const FIRST: u64 = 1_201;
     const APPENDS: u64 = 4;
     const PER_APPEND: u64 = 8;
@@ -1007,6 +1016,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
     // Past two stored states; one message near the end is stated with a
     // time from early in the session.
     let rows = (0..FIRST)
+        .filter(|&n| !missing_result || n != 3)
         .map(|n| {
             let at = 1_000_000 + n as i64 * 1_000;
             row(n / 13, said(n, at))

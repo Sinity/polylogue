@@ -101,6 +101,8 @@ impl SessionReading {
                     return Err(Error::stale_cursor("the opening line no longer exists"));
                 }
                 if backwards {
+                    // Every transcript entry follows the opening card.
+                    from = (0, 0);
                     lead.end = at + 1;
                 } else {
                     lead.start = at;

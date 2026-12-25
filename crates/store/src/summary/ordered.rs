@@ -553,8 +553,8 @@ impl OrderedSummaryDriver<'_> {
         let mut last = None;
         let mut read = 0;
         let mut reader = Rows::after(session_pk, &after);
-        // The state before the run's first row holding a call no result
-        // names yet: where the run after a result's arrival resumes from.
+        // Prefer the open call at the tip. An older call may never get
+        // a result, while each new result reaches back to the last message.
         let mut open: Option<ResumeState> = None;
         // The state before the run's first unplaced event: every placed
         // row a later append adds comes before those events, so that run
@@ -579,10 +579,10 @@ impl OrderedSummaryDriver<'_> {
             // later row reaches back before (which would start them over
             // from the first row each time).
             if self.end_states.is_some()
-                && open.is_none()
                 && let Some(before) = &last
                 && matches!(&row, SessionRow::Message(message)
                     if message.calls.iter().any(|call| !call.paired))
+                && (open.is_none() || reader.last_message(self.conn)?)
             {
                 open = Some(ResumeState {
                     after: Key::clone(before),
@@ -874,6 +874,13 @@ impl Rows {
                 .extend(page.into_iter().map(|(_, e)| e).filter(|e| e.key > *after));
         }
         Ok(())
+    }
+
+    // A full page might end exactly at the last message. Looking ahead
+    // fills the same buffer that the next step consumes.
+    fn last_message(&mut self, conn: &Connection) -> Result<bool> {
+        self.fill_messages(conn)?;
+        Ok(self.messages.rows.is_empty())
     }
 
     fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
