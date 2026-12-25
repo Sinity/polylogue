@@ -10,7 +10,15 @@ Where the host runs a shared sccache server (it exports `SCCACHE_DIR` and `SCCAC
 
 ## While writing
 
-Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
+Type-check a package and its tests with `cargo xtask compile -p PACKAGE --tests` (`compile` on a job runner). Run the tests you write or change with `cargo xtask test -p PACKAGE --lib -E 'test(NAME)'` (`focused`). Use `focused -- --workspace` for the whole suite. Use `--test NAME` for an integration target or `-p polylogue --lib` for the application's unit tests. The default targets are those marked for testing, including opted-in examples. Each package declares the features its tests need in its dev dependencies. Declare shared dependency features in `[workspace.dependencies]` and run `cargo xtask gen` after changing dependencies or features.
+
+For repeated edits in a dedicated worktree, the existing `exec` operation can reuse that worktree's incremental target without waiting for a verification slot:
+
+```sh
+agentctl job start --project "$PWD" exec -- CARGO_INCREMENTAL=1 cargo xtask test -p xtask --bin xtask -E 'test(accounting_adds)'
+```
+
+Keep the source unchanged until that command finishes. Use `focused` for a snapshot when editing concurrently or when a result must identify the submitted tree. Switching between incremental and non-incremental compilation or changing the selected features can require another build even on the same revision.
 
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
 
@@ -22,9 +30,9 @@ Run `cargo fmt --all` and stage the formatted files. The commit hook checks stag
 
 Run `cargo xtask gen` on the pinned dependency graph to update workspace-hack
 and regenerate `extension/src/providers.js` from the origin registry. Unlink
-local overrides first. Use `cargo xtask gen --check` to compare the generated
-files without rewriting them. It also validates the JSON representation of
-the operation declarations in memory.
+local overrides first. Use `cargo xtask gen --check` (`gen -- --check` on a job runner) to compare the generated
+files without rewriting them. The application’s command tests validate the serialized
+operation names alongside the declarations.
 
 ## Full check
 

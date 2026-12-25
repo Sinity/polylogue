@@ -4790,6 +4790,7 @@ dependencies = [
  "libc",
  "notify",
  "polylogue-sandbox",
+ "polylogue-sources",
  "polylogue-testkit",
  "rusqlite",
  "serde_json",

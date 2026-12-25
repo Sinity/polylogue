@@ -1183,6 +1183,9 @@ fn accounting_adds_costs_and_keeps_the_highest_peak() {
         }
     );
     assert_eq!((a + b).since(a).read_bytes, Some(1));
+    assert_eq!(b.since(a).written_bytes, None);
+    assert_eq!(b.since(a).read_bytes, None);
+    assert_eq!(a.since(b).cpu_seconds, None);
 }
 
 #[test]
