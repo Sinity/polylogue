@@ -261,6 +261,15 @@
     return id && /^[\w-]+$/.test(id) ? { element: bubble, id } : null;
   }
 
+  /** The prompts shown, each with its message ID and text. */
+  function userMessages() {
+    const shown = document.querySelectorAll('[data-message-author-role="user"][data-message-id], main [data-user-message-bubble]');
+    return [...shown].flatMap((node) => {
+      const id = messageAt(node)?.id;
+      return id ? [{ id, text: node.innerText ?? node.textContent }] : [];
+    });
+  }
+
   function messageChanged({ target, addedNodes, removedNodes, type }) {
     if (type === "attributes") return Boolean(target.closest("main"));
     const element = target instanceof Element ? target : target.parentElement;
@@ -284,6 +293,6 @@
 
   globalThis.polylogueProvider = {
     name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, actionScope, generating,
-    shownMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
+    shownMessages, userMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();

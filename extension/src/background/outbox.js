@@ -173,12 +173,8 @@ export class Outbox {
     }, [ACCEPTED]);
   }
 
-  attempts({ id, files, failed }) {
-    return this.update(id, (item) => Object.assign(item, { files, failed }));
-  }
-
   complete(id) {
-    return this.update(id, (item) => { item.filesDone = true; delete item.files; });
+    return this.update(id, (item) => { item.filesDone = true; });
   }
 
   reported(id) {

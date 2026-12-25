@@ -267,8 +267,8 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   }
 
   async function tick() {
-    await capturer.deliver().catch((error) => log(`Captures could not be stored: ${error.message}`));
-    await capturer.resumeFiles().catch((error) => log(`File retrieval: ${error.message}`));
+    const delivered = await capturer.deliver().catch((error) => { void log(`Captures could not be stored: ${error.message}`); });
+    await capturer.resumeFiles(delivered).catch((error) => log(`File retrieval: ${error.message}`));
     if (await reloadForHostRevision().catch(async (error) => {
       await log(`Extension could not reload: ${error.message}`);
       return false;
