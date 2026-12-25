@@ -101,7 +101,7 @@ Field rules:
 - **Alternate fields:** `alternate:true` includes alternate text into text search; `lang:<code>` matches alternate parts in that language and the messages they render.
 - **Names shared with Sinex** retain their meaning per product: `seen_by:` is Polylogue's as-of field, and Sinex's "as of" is a different concept. Polylogue does not store historical query membership at earlier read positions: `| as of POSITION|TIME` replies `not_yet_available`. `seen_by:` selects records received by then (annotations by their authored `created_at`, [annotations.md](annotations.md#reading)), read with current parsers and prices.
 
-Readings that are queries rather than views, and the rule that a row of a word search is read from its first hit, are listed in [reading.md](reading.md#views).
+Readings that are queries rather than views, and the rule that a session a word search finds is read from the hit its listing shows, are listed in [reading.md](reading.md#views).
 
 ## Defaults
 

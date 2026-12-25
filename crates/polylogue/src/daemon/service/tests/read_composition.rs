@@ -1,5 +1,7 @@
 //! A stream of a reading and the pages of the same reading come from one
 //! composition (docs/reading.md, Paging and budgets).
+mod bundles;
+mod joint;
 mod long_answer;
 mod recorded_request;
 use crate::daemon::service::{Daemon, Runtime};

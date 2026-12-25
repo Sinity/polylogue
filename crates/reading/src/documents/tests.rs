@@ -203,8 +203,7 @@ fn a_document_page_stops_before_corrupt_later_blocks_but_full_transfer_refuses()
         &reader,
         &polylogue_model::read::ReadTarget::Document(id),
         &ReadOptions::default(),
-        None,
-        &mut |_, _, _| {
+        &mut |_, _| {
             visited += 1;
             Ok(true)
         },

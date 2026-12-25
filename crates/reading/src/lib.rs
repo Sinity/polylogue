@@ -16,7 +16,7 @@ use polylogue_store::{
 };
 use query_language::cursor::OrderPosition;
 pub use session::FIGURE_STEPS;
-use std::{collections::BTreeMap, io::Write, ops::ControlFlow, sync::Arc};
+use std::{collections::HashSet, io::Write, ops::ControlFlow, sync::Arc};
 
 mod attachment_facts;
 mod authored;
@@ -348,13 +348,6 @@ fn cursor_failure(error: CursorError) -> Error {
     }
 }
 
-/// The order values of each row a page visited, by the row's number on
-/// that page, so a cursor names its row by key.
-#[derive(Default)]
-struct RowKeys {
-    keys: BTreeMap<u64, OrderPosition>,
-}
-
 /// Refuse options its delivery cannot honour.
 fn validate_delivery(request: &ReadRequest) -> Result<(), Error> {
     request.options.validate().map_err(Error::Layout)?;
@@ -663,6 +656,14 @@ enum Emission<'a> {
         Option<&'a polylogue_store::assets::AttachmentExport>,
     ),
     Item(SelectionLocator, u64, ReadItem),
+    /// A row read as a session reading, from a place within it when the
+    /// page resumes there.
+    Session {
+        reading: &'a session::SessionReading,
+        row: &'a OrderPosition,
+        within: Option<&'a PagePosition>,
+        places: &'a mut rows::Places,
+    },
 }
 type EmitRecord<'a> = dyn FnMut(Emission<'_>) -> Result<bool, Error> + 'a;
 
@@ -699,6 +700,8 @@ struct Rendering<'a> {
     assess_method:
         &'a dyn Fn(&polylogue_model::annotation::values::Method) -> Result<MethodAssessment, Error>,
     check_claim: &'a dyn Fn(&polylogue_model::annotation::values::Check) -> ClaimCheck,
+    request: &'a ReadRequest,
+    operation: &'a Context,
     alternates: &'a [String],
     at: polylogue_model::Timestamp,
     target: &'a str,
@@ -1364,7 +1367,19 @@ fn rows_page(
         .map(|text| {
             let opened = PageCursor::open(text, &key).map_err(cursor_failure)?;
             opened.check(target, &digest).map_err(cursor_failure)?;
-            if opened.rewritten(&versions) {
+            let PagePosition::Record {
+                within,
+                history_seed,
+                ..
+            } = &opened.position
+            else {
+                return Err(Error::invalid_query(
+                    "the cursor belongs to a session reading",
+                ));
+            };
+            // A row read as a session also binds that session's versions,
+            // compared once it is composed.
+            if within.is_none() && opened.rewritten(&versions) {
                 return Err(Error::stale_cursor(
                     "the stored record or result binding changed since this page was issued",
                 ));
@@ -1374,42 +1389,46 @@ fn rows_page(
                     "a row reading continues forward or backward only",
                 ));
             }
-            match opened.position {
-                PagePosition::Record {
-                    start_row,
-                    place,
-                    history_seed,
-                } => Ok((start_row, place, opened.direction, history_seed)),
-                _ => Err(Error::InvalidQuery(
-                    "the cursor belongs to a session reading".into(),
-                )),
+            if history_seed.is_some() && selected.history().is_none() {
+                return Err(Error::invalid_query(
+                    "the cursor belongs to a saved-query history reading",
+                ));
             }
+            Ok(opened)
         })
         .transpose()?;
-    // A continuation of a saved-query history keeps the seed of its first
-    // page; a cursor from a reading without one is refused above as rewritten.
-    let history_seed = if let Some(history) = selected.history() {
-        Some(
-            opened
-                .as_ref()
-                .and_then(|(_, _, _, seed)| *seed)
-                .unwrap_or(history.seed),
-        )
-    } else {
-        if opened
-            .as_ref()
-            .is_some_and(|(_, _, _, seed)| seed.is_some())
-        {
-            return Err(Error::InvalidQuery(
-                "the cursor belongs to a saved-query history reading".into(),
-            ));
-        }
-        None
+    let mut start = rows::RowStart {
+        row: None,
+        place: None,
+        within: None,
+        session_read: None,
+        direction: ReadDirection::After,
     };
+    // A continuation of a saved-query history keeps the seed of its first page.
+    let mut history_seed = selected.history().map(|history| history.seed);
+    if let Some(opened) = &opened
+        && let PagePosition::Record {
+            start_row,
+            place,
+            history_seed: seed,
+            within,
+        } = &opened.position
+    {
+        history_seed = seed.or(history_seed);
+        start = rows::RowStart {
+            row: start_row.clone(),
+            place: Some(*place),
+            within: within.clone(),
+            session_read: opened.session_read.clone(),
+            direction: opened.direction,
+        };
+    }
     let ready_attachment = |at: &AttachmentPlace| services.attachment_call(reader, at);
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
+        request,
+        operation,
         alternates: &request.alternates,
         at: operation.invocation().at,
         target: &request.target,
@@ -1421,40 +1440,65 @@ fn rows_page(
     };
     let scope = reader.scope_token();
     let budget = page_budget(request);
-    let direction = opened
-        .as_ref()
-        .map_or(ReadDirection::After, |(_, _, direction, _)| *direction);
-    // A forward page numbers its rows from its start; a backward page from
-    // its end, the row its cursor names, counting back.
-    let page_start = opened.as_ref().map(|(_, place, _, _)| {
-        let mut place = *place;
-        place.selection.row = 0;
-        place
-    });
+    let direction = start.direction;
     let frame = Frame {
         format: request.format,
         snapshot: ReadPageSnapshot::from(&snapshot),
         header,
     };
-    let mut pager = PageBuilder::new(frame, budget, direction, page_start, framing)?;
-    let mut keys = RowKeys::default();
+    // A forward page numbers its rows from its start; a backward page from
+    // its end, the row its cursor names, counting back.
+    let mut pager = PageBuilder::new(
+        frame,
+        budget,
+        direction,
+        match &start.within {
+            Some(within) => within.inside(),
+            None => start.place,
+        },
+        framing,
+    )?;
+    let mut places = rows::Places::default();
     let mut emit = |part: Emission<'_>| match part {
         Emission::Record(..) => Ok(true),
         Emission::Item(at, ordinal, item) => {
             Ok(pager.push_at(at, ordinal, item)? != PagerPush::Full)
         }
-    };
-    let start = rows::RowStart {
-        row: opened.as_ref().and_then(|(row, _, _, _)| row.clone()),
-        place: page_start,
-        direction,
+        Emission::Session {
+            reading,
+            row,
+            within,
+            places,
+        } => {
+            let own = reading.versions(reader)?;
+            let versions = polylogue_model::BlobHash::of(&[versions.0, own.0].concat());
+            if within.is_some()
+                && opened
+                    .as_ref()
+                    .is_some_and(|opened| opened.rewritten(&versions))
+            {
+                return Err(Error::stale_cursor(
+                    "a session on this page or one of its linked sessions changed since it was issued",
+                ));
+            }
+            places.begin(rows::RowPlace {
+                row: Some(row.clone()),
+                session_read: reading.accepted_start().cloned(),
+                versions: Some(versions),
+            });
+            let shown = reading.shown(reader)?;
+            let from = (within, direction);
+            reading.place(
+                reader, services, operation, &shown, from, &mut pager, places,
+            )
+        }
     };
     rows::visit_rows(
         reader,
         selected,
         &rendering,
         &start,
-        &mut keys,
+        &mut places,
         &mut footer,
         &mut emit,
     )?;
@@ -1466,26 +1510,36 @@ fn rows_page(
         None => (request, target, digest),
     };
     let continue_at = |place: &ItemPlace, direction| -> Result<ReadyCall, PageError> {
-        let row = keys.keys.get(&place.selection.row).cloned();
-        let mut place = *place;
-        place.selection.row = 0;
-        let cursor = PageCursor {
-            session_read: None,
-            target: target.clone(),
-            digest: digest.clone(),
-            alternates: request.alternates.clone(),
-            versions,
-            position: PagePosition::Record {
-                start_row: row,
-                place,
-                history_seed,
-            },
-            direction,
+        // The page's other end continues from the cursor that opened it.
+        let mut cursor = match &opened {
+            Some(opened) if start.place.as_ref() == Some(place) => opened.clone(),
+            _ => {
+                let row = places.row(place);
+                let mut at = *place;
+                at.selection.row = 0;
+                PageCursor {
+                    session_read: row.session_read,
+                    versions: row.versions.unwrap_or(versions),
+                    position: PagePosition::Record {
+                        start_row: row.row,
+                        place: at,
+                        history_seed,
+                        within: places.within(place).map(Box::new),
+                    },
+                    target: String::new(),
+                    digest: String::new(),
+                    alternates: request.alternates.clone(),
+                    direction,
+                }
+            }
         };
+        cursor.target.clone_from(target);
+        cursor.digest.clone_from(&digest);
+        cursor.direction = direction;
         next_call(services, request, cursor.seal(&key), operation)
             .map_err(|e| PageError::Serialization(e.to_string()))
     };
-    let page = pager.finish_records(footer, continue_at)?;
+    let page = pager.finish_records(footer, start.place, continue_at)?;
     scope.check()?;
     Ok(page)
 }
@@ -1611,6 +1665,8 @@ fn rows_stream(
     let rendering = Rendering {
         assess_method: &|method| services.assess_method(reader, operation, method),
         check_claim: &|check| services.check_claim(reader, operation, check),
+        request,
+        operation,
         alternates: &request.alternates,
         at: snapshot.ran_at,
         target: &request.target,
@@ -1656,6 +1712,7 @@ fn rows_stream(
     } else {
         None
     };
+    let mut emitted = HashSet::new();
     rows::visit_rows(
         reader,
         selected,
@@ -1663,13 +1720,25 @@ fn rows_stream(
         &rows::RowStart {
             row: None,
             place: None,
+            within: None,
+            session_read: None,
             direction: ReadDirection::After,
         },
-        &mut RowKeys::default(),
+        &mut rows::Places::default(),
         &mut footer,
         &mut |part| {
             match part {
                 Emission::Item(_, _, item) => stream.item(item)?,
+                Emission::Session { reading, .. } => {
+                    reading.stream_into(
+                        reader,
+                        services,
+                        operation,
+                        &mut stream,
+                        &mut emitted,
+                        None,
+                    )?;
+                }
                 Emission::Record(record, attachments) => {
                     stream.record(record)?;
                     if let Some(blobs) = &mut blobs {
