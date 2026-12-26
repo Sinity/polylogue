@@ -426,3 +426,123 @@ fn triage_rejects_an_old_rule_and_a_row_mark_past_the_last_message() {
         f.writer.summarize().unwrap();
     }
 }
+
+#[test]
+fn interrupted_comparisons_reuse_only_finished_pending_members() {
+    use crate::read::outliers::Cache;
+    let mut f = WriterArchive::new();
+    let mut batch = Vec::new();
+    for n in 0..12 {
+        let id = format!("test:s{n}");
+        let mut session = session_of(&id);
+        session.offer_cwd(&checkout_of("r"));
+        let messages = (0..32)
+            .map(|i| {
+                priced(
+                    &id,
+                    &format!("{id}-{i}"),
+                    (100 + n) * DAY,
+                    if n == 11 { 3 * DOLLAR } else { DOLLAR },
+                )
+            })
+            .collect();
+        batch.push((session, messages));
+    }
+    f.write_many(batch);
+    f.writer.summarize().unwrap();
+    let pool = f.reads().unwrap();
+    let mut db = crate::archive::open_write(&f.archive.index_db(), 64).unwrap();
+    // Half are replaying stale token rules, half have changed messages
+    // under current rules. Both must price the actual responses.
+    db.execute_batch(
+        "UPDATE session_tokens SET input=0;
+        UPDATE summary_state SET version='old' WHERE name='tokens' AND session_pk%2=0;
+        INSERT INTO summary_pending(session_pk,from_order)
+            SELECT pk,CASE WHEN pk%2=0 THEN X'FF' ELSE X'' END FROM session;",
+    )
+    .unwrap();
+    let last: i64 = db
+        .query_row("SELECT pk FROM session WHERE id='test:s11'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let cache = Cache::default();
+    let read = |cache: &Cache| {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        crate::fixture::steps(conn, |_| {
+            cache.compare(conn, &reader.scope_token()).unwrap()
+        })
+    };
+    let (direct, full) = read(&Cache::default());
+    assert_eq!(direct, std::collections::HashSet::from([last]));
+    {
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        conn.progress_handler(i32::try_from(full * 3 / 4).unwrap(), Some(|| true))
+            .unwrap();
+        let result = cache.compare(conn, &reader.scope_token());
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        assert!(result.is_err());
+    }
+    let (found, resumed) = read(&cache);
+    assert_eq!(found, direct);
+    let (again, repeated) = read(&cache);
+    assert_eq!(again, direct);
+    println!(
+        "pending comparison SQLite steps: full {full}, resumed {resumed}, repeated {repeated}"
+    );
+    assert!(resumed < full * 3 / 4);
+    assert!(repeated < full / 4);
+
+    // A second row edit while still pending changes the comparison.
+    for factor in [1, 3] {
+        let tx = db.transaction().unwrap();
+        let commit = crate::archive::bump_counter(&tx).unwrap();
+        tx.execute(
+            "UPDATE session SET commit_number=?1 WHERE pk=?2",
+            [commit, last],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE message SET input_tokens=?1 WHERE session_pk=?2",
+            [factor * DOLLAR / 250, last],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let (updated, steps) = read(&cache);
+        assert_eq!(updated, read(&Cache::default()).0);
+        assert_eq!(updated.contains(&last), factor == 3);
+        assert!(steps < full / 2);
+        println!("single pending edit SQLite steps: {steps}");
+    }
+
+    // Partial spans can arrive without a commit. An otherwise unrelated
+    // call prevents fallback to the starting checkout until a span uses it.
+    let tx = db.transaction().unwrap();
+    let commit = crate::archive::bump_counter(&tx).unwrap();
+    tx.execute(
+        "UPDATE session SET summary_commit_number=?1 WHERE pk=?2",
+        [commit, last],
+    )
+    .unwrap();
+    tx.execute("INSERT INTO session_place(session_pk,directory,calls,mentions) VALUES(?1,'/elsewhere',1,0)",[last]).unwrap();
+    tx.execute("DELETE FROM work_span WHERE session_pk=?1", [last])
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(read(&cache).0.is_empty());
+    assert!(read(&Cache::default()).0.is_empty());
+    db.execute(
+        "INSERT INTO work_span VALUES(?1,X'01','[]','start')",
+        [last],
+    )
+    .unwrap();
+    assert_eq!(read(&cache).0, direct);
+    assert_eq!(read(&Cache::default()).0, direct);
+    let tx = db.transaction().unwrap();
+    let commit = crate::archive::bump_counter(&tx).unwrap();
+    crate::session_row::remove(&tx, last, "test:s11", commit).unwrap();
+    tx.commit().unwrap();
+    assert!(read(&cache).0.is_empty());
+    assert!(read(&Cache::default()).0.is_empty());
+}

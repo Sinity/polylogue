@@ -15,7 +15,15 @@ struct Inputs {
     commit: i64,
     places: Option<String>,
     sessions: HashMap<i64, Member>,
-    replay: HashSet<i64>,
+    pending: HashMap<i64, Pending>,
+    remaining: Vec<i64>,
+    checkouts: Arc<places::attribution::Checkouts>,
+}
+
+#[derive(PartialEq, Eq)]
+struct Pending {
+    version_only: bool,
+    uses_start: bool,
 }
 
 #[derive(Clone)]
@@ -54,51 +62,85 @@ impl Cache {
         {
             previous = None;
         }
-        // A replay of unchanged rows withholds the wall time. Refresh on
-        // entry and exit, even if the mark itself did not advance a commit.
-        // Other pending sessions can gain partial work spans between reads.
-        let mut replay = HashSet::new();
-        let mut changed = Vec::new();
-        let mut pending = conn.prepare_cached(&format!(
-            "SELECT dd.session_pk, {} FROM summary_pending dd",
+        // A rejected fold can still save partial work spans without
+        // advancing the session commit. Only the existence of a start
+        // span affects attribution. Accepted folds (including duplicate
+        // marks) advance summary_commit_number, row edits commit_number.
+        let mut pending = HashMap::new();
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT dd.session_pk, {}, EXISTS(
+                SELECT 1 FROM work_span w WHERE w.session_pk=dd.session_pk AND w.basis='start')
+             FROM summary_pending dd",
             session_sql::VERSION_ONLY
         ))?;
-        let mut rows = pending.query([])?;
+        let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
-            let pk = row.get(0)?;
-            if row.get::<_, bool>(1)? {
-                replay.insert(pk);
-            } else {
-                changed.push(pk);
-            }
+            pending.insert(
+                row.get(0)?,
+                Pending {
+                    version_only: row.get(1)?,
+                    uses_start: row.get(2)?,
+                },
+            );
         }
-        let changed = if let Some(old) = &previous {
-            changed.extend(replay.symmetric_difference(&old.replay).copied());
-            let mut statement = conn.prepare_cached(
+        let (sessions, checkouts, mut remaining) = if let Some(old) = previous {
+            let mut keys = old.remaining.clone();
+            for (pk, state) in &pending {
+                if old.pending.get(pk) != Some(state) {
+                    keys.push(*pk);
+                }
+            }
+            keys.extend(old.pending.keys().filter(|pk| !pending.contains_key(pk)));
+            let mut changed = conn.prepare_cached(
                 "SELECT pk FROM session WHERE commit_number>?1
                  UNION ALL SELECT pk FROM session WHERE summary_commit_number>?1",
             )?;
-            for pk in statement.query_map([old.commit], |row| row.get::<_, i64>(0))? {
-                changed.push(pk?);
+            for pk in changed.query_map([old.commit], |row| row.get::<_, i64>(0))? {
+                keys.push(pk?);
             }
-            changed.sort_unstable();
-            changed.dedup();
-            Some(changed)
+            if keys.is_empty() {
+                return winners(&old.sessions);
+            }
+            (old.sessions.clone(), Arc::clone(&old.checkouts), keys)
         } else {
-            None
+            let mut active =
+                conn.prepare_cached("SELECT pk FROM session WHERE last_active_at IS NOT NULL")?;
+            let keys = active
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (
+                HashMap::new(),
+                Arc::new(places::attribution::Checkouts::read(conn)?),
+                keys,
+            )
         };
-        if let Some(old) = &previous
-            && changed.as_deref() == Some(&[])
-        {
-            return winners(&old.sessions);
-        }
-        let mut sessions = previous.map(|old| old.sessions.clone()).unwrap_or_default();
-        if let Some(keys) = &changed {
-            for pk in keys {
-                sessions.remove(pk);
-            }
-        }
-        let repositories = places::attribution::worked_repositories(conn, changed.as_deref())?;
+        remaining.sort_unstable_by(|a, b| b.cmp(a));
+        remaining.dedup();
+        let mut inputs = Inputs {
+            commit,
+            places,
+            sessions,
+            pending,
+            remaining,
+            checkouts,
+        };
+        // A deadline may interrupt even the first comparison. Keep only
+        // complete per-session inputs. Never rank an incomplete population.
+        let result = inputs.refresh(conn);
+        scope.check()?;
+        let inputs = Arc::new(inputs);
+        self.0
+            .store(scope.clone(), instance, Arc::clone(&inputs), |old| {
+                old.commit > commit
+                    || (old.commit == commit && old.remaining.len() < inputs.remaining.len())
+            });
+        result?;
+        winners(&inputs.sessions)
+    }
+}
+
+impl Inputs {
+    fn refresh(&mut self, conn: &Connection) -> Result<()> {
         let sql = format!(
             "SELECT o.last_active_at, {}, {} FROM session o
              WHERE o.pk=?1 AND o.last_active_at IS NOT NULL",
@@ -106,34 +148,36 @@ impl Cache {
             session_sql::span("o", "wall_ms")
         );
         let mut figures = conn.prepare_cached(&sql)?;
-        for (pk, repositories) in repositories {
-            let mut rows = figures.query([pk])?;
-            if let Some(row) = rows.next()? {
-                sessions.insert(
-                    pk,
-                    Member {
-                        repositories: repositories.into(),
-                        at: row.get(0)?,
-                        cost: row.get(1)?,
-                        wall: row.get(2)?,
-                    },
-                );
+        while !self.remaining.is_empty() {
+            // Bound the membership work lost to interruption. Price in
+            // session order, retiring a key only after its whole read.
+            let start = self.remaining.len().saturating_sub(256);
+            let mut repositories = places::attribution::worked_repositories(
+                conn,
+                &self.checkouts,
+                &self.remaining[start..],
+            )?;
+            while self.remaining.len() > start {
+                let pk = self.remaining[self.remaining.len() - 1];
+                self.sessions.remove(&pk);
+                if let Some(repositories) = repositories.remove(&pk) {
+                    let mut rows = figures.query([pk])?;
+                    if let Some(row) = rows.next()? {
+                        self.sessions.insert(
+                            pk,
+                            Member {
+                                repositories: repositories.into(),
+                                at: row.get(0)?,
+                                cost: row.get(1)?,
+                                wall: row.get(2)?,
+                            },
+                        );
+                    }
+                }
+                self.remaining.pop();
             }
         }
-        let found = winners(&sessions)?;
-        scope.check()?;
-        self.0.store(
-            scope.clone(),
-            instance,
-            Arc::new(Inputs {
-                commit,
-                places,
-                sessions,
-                replay,
-            }),
-            |old| old.commit > commit,
-        );
-        Ok(found)
+        Ok(())
     }
 }
 
