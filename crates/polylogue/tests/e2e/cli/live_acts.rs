@@ -889,10 +889,8 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 }
 
 fn kill_daemon(daemon: &mut super::Daemon) {
-    use rustix::process::{Pid, Signal, kill_process};
-    let pid = Pid::from_raw(daemon.0.id().try_into().unwrap()).unwrap();
-    kill_process(pid, Signal::KILL).unwrap();
-    daemon.0.wait().unwrap();
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
 }
 
 /// The start act is accepted before its first turn reaches the harness. The

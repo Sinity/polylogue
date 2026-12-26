@@ -6,7 +6,7 @@ use polylogue_testkit::read::Items;
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -137,18 +137,7 @@ fn followed_page(
 
 const READY_DEADLINE: Duration = Duration::from_secs(60);
 
-pub(super) struct Daemon(pub(super) Child);
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        let killed = self.0.kill();
-        let reaped = self.0.wait();
-        if !std::thread::panicking() {
-            killed.expect("stop the fixture process");
-            reaped.expect("reap the fixture process");
-        }
-    }
-}
+pub(super) use polylogue_sandbox::Daemon;
 
 /// Starts the fixture's daemon and waits until it has caught up with its
 /// home and archive: its first index installed and its first pass done.
@@ -167,9 +156,9 @@ fn start_daemon_with(env: &crate::Fixture, command: Command) -> Daemon {
 /// Starts `command` as the daemon and waits for its readiness line.
 fn serving(mut command: Command, args: &[&str]) -> Daemon {
     command.arg("daemon").args(args).stderr(Stdio::piped());
-    let mut daemon = Daemon(polylogue_sandbox::spawn_daemon(&mut command).unwrap());
+    let mut daemon = Daemon::spawn(&mut command).unwrap();
     use std::os::fd::AsRawFd;
-    let mut stderr = daemon.0.stderr.take().unwrap();
+    let mut stderr = daemon.stderr.take().unwrap();
     let mut startup = Vec::new();
     let until = Instant::now() + READY_DEADLINE;
     loop {
@@ -177,7 +166,7 @@ fn serving(mut command: Command, args: &[&str]) -> Daemon {
         assert!(
             !left.is_zero(),
             "daemon readiness timed out; status={:?}; stderr:\n{}",
-            daemon.0.try_wait().unwrap(),
+            daemon.try_wait().unwrap(),
             String::from_utf8_lossy(&startup)
         );
         let mut event = libc::pollfd {
@@ -212,7 +201,7 @@ fn serving(mut command: Command, args: &[&str]) -> Daemon {
             event.revents & (libc::POLLIN | libc::POLLHUP) != 0,
             "daemon readiness pipe events={}; status={:?}; stderr:\n{}",
             event.revents,
-            daemon.0.try_wait().unwrap(),
+            daemon.try_wait().unwrap(),
             String::from_utf8_lossy(&startup)
         );
         let count = match stderr.read(&mut bytes) {
@@ -226,7 +215,7 @@ fn serving(mut command: Command, args: &[&str]) -> Daemon {
         if count == 0 {
             panic!(
                 "daemon closed readiness output; status={:?}; stderr:\n{}",
-                daemon.0.try_wait().unwrap(),
+                daemon.try_wait().unwrap(),
                 String::from_utf8_lossy(&startup)
             );
         }
@@ -236,11 +225,11 @@ fn serving(mut command: Command, args: &[&str]) -> Daemon {
             .any(|line| line.ends_with(b"\n") && line.starts_with(b"<6>polylogue: serving "))
         {
             assert!(
-                daemon.0.try_wait().unwrap().is_none(),
+                daemon.try_wait().unwrap().is_none(),
                 "daemon exited after readiness; stderr:\n{}",
                 String::from_utf8_lossy(&startup)
             );
-            daemon.0.stderr = Some(stderr);
+            daemon.stderr = Some(stderr);
             break;
         }
     }
@@ -370,23 +359,21 @@ fn killing_the_test_parent_stops_its_real_daemon() {
     use std::os::unix::process::ExitStatusExt;
 
     let dir = tempfile::tempdir().unwrap();
-    let mut first = Daemon(
-        polylogue_sandbox::spawn_daemon(
-            crate::test_process(dir.path())
-                .args([
-                    "--exact",
-                    "cli::daemon_parent_fixture",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("POLYLOGUE_DAEMON_PARENT_FIXTURE", dir.path())
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .unwrap(),
-    );
-    let mut stdout = BufReader::new(first.0.stdout.take().unwrap());
+    let mut first = Daemon::spawn(
+        crate::test_process(dir.path())
+            .args([
+                "--exact",
+                "cli::daemon_parent_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("POLYLOGUE_DAEMON_PARENT_FIXTURE", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
+    let mut stdout = BufReader::new(first.stdout.take().unwrap());
     let mut line = String::new();
     loop {
         assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "{line}");
@@ -402,7 +389,7 @@ fn killing_the_test_parent_stops_its_real_daemon() {
         .trim()
         .parse()
         .unwrap();
-    let mut stderr = BufReader::new(first.0.stderr.take().unwrap());
+    let mut stderr = BufReader::new(first.stderr.take().unwrap());
     loop {
         line.clear();
         assert_ne!(
@@ -435,8 +422,8 @@ fn killing_the_test_parent_stops_its_real_daemon() {
         Err(polylogue_store::StoreError::Locked { .. })
     ));
     let exit = polylogue_sandbox::ProcessExit::watch(daemon_pid.try_into().unwrap()).unwrap();
-    first.0.kill().unwrap();
-    assert_eq!(first.0.wait().unwrap().signal(), Some(9));
+    first.kill().unwrap();
+    assert_eq!(first.wait().unwrap().signal(), Some(9));
     // Stderr can close before other descriptors during process teardown.
     // Wait for process exit before checking that the archive lock is released.
     exit.wait().unwrap();
@@ -454,16 +441,14 @@ fn daemon_parent_fixture() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    let daemon = Daemon(
-        polylogue_sandbox::spawn_daemon(
-            crate::command(&dir)
-                .arg("daemon")
-                .env("XDG_CONFIG_HOME", dir.join("config"))
-                .stderr(Stdio::inherit()),
-        )
-        .unwrap(),
-    );
-    println!("daemon_pid:{}", daemon.0.id());
+    let daemon = Daemon::spawn(
+        crate::command(&dir)
+            .arg("daemon")
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .stderr(Stdio::inherit()),
+    )
+    .unwrap();
+    println!("daemon_pid:{}", daemon.id());
     std::io::stdout().flush().unwrap();
     let mut end = String::new();
     std::io::stdin().read_line(&mut end).unwrap();
@@ -520,7 +505,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
         // changing a source. The pass reply, not a sleep, delimits observation.
         let previous = status["times_idle"].as_u64().unwrap();
         #[cfg(target_os = "linux")]
-        let before = io_counts(u64::from(daemon.0.id()));
+        let before = io_counts(u64::from(daemon.id()));
         std::fs::write(project.join(".idle-wakeup"), generation.to_string()).unwrap();
         status = wait_status(&env, |s| s["times_idle"].as_u64() > Some(previous));
         assert_eq!(status["last_report"]["bytes_read"], 0, "{status}");
@@ -528,7 +513,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
         assert_eq!(status["last_report"]["inputs_changed"], 0, "{status}");
         #[cfg(target_os = "linux")]
         {
-            let after = io_counts(u64::from(daemon.0.id()));
+            let after = io_counts(u64::from(daemon.id()));
             eprintln!(
                 "idle pass {generation}: /proc/io rchar delta {}, physical read_bytes delta {}; input-content bytes_read 0",
                 after.0 - before.0,
@@ -1001,6 +986,7 @@ mod hermes_state;
 
 mod claude_account_text;
 mod hermes_events;
+mod reader_fidelity;
 
 mod assistant;
 #[cfg(target_os = "linux")]
@@ -1395,19 +1381,6 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     use rustix::pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt};
     use std::fs::File;
     use std::sync::mpsc;
-    struct Client(Option<Child>);
-    impl Drop for Client {
-        fn drop(&mut self) {
-            if let Some(child) = self.0.as_mut() {
-                let killed = child.kill();
-                let reaped = child.wait();
-                if !std::thread::panicking() {
-                    killed.expect("stop the fixture process");
-                    reaped.expect("reap the fixture process");
-                }
-            }
-        }
-    }
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     let master = openpt(flags).unwrap();
     grantpt(&master).unwrap();
@@ -1430,22 +1403,22 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
     } else {
         env.command()
     };
-    let child = command
-        .args(args)
-        .stdin(slave.try_clone().unwrap())
-        .stdout(if capture {
-            Stdio::piped()
-        } else {
-            Stdio::from(slave.try_clone().unwrap())
-        })
-        .stderr(if capture {
-            Stdio::from(slave.try_clone().unwrap())
-        } else {
-            Stdio::piped()
-        })
-        .spawn()
-        .unwrap();
-    let mut client = Client(Some(child));
+    let mut client = Daemon::spawn(
+        command
+            .args(args)
+            .stdin(slave.try_clone().unwrap())
+            .stdout(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::from(slave.try_clone().unwrap())
+            })
+            .stderr(if capture {
+                Stdio::from(slave.try_clone().unwrap())
+            } else {
+                Stdio::piped()
+            }),
+    )
+    .unwrap();
     drop(command);
     drop(slave);
     let (send, receive) = mpsc::channel();
@@ -1472,9 +1445,8 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
         match receive.recv_timeout(left) {
             Ok(bytes) => shown.extend(bytes),
             Err(error) => {
-                let mut child = client.0.take().unwrap();
-                child.kill().unwrap();
-                let output = child.wait_with_output().unwrap();
+                client.kill().unwrap();
+                let output = client.wait_with_output().unwrap();
                 panic!(
                     "picker ended before its candidates: {error}; shown={}; child={output:?}",
                     String::from_utf8_lossy(&shown)
@@ -1483,14 +1455,10 @@ fn choose_output(env: &crate::Fixture, args: &[&str], keys: &[u8], capture: bool
         }
     }
     master.write_all(keys).unwrap();
-    while client.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-        assert!(
-            Instant::now() < deadline,
-            "picker did not finish after selection"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let mut output = client.0.take().unwrap().wait_with_output().unwrap();
+    client
+        .wait_until(deadline)
+        .expect("picker did not finish after selection");
+    let mut output = client.wait_with_output().unwrap();
     drop(master);
     let terminal = output_reader.join().unwrap();
     if capture {

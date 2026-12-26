@@ -37,7 +37,7 @@ references = { git = "https://github.com/Sinity/polylogue-sinex-common", branch 
 canonical-json = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 signal-delivery = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 shared-signals = { package = "signals", git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
-devkit = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false }
+devkit = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master", default-features = false, features = ["cli", "bench"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value", "unbounded_depth", "preserve_order", "float_roundtrip"] }
 schemars = { version = "1", features = ["uuid1"] }

@@ -271,7 +271,7 @@ fn note_value(value: &serde_json::Value) -> Markup {
 /// A note shown beside what it is about, with the way to its own page.
 fn annotation(mark: &AnnotationMark, rendering: &Rendering<'_>) -> Markup {
     html! { aside class="note" {
-        p class="meta" { "◆ " (&mark.kind) @if let Some(key) = &mark.key { " " (key) } " · " (mark.author.to_string()) @if let Some(url) = reference_url(&mark.reference).filter(|_| rendering.reader) { " · " a href=(url) { "open note" } } }
+        p class="meta" { "◆ " (&mark.kind) @if let Some(root) = &mark.concurrent_root { " · concurrent head of annotation:" (root) } @if let Some(key) = &mark.key { " " (key) } " · " (mark.author.to_string()) @if let Some(url) = reference_url(&mark.reference).filter(|_| rendering.reader) { " · " a href=(url) { "open note" } } }
         (note_value(&mark.value))
     } }
 }
@@ -299,6 +299,7 @@ fn notes(type_name: &str, data: &serde_json::Value, rendering: &Rendering<'_>) -
             p class="meta" {
                 "◆ " (note["kind"].as_str().unwrap_or_default())
                 @if let Some(key) = note["key"].as_str() { " " (key) }
+                @if let Some(root) = data["concurrent_roots"][id].as_str() { " · concurrent head of annotation:" (root) }
                 @if let Some(author) = note["author"].as_str() { " · " (author) }
                 @if let Some(via) = note["via"].as_str() { " via " (via) }
                 @if let Some(at) = note["created_at"].as_str() { " · " @match serde_json::from_value::<polylogue_model::Timestamp>(note["created_at"].clone()) { Ok(at) => { time { (polylogue_model::local_minute(at, rendering.zone)) } }, Err(_) => { (at) } } }
@@ -340,7 +341,7 @@ fn saved_query_item(item: &SavedQueryItem, rendering: &Rendering<'_>) -> Result<
     Ok(html! {
         @if rendering.reader { @match item {
             SavedQueryItem::Revision(revision) => {
-                p { "Revision " (revision.revision) ": " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
+                p { "Revision " (revision.revision) ": " (revision.standing.as_str()) " · " (reference(&revision.reference, rendering)) " · " (reference(&revision.hash, rendering)) " · " (&revision.author) " · " (revision.saved_at.map_or_else(|| "time unknown".into(), |at| polylogue_model::local_minute(at, zone))) }
                 p { a href=(format!("/search?q={}", encode_url_component(&revision.text))) { code { (&revision.text) } } }
             },
             SavedQueryItem::SavedResult(kept) => { p { "Saved result: " (reference(&kept.result, rendering)) " · " (kept.rows) " rows · " (polylogue_model::local_minute(kept.at, zone)) } @if let Some(evidence)=&kept.registration { p { (evidence) } } },
@@ -465,6 +466,7 @@ fn item_content(
             // recorded quality is its title, and the message's reference is
             // in its controls, where an export prints both.
             ItemKind::MessageHeader { header } => { h2 { @if rendering.reader { @let (clock, quality) = crate::encode::message_clock(&header.time, zone); time title=[quality] { (clock) } } @else { time { (crate::encode::message_time(&header.time, zone, false)) } } " " (value(&header.author)) @if let Some(model)=header.model.value() { " · " (model) } @if header.inherited { " · inherited" } @if let Some(context) = &header.context { " · " span class="context" { (crate::encode::context_note(context)) } } @if let Some(note) = crate::encode::branch_note(&header.branch) { " · " (note) } @if let Some(alternate)=&header.alternate { " · ≈ " (&alternate.key) @if alternate.stale { " (stale)" } @if let Some(call)=&alternate.show_original { " " (ready(call, commands)?) } } } @if !rendering.reader { code { (&item.source.reference) } } @if let Some(controls) = controls { (controls) } @for mark in &header.annotations { (annotation(mark, rendering)) } },
+            ItemKind::ProviderCitation { title,url } => { p class="citation" { "Source · " @if let Some(title) = title { (title) " · " } @if safe_url(url) && (url.starts_with("https://") || url.starts_with("http://")) { a href=(url) rel="noreferrer" { (url) } } @else { (url) } } },
             ItemKind::Text { text } => { div class="archived-text" { (markdown(text)) } },
             ItemKind::Thinking { words,content } => { @match content {
                 ThinkingContent::Text { text } => { details class="thinking" { summary { "thinking (" (value(words)) " words)" } pre { (text) } } },
@@ -490,7 +492,11 @@ fn item_content(
                 None => { details { summary { (type_name) } pre { (serde_json::to_string_pretty(data).expect("JSON serializes")) } } },
             } },
             ItemKind::Indicator { indicator,text,expand } => { aside class="indicator" data-kind=(indicator.as_str()) { (crate::encode::indicator_line(*indicator, text)) @if let Some(call)=expand { " " (ready(call, commands)?) } } },
-            ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { (crate::encode::omission(&crate::encode::value_text(count), unit, why)) @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
+            ItemKind::Omission { count,unit,why,continue_call } => { aside class="omission" { @let line = crate::encode::omission(&crate::encode::value_text(count), unit, why);
+                @if let Some(prefix) = line.strip_suffix(&item.source.reference).filter(|_| rendering.reader) {
+                    (prefix) (reference(&item.source.reference, rendering))
+                } @else { (line) }
+                @if let Some(call)=continue_call { " " (ready(call, commands)?) } } },
             ItemKind::Card { card:c } => { (card(c, rendering)?) },
             ItemKind::Slot { slot } => { (page::slot(item, slot, rendering)?) },
             ItemKind::Raw { record } => { p { (crate::encode::raw_line(record)) } @if let Ok(text)=std::str::from_utf8(&record.bytes) { pre { (text) } } @else { @let encoded = { use base64::Engine; base64::engine::general_purpose::STANDARD.encode(&record.bytes) }; p { "binary bytes (base64)" } pre { (encoded) } } },
@@ -510,11 +516,12 @@ fn footer(
 }
 /// The block every reading ends with, under one heading in every format.
 pub(crate) fn cited_and_linked(
+    reader: bool,
     footer: &ReadFooter,
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
     Ok(visible_controls(
-        html! { @if !footer.referenced_by.is_empty() { h2 { (crate::encode::CITED_AND_LINKED) } @for reference in &footer.referenced_by { p { code { (&reference.reference) } " · " (&reference.role) @if let Some(call)=&reference.open { " " (ready(call, commands)?) } } } } },
+        html! { @if !footer.referenced_by.is_empty() { h2 { (crate::encode::CITED_AND_LINKED) } @for reference in &footer.referenced_by { p { code { @if let Some(url) = reference_url(&reference.reference).filter(|_| reader) { a href=(url) { (&reference.reference) } } @else { (&reference.reference) } } " · " (&reference.role) @if let Some(call)=&reference.open { " " (ready(call, commands)?) } } } } },
     ))
 }
 fn footer_markup(
@@ -522,7 +529,7 @@ fn footer_markup(
     commands: Option<&OperationDeclarations>,
 ) -> Result<Markup, Failure> {
     Ok(
-        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(footer, commands)?) } },
+        html! { footer class="read-footer" { @for coverage in &footer.coverage { p { (coverage.omitted) " " (coverage.target.as_str()) " omitted from " (coverage.view) } } (cited_and_linked(true, footer, commands)?) } },
     )
 }
 /// The text of the message whose header is `items[at]`, as its text items

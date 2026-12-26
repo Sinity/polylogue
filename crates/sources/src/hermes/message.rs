@@ -12,7 +12,7 @@ pub(super) static FIELDS: Fields = Fields::new(
     "record",
     &[
         ("id", Rule::Read(T::Number)),
-        ("session_id", Rule::Read(T::String)),
+        ("session_id", Rule::Read(T::StringOrNumber)),
         ("role", Rule::Read(T::String)),
         ("content", Rule::Read(T::StringOrArray)),
         ("platform_message_id", Rule::Read(T::String)),

@@ -69,6 +69,7 @@ struct Cursor {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HookPresence {
     Main,
+    IdleCodex,
     Subagent,
     Absent,
 }
@@ -77,6 +78,7 @@ pub(crate) enum HookPresence {
 struct CurrentSession {
     root: SessionId,
     main: bool,
+    idle_codex: bool,
     at: Option<i128>,
 }
 
@@ -150,7 +152,11 @@ impl OpenCalls {
                 && &current.root == session
             {
                 if current.main {
-                    return HookPresence::Main;
+                    return if current.idle_codex {
+                        HookPresence::IdleCodex
+                    } else {
+                        HookPresence::Main
+                    };
                 }
                 // A child cannot receive mail for its parent, but the
                 // parent process is still alive. Do not start another.
@@ -471,6 +477,7 @@ impl Event {
     fn current(&self, key: &ProcessKey) -> Option<CurrentSession> {
         let session = self.session_id.as_ref()?;
         let harness = super::Harness::parse(&self.provider)?;
+        let role = super::role(harness, &self.event)?;
         if self.harness_pid != key.pid()
             || self.harness_start? != key.start()?
             || self.payload.session_id.as_ref()?
@@ -478,7 +485,7 @@ impl Event {
                     super::Harness::Hermes => session.rsplit_once("@profile-")?.0,
                     _ => session.as_str(),
                 }
-            || super::role(harness, &self.event)? == HookRole::SessionEnd
+            || role == HookRole::SessionEnd
         {
             return None;
         }
@@ -487,6 +494,7 @@ impl Event {
         Some(CurrentSession {
             root,
             at: self.at(),
+            idle_codex: harness == super::Harness::Codex && role == HookRole::TurnEnd,
             main: self.agent_id.is_none() && self.payload.agent_id.is_none(),
         })
     }

@@ -1236,3 +1236,92 @@ fn accepted_fixed_read_keeps_family_revision_and_population_identity() {
         crate::test_answers::refusal(Call::from_request(&restart).by_operator().answer(&d.daemon));
     assert_eq!(denied.code.as_deref(), Some("not_found"));
 }
+
+#[test]
+fn competing_note_heads_and_incoming_links_keep_their_identity() {
+    use polylogue_model::{
+        Author, RevisionReference,
+        annotation::{AnnotationPatch, Change},
+        authorship::{Authorship, Channel},
+    };
+    let mut d = test_daemon::start("a cited message");
+    d.pause_notices();
+    let target = "message:claude-code:u1";
+    write(&d.daemon, "original", note("first wording", &[target]));
+    for id in ["east", "west"] {
+        d.daemon
+            .writer()
+            .archive()
+            .user(polylogue_store::fixture::authored::request(
+                id.into(),
+                UserWrite::ReviseAnnotations {
+                    bases: vec![RevisionReference::exact(
+                        "original".into(),
+                        "original".into(),
+                    )],
+                    patch: AnnotationPatch {
+                        value: Change::Set(id.into()),
+                        ..Default::default()
+                    },
+                    patches: vec![],
+                    additions: vec![],
+                },
+                Authorship {
+                    author: Author::Operator,
+                    via: Channel::Markup,
+                },
+            ))
+            .unwrap();
+    }
+    for (id, body) in [
+        (
+            "cites",
+            format!("Source[^source].\n\n[^source]: [source]({target})"),
+        ),
+        (
+            "mentions",
+            format!("See [one]({target}) and [again]({target})."),
+        ),
+        ("embeds", format!("![detail]({target} \"card\")")),
+    ] {
+        // A note about the containing session would also be displayed
+        // on its header, independently of this incoming link.
+        let linked = note(
+            &format!("separate note body\n\n{body}"),
+            &["annotation:original@original"],
+        );
+        write(&d.daemon, id, linked);
+    }
+    let page = read(&d.daemon, target, false);
+    let marks = annotations(&page, "claude-code:u1");
+    assert_eq!(marks.len(), 2);
+    assert!(
+        marks
+            .iter()
+            .all(|mark| mark.concurrent_root.as_deref() == Some("original"))
+    );
+    assert_eq!(page.document.footer.referenced_by.len(), 3);
+    for format in [Format::Terminal, Format::Html] {
+        let mut bytes = Vec::new();
+        polylogue_render::encode_document(&page.document, format, Default::default(), &mut bytes)
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            text.matches("concurrent head of annotation:original")
+                .count(),
+            2
+        );
+        let (_, footer) = text.split_once("Cited and linked").unwrap();
+        for role in ["cites", "mentions", "embeds"] {
+            assert!(footer.contains(&format!("annotation:{role}@{role}")));
+        }
+        assert!(!text.contains("separate note body"));
+    }
+    assert!(
+        read(&d.daemon, target, true)
+            .document
+            .footer
+            .referenced_by
+            .is_empty()
+    );
+}

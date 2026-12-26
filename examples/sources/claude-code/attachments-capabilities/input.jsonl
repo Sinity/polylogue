@@ -1,0 +1,7 @@
+{"type":"attachment","sessionId":"s1","attachment":{"type":"deferred_tools_delta","addedNames":["Read"]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"mcp_instructions_delta","added":["notes"]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"agent_listing_delta","added":["reviewer"]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"skill_listing","content":"- review"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"invoked_skills","skills":["review"]}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"output_style","outputStyle":"default"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"command_permissions","permissions":[]}}

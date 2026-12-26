@@ -18,6 +18,46 @@ pub(super) fn annotation_notice(options: &ReadOptions) -> Option<String> {
     }
 }
 
+/// Incoming links belong to the addressed source. Do not copy the linked
+/// notes' bodies into its reading, or reveal later links in an earlier view.
+pub(super) fn backlinks(
+    reader: &Reader<'_>,
+    reference: Option<&polylogue_model::Reference>,
+    options: &ReadOptions,
+    operation: &crate::operation::Context,
+) -> Result<Vec<ReferencedBy>, Error> {
+    use polylogue_model::annotation::LinkRole;
+    let mut links = Vec::new();
+    let Some(reference) = reference.filter(|_| options.annotations() && options.view != View::Raw)
+    else {
+        return Ok(links);
+    };
+    let bound = options.annotation_at();
+    let at = match bound {
+        Some(AnnotationAt::Time(time)) => time,
+        _ => operation.invocation().at,
+    };
+    for role in [LinkRole::Cites, LinkRole::Mentions, LinkRole::Embeds] {
+        let flow = reader.visit_annotation_references_linked_at(
+            reference,
+            &[role],
+            bound,
+            |revision| {
+                if reader.annotation_is_unexpired(&revision, at)? {
+                    links.push(ReferencedBy {
+                        reference: polylogue_model::Reference::Annotation(revision).to_string(),
+                        role: role.as_str().into(),
+                        open: None,
+                    });
+                }
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        require_complete(flow)?;
+    }
+    Ok(links)
+}
+
 /// Current visible annotations share their target’s pinned reader.
 pub(super) fn annotations(
     reader: &Reader<'_>,
@@ -41,6 +81,9 @@ pub(super) fn annotations(
                 && matches!(reference, polylogue_model::Reference::Session(_));
             if !mail && fact.valid_until.is_none_or(|until| until > at) {
                 annotations.push(AnnotationMark {
+                    concurrent_root: reader
+                        .is_concurrent_head_at(&fact.root, &fact.id, bound)?
+                        .then_some(fact.root),
                     reference: polylogue_model::Reference::Annotation(revision).to_string(),
                     key: fact.key,
                     author: fact.author,
@@ -62,12 +105,17 @@ pub(super) fn annotations(
             &mut visit,
         )?
     };
+    require_complete(flow)?;
+    Ok(annotations)
+}
+
+fn require_complete(flow: ControlFlow<()>) -> Result<(), Error> {
     if flow.is_break() {
         return Err(Error::internal(
             "annotation traversal stopped before the last reference",
         ));
     }
-    Ok(annotations)
+    Ok(())
 }
 
 pub(super) fn annotate(

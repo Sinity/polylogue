@@ -161,7 +161,7 @@ fn a_sessions_records_follow_their_stored_order() {
 }
 
 #[test]
-fn a_missing_parent_is_named_before_the_messages_when_inherited_ones_are_shown() {
+fn a_missing_parent_is_named_before_messages_regardless_of_inheritance() {
     let mut fixture = WriterArchive::new();
     fixture
         .links
@@ -176,7 +176,10 @@ fn a_missing_parent_is_named_before_the_messages_when_inherited_ones_are_shown()
             .collect()
     };
     use ReadRecordKind::{Link, LinkIssue, Message, Session};
-    assert_eq!(kinds(&ReadOptions::default()), [Session, Message, Link]);
+    assert_eq!(
+        kinds(&ReadOptions::default()),
+        [Session, LinkIssue, Message, Link]
+    );
     let inherited = ReadOptions {
         show: vec!["inherited".into()],
         ..ReadOptions::default()

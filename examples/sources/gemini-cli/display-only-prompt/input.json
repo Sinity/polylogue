@@ -1,0 +1,7 @@
+{
+  "sessionId":"s1","kind":"main","projectHash":"p","messages":[
+    {"id":"u","type":"user","displayContent":[{"text":"Read @notes"}],"content":[]},
+    {"id":"v","type":"user","displayContent":"Check @plan","content":[{"text":"Check the expanded plan."}]},
+    {"id":"w","type":"gemini","displayContent":"UI only","content":"Done."}
+  ]
+}

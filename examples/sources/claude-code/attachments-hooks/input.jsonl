@@ -1,0 +1,6 @@
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_success","stdout":"ok"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_non_blocking_error","stderr":"warning"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_blocking_error","stderr":"blocked"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_cancelled","hookName":"Stop"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_system_message","message":"done"}}
+{"type":"attachment","sessionId":"s1","attachment":{"type":"hook_additional_context","content":["use the guide"]}}

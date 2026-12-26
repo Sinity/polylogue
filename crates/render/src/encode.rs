@@ -254,7 +254,7 @@ impl<'a, W: Write> Encoder<'a, W> {
                 write!(
                     self.out,
                     "{}",
-                    html::cited_and_linked(footer, self.options.commands)
+                    html::cited_and_linked(false, footer, self.options.commands)
                         .map_err(io::Error::other)?
                         .into_string()
                 )?;
@@ -349,6 +349,9 @@ impl<'a, W: Write> Encoder<'a, W> {
                 for annotation in &header.annotations {
                     self.line(&annotation_text(annotation))?;
                 }
+            }
+            ItemKind::ProviderCitation { title, url } => {
+                self.line(&citation_text(title.as_deref(), url))?;
             }
             ItemKind::Text { text } => {
                 self.line(text)?;
@@ -1234,6 +1237,10 @@ pub(crate) fn attachment_details(attachment: &polylogue_model::Attachment) -> St
 pub(crate) fn branch_note(branch: &BranchState) -> Option<String> {
     let known = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
     match branch {
+        BranchState::Abandoned {
+            n: None,
+            total: None,
+        } => Some("on an abandoned branch".into()),
         BranchState::Abandoned { n, total } => Some(format!(
             "abandoned branch {} of {}",
             known(*n),
@@ -1571,7 +1578,16 @@ pub(crate) fn annotation_text(annotation: &AnnotationMark) -> String {
     } else {
         format!(": {}", annotation.value)
     };
-    format!("◆ {}{key}{value} ({})", annotation.kind, annotation.author)
+    let standing = annotation
+        .concurrent_root
+        .as_ref()
+        .map_or_else(String::new, |root| {
+            format!(" · concurrent head of annotation:{root}")
+        });
+    format!(
+        "◆ {}{key}{value} ({}{standing})",
+        annotation.kind, annotation.author
+    )
 }
 
 pub(crate) fn saved_query_header_line(kind: &HeaderKind) -> Option<String> {
@@ -1591,8 +1607,9 @@ pub(crate) fn saved_query_item_lines(
     match item {
         SavedQueryItem::Revision(revision) => vec![
             format!(
-                "Revision {}: {} · {} · {} · {}",
+                "Revision {}: {} · {} · {} · {} · {}",
                 revision.revision,
+                revision.standing.as_str(),
                 revision.reference,
                 revision.hash,
                 revision.author,
@@ -1620,5 +1637,12 @@ pub(crate) fn saved_query_item_lines(
             |reference| format!("Watch: {reference}"),
         )],
         SavedQueryItem::Dependent { reference, .. } => vec![format!("Dependent: {reference}")],
+    }
+}
+
+pub(crate) fn citation_text(title: Option<&str>, url: &str) -> String {
+    match title {
+        Some(title) => format!("Source · {title} · {url}"),
+        None => format!("Source · {url}"),
     }
 }

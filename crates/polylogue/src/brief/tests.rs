@@ -389,6 +389,16 @@ fn recall_uses_similarity_only_after_a_word_miss() {
                 .collect(),
         );
     }
+    f.write_session(
+        session_of("test:unrelated", None, None, None),
+        vec![said(
+            "test:unrelated",
+            "test:recipe",
+            Role::User,
+            None,
+            vec![text("Recipe 3 14")],
+        )],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let key = "local/test/2/document/unit";
@@ -407,7 +417,7 @@ fn recall_uses_similarity_only_after_a_word_miss() {
         .unwrap();
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let near = |q: &str| {
-        assert_eq!(q, "shelter");
+        assert!(matches!(q, "shelter" | "explain budget change 3.14"));
         Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
     };
     let ask = |words: &str, cursor| {
@@ -443,6 +453,10 @@ fn recall_uses_similarity_only_after_a_word_miss() {
             .iter()
             .any(|i| i == "semantic")
     );
+    let decimal = ask("explain budget change 3.14", None);
+    assert_eq!(decimal.search_summary.unwrap().indexes, ["semantic"]);
+    assert!(decimal.text.contains(body));
+    assert!(!decimal.text.contains("Recipe 3 14"));
     let first = ask("shelter", None);
     assert_eq!(first.search_summary.unwrap().indexes, ["semantic"]);
     let second = ask("shelter", Some(first.next.unwrap()));
@@ -2666,5 +2680,91 @@ fn recall_keeps_the_reply_after_a_quoted_proposal() {
         p.text.contains("Declined. Keep the current archive."),
         "{}",
         p.text
+    );
+}
+
+#[test]
+fn recall_finds_a_field_name_without_the_questions_other_words() {
+    let mut f = WriterArchive::new();
+    for (id, body) in [
+        ("test:a", "Keep garden_path as it is."),
+        ("test:b", "The garden has a long path."),
+        ("test:c", "The path through the garden."),
+    ] {
+        f.write_session(
+            session_of(id, None, None, Some(T0)),
+            vec![said(id, id, Role::User, Some(T0), vec![text(body)])],
+        );
+    }
+    for name in [
+        "garden_path",
+        "garden.path",
+        "garden-path",
+        "gárden_path garde\u{301}n.path",
+    ] {
+        let p = recall_of(&f, &format!("rename field {name}"), Default::default());
+        assert_eq!(entries_of(&p.text), ["test:a"], "{}", p.text);
+        assert!(p.text.contains("Keep garden_path as it is."));
+    }
+}
+
+#[test]
+fn recall_finishes_equal_scores_before_selecting_the_most_recent_submissions() {
+    let mut f = WriterArchive::new();
+    let mut messages = vec![];
+    for i in 0..12 {
+        messages.push(said(
+            "test:room",
+            &format!("test:item-{i:02}"),
+            Role::User,
+            Some(T0 + 1000 * (i / 2)),
+            vec![text("retain garden path"), text("retain garden path")],
+        ));
+    }
+    f.write_session(session_of("test:room", None, None, Some(T0)), messages);
+    let p = recall_of(
+        &f,
+        "retain garden path decision rationale",
+        Default::default(),
+    );
+    assert_eq!(
+        entries_of(&p.text),
+        [
+            "test:item-10",
+            "test:item-11",
+            "test:item-08",
+            "test:item-09",
+            "test:item-06",
+            "test:item-07",
+            "test:item-04",
+            "test:item-05"
+        ],
+        "{}",
+        p.text
+    );
+}
+
+#[test]
+fn recall_counts_equivalent_spellings_once() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:room", None, None, Some(T0)),
+        vec![said(
+            "test:room",
+            "test:source",
+            Role::User,
+            Some(T0),
+            vec![text("cafe lime")],
+        )],
+    );
+    let p = recall_of(
+        &f,
+        "café cafe cafe\u{301} lime rust zinc",
+        Default::default(),
+    );
+    assert!(entries_of(&p.text).is_empty(), "{}", p.text);
+    assert_eq!(
+        p.search_summary.unwrap().words,
+        ["cafe", "lime", "rust", "zinc"]
     );
 }

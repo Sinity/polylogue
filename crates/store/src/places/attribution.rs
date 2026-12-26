@@ -472,6 +472,7 @@ fn sessions(
     of: Of,
     population: Population,
     value: Option<&str>,
+    selected: Option<&[i64]>,
 ) -> Result<SessionPlaces> {
     let project = of == Of::Project;
     // A named repository can seek to just its checkouts. Across all
@@ -484,9 +485,19 @@ fn sessions(
     } else {
         vec![Vec::new()]
     };
+    let mut sources = population.sources(project, ranged);
+    let roots = if let Some(keys) = selected {
+        // Restrict both the call and the starting-directory populations
+        // before looking up any session or its work spans.
+        sources[0].push_str(" AND p.session_pk IN (SELECT value FROM json_each(?1))");
+        sources[1].push_str(" AND s.pk IN (SELECT value FROM json_each(?1))");
+        vec![vec![serde_json::to_string(keys)?]]
+    } else {
+        roots
+    };
     let mut keys = BTreeSet::new();
     let mut pairs = BTreeSet::new();
-    for sql in population.sources(project, ranged) {
+    for sql in sources {
         let mut statement = conn.prepare_cached(&sql)?;
         for bounds in &roots {
             let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
@@ -519,6 +530,28 @@ fn sessions(
     } else {
         SessionPlaces::All(pairs)
     })
+}
+
+/// Repository comparison uses the same membership as a worked-place
+/// query, but needs the keys grouped by session, without a JSON round trip.
+pub(crate) fn worked_repositories(
+    conn: &Connection,
+    selected: Option<&[i64]>,
+) -> Result<BTreeMap<i64, Vec<String>>> {
+    let places = Places {
+        checkouts: Arc::new(Checkouts::read(conn)?),
+        stated: Arc::default(),
+    };
+    let SessionPlaces::All(pairs) =
+        sessions(conn, &places, Of::Key, Population::Worked, None, selected)?
+    else {
+        unreachable!("no named filter")
+    };
+    let mut by_session = BTreeMap::<i64, Vec<String>>::new();
+    for (pk, repo) in pairs {
+        by_session.entry(pk).or_default().push(repo);
+    }
+    Ok(by_session)
 }
 
 impl Checkouts {
@@ -785,7 +818,7 @@ fn session_places(
 ) -> rusqlite::Result<String> {
     // SAFETY: as in [`held`].
     let conn = unsafe { ctx.get_connection()? };
-    let found = sessions(&conn, places, of, population, value)
+    let found = sessions(&conn, places, of, population, value, None)
         .map_err(crate::cancellation::function_error)?;
     serde_json::to_string(&found).map_err(refused)
 }

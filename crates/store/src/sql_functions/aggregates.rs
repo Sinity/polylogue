@@ -1,7 +1,7 @@
 //! Scalar query values and numeric aggregates preserve unknowns and validate stored values.
 use super::{Connection, Context, FLAGS};
 use rusqlite::{
-    functions::{Aggregate, WindowAggregate},
+    functions::Aggregate,
     types::{Value, ValueRef},
 };
 use std::collections::BTreeMap;
@@ -19,55 +19,7 @@ fn finite(value: f64) -> rusqlite::Result<f64> {
     }
 }
 
-/// `pl_median(x)` over the window's known integers, kept sorted, so moving
-/// the window by one row costs one search and not a sort of the window.
-struct Median;
-
-impl Aggregate<Vec<i64>, Option<f64>> for Median {
-    fn init(&self, _: &mut Context<'_>) -> rusqlite::Result<Vec<i64>> {
-        Ok(Vec::new())
-    }
-
-    fn step(&self, ctx: &mut Context<'_>, known: &mut Vec<i64>) -> rusqlite::Result<()> {
-        if let Some(value) = ctx.get::<Option<i64>>(0)? {
-            let at = known.partition_point(|other| *other < value);
-            known.insert(at, value);
-        }
-        Ok(())
-    }
-
-    fn finalize(
-        &self,
-        _: &mut Context<'_>,
-        known: Option<Vec<i64>>,
-    ) -> rusqlite::Result<Option<f64>> {
-        Ok(known.as_deref().and_then(median))
-    }
-}
-
-impl WindowAggregate<Vec<i64>, Option<f64>> for Median {
-    fn value(&self, known: Option<&mut Vec<i64>>) -> rusqlite::Result<Option<f64>> {
-        Ok(known.and_then(|known| median(known)))
-    }
-
-    fn inverse(&self, ctx: &mut Context<'_>, known: &mut Vec<i64>) -> rusqlite::Result<()> {
-        if let Some(value) = ctx.get::<Option<i64>>(0)?
-            && let Ok(at) = known.binary_search(&value)
-        {
-            known.remove(at);
-        }
-        Ok(())
-    }
-}
-
-fn median(sorted: &[i64]) -> Option<f64> {
-    let upper = *sorted.get(sorted.len() / 2)?;
-    let lower = sorted[(sorted.len() - 1) / 2];
-    Some((i128::from(lower) + i128::from(upper)) as f64 / 2.0)
-}
-
 pub(super) fn register(conn: &Connection) -> rusqlite::Result<()> {
-    conn.create_window_function("pl_median", 1, FLAGS, Median)?;
     conn.create_scalar_function("pl_finite", 1, FLAGS, |ctx| {
         Ok(match ctx.get_raw(0) {
             ValueRef::Null => Value::Null,

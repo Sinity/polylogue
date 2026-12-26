@@ -1207,8 +1207,11 @@ fn read_part(
         out.parts.push(part);
     }
     *state = Some(carried);
-    // A finished input never grows, so nothing goes on from its end.
-    if !finished && let Some(last) = out.parts.last_mut() {
+    // Whole documents always restart at zero, even when they can grow.
+    if !finished
+        && parser.reads_in_order()
+        && let Some(last) = out.parts.last_mut()
+    {
         last.resume = Some(polylogue_model::chain::ParserState(
             state.clone().filter(|state| !state.is_null()),
         ));
