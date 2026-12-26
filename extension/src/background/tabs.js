@@ -5,7 +5,7 @@
 import "../bytes.js";
 import "../providers.js";
 
-const { decode } = globalThis.polylogueBytes;
+const { decodePart, PAGE_CHUNK_BYTES } = globalThis.polylogueBytes;
 
 export const PROVIDERS = globalThis.polylogueProviders;
 
@@ -24,9 +24,10 @@ export class PageError extends Error {
   }
 }
 
-function once(chrome, tabId, request, stream) {
+function once(chrome, tabId, request, openStream) {
   return new Promise((resolve, reject) => {
     const port = chrome.tabs.connect(tabId, { name: "polylogue" });
+    let stream;
     let facts = null;
     let hasBody = false;
     let settled = false;
@@ -34,6 +35,7 @@ function once(chrome, tabId, request, stream) {
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
+      stream?.close();
       port.onMessage.removeListener(onMessage);
       port.onDisconnect.removeListener(onDisconnect);
       try { port.disconnect(); } catch { /* Peer already closed. */ }
@@ -49,10 +51,13 @@ function once(chrome, tabId, request, stream) {
           if (typeof present !== "boolean" || !Number.isInteger(rest.status)) throw new PageError("invalid_page_reply");
           hasBody = present;
           facts = rest;
-          if (stream && hasBody) await stream.start(facts);
+          if (openStream && hasBody) {
+            stream = openStream(facts);
+            await stream.start();
+          }
         } else if (message?.type === "chunk" && facts !== null && hasBody) {
-          if (typeof message.data !== "string" || message.data.length > 4 * Math.ceil(256 * 1024 / 3)) throw new PageError("invalid_page_reply");
-          const bytes = decode(message.data);
+          const bytes = decodePart(message.data, PAGE_CHUNK_BYTES);
+          if (!bytes) throw new PageError("invalid_page_reply");
           if (stream) await stream.write(bytes);
           else chunk.push(bytes);
         } else if (message?.type === "end" && facts !== null) {
@@ -67,7 +72,7 @@ function once(chrome, tabId, request, stream) {
           finish(new PageError("invalid_page_reply"));
         }
         busy = false;
-        if (stream && !settled) port.postMessage({ type: "next" });
+        if (openStream && !settled) port.postMessage({ type: "next" });
       } catch (error) { finish(error); }
     };
     const onDisconnect = () => {
@@ -76,7 +81,7 @@ function once(chrome, tabId, request, stream) {
     };
     port.onMessage.addListener(onMessage);
     port.onDisconnect.addListener(onDisconnect);
-    port.postMessage(request);
+    try { port.postMessage(request); } catch (error) { finish(error); }
   });
 }
 
@@ -91,13 +96,13 @@ export async function addScripts(chrome, tab) {
 }
 
 /** Asks a tab's page script; adds the scripts once if the tab has none. */
-export async function askPage(chrome, tabId, request, stream = null) {
+export async function askPage(chrome, tabId, request, openStream = null) {
   try {
-    return await once(chrome, tabId, request, stream);
+    return await once(chrome, tabId, request, openStream);
   } catch (error) {
     if (error.code !== "no_page_script") throw error;
     await addScripts(chrome, await chrome.tabs.get(tabId));
-    return once(chrome, tabId, request, stream);
+    return once(chrome, tabId, request, openStream);
   }
 }
 

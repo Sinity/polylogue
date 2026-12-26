@@ -1,19 +1,20 @@
 //! Logical messages over Chrome's length-prefixed JSON frames. Large
 //! messages travel as ordered base64 parts in either direction.
 
-use super::BrowserHost;
+use super::{BrowserHost, invalid};
+use crate::daemon::Failure;
 use base64::Engine as _;
 use command_surface::Answer;
 use polylogue_model::{
     Reason,
     capture_log::{FileResult, Receipt},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use std::sync::Arc;
 
+const VERSION: u8 = 2;
 const CHUNK: usize = 64 * 1024;
 const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
@@ -21,7 +22,7 @@ pub const CHROME_EXTENSION_ID: &str = "pcfmanpibdomhkfjiginenedmjjfgned";
 
 // The bound is on a single transport part including the base64 and JSON
 // envelope. A logical message and a streamed file can span any number.
-pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
+pub(super) fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
     let mut len = [0u8; 4];
     match input.read_exact(&mut len) {
         Ok(()) => {}
@@ -50,50 +51,100 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Value>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-pub fn write_frame(out: &mut impl Write, value: &Value) -> io::Result<()> {
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Outgoing<'a> {
+    Ready {
+        version: u8,
+        offset: u64,
+    },
+    Part {
+        version: u8,
+        sequence: usize,
+        data: String,
+        last: bool,
+    },
+    Answer {
+        version: u8,
+        answer: &'a Answer<Value>,
+    },
+}
+
+pub(super) fn write_frame(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
+    write_bytes(out, &bytes)
+}
+
+fn write_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len()).map_err(io::Error::other)?;
     out.write_all(&len.to_ne_bytes())?;
-    out.write_all(&bytes)?;
+    out.write_all(bytes)?;
     out.flush()
 }
 
 /// Writes a logical message, splitting its UTF-8 bytes below Chrome's limit.
-pub fn write_message(out: &mut impl Write, value: &Value) -> io::Result<()> {
+pub(super) fn write_message(out: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     if bytes.len() <= CHUNK {
-        return write_frame(out, value);
+        return write_bytes(out, &bytes);
     }
     let count = bytes.len().div_ceil(CHUNK);
     for (sequence, part) in bytes.chunks(CHUNK).enumerate() {
         write_frame(
             out,
-            &json!({"version": 2, "type": "part", "sequence": sequence,
-            "data": B64.encode(part), "last": sequence + 1 == count}),
+            &Outgoing::Part {
+                version: VERSION,
+                sequence,
+                data: B64.encode(part),
+                last: sequence + 1 == count,
+            },
         )?;
     }
     Ok(())
 }
 
-fn invalid(problem: impl ToString) -> crate::daemon::Failure {
-    crate::daemon::Failure::refusal(Reason::NativeMessageInvalid {
-        problem: problem.to_string(),
-    })
-}
-
-fn version(frame: &Value) -> Result<(), crate::daemon::Failure> {
-    if frame["version"] == 2 {
+fn version(frame: &Value) -> Result<(), Failure> {
+    if frame["version"] == VERSION {
         Ok(())
     } else {
-        Err(crate::daemon::Failure::refusal(
-            Reason::NativeVersionMismatch {
-                version: frame["version"].as_u64(),
-            },
-        ))
+        Err(Failure::refusal(Reason::NativeVersionMismatch {
+            version: frame["version"].as_u64(),
+        }))
     }
 }
 
-fn read_message(input: &mut impl Read) -> Result<Option<Value>, crate::daemon::Failure> {
+fn next_frame(input: &mut impl Read, missing: &str) -> Result<Value, Failure> {
+    let frame = read_frame(input)
+        .map_err(invalid)?
+        .ok_or_else(|| invalid(missing))?;
+    version(&frame)?;
+    Ok(frame)
+}
+
+// A final base64 quantum can represent up to two bytes beyond the
+// transport limit even when the encoded length fits.
+fn decode_part(frame: &Value) -> Result<Vec<u8>, Failure> {
+    let (missing, too_long, oversized) = if frame["type"] == "data" {
+        (
+            "invalid file part",
+            "invalid file part",
+            "oversized file part",
+        )
+    } else {
+        ("part needs data", "oversized part", "oversized part")
+    };
+    let data = frame["data"].as_str().ok_or_else(|| invalid(missing))?;
+    if data.len() > CHUNK.div_ceil(3) * 4 {
+        return Err(invalid(too_long));
+    }
+    let bytes = B64.decode(data).map_err(invalid)?;
+    if bytes.len() > CHUNK {
+        return Err(invalid(oversized));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn read_message(input: &mut impl Read) -> Result<Option<Value>, Failure> {
     let Some(mut frame) = read_frame(input).map_err(invalid)? else {
         return Ok(None);
     };
@@ -104,30 +155,17 @@ fn read_message(input: &mut impl Read) -> Result<Option<Value>, crate::daemon::F
     let mut bytes = Vec::new();
     let mut sequence = 0;
     loop {
-        version(&frame)?;
         if frame["type"] != "part" || frame["sequence"].as_u64() != Some(sequence) {
             return Err(invalid("parts must arrive in order"));
         }
-        let part = frame["data"]
-            .as_str()
-            .ok_or_else(|| invalid("part needs data"))?;
-        if part.len() > CHUNK.div_ceil(3) * 4 {
-            return Err(invalid("oversized part"));
-        }
-        let part = B64.decode(part).map_err(invalid)?;
-        if part.len() > CHUNK {
-            return Err(invalid("oversized part"));
-        }
-        bytes.extend(part);
+        bytes.extend(decode_part(&frame)?);
         match frame["last"].as_bool() {
             Some(true) => break,
             Some(false) => {}
             None => return Err(invalid("part needs last")),
         }
         sequence += 1;
-        frame = read_frame(input)
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("message ended between parts"))?;
+        frame = next_frame(input, "message ended between parts")?;
     }
     let message = serde_json::from_slice(&bytes).map_err(invalid)?;
     version(&message)?;
@@ -167,20 +205,20 @@ fn receive(
     length: Option<u64>,
     input: &mut impl Read,
     out: &mut impl Write,
-) -> Result<Answer<Value>, crate::daemon::Failure> {
+) -> Result<Answer<Value>, Failure> {
     use sha2::{Digest, Sha256};
     let mut file = super::captures::Receiving::begin(host, result)?;
     let mut chain = [0u8; 32];
     loop {
         write_frame(
             out,
-            &json!({"type":"ready","version":2,"offset":file.offset}),
+            &Outgoing::Ready {
+                version: VERSION,
+                offset: file.offset,
+            },
         )
-        .map_err(crate::daemon::Failure::io)?;
-        let frame = read_frame(input)
-            .map_err(invalid)?
-            .ok_or_else(|| invalid("interrupted file transfer"))?;
-        version(&frame)?;
+        .map_err(Failure::io)?;
+        let frame = next_frame(input, "interrupted file transfer")?;
         if frame["offset"].as_u64() != Some(file.offset) {
             return Err(invalid("unexpected file offset"));
         }
@@ -194,14 +232,8 @@ fn receive(
                 return file.finish();
             }
             Some("data") => {
-                let data = frame["data"]
-                    .as_str()
-                    .filter(|s| s.len() <= CHUNK.div_ceil(3) * 4)
-                    .ok_or_else(|| invalid("invalid file part"))?;
-                let bytes = B64.decode(data).map_err(invalid)?;
-                if bytes.len() > CHUNK
-                    || length.is_some_and(|n| bytes.len() as u64 > n.saturating_sub(file.offset))
-                {
+                let bytes = decode_part(&frame)?;
+                if length.is_some_and(|n| bytes.len() as u64 > n.saturating_sub(file.offset)) {
                     return Err(invalid("oversized file part"));
                 }
                 chain = Sha256::new()
@@ -221,7 +253,7 @@ fn answer(
     mut message: Value,
     input: &mut impl Read,
     out: &mut impl Write,
-) -> Result<Answer<Value>, crate::daemon::Failure> {
+) -> Result<Answer<Value>, Failure> {
     if let Some(object) = message.as_object_mut() {
         object.remove("version");
     }
@@ -229,20 +261,8 @@ fn answer(
         Message::Status => Ok(Answer::ok(json!({
             "revision": option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable"),
         }))),
-        // A daemon that does not listen is answered with its reason, as on
-        // every surface ([`crate::client::Exchange::call`]).
-        Message::Call { request } => Ok(crate::client::Exchange::new(&request)
-            .call(&host.socket)
-            .unwrap_or_else(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    Answer::error(crate::protocol::failure(
-                        polylogue_model::Code::DeadlineExceeded,
-                        error.to_string(),
-                    ))
-                } else {
-                    crate::daemon::Failure::refusal(Reason::DaemonDidNotAnswer {}).answer()
-                }
-            })),
+        Message::Call { request } => Ok(crate::client::call(&host.socket, &request)
+            .unwrap_or_else(|_| Failure::refusal(Reason::DaemonDidNotAnswer {}).answer())),
         Message::Capture { capture } => super::captures::store(host, capture.as_bytes()),
         Message::Inspect { receipt } => super::captures::inspect(host, &receipt),
         Message::File { result, length } => receive(host, result, length, input, out),
@@ -259,41 +279,45 @@ fn answer(
 }
 
 /// Serves one logical request and returns the whole shared answer.
-pub fn serve(
-    host: Arc<BrowserHost>,
+pub(super) fn serve(
+    host: &BrowserHost,
     input: &mut impl Read,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let answer = match read_message(input) {
         Ok(Some(message)) => {
-            answer(&host, message, input, out).unwrap_or_else(|failure| failure.answer())
+            answer(host, message, input, out).unwrap_or_else(|failure| failure.answer())
         }
         Ok(None) => return Ok(()),
         Err(failure) => failure.answer(),
     };
+    write_answer(out, &answer)
+}
+
+fn write_answer(out: &mut impl Write, answer: &Answer<Value>) -> io::Result<()> {
     write_message(
         out,
-        &json!({"version": 2, "type": "answer", "answer": answer}),
+        &Outgoing::Answer {
+            version: VERSION,
+            answer,
+        },
     )
 }
 
 /// The command Chrome runs for an extension allowed by the host manifest.
 pub fn run(config: &polylogue_engine::Config, socket: std::path::PathBuf) -> ExitCode {
     let host = match BrowserHost::at(config, socket) {
-        Ok(host) => Arc::new(host),
+        Ok(host) => host,
         Err(error) => {
-            let answer: Answer<Value> = crate::daemon::Failure::io(&error).answer();
-            if let Err(send_error) = write_message(
-                &mut io::stdout().lock(),
-                &json!({"version": 2, "type": "answer", "answer": answer}),
-            ) {
+            let answer = Failure::io(&error).answer();
+            if let Err(send_error) = write_answer(&mut io::stdout().lock(), &answer) {
                 eprintln!("polylogue internal browser-host: could not send refusal: {send_error}");
             }
             eprintln!("polylogue internal browser-host: {error}");
             return ExitCode::FAILURE;
         }
     };
-    match serve(host, &mut io::stdin().lock(), &mut io::stdout().lock()) {
+    match serve(&host, &mut io::stdin().lock(), &mut io::stdout().lock()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("polylogue internal browser-host: {error}");

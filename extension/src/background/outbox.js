@@ -12,11 +12,8 @@ const ACCEPTED = "accepted";
 const REFUSED = "refused";
 const SUBMISSIONS = "submissions";
 
-function done(request) {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
+function setAside(refused, { key: _, ...row }, error) {
+  refused.add({ ...row, error: String(error), refused_at: new Date().toISOString() });
 }
 
 export class Outbox {
@@ -46,28 +43,34 @@ export class Outbox {
           cursor.onsuccess = () => {
             const entry = cursor.result;
             if (!entry) return;
-            const { key: _, ...row } = entry.value;
-            refused.add({ ...row, error: "Earlier extension capture. Delivery unknown. Export the original for import.", refused_at: new Date().toISOString() });
+            setAside(refused, entry.value, "Earlier extension capture. Delivery unknown. Export the original for import.");
             entry.delete();
             entry.continue();
           };
         }
       };
-      this.opening = done(request);
-      this.opening.catch(() => { this.opening = null; });
+      this.opening = new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => { this.opening = null; reject(request.error); };
+      });
     }
     return this.opening;
   }
 
-  /** Runs `work` on the stores in one transaction and waits for it to commit. */
+  // A successful request can still be rolled back by a sibling request.
+  // Expose its result only once the entire transaction has committed.
   async run(mode, work, names = [STORE]) {
     const db = await this.database();
     const tx = db.transaction(names, mode, mode === "readwrite" && names.includes(SUBMISSIONS) ? { durability: "strict" } : undefined);
-    work(...names.map((name) => tx.objectStore(name)));
-    await new Promise((resolve, reject) => {
-      tx.oncomplete = resolve;
-      tx.onerror = () => reject(tx.error);
+    return new Promise((resolve, reject) => {
       tx.onabort = () => reject(tx.error);
+      try {
+        const request = work(...names.map((name) => tx.objectStore(name)));
+        tx.oncomplete = () => resolve(request?.result);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
     });
   }
 
@@ -87,75 +90,50 @@ export class Outbox {
     return this.run("readwrite", (store) => store.delete(observation), [SUBMISSIONS]);
   }
 
-  async submissions() {
-    let rows;
-    await this.run("readonly", (store) => {
-      const request = store.getAll();
-      request.onsuccess = () => { rows = request.result; };
-    }, [SUBMISSIONS]);
-    return rows;
+  submissions() {
+    return this.run("readonly", (store) => store.getAll(), [SUBMISSIONS]);
   }
 
   async oldest() {
-    let item = null;
-    await this.run("readonly", (store) => {
-      const request = store.openCursor();
-      request.onsuccess = () => { item = request.result?.value ?? null; };
-    });
-    return item;
+    const cursor = await this.run("readonly", (store) => store.openCursor());
+    return cursor?.value ?? null;
   }
 
   // Replace the payload with its own durable receipt in one transaction.
   // File delivery and an optional turn confirmation finish independently.
-  async accept({ key, id, provider, conversation, scope, fingerprint, confirmation }, receipt) {
-    await this.run("readwrite", (store, accepted) => {
-      accepted.add({ key, id, provider, conversation, scope, fingerprint, receipt, confirmation });
-      store.delete(key);
+  async accept({ bytes: _, confirmation, ...item }, receipt) {
+    const accepted = { ...item, receipt };
+    await this.run("readwrite", (store, receipts) => {
+      receipts.add({ ...accepted, confirmation });
+      store.delete(item.key);
     }, [STORE, ACCEPTED]);
+    return accepted;
   }
 
+  /** Accepted captures with unfinished files, optionally for one conversation. */
   async pending(provider, conversation) {
-    let rows;
-    await this.run("readonly", (store) => {
-      const request = store.index("conversation").getAll([provider, conversation]);
-      request.onsuccess = () => { rows = request.result; };
-    }, [ACCEPTED]);
+    const rows = await this.run("readonly", (store) => provider === undefined
+      ? store.getAll() : store.index("conversation").getAll([provider, conversation]), [ACCEPTED]);
     return rows.filter((row) => !row.filesDone);
   }
 
-  /** Captures of this conversation still waiting for the host, oldest first. */
-  async queued(provider, conversation) {
-    const rows = [];
-    await this.run("readonly", (store) => {
-      const request = store.openCursor();
+  /** Stop at the first match in reverse delivery order. */
+  async latestQueued(provider, conversation) {
+    const cursor = await this.run("readonly", (store) => {
+      const request = store.openCursor(null, "prev");
       request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        const { bytes: _, ...row } = cursor.value;
-        if (row.provider === provider && row.conversation === conversation) rows.push(row);
-        cursor.continue();
+        const entry = request.result;
+        if (entry && (entry.value.provider !== provider || entry.value.conversation !== conversation)) entry.continue();
       };
+      return request;
     });
-    return rows;
+    if (!cursor) return null;
+    const { id, key, fingerprint, scope } = cursor.value;
+    return { id, key, fingerprint, scope };
   }
 
-  /** Accepted captures whose file retrieval has not finished. */
-  async unfinished() {
-    let rows;
-    await this.run("readonly", (store) => {
-      const request = store.getAll();
-      request.onsuccess = () => { rows = request.result; };
-    }, [ACCEPTED]);
-    return rows.filter((row) => !row.filesDone);
-  }
-
-  async confirmations() {
-    let rows;
-    await this.run("readonly", (store) => {
-      const request = store.index("confirmation").getAll();
-      request.onsuccess = () => { rows = request.result; };
-    }, [ACCEPTED]);
-    return rows;
+  confirmations() {
+    return this.run("readonly", (store) => store.index("confirmation").getAll(), [ACCEPTED]);
   }
 
   // Update just this consumer's fields. A stale file callback must never
@@ -181,13 +159,8 @@ export class Outbox {
     return this.update(id, (item) => { delete item.confirmation; });
   }
 
-  async count() {
-    let count = 0;
-    await this.run("readonly", (store) => {
-      const request = store.count();
-      request.onsuccess = () => { count = request.result; };
-    });
-    return count;
+  count() {
+    return this.run("readonly", (store) => store.count());
   }
 
   /** Moves the waiting capture `key` to the refused list with `error`. */
@@ -196,8 +169,7 @@ export class Outbox {
       const request = store.get(key);
       request.onsuccess = () => {
         if (!request.result) return;
-        const { key: _, ...row } = request.result;
-        refused.add({ ...row, error: String(error), refused_at: new Date().toISOString() });
+        setAside(refused, request.result, error);
         store.delete(key);
       };
     }, [STORE, REFUSED]);
@@ -205,7 +177,7 @@ export class Outbox {
 
   /** The refused captures, oldest first, without their bytes. */
   async refused() {
-    let rows = [];
+    const rows = [];
     await this.run("readonly", (refused) => {
       const request = refused.openCursor();
       request.onsuccess = () => {
@@ -221,11 +193,7 @@ export class Outbox {
 
   /** One refused capture's JSON text, for export; null when it is gone. */
   async refusedText(key) {
-    let row = null;
-    await this.run("readonly", (refused) => {
-      const request = refused.get(key);
-      request.onsuccess = () => { row = request.result || null; };
-    }, [REFUSED]);
-    return row && new TextDecoder().decode(row.bytes);
+    const row = await this.run("readonly", (refused) => refused.get(key), [REFUSED]);
+    return row ? new TextDecoder().decode(row.bytes) : null;
   }
 }

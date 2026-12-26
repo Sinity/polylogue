@@ -6,10 +6,7 @@
   const PAGE_SIZE = 100;
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-  function conversationId(url) {
-    const parts = new URL(url).pathname.split("/").filter(Boolean);
-    return parts[0] === "chat" && parts[1] ? parts[1] : null;
-  }
+  const site = globalThis.polylogueConversation("claude-ai");
 
   // The organization the page has selected, as claude.ai itself remembers
   // it. Without it the page is signed out or its choice is unknown; any
@@ -23,15 +20,6 @@
     }
   }
 
-  // The conversation's own page: this one, or where it would open.
-  function pageUrl(id) {
-    return conversationId(location.href) === id ? location.href : `${location.origin}/chat/${encodeURIComponent(id)}`;
-  }
-
-  async function currentConversation() {
-    return { id: conversationId(location.href), temporary: false };
-  }
-
   async function get(path) {
     const response = await request(path, { credentials: "include", cache: "no-store" });
     if (response.status === 429 || response.status >= 500) return { failed: { status: response.status, retry_after: response.headers.get("retry-after") } };
@@ -40,7 +28,7 @@
   }
 
   async function fetchConversation(id, scope) {
-    const conversation = id || conversationId(location.href);
+    const conversation = id || site.conversationId(location.href);
     if (!conversation) return { status: 404, error: "no_conversation_on_page" };
     const org = organization();
     if (!org) return { status: 401, error: "signed_out" };
@@ -54,7 +42,7 @@
     if (failed) return failed;
     return {
       status: 200,
-      info: { id: conversation, scope: org, temporary: false, url: pageUrl(conversation) },
+      info: { id: conversation, scope: org, temporary: false, url: site.pageUrl(conversation) },
       body: response,
     };
   }
@@ -102,6 +90,6 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "claude-ai", conversationId, currentConversation, fetchConversation, list, fetchFile, generating,
+    ...site, fetchConversation, list, fetchFile, generating,
   };
 })();

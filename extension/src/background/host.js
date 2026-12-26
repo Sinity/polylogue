@@ -2,7 +2,7 @@
 // one message and its whole shared answer; large messages use ordered parts.
 import "../bytes.js";
 
-const { decode, encode } = globalThis.polylogueBytes;
+const { decodePart, encode } = globalThis.polylogueBytes;
 
 export const HOST_NAME = "com.polylogue.browser_capture";
 const CHUNK_BYTES = 64 * 1024;
@@ -16,88 +16,87 @@ export class HostError extends Error {
   }
 }
 
-/** One logical message, reassembled before the caller sees the answer. */
-export function exchange(runtime, message) {
-  return new Promise((resolve, reject) => {
-    let port;
-    try { port = runtime.connectNative(HOST_NAME); }
-    catch { reject(new HostError("host_missing")); return; }
-    const parts = [];
-    let sequence = 0;
-    let done = false;
-    const finish = (error, value) => {
-      if (done) return;
-      done = true;
-      port.onMessage.removeListener(onMessage);
-      port.onDisconnect.removeListener(onDisconnect);
-      try { port.disconnect(); } catch { /* Already closed. */ }
-      if (error) reject(error); else resolve(value);
-    };
-    const onMessage = (frame) => {
-      try {
-        if (frame?.version !== 2) throw new HostError("native_version_mismatch", null, "Reload the extension to use this browser host.");
-        if (frame.type === "part") {
-          if (frame.sequence !== sequence || typeof frame.last !== "boolean") throw new HostError("host_answer_unreadable");
-          parts.push(decode(frame.data));
-          sequence += 1;
-          if (!frame.last) return;
-          const bytes = new Uint8Array(parts.reduce((size, part) => size + part.length, 0));
-          let offset = 0;
-          for (const part of parts) { bytes.set(part, offset); offset += part.length; }
-          frame = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-        } else if (sequence) throw new HostError("host_answer_unreadable");
-        if (frame.version !== 2 || frame.type !== "answer" || !frame.answer || typeof frame.answer.outcome !== "string") {
-          throw new HostError("host_answer_unreadable");
-        }
-        finish(null, frame.answer);
-      } catch (error) { finish(error instanceof HostError ? error : new HostError("host_answer_unreadable")); }
-    };
-    // Chrome sets lastError both when the host is not installed and when its
-    // process exits; only the first is a missing host.
-    const onDisconnect = () => finish(new HostError(
+// Every request has one final answer. A file also gets a ready frame
+// before each part. Either kind of request can end in a multipart refusal.
+class NativePort {
+  constructor(runtime) {
+    try { this.port = runtime.connectNative(HOST_NAME); }
+    catch { throw new HostError("host_missing"); }
+    this.onDisconnect = () => this.close(new HostError(
       /not found/i.test(runtime.lastError?.message || "") ? "host_missing" : "host_stopped",
     ));
-    port.onMessage.addListener(onMessage);
-    port.onDisconnect.addListener(onDisconnect);
-    try {
-      post(port, message);
-    } catch (error) { finish(error); }
-  });
-}
-
-/** One native file transfer. The host grants one part at a time. */
-class FileUpload {
-  constructor(runtime) {
-    this.port = runtime.connectNative(HOST_NAME);
-    this.offset = 0;
-    this.checksum = new Uint8Array(32);
-    this.port.onMessage.addListener((frame) => {
-      if (frame.version !== 2 || !this.pending) return this.close();
-      this.pending.resolve(frame);
-      this.pending = null;
-    });
-    this.port.onDisconnect.addListener(() => this.close());
+    this.onMessage = (frame) => this.receive(frame);
+    this.port.onMessage.addListener(this.onMessage);
+    this.port.onDisconnect.addListener(this.onDisconnect);
   }
 
-  close() {
-    this.pending?.reject(new HostError("host_stopped"));
+  close(error = new HostError("host_stopped")) {
+    if (this.closed) return;
+    this.closed = error;
+    this.pending?.reject(error);
     this.pending = null;
-    this.port.disconnect();
+    this.port.onMessage.removeListener(this.onMessage);
+    this.port.onDisconnect.removeListener(this.onDisconnect);
+    try { this.port.disconnect(); } catch { /* Already closed. */ }
   }
 
-  async send(message) {
+  receive(frame) {
+    const pending = this.pending;
+    if (!pending) return this.close(new HostError("host_answer_unreadable"));
+    try {
+      if (frame?.version !== 2) throw new HostError("native_version_mismatch", null, "Reload the extension to use this browser host.");
+      if (frame.type === "part") {
+        const { parts } = pending;
+        if (frame.sequence !== parts.length || typeof frame.last !== "boolean") throw new HostError("host_answer_unreadable");
+        const bytes = decodePart(frame.data, CHUNK_BYTES);
+        if (!bytes) throw new HostError("host_answer_unreadable");
+        pending.decoder ??= new TextDecoder("utf-8", { fatal: true });
+        parts.push(pending.decoder.decode(bytes, { stream: !frame.last }));
+        if (!frame.last) return;
+        frame = JSON.parse(parts.join(""));
+        if (frame?.version !== 2 || frame.type !== "answer") throw new HostError("host_answer_unreadable");
+      } else if (pending.parts.length) throw new HostError("host_answer_unreadable");
+      this.pending = null;
+      pending.resolve(frame);
+    } catch (error) {
+      this.close(error instanceof HostError ? error : new HostError("host_answer_unreadable"));
+    }
+  }
+
+  async send(message, expectedOffset = null) {
+    if (this.closed) throw this.closed;
+    if (this.pending) throw new HostError("unexpected_file_offset");
     const frame = await new Promise((resolve, reject) => {
-      this.pending = { resolve, reject };
+      this.pending = { resolve, reject, parts: [] };
       post(this.port, message);
     });
-    if (frame.type === "answer" && frame.answer?.outcome === "error") throw failure(frame.answer.error);
-    if (message.type === "finish") {
-      if (frame.type !== "answer" || frame.answer?.outcome !== "ok"
-        || frame.answer.value?.length !== this.offset || !frame.answer.value.digest) throw new HostError("host_answer_unreadable");
-      return frame.answer.value;
+    if (frame.type === "ready" && expectedOffset !== null) {
+      if (frame.offset !== expectedOffset) throw new HostError("unexpected_file_offset");
+      return;
     }
-    if (frame.type !== "ready" || frame.offset !== this.offset) throw new HostError("unexpected_file_offset");
+    const answer = frame.answer;
+    if (frame.type !== "answer" || !answer) throw new HostError("host_answer_unreadable");
+    if (answer.outcome === "error") throw failure(answer.error);
+    if (expectedOffset !== null || !["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)
+        || (message.type === "finish" && answer.outcome !== "ok")) throw new HostError("host_answer_unreadable");
+    return answer.value;
   }
+}
+
+class FileUpload {
+  constructor(runtime, result, length) {
+    this.channel = new NativePort(runtime);
+    this.result = result;
+    this.length = length;
+    this.offset = 0;
+    this.checksum = new Uint8Array(32);
+  }
+
+  start() {
+    return this.channel.send({ type: "file", result: this.result, length: this.length }, 0);
+  }
+
+  close() { this.channel.close(); }
 
   async write(bytes) {
     for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
@@ -108,13 +107,14 @@ class FileUpload {
       this.checksum = new Uint8Array(await crypto.subtle.digest("SHA-256", block));
       const offset = this.offset;
       this.offset += part.length;
-      await this.send({ type: "data", offset, data: encode(part) });
+      await this.channel.send({ type: "data", offset, data: encode(part) }, this.offset);
     }
   }
 
   async finish() {
-    try { return await this.send({ type: "finish", offset: this.offset, checksum: encode(this.checksum) }); }
-    finally { this.close(); }
+    const value = await this.channel.send({ type: "finish", offset: this.offset, checksum: encode(this.checksum) });
+    if (value?.length !== this.offset || !value.digest) throw new HostError("host_answer_unreadable");
+    return value;
   }
 }
 
@@ -139,10 +139,9 @@ export class Host {
   constructor(runtime) { this.runtime = runtime; }
 
   async message(message) {
-    const answer = await exchange(this.runtime, message);
-    if (answer.outcome === "error") throw failure(answer.error);
-    if (!["ok", "empty", "degraded"].includes(answer.outcome) || !("value" in answer)) throw new HostError("host_answer_unreadable");
-    return answer.value;
+    const channel = new NativePort(this.runtime);
+    try { return await channel.send(message); }
+    finally { channel.close(); }
   }
 
   status() { return this.message({ type: "status" }); }
@@ -158,13 +157,7 @@ export class Host {
 
   inspect(receipt) { return this.message({ type: "inspect", receipt }); }
 
-  async file(result, length) {
-    const upload = new FileUpload(this.runtime);
-    try {
-      await upload.send({ type: "file", result, length });
-      return upload;
-    } catch (error) { upload.close(); throw error; }
-  }
+  file(result, length) { return new FileUpload(this.runtime, result, length); }
 
   spooled(provider, ids) { return this.message({ type: "spooled", provider, ids }); }
 }

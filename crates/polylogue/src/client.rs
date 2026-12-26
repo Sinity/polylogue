@@ -221,16 +221,22 @@ impl Connection {
         }
     }
 
+    pub(crate) fn exchange<'a>(
+        &'a self,
+        request: &'a command_surface::RunnableRequest,
+    ) -> Exchange<'a> {
+        Exchange {
+            connection: Some(self),
+            ..Exchange::new(request)
+        }
+    }
+
     pub(crate) fn call(
         &self,
         daemon: &Address,
         request: &command_surface::RunnableRequest,
     ) -> io::Result<Answer<Value>> {
-        Exchange {
-            connection: Some(self),
-            ..Exchange::new(request)
-        }
-        .call_ready(daemon)
+        self.exchange(request).call_ready(daemon)
     }
 
     pub(crate) fn hang_up(&self) {
@@ -388,12 +394,29 @@ impl<'a> Exchange<'a> {
     }
 
     fn call_before(&self, socket: &Path, until: Option<Instant>) -> io::Result<Answer<Value>> {
-        let answer = self.request_line(until).and_then(|line| {
-            let connection = connect_before(socket, until)?;
-            self.on(connection, &line, until, refuse_events)
-                .map(|answer| answer.expect("a call without events runs to its answer"))
-        });
-        answer_down(socket, answer)
+        answer_down(
+            socket,
+            self.single_reply(until, || connect_before(socket, until)),
+        )
+    }
+
+    fn single_reply(
+        &self,
+        until: Option<Instant>,
+        connect: impl FnOnce() -> io::Result<UnixStream>,
+    ) -> io::Result<Answer<Value>> {
+        let line = self.request_line(until)?;
+        self.on(connect()?, &line, until, refuse_events)
+            .map(|answer| answer.expect("a call without events runs to its answer"))
+    }
+
+    /// The CLI and MCP both take an explicit socket immediately or wait
+    /// for the selected archive to open. Both report a typed deadline failure.
+    pub(crate) fn send(&self, target: &Target) -> io::Result<Answer<Value>> {
+        match target {
+            Target::Daemon(daemon) => self.call_ready(daemon),
+            Target::Socket(path) => answer_with_deadline(self.call(path)),
+        }
     }
 
     /// Connects once the archive's daemon listens, waiting for one still
@@ -412,11 +435,7 @@ impl<'a> Exchange<'a> {
     /// starting or answering, is the deadline failure.
     pub(crate) fn call_ready(&self, daemon: &Address) -> io::Result<Answer<Value>> {
         let until = self.deadline();
-        let answer = self.request_line(until).and_then(|line| {
-            let connection = self.connect(daemon, until)?;
-            self.on(connection, &line, until, refuse_events)
-                .map(|answer| answer.expect("a call without events runs to its answer"))
-        });
+        let answer = self.single_reply(until, || self.connect(daemon, until));
         match answer {
             Err(_) if self.connection.is_some_and(Connection::hung_up) => Ok(cancelled()),
             answer => answer_with_deadline(answer_down(&daemon.socket, answer)),
@@ -436,7 +455,7 @@ fn answer_down(socket: &Path, answer: io::Result<Answer<Value>>) -> io::Result<A
     }
 }
 
-pub(crate) fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
+fn answer_with_deadline(answer: io::Result<Answer<Value>>) -> io::Result<Answer<Value>> {
     match answer {
         Err(error) if error.kind() == io::ErrorKind::TimedOut => Ok(Answer::error(
             crate::protocol::failure(polylogue_model::Code::DeadlineExceeded, error.to_string()),
@@ -545,10 +564,9 @@ impl DeadlineRead for &[u8] {
     }
 }
 
-/// Sends a finite test request to a running daemon, without waiting for
+/// Sends a finite request to a running daemon, without waiting for
 /// one that is still starting. A deadline that passes is the deadline failure.
-#[cfg(test)]
-pub fn call(
+pub(crate) fn call(
     socket: &Path,
     request: &command_surface::RunnableRequest,
 ) -> io::Result<Answer<Value>> {
@@ -583,11 +601,27 @@ pub(crate) fn call_before(
     .call_before(socket, Some(until))
 }
 
-/// The archive's daemon, or the runtime socket used by managed MCP.
+/// The archive's daemon, or an explicit socket supplied to the CLI or MCP.
 #[derive(Clone)]
 pub(crate) enum Target {
     Daemon(Address),
     Socket(PathBuf),
+}
+
+impl Target {
+    pub(crate) fn of(client: &crate::config::Client, socket: Option<&Path>) -> Self {
+        match socket {
+            Some(path) => Self::Socket(path.to_owned()),
+            None => Self::Daemon(Address::of(&client.paths, &client.archive)),
+        }
+    }
+
+    pub(crate) fn socket(&self) -> &Path {
+        match self {
+            Self::Daemon(address) => &address.socket,
+            Self::Socket(path) => path,
+        }
+    }
 }
 
 /// Runs the exchange on a blocking thread and hangs it up on cancellation.
@@ -613,10 +647,7 @@ pub(crate) async fn call_as_bounded(
                             None => connection_deadline(&request, parent_deadline_ms),
                         }
                     });
-                match target {
-                    Target::Daemon(daemon) => exchange.call_ready(&daemon),
-                    Target::Socket(path) => answer_with_deadline(exchange.call(&path)),
-                }
+                exchange.send(&target)
             }
         });
     tokio::select! {

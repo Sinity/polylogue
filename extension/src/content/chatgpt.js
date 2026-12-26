@@ -13,11 +13,7 @@
     { archived: true, starred: true },
   ];
 
-  function conversationId(url) {
-    const parts = new URL(url).pathname.split("/").filter(Boolean);
-    const at = parts.indexOf("c");
-    return at >= 0 && parts[at + 1] ? parts[at + 1] : null;
-  }
+  const site = globalThis.polylogueConversation("chatgpt");
 
   function temporary(url) {
     return new URL(url).searchParams.get("temporary-chat") === "true";
@@ -45,13 +41,8 @@
     return lastFetched;
   }
 
-  // The conversation's own page: this one, or where it would open.
-  function pageUrl(id) {
-    return conversationId(location.href) === id ? location.href : `${location.origin}/c/${encodeURIComponent(id)}`;
-  }
-
   async function currentConversation() {
-    const id = conversationId(location.href);
+    const id = site.conversationId(location.href);
     if (id) return { id, temporary: false };
     if (temporary(location.href)) return { id: temporaryId(), temporary: true };
     return { id: null, temporary: false };
@@ -132,7 +123,7 @@
     if (failed) return failed;
     return {
       status: 200,
-      info: { id: current.id, scope: observed, temporary: current.temporary, url: current.temporary ? location.href : pageUrl(current.id) },
+      info: { id: current.id, scope: observed, temporary: current.temporary, url: current.temporary ? location.href : site.pageUrl(current.id) },
       body: response,
     };
   }
@@ -292,7 +283,7 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "chatgpt", conversationId, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, actionScope, generating,
+    ...site, temporary, currentConversation, fetchConversation, list, fetchFile, checkScope, actionScope, generating,
     shownMessages, userMessages, messageAt, messageChanged, messageAttributes: MESSAGE_ATTRIBUTES, chipPlace,
   };
 })();

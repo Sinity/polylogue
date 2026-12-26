@@ -260,6 +260,19 @@ fn an_expired_parent_prevents_sending_even_to_a_ready_socket() {
         exchange.call(&path).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
+    for target in [
+        Target::Socket(path.clone()),
+        Target::Daemon(Address {
+            archive: HomePaths::of(dir.path()),
+            socket: path.clone(),
+        }),
+    ] {
+        let reply = exchange.send(&target).unwrap();
+        assert_eq!(
+            reply.failure().unwrap().code.as_deref(),
+            Some("deadline_exceeded")
+        );
+    }
     listener.set_nonblocking(true).unwrap();
     assert_eq!(
         listener.accept().unwrap_err().kind(),

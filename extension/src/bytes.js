@@ -9,9 +9,15 @@
     return btoa(text);
   }
 
-  /** The bytes of base64 `data`. */
-  function decode(data) {
-    return Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  const PAGE_CHUNK_BYTES = 256 * 1024;
+
+  /** Bound one transport frame, including the final base64 quantum. */
+  function decodePart(data, limit) {
+    if (typeof data !== "string" || data.length > 4 * Math.ceil(limit / 3)) return null;
+    let binary;
+    try { binary = atob(data); } catch { return null; }
+    if (binary.length > limit) return null;
+    return Uint8Array.from(binary, (c) => c.charCodeAt(0));
   }
 
   async function sha256(text) {
@@ -24,5 +30,5 @@
     return sha256(String(text ?? "").replace(/\s+/g, " ").trim());
   }
 
-  globalThis.polylogueBytes = Object.freeze({ encode, decode, sha256, turnDigest });
+  globalThis.polylogueBytes = Object.freeze({ PAGE_CHUNK_BYTES, encode, decodePart, sha256, turnDigest });
 })();

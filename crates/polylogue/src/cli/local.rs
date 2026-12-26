@@ -51,13 +51,7 @@ pub fn daemon(arguments: arguments::Daemon, call: &LocalCall<'_>) -> Result<Exit
 
 pub fn mcp(_: crate::protocol::NoArguments, call: &LocalCall<'_>) -> Result<ExitCode, ExitCode> {
     let client = (call.client)()?;
-    let target = match &client.mcp_socket {
-        Some(socket) => crate::client::Target::Socket(socket.clone()),
-        None => crate::client::Target::Daemon(crate::client::Address::of(
-            &client.paths,
-            &client.archive,
-        )),
-    };
+    let target = crate::client::Target::of(&client, client.mcp_socket.as_deref());
     let mut relaunch = client.mcp_relaunch.clone();
     if relaunch.command.is_none() {
         relaunch.arguments = std::env::args_os().skip(1).collect();

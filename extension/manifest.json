@@ -30,10 +30,11 @@
         "https://chatgpt.com/*"
       ],
       "js": [
+        "src/providers.js",
+        "src/content/conversation.js",
         "src/content/chatgpt.js",
         "src/bytes.js",
         "src/content/page.js",
-        "src/providers.js",
         "src/capture_state.js",
         "src/wording.js",
         "src/content/panel.js"
@@ -45,10 +46,11 @@
         "https://claude.ai/*"
       ],
       "js": [
+        "src/providers.js",
+        "src/content/conversation.js",
         "src/content/claude.js",
         "src/bytes.js",
         "src/content/page.js",
-        "src/providers.js",
         "src/capture_state.js",
         "src/wording.js",
         "src/content/panel.js"
@@ -60,10 +62,11 @@
         "https://grok.com/*"
       ],
       "js": [
+        "src/providers.js",
+        "src/content/conversation.js",
         "src/content/grok.js",
         "src/bytes.js",
         "src/content/page.js",
-        "src/providers.js",
         "src/capture_state.js",
         "src/wording.js",
         "src/content/panel.js"
@@ -75,10 +78,11 @@
         "https://gemini.google.com/*"
       ],
       "js": [
+        "src/providers.js",
+        "src/content/conversation.js",
         "src/content/gemini.js",
         "src/bytes.js",
         "src/content/page.js",
-        "src/providers.js",
         "src/capture_state.js",
         "src/wording.js",
         "src/content/panel.js"
