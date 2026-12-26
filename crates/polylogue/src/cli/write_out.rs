@@ -115,11 +115,7 @@ pub(crate) fn line_stream(
         let mut delivered = state.offset;
         let mut skip_document = published;
         let result = write_read_stream(client, delivery, state, &mut io::stdout(), |callback| {
-            crate::client::Exchange {
-                connection: Some(&connection),
-                ..crate::client::Exchange::new(&call)
-            }
-            .stream(&daemon, |frame| {
+            connection.exchange(&call).stream(&daemon, |frame| {
                 if (delivered > 0 || skip_document) && frame.event != "steps" {
                     if matches!(
                         frame.event.as_str(),

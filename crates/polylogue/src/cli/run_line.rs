@@ -762,18 +762,8 @@ fn deliver(
         printed = crate::protocol::printing(request, polylogue_render::Format::Terminal);
         &printed
     };
-    let send = |connection: &crate::client::Connection| {
-        let exchange = crate::client::Exchange {
-            connection: Some(connection),
-            ..crate::client::Exchange::new(sent)
-        };
-        match socket {
-            Some(path) => crate::client::answer_with_deadline(exchange.call(path)),
-            None => {
-                exchange.call_ready(&crate::client::Address::of(&client.paths, &client.archive))
-            }
-        }
-    };
+    let target = crate::client::Target::of(client, socket);
+    let send = |connection: &crate::client::Connection| connection.exchange(sent).send(&target);
     let mut result = send(&output_state.connection);
     if delivery.reconnect()
         && match &result {
@@ -1194,19 +1184,17 @@ impl picker::Source for Source {
                         call.arguments.steps.push(Step::Pick(Default::default()));
                         let call = sent(&call);
                         let mut rows = picker::Spool::new(&directory).map_err(Failure::io)?;
-                        let answer = crate::client::Exchange {
-                            connection: Some(&connection),
-                            ..crate::client::Exchange::new(&call)
-                        }
-                        .stream(&daemon, |event| {
-                            if event.event != "candidate" {
-                                return Err(io::Error::other("unexpected picker event"));
-                            }
-                            rows.append(&event.data)?;
-                            Ok(false)
-                        })
-                        .map_err(Failure::io)?
-                        .ok_or_else(|| Failure::internal("picker transfer ended early"))?;
+                        let answer = connection
+                            .exchange(&call)
+                            .stream(&daemon, |event| {
+                                if event.event != "candidate" {
+                                    return Err(io::Error::other("unexpected picker event"));
+                                }
+                                rows.append(&event.data)?;
+                                Ok(false)
+                            })
+                            .map_err(Failure::io)?
+                            .ok_or_else(|| Failure::internal("picker transfer ended early"))?;
                         if let Some(error) = answer.failure() {
                             return Err(Failure::from(error.clone()));
                         }

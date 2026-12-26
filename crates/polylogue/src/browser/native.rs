@@ -261,20 +261,8 @@ fn answer(
         Message::Status => Ok(Answer::ok(json!({
             "revision": option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable"),
         }))),
-        // A daemon that does not listen is answered with its reason, as on
-        // every surface ([`crate::client::Exchange::call`]).
-        Message::Call { request } => Ok(crate::client::Exchange::new(&request)
-            .call(&host.socket)
-            .unwrap_or_else(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    Answer::error(crate::protocol::failure(
-                        polylogue_model::Code::DeadlineExceeded,
-                        error.to_string(),
-                    ))
-                } else {
-                    Failure::refusal(Reason::DaemonDidNotAnswer {}).answer()
-                }
-            })),
+        Message::Call { request } => Ok(crate::client::call(&host.socket, &request)
+            .unwrap_or_else(|_| Failure::refusal(Reason::DaemonDidNotAnswer {}).answer())),
         Message::Capture { capture } => super::captures::store(host, capture.as_bytes()),
         Message::Inspect { receipt } => super::captures::inspect(host, &receipt),
         Message::File { result, length } => receive(host, result, length, input, out),
