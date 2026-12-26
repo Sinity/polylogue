@@ -87,5 +87,5 @@ jobs:
           export TMPDIR
           # Keep the executable off the test data tmpfs, which can be noexec.
           nix develop --no-update-lock-file --command cargo nextest run \
-            --archive-file worlds.tar.zst --workspace-remap "$PWD" --extract-to "$RUNNER_TEMP/worlds" \
+            --archive-file worlds.tar.zst --workspace-remap "$PWD" --extract-to "$(mktemp -d "$RUNNER_TEMP/worlds.XXXXXXXX")" \
             --no-tests=fail --run-ignored only -E "test(twenty_thousand_generated_worlds::$PART)"
