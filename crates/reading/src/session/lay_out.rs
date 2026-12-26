@@ -158,17 +158,10 @@ pub(super) fn lead_items(
         } else {
             "removed from context"
         };
-        let mut messages = HashSet::new();
-        let mut events = 0u64;
-        for key in &runs.evicted {
-            match key {
-                EntryKey::Message { message, .. } => {
-                    messages.insert(message);
-                }
-                EntryKey::Event { .. } => events += 1,
-            }
-        }
-        for (count, unit) in [(messages.len() as u64, "message"), (events, "event")] {
+        for (count, unit) in [
+            (runs.removed_messages, "message"),
+            (runs.removed_events, "event"),
+        ] {
             if count > 0 {
                 out.push(ReadItem {
                     source: source.clone(),

@@ -4,7 +4,7 @@
 //! chosen first and then checked, and an incomplete newest boundary is
 //! reported, never replaced by an older one. Tool results a later
 //! microcompaction names are then removed.
-use super::{Boundary, BranchState, EntryKey, EntryKind, IndexEntry};
+use super::{Boundary, BranchState, EntryKind, IndexEntry};
 use crate::SessionId;
 
 /// A run of one session's entries, `start..end`, in a composed reading.
@@ -56,28 +56,36 @@ pub fn context_at<'a>(
         } else {
             part.end
         };
-        places.extend((part.start..end).map(|entry| CompositionPlace { part: index, entry }));
+        let rows = entries(index);
+        places.extend(
+            (part.start..end).map(|entry| (CompositionPlace { part: index, entry }, &rows[entry])),
+        );
     }
+    context_from_entries(places)
+}
+
+/// Context of an ordered transcript or an indexed selection ending at
+/// the anchor. A selection must include the newest boundary, its kept
+/// messages and everything since. Evictions cover only supplied headers.
+pub fn context_from_entries(places: Vec<(CompositionPlace, &IndexEntry)>) -> ModelContext {
     let boundary = places
         .iter()
-        .rposition(|place| entries(place.part)[place.entry].boundary == Some(Boundary::Compaction));
+        .rposition(|place| place.1.boundary == Some(Boundary::Compaction));
     let Some(boundary_at) = boundary else {
         return ModelContext {
-            members: without_microcompacted(places, &entries),
+            members: without_microcompacted(places),
             evicted: Vec::new(),
             boundary: None,
             complete: true,
             reason: None,
         };
     };
-    let boundary_place = places[boundary_at];
+    let (boundary_place, boundary_entry) = places[boundary_at];
     let before = &places[..boundary_at];
     let after = &places[boundary_at + 1..];
-    let boundary_data = entries(boundary_place.part)[boundary_place.entry]
-        .compaction
-        .as_ref();
+    let boundary_data = boundary_entry.compaction.as_ref();
     let summary = after.iter().position(|place| {
-        let entry = &entries(place.part)[place.entry];
+        let entry = place.1;
         entry.kind == EntryKind::Header
             && match boundary_data.and_then(|data| data.summary.as_ref()) {
                 Some(id) => entry.key.message() == Some(id),
@@ -88,26 +96,17 @@ pub fn context_at<'a>(
     if summary.is_none() {
         reasons.push("the newest compaction's summary is not recorded".to_owned());
     }
-    let mut by_message = std::collections::HashMap::new();
-    for place in &places {
-        if let Some(id) = entries(place.part)[place.entry].key.message() {
-            by_message
-                .entry(id.clone())
-                .or_insert_with(Vec::new)
-                .push(*place);
-        }
-    }
     let mut kept = Vec::new();
     let mut kept_ids = std::collections::HashSet::new();
     if let Some(data) = boundary_data {
         let mut ids = data.kept.clone();
         if let Some(range) = &data.kept_range {
             let first = before.iter().position(|place| {
-                let entry = &entries(place.part)[place.entry];
+                let entry = place.1;
                 entry.kind == EntryKind::Header && entry.key.message() == Some(&range.first)
             });
             let last = before.iter().position(|place| {
-                let entry = &entries(place.part)[place.entry];
+                let entry = place.1;
                 entry.kind == EntryKind::Header && entry.key.message() == Some(&range.last)
             });
             match (first, last) {
@@ -115,7 +114,7 @@ pub fn context_at<'a>(
                     // The range follows the listed messages; one in both is
                     // kept once, at its listed place.
                     ids.extend(before[first..=last].iter().filter_map(|place| {
-                        let entry = &entries(place.part)[place.entry];
+                        let entry = place.1;
                         (entry.kind == EntryKind::Header)
                             .then(|| entry.key.message().cloned())
                             .flatten()
@@ -127,15 +126,24 @@ pub fn context_at<'a>(
                 )),
             }
         }
-        for id in ids {
-            let found = by_message.get(&id).cloned().unwrap_or_default();
-            if !found
-                .iter()
-                .any(|place| entries(place.part)[place.entry].kind == EntryKind::Header)
-            {
+        // Only explicitly kept messages need a list of their blocks.
+        let mut by_message: std::collections::HashMap<_, Vec<_>> =
+            ids.iter().map(|id| (id, Vec::new())).collect();
+        if !by_message.is_empty() {
+            for place in &places {
+                if let Some(id) = place.1.key.message()
+                    && let Some(found) = by_message.get_mut(id)
+                {
+                    found.push(*place);
+                }
+            }
+        }
+        for id in &ids {
+            let found = by_message[id].as_slice();
+            if !found.iter().any(|place| place.1.kind == EntryKind::Header) {
                 reasons.push(format!("kept context message {id} is not available"));
-            } else if kept_ids.insert(id) {
-                kept.extend(found);
+            } else if kept_ids.insert(id.clone()) {
+                kept.extend_from_slice(found);
             }
         }
         if !data.replacement_history.is_null()
@@ -154,12 +162,7 @@ pub fn context_at<'a>(
     let summary_end = summary.map(|start| {
         let end = after[start + 1..]
             .iter()
-            .position(|place| {
-                matches!(
-                    entries(place.part)[place.entry].kind,
-                    EntryKind::Header | EntryKind::Event
-                )
-            })
+            .position(|place| matches!(place.1.kind, EntryKind::Header | EntryKind::Event))
             .map_or(after.len(), |offset| start + 1 + offset);
         members.extend_from_slice(&after[start..end]);
         (start, end)
@@ -167,7 +170,8 @@ pub fn context_at<'a>(
     members.extend(kept);
     members.extend(after.iter().enumerate().filter_map(|(index, place)| {
         if summary_end.is_some_and(|(start, end)| (start..end).contains(&index))
-            || entries(place.part)[place.entry]
+            || place
+                .1
                 .key
                 .message()
                 .is_some_and(|id| kept_ids.contains(id))
@@ -181,13 +185,14 @@ pub fn context_at<'a>(
         .iter()
         .copied()
         .filter(|place| {
-            let entry = &entries(place.part)[place.entry];
+            let entry = place.1;
             entry.kind == EntryKind::Header
                 && !entry.key.message().is_some_and(|id| kept_ids.contains(id))
         })
+        .map(|(place, _)| place)
         .collect();
     ModelContext {
-        members: without_microcompacted(members, &entries),
+        members: without_microcompacted(members),
         evicted,
         boundary: Some(boundary_place),
         complete: reasons.is_empty(),
@@ -197,14 +202,10 @@ pub fn context_at<'a>(
 
 /// Members less the tool results that a later microcompaction among them
 /// removed. A microcompaction clears only results that came before it.
-fn without_microcompacted<'a>(
-    members: Vec<CompositionPlace>,
-    entries: &impl Fn(usize) -> &'a [IndexEntry],
-) -> Vec<CompositionPlace> {
-    let mut cleared: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut keep = vec![true; members.len()];
-    for (at, place) in members.iter().enumerate().rev() {
-        let entry = &entries(place.part)[place.entry];
+fn without_microcompacted(members: Vec<(CompositionPlace, &IndexEntry)>) -> Vec<CompositionPlace> {
+    let mut cleared = std::collections::HashSet::new();
+    let mut visible = Vec::with_capacity(members.len());
+    for (place, entry) in members.into_iter().rev() {
         if entry.boundary == Some(Boundary::Microcompaction) {
             cleared.extend(entry.cleared.iter().map(String::as_str));
         } else if entry.kind == EntryKind::Result
@@ -213,14 +214,12 @@ fn without_microcompacted<'a>(
                 .as_deref()
                 .is_some_and(|call| cleared.contains(call))
         {
-            keep[at] = false;
+            continue;
         }
+        visible.push(place);
     }
-    members
-        .into_iter()
-        .zip(keep)
-        .filter_map(|(place, keep)| keep.then_some(place))
-        .collect()
+    visible.reverse();
+    visible
 }
 
 /// The two halves of a context difference between two places.
@@ -258,23 +257,6 @@ pub enum ContextMeter {
     Reported(u64),
     Estimated(u64),
     Unknown,
-}
-
-/// Where a key sits in a composed reading.
-pub fn find<'a>(
-    parts: &[CompositionPart],
-    entries: impl Fn(usize) -> &'a [IndexEntry],
-    key: &EntryKey,
-) -> Option<CompositionPlace> {
-    parts.iter().enumerate().find_map(|(index, part)| {
-        entries(index)[part.start..part.end]
-            .iter()
-            .position(|entry| &entry.key == key)
-            .map(|offset| CompositionPlace {
-                part: index,
-                entry: part.start + offset,
-            })
-    })
 }
 
 #[cfg(test)]

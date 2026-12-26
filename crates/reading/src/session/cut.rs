@@ -102,7 +102,7 @@ impl SessionReading {
                 }
                 if backwards {
                     // Every transcript entry follows the opening card.
-                    from = (0, 0);
+                    from = shown.start();
                     lead.end = at + 1;
                 } else {
                     lead.start = at;
@@ -126,7 +126,7 @@ impl SessionReading {
                     return Err(Error::stale_cursor("the entry is no longer shown"));
                 }
                 if direction == ReadDirection::Past || (backwards && inside.is_some()) {
-                    from.1 += 1;
+                    from = shown.past(from);
                 }
             }
             Some(_) => {

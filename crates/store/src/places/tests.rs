@@ -867,3 +867,35 @@ fn work_with_no_evidence_is_unknown() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["worked_in"], Json::Null);
 }
+
+#[test]
+fn repository_ranges_check_nested_owners_and_whole_directory_names() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/work/app", Some("https://example.org/op/app.git"), &[]),
+            checkout(
+                "/work/app/vendor",
+                Some("https://example.org/op/widget.git"),
+                &[],
+            ),
+            checkout("/other/app", Some("https://example.org/op/app.git"), &[]),
+        ],
+    );
+    for (id, path) in [
+        ("exact", "/work/app"),
+        ("below", "/work/app/src"),
+        ("nested", "/work/app/vendor/src"),
+        ("beside", "/work/app-old"),
+        ("second", "/other/app/"),
+    ] {
+        w.write_session(
+            session(id, path, 1),
+            vec![asks(&format!("ask-{id}"), id, 1)],
+        );
+    }
+    assert_eq!(ids(&w, "repo:app"), ["below", "exact", "second"]);
+    assert_eq!(ids(&w, "repo:widget"), ["nested"]);
+    assert!(ids(&w, "repo:absent").is_empty());
+}
