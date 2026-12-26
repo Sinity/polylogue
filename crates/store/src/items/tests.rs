@@ -90,3 +90,43 @@ fn a_reverse_window_recovers_the_skipped_message_header_and_stops_at_one_line() 
             .is_empty()
     );
 }
+
+#[test]
+fn a_block_lookup_stops_early_and_can_also_cross_several_windows() {
+    use crate::fixture::writer::{WriterArchive, prose};
+    use polylogue_model::read::EntryKey;
+
+    let mut fixture = WriterArchive::new();
+    let mut messages = prose("wide", 1, 10, "first");
+    let message = messages[0].id.clone();
+    messages[0].blocks = (0..1000)
+        .map(|i| polylogue_model::Block::Text {
+            text: format!("line {i}"),
+        })
+        .collect();
+    messages.extend(prose("wide", 2, 20, "next message"));
+    fixture.write("wide", messages);
+    let pool = crate::ReadPool::open(&fixture.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let pk = reader
+        .item_state(&SessionId::parse("claude-code:wide").unwrap())
+        .unwrap()
+        .unwrap()
+        .session_pk;
+    let place = |block| {
+        reader
+            .item_place(
+                pk,
+                &EntryKey::Message {
+                    message: message.clone(),
+                    block: Some(block),
+                },
+            )
+            .unwrap()
+    };
+    let before = entries_decoded();
+    assert_eq!(place(0), Some(1));
+    assert!(entries_decoded() - before < 500);
+    assert_eq!(place(999), Some(1000));
+    assert_eq!(place(1000), None);
+}

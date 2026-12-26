@@ -417,7 +417,7 @@ fn shape_items(shape: &polylogue_model::bundle::InputEventRecord) -> [ReadItem; 
 fn card(
     services: &impl ReadServices,
     reader: &Reader<'_>,
-    link: &polylogue_store::lineage::SessionLink,
+    relation: &str,
     child: &SessionId,
     call: Option<&IndexEntry>,
     view: View,
@@ -436,7 +436,7 @@ fn card(
         operation,
         command_surface::Deadline::Default,
     )?;
-    let kind = if link.kind == "spawn" {
+    let kind = if relation == "spawn" {
         let objective = call
             .and_then(|entry| entry.target.clone())
             .map_or(ValueState::NotRecorded, ValueState::known);
@@ -463,7 +463,7 @@ fn card(
                 open: Some(Box::new(open)),
             },
             None => Card::Fields {
-                title: format!("{} {reference} (not in the archive)", link.kind),
+                title: format!("{relation} {reference} (not in the archive)"),
                 figures: Vec::new(),
             },
         }
@@ -513,6 +513,69 @@ pub(super) struct LaidOut {
     pub original: Option<(ReadRecord, Option<AttachmentExport>)>,
 }
 
+/// A context may present a summary before earlier kept messages, and an
+/// inline child can split one message across parts. Membership depends on
+/// the union of physical ranges, independent of presentation order.
+pub(super) struct Membership(Vec<(i64, u64, u64)>);
+
+impl Membership {
+    pub(super) fn new(composed: &ComposedSession, runs: &Runs) -> Self {
+        let mut spans: Vec<_> = runs
+            .spans
+            .iter()
+            .filter(|(_, start, end)| start < end)
+            .map(|&(part, start, end)| (composed.indexes[part].pk, start as u64, end as u64))
+            .collect();
+        spans.sort_unstable();
+        spans.dedup_by(|next, prev| {
+            if next.0 == prev.0 && next.1 <= prev.2 {
+                prev.2 = prev.2.max(next.2);
+                true
+            } else {
+                false
+            }
+        });
+        Self(spans)
+    }
+
+    fn contains(&self, pk: i64, seq: u64) -> bool {
+        let at = self
+            .0
+            .partition_point(|&(owner, _, end)| (owner, end) <= (pk, seq));
+        self.0
+            .get(at)
+            .is_some_and(|&(owner, start, _)| owner == pk && start <= seq)
+    }
+
+    fn selected(&self, reader: &Reader<'_>, key: &EntryKey) -> Result<bool, Error> {
+        for spans in self.0.chunk_by(|a, b| a.0 == b.0) {
+            let pk = spans[0].0;
+            if let Some(seq) = reader.item_place(pk, key)?
+                && self.contains(pk, seq)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn blocks(
+        &self,
+        reader: &Reader<'_>,
+        pk: i64,
+        message: &polylogue_model::MessageId,
+    ) -> Result<HashSet<u64>, Error> {
+        let mut blocks = HashSet::new();
+        reader.visit_message_blocks(pk, message, |seq, ordinal| {
+            if self.contains(pk, seq) {
+                blocks.insert(ordinal);
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        })?;
+        Ok(blocks)
+    }
+}
+
 /// Lay out indexed entries in order through the same record projection. Streams
 /// retain original frames beside their first entry; pages transfer the items.
 #[allow(clippy::too_many_arguments)]
@@ -520,7 +583,7 @@ pub(super) fn lay_out(
     reader: &Reader<'_>,
     services: &impl ReadServices,
     composed: &ComposedSession,
-    reading: &Runs,
+    reading: &Membership,
     entry: &PageEntry,
     options: &ReadOptions,
     alternates: &[String],
@@ -539,24 +602,6 @@ pub(super) fn lay_out(
     if options.view == View::Raw && !originals {
         return Ok(laid);
     }
-    let selected = |source: &Source| -> Result<bool, Error> {
-        let Some(message) = &source.message else {
-            return Ok(false);
-        };
-        let key = EntryKey::Message {
-            message: message.clone(),
-            block: source.block,
-        };
-        for (part, start, end) in &reading.spans {
-            if reader
-                .item_place(composed.indexes[*part].pk, &key)?
-                .is_some_and(|entry| (*start..*end).contains(&(entry as usize)))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
     let ready_attachment = |at: &crate::AttachmentPlace| services.attachment_call(reader, at);
     let mut footer = ReadFooter::default();
 
@@ -580,6 +625,9 @@ pub(super) fn lay_out(
         .as_ref()
         .is_none_or(|cached| cached.key != key || cached.part != entry.part)
     {
+        // The next projection can itself be a wide message. Release the
+        // previous record and any unshown items before loading it.
+        *cache = None;
         let record = match &key {
             EntryKey::Message { message, .. } => crate::records::message(reader, message, None)?,
             EntryKey::Event { event } => {
@@ -603,6 +651,31 @@ pub(super) fn lay_out(
                 ..Default::default()
             };
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
+            let membership = match &key {
+                EntryKey::Message { message, .. } if options.view == View::Context || bounded => {
+                    Some((
+                        message,
+                        reading.blocks(reader, composed.indexes[entry.part].pk, message)?,
+                    ))
+                }
+                _ => None,
+            };
+            let selected = |source: &Source| -> Result<bool, Error> {
+                let Some(message) = &source.message else {
+                    return Ok(false);
+                };
+                if let Some((owner, blocks)) = &membership
+                    && *owner == message
+                    && let Some(block) = source.block
+                {
+                    return Ok(blocks.contains(&block));
+                }
+                let key = EntryKey::Message {
+                    message: message.clone(),
+                    block: source.block,
+                };
+                reading.selected(reader, &key)
+            };
             project_layout(
                 reader,
                 record,
@@ -665,6 +738,7 @@ pub(super) fn decorate(
         part,
         seq: at,
         entry,
+        ..
     } = entry;
     let (part, at) = (*part, *at);
     let mut before: Vec<ReadItem> = composed.before.get(&entry.key).cloned().unwrap_or_default();
@@ -679,7 +753,12 @@ pub(super) fn decorate(
             },
         });
     }
-    if options.context_meter() && entry.written_by == polylogue_model::WrittenBy::Model {
+    if options.context_meter()
+        && entry.written_by == polylogue_model::WrittenBy::Model
+        && items
+            .iter()
+            .any(|item| matches!(item.kind, ItemKind::MessageHeader { .. }))
+    {
         let meter = context_meter(reader, composed, part, at, entry)?;
         for item in items.iter_mut() {
             if let ItemKind::MessageHeader { header } = &mut item.kind {
@@ -803,11 +882,13 @@ fn context_meter(
     if let Some(tokens) = entry.context_tokens {
         return Ok(ContextMeter::Reported(tokens));
     }
-    let parts = composed.context_parts(part);
-    let mut ranges: Vec<(usize, usize, usize)> = parts
+    let same = composed.same_context(part);
+    let mut ranges: Vec<(usize, usize, usize)> = composed
+        .parts
         .iter()
         .enumerate()
         .take(part + 1)
+        .filter(|(_, other)| same(other))
         .map(|(index, other)| {
             let end = if index == part {
                 (at + 1).min(other.end)
@@ -890,28 +971,15 @@ fn place_cards(
     if composed.after.is_empty() {
         return Ok(placed);
     }
-    let previous = shown.last_before(entry.place())?.map(|entry| entry.place());
-    for card_slot in &composed.after {
-        let Some(place) = composed
-            .parts
-            .iter()
-            .position(|bounds| {
-                bounds.session == card_slot.session
-                    && (bounds.start..bounds.end).contains(&card_slot.seq)
-            })
-            .map(|part| (part, card_slot.seq))
-        else {
-            continue;
-        };
-        if place > entry.place() || previous.is_some_and(|previous| place <= previous) {
-            continue;
-        }
-        // A spawned session's card is a delegation.
-        if options.spawns() == SpawnDisplay::Hidden && card_slot.link.kind == "spawn" {
-            continue;
-        }
+    // Only the edge of a fetched window can need a separate lookup.
+    let previous = match entry.previous {
+        Some(place) => Some(place),
+        None => shown.last_before(entry.place())?.map(|entry| entry.place()),
+    };
+    for (part, card_slot) in composed.cards_through(previous, entry.place()) {
+        let place = (part, card_slot.seq);
         // A spawned session's card shows its spawning call's objective.
-        let call = if card_slot.link.kind == "spawn" {
+        let call = if card_slot.kind == "spawn" {
             composed.entry(reader, place.0, place.1)?
         } else {
             None
@@ -919,7 +987,7 @@ fn place_cards(
         let card = card(
             services,
             reader,
-            &card_slot.link,
+            &card_slot.kind,
             &card_slot.child,
             call.as_ref(),
             options.view,
