@@ -77,6 +77,22 @@ pub enum DriveRevisions {
     Unavailable { error: String },
 }
 
+impl DriveRevisions {
+    pub(crate) fn note(&self) -> Option<String> {
+        match self {
+            Self::Observed {
+                undownloadable: count,
+            } if *count > 0 => {
+                let noun = if *count == 1 { "revision" } else { "revisions" };
+                Some(format!(
+                    "Drive declined to serve {count} historical AI Studio prompt {noun}"
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The last scan on one machine.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct MachineScan {

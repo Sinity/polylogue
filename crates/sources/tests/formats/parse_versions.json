@@ -120,7 +120,7 @@
     "d1f122014727c799d81e2b49b1a709ea40f32f452b55696084f71f6469c8c3f8"
   ],
   "polylogue-bundle": [
-    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=3,bundle-format=3",
+    "record-readers=2,commands=1,content-names=3,export-reader=2,origin-table=1,polylogue-bundle=4,bundle-format=3",
     "5bcdcf845f7970069a7a2b88b23d83cf460ad6b26210457cd7c4f08c63d1d012"
   ],
   "polylogue-repo-lookup": [
