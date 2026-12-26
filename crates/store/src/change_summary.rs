@@ -400,12 +400,13 @@ impl ChangeSummary {
         let mut duplicates = BTreeSet::new();
         let mut active_path = BTreeSet::new();
         let mut walked_through = BTreeSet::<String>::new();
-        let mut lower = |session: i64, key: Key| {
-            let held = reach.entry(session).or_insert_with(Key::past_every_row);
+        let lower_bound = |bounds: &mut BTreeMap<i64, Key>, session, key| {
+            let held = bounds.entry(session).or_insert_with(Key::past_every_row);
             if key < *held {
                 *held = key;
             }
         };
+        let mut lower = |session, key| lower_bound(&mut reach, session, key);
         for &session in changed
             .sessions
             .iter()
@@ -522,20 +523,27 @@ impl ChangeSummary {
                 }
             }
         }
+        // Visibility can reach a call in an already visited session, or
+        // one whose transcript did not change. Accumulate all fold bounds
+        // before marking each session once.
+        let mut folds = BTreeMap::new();
         let mut stamp =
             conn.prepare_cached("UPDATE session SET commit_number = ?2 WHERE pk = ?1")?;
         for (session, from) in reach {
             if stamp.execute(params![session, counter])? == 0 {
                 continue; // Composition withdrew the session.
             }
-            let from = crate::summary::publish_transcript(
+            crate::summary::publish_transcript(
                 conn,
                 session,
                 from,
                 duplicates.contains(&session),
                 active_path.contains(&session),
                 &mut changed.projected,
+                |pk, key| lower_bound(&mut folds, pk, key),
             )?;
+        }
+        for (session, from) in folds {
             let from = match changed.repeated.remove(&session) {
                 Some(repeated) => from.min(repeated),
                 None => from,
