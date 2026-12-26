@@ -91,10 +91,12 @@ through the relevant clients and retire disposable run data.
 
 Branch from `origin/master`; stage explicit paths, preserve others' changes
 (the repository's worktrees share a stash), and explain why in commits.
-Master requires `local-check` on the exact pull request head, and passing
+Master requires `local-check` on the commit submitted for landing, and passing
 every test is not a merge prerequisite; [Landing](docs/development.md#landing)
-says what is checked, when, and what to do after a failure. Run the queue only
-through the declared `land_queue` operation.
+says what is checked, when, and what to do after a failure.
+The queue checks the combined tree once and splits only failed groups.
+Do not pre-check each head or open manual integration PRs for batching.
+Run the queue only through the declared `land_queue` operation.
 Leave unfinished work as a draft PR, which the queue skips. Keep hooks and
 protection; fix a broken default branch. One PR can deliver many related
 changes. Its description gives the outcome, why, verification and material
