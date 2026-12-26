@@ -55,7 +55,10 @@ A Nix-only diff under either option skips Clippy and Rust tests.
 
 ## Landing
 
-Leave pull requests in draft until review passes. During pre-release the
+Submit finished changes as ready pull requests. Keep unfinished work in
+draft. Push fixes to the same ready PR to requeue it.
+
+During pre-release the
 host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
 It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue keeps the
 checks above, builds the affected test targets and runs the affected safety
@@ -73,8 +76,9 @@ and `check --changed` still run ordinary affected cases.
 The queue stages ready changes on master and checks that proposal once.
 A failed group splits in half, older changes first. Only a change that
 fails alone is sent back. After the first passing group lands, the queue
-stages the remaining changes on the new master. A host error stops the
-cycle without blaming a pull request.
+immediately stages the remaining changes on the new master. Without an
+advance it waits one minute. Transient reads get two retries with backoff.
+A host error stops the cycle without blaming a pull request.
 
 When a single head already has the proposed tree, the queue checks that
 head and compares the protected squash result with the proposal. Otherwise
