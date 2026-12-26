@@ -440,6 +440,134 @@ fn a_citation_reads_current_then_changed_when_its_source_text_changes() {
 }
 
 #[test]
+fn historical_citations_compare_the_authored_revision_that_stood_then() {
+    let test = test_daemon::start("seed");
+    let daemon = &test.daemon;
+    let write = |verb| step(line("page:plan", verb).answer(daemon));
+    write(json!({"verb":"note", "text":"Plan", "as":"page"}));
+    write(json!({"verb":"note", "text":"Original", "section":"Evidence"}));
+    let now = || read(line("page:plan", json!({"verb":"read", "budget":4000})).answer(daemon));
+    let changed = |at: Option<&str>| {
+        let mut verb = json!({"verb":"read", "budget":4000, "view":"contents"});
+        if let Some(position) = at {
+            verb["at"] = json!(position);
+        }
+        let contents = read(line("page:plan", verb).answer(daemon));
+        slots(&contents)
+            .into_iter()
+            .filter_map(|slot| {
+                let SlotContent::Card { card } = slot else {
+                    return None;
+                };
+                let Card::Fields { figures, .. } = card.as_ref() else {
+                    return None;
+                };
+                let number = |name| {
+                    figures
+                        .iter()
+                        .find(|f| f.name == name)?
+                        .value
+                        .value()?
+                        .as_u64()
+                };
+                (number("citations") == Some(2)).then(|| number("changed").unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let original = now();
+    let SlotContent::Text { annotation, .. } = texts(&original)[0] else {
+        panic!("note")
+    };
+    let (family, _) = annotation.split_once('@').unwrap();
+    let note = format!("Current.[^one] Fixed.[^two]\n\n[^one]: <{family}>\n[^two]: <{annotation}>");
+    write(json!({"verb":"note", "text":note, "section":"Findings"}));
+    let then = daemon
+        .reads
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .to_string();
+    let states = |page: &ReadPage| {
+        texts(page)
+            .into_iter()
+            .flat_map(|slot| {
+                let SlotContent::Text { citations, .. } = slot else {
+                    unreachable!()
+                };
+                citations.iter().map(|c| (c.reference.clone(), c.state))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = states(&now());
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[family], TargetState::Current);
+    assert_eq!(before[annotation], TargetState::Current);
+    step(line(annotation, json!({"verb":"edit", "text":"Revised"})).answer(daemon));
+    let after = states(&now());
+    assert_eq!(after[family], TargetState::Changed);
+    assert_eq!(after[annotation], TargetState::Current);
+    let past = read(
+        line(
+            "page:plan",
+            json!({"verb":"read", "budget":4000, "at":then}),
+        )
+        .answer(daemon),
+    );
+    assert_eq!(states(&past), before);
+    assert_eq!(changed(None), [1]);
+    assert_eq!(changed(Some(&then)), [0]);
+}
+
+#[test]
+fn an_exact_annotation_span_waits_until_its_revision_was_written() {
+    let test = test_daemon::start("seed");
+    let daemon = &test.daemon;
+    step(
+        line(
+            "page:plan",
+            json!({"verb":"note", "text":"Plan", "as":"page"}),
+        )
+        .answer(daemon),
+    );
+    let before = daemon
+        .reads
+        .reader()
+        .unwrap()
+        .read_position()
+        .unwrap()
+        .authored;
+    step(
+        line(
+            "page:plan",
+            json!({"verb":"note", "text":"Later", "section":"Evidence"}),
+        )
+        .answer(daemon),
+    );
+    let page = read(line("page:plan", json!({"verb":"read", "budget":4000})).answer(daemon));
+    let SlotContent::Text { annotation, .. } = texts(&page)[0] else {
+        panic!("note")
+    };
+    let link = AnnotationLink {
+        reference: Reference::parse(&format!("span:{annotation}#c=0-5")).unwrap(),
+        role: LinkRole::Cites,
+        seen_hash: Some(BlobHash::of(b"Later")),
+        quote: None,
+        reading_version: None,
+    };
+    let reader = daemon.reads.reader().unwrap();
+    let at = Some(AnnotationAt::Position(before));
+    assert_eq!(
+        citation(&reader, &link, at).unwrap().state,
+        TargetState::Waiting
+    );
+    assert_eq!(
+        citation(&reader, &link, None).unwrap().state,
+        TargetState::Current
+    );
+}
+
+#[test]
 fn page_as_of_and_page_version_show_the_slots_and_text_that_stood() {
     let test = test_daemon::start("seed");
     let daemon = &test.daemon;
