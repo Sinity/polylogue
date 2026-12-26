@@ -182,28 +182,12 @@ pub(crate) fn line_stream(
     }
 }
 
-/// One page as `format`, the first line bold on a colour terminal.
-fn encode_page(
-    client: &crate::config::Client,
-    page: &ReadPage,
-    format: polylogue_render::Format,
-) -> Result<(Vec<u8>, Option<ReadyCall>), Stop> {
-    let mut encoded = Vec::new();
-    polylogue_render::encode_document(
-        &page.document,
-        format,
-        polylogue_render::EncodeOptions {
-            commands: Some(crate::commands::declarations()),
-            ..Default::default()
-        },
-        &mut encoded,
-    )?;
-    if format == polylogue_render::Format::Terminal {
-        let text = String::from_utf8(encoded)?;
-        encoded = polylogue_render::terminal::bold_first_line(&text, client.output.stdout_color())
-            .into_bytes();
+fn display_options(client: &crate::config::Client) -> polylogue_render::EncodeOptions<'static> {
+    polylogue_render::EncodeOptions {
+        commands: Some(crate::commands::declarations()),
+        terminal_color: client.output.stdout_color(),
+        ..Default::default()
     }
-    Ok((encoded, page.document.footer.next.clone()))
 }
 
 /// Not a terminal: the page on standard output, then its notes and the
@@ -218,10 +202,22 @@ fn one_page(
     format_unnamed: bool,
     display: Option<(Arc<Connection>, usize)>,
 ) -> Result<(), Stop> {
-    let (encoded, mut next) = encode_page(client, page, format)?;
+    let mut encoded = Vec::new();
+    polylogue_render::encode_document(
+        &page.document,
+        format,
+        display_options(client),
+        &mut encoded,
+    )?;
+    let mut next = page
+        .document
+        .footer
+        .next
+        .as_ref()
+        .map(|call| std::borrow::Cow::Borrowed(&call.request));
     if format_unnamed
         && let Some(next) = next.as_mut()
-        && let Some(steps) = next.request.arguments["steps"].as_array_mut()
+        && let Some(steps) = next.to_mut().arguments["steps"].as_array_mut()
     {
         for step in steps {
             if step["verb"] == "read"
@@ -240,7 +236,7 @@ fn one_page(
         eprintln!(
             "continue: {}",
             polylogue_render::terminal::escape(
-                &crate::commands::declarations().cli_command(&next.request)?
+                &crate::commands::declarations().cli_command(&next)?
             )
         );
     }
@@ -260,28 +256,16 @@ fn paged(
     state: &mut super::run_line::OutputState,
     always: bool,
 ) -> Result<(), Stop> {
-    let out = super::paged::Paged::new(client, always)?;
-    let streaming = out.streaming();
+    let mut input = super::paged::Paged::new(client, always)?;
     // Pages written but still held back from the screen.
     let mut held = Vec::new();
-    let mut input = BoldFirstLine {
-        out,
-        state: if format == polylogue_render::Format::Terminal && client.output.stdout_color() {
-            FirstLineBold::Before
-        } else {
-            FirstLineBold::Done
-        },
-    };
     let shown = (|| -> Result<bool, Stop> {
         // A pager closed before the end has shown what its reader wanted.
         let closed = |error: &io::Error| error.kind() == io::ErrorKind::BrokenPipe;
         let mut encoder = match polylogue_render::Encoder::new(
             &first.document.header,
             format,
-            polylogue_render::EncodeOptions {
-                commands: Some(crate::commands::declarations()),
-                ..Default::default()
-            },
+            display_options(client),
             &mut input,
         ) {
             Ok(encoder) => encoder,
@@ -298,21 +282,20 @@ fn paged(
                     Err(error) => return Err(error.into()),
                 }
             }
-            let Some(next) = page.document.footer.next.clone() else {
+            let Some(next) = page.document.footer.next.as_ref() else {
                 return match encoder.finish(&page.document.footer) {
                     Ok(_) => Ok(true),
                     Err(error) if closed(&error) => Ok(false),
                     Err(error) => Err(error.into()),
                 };
             };
-            held.push((Arc::clone(&connection), index));
+            held.push((std::mem::take(&mut connection), index));
             // The encoder writes directly to the unbuffered pager pipe. The
             // page is complete even if a later continuation hits EPIPE.
-            if streaming.get() {
+            if encoder.get_ref().streaming() {
                 acknowledge(&mut held);
             }
             index = 0;
-            connection = Arc::default();
             let answer = connection.call(daemon, &next.request)?;
             state.accept(&answer);
             let notes: Vec<_> = crate::protocol::notes(&answer).cloned().collect();
@@ -322,7 +305,7 @@ fn paged(
         }
     })();
     // What was held is shown even when a later page failed.
-    let ended = input.out.finish().map_err(|e| e.to_string());
+    let ended = input.finish().map_err(|e| e.to_string());
     let finished = shown?;
     ended?;
     if finished {
@@ -336,46 +319,6 @@ fn paged(
 fn acknowledge(held: &mut Vec<(Arc<Connection>, usize)>) {
     for (connection, index) in held.drain(..) {
         connection.displayed(Displayed::Step(index));
-    }
-}
-
-/// Where a stream is in bolding its first line.
-enum FirstLineBold {
-    Before,
-    Inside,
-    Done,
-}
-
-/// Writes through, with the first line in bold, as
-/// [`polylogue_render::terminal::bold_first_line`] does for a whole text.
-struct BoldFirstLine<W> {
-    out: W,
-    state: FirstLineBold,
-}
-
-impl<W: Write> Write for BoldFirstLine<W> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.is_empty() {
-            return Ok(0);
-        }
-        if let FirstLineBold::Before = self.state {
-            self.out.write_all(b"\x1b[1m")?;
-            self.state = FirstLineBold::Inside;
-        }
-        if let FirstLineBold::Inside = self.state
-            && let Some(end) = bytes.iter().position(|&b| b == b'\n')
-        {
-            self.out.write_all(&bytes[..end])?;
-            self.out.write_all(b"\x1b[0m")?;
-            self.out.write_all(&bytes[end..])?;
-            self.state = FirstLineBold::Done;
-            return Ok(bytes.len());
-        }
-        self.out.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
     }
 }
 
