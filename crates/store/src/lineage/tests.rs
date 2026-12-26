@@ -152,6 +152,16 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
     f.write_session(session("test:child"), vec![said("test:child", 0)]);
     f.links = vec![link(LinkKind::Resume, "test:child", "test:leaf")];
     f.write_session(session("test:leaf"), vec![said("test:leaf", 0)]);
+    let missing_count = |archive: &WriterArchive| {
+        archive
+            .reads()
+            .unwrap()
+            .reader()
+            .unwrap()
+            .status()
+            .unwrap()
+            .sessions_missing_ancestors
+    };
     let missing = SessionLineage {
         root: None,
         depth: None,
@@ -162,6 +172,7 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
         }),
     };
     assert_eq!(read(&f, "test:leaf"), missing);
+    assert_eq!(missing_count(&f), 2);
     f.write_from_underived(
         &input("test:parent"),
         session("test:parent"),
@@ -169,6 +180,7 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
     );
     // Current reads resolve before the background derive step catches up.
     assert_eq!(read(&f, "test:leaf"), rooted("test:parent", 2));
+    assert_eq!(missing_count(&f), 0);
     f.writer.summarize().unwrap();
     // The parent's input parsed again states only an event of it: the
     // parent turns to a stub, which ends the walk at the child, exactly as
@@ -185,12 +197,14 @@ fn missing_parent_arrival_stub_resolution_and_retraction_invalidate_descendants(
         false,
     );
     assert_eq!(read(&f, "test:leaf"), missing);
+    assert_eq!(missing_count(&f), 2);
     f.reparse_session_underived(
         &input("test:parent"),
         session("test:parent"),
         vec![said("test:parent", 0)],
     );
     assert_eq!(read(&f, "test:leaf"), rooted("test:parent", 2));
+    assert_eq!(missing_count(&f), 0);
     // The child's input parsed again no longer states the fork.
     f.reparse_session_underived(
         &input("test:child"),

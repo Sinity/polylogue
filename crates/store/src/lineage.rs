@@ -296,11 +296,17 @@ macro_rules! lineage_current {
 /// Cached products are used only while their structural causes are unchanged.
 /// A query during ingestion uses the very same walk, without exposing stale roots.
 pub(crate) fn lineage_column_sql(session: &str, column: &str) -> String {
+    lineage_value_sql(session, &format!("v.{column}"))
+}
+
+/// Evaluate one expression on the current ancestry, with the same alias
+/// for stored and freshly walked rows.
+pub(crate) fn lineage_value_sql(session: &str, expression: &str) -> String {
     let valid = format!("v.session_pk={session} AND {}", lineage_current!());
     format!(
         "(CASE WHEN EXISTS(SELECT 1 FROM session_lineage v WHERE {valid})
-      THEN (SELECT v.{column} FROM session_lineage v WHERE v.session_pk={session})
-      ELSE (SELECT {column} FROM ({})) END)",
+      THEN (SELECT {expression} FROM session_lineage v WHERE v.session_pk={session})
+      ELSE (SELECT {expression} FROM ({}) v) END)",
         observed_lineage_sql(session)
     )
 }

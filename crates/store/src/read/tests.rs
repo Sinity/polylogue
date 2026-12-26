@@ -270,19 +270,30 @@ fn status_counts_rows_and_sums_the_session_count_summaries() {
         };
         assert_eq!(status.sessions, rows("session"));
         assert_eq!(status.documents, rows("document"));
-        assert_eq!(status.tool_calls, rows("tool_call"));
-        (status.sessions, status.messages, rows("message"))
+        let wire = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            wire["tool_calls"].as_u64(),
+            status.totals.map(|t| t.tool_calls)
+        );
+        if status.totals.is_some() {
+            assert_eq!(wire["tool_calls"], rows("tool_call"));
+            assert!(wire.get("last_summaries").is_none());
+        } else {
+            assert_eq!(wire["last_summaries"]["messages"], 5);
+            assert_eq!(wire["summaries_pending"], 1);
+        }
+        (status.sessions, wire["messages"].as_u64(), rows("message"))
     };
-    assert_eq!(counted(&w), (2, 5, 5));
+    assert_eq!(counted(&w), (2, Some(5), 5));
     // A message appended to `one`, read while the summary worker is held:
     // the row is stored, the session's count not yet.
     let pause = w.writer.sender().pause_summary_for_test();
     w.write_underived("one", prose("one", 3, 2_000, "text"));
     pause.wait().unwrap();
-    assert_eq!(counted(&w), (2, 5, 6), "messages follow the summaries");
+    assert_eq!(counted(&w), (2, None, 6), "messages follow the summaries");
     pause.release();
     w.writer.summarize().unwrap();
-    assert_eq!(counted(&w), (2, 6, 6));
+    assert_eq!(counted(&w), (2, Some(6), 6));
 }
 
 mod selection;

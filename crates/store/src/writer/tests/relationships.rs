@@ -244,7 +244,16 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
     w.writer.flush().unwrap();
     assert_ne!(revision(), before);
     assert_eq!(current(), (1, 2));
-    assert_eq!(pool.reader().unwrap().status().unwrap().messages, 1);
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .status()
+            .unwrap()
+            .totals
+            .unwrap()
+            .messages,
+        1
+    );
     assert_eq!(totals(&pinned), (1, 1), "the older read stays pinned");
     drop(pinned);
 
@@ -283,7 +292,16 @@ fn status_session_totals_follow_transcripts_links_and_hidden_notes() {
         .unwrap();
     assert_eq!(revision(), before, "visibility is read from authored rows");
     assert_eq!(current(), (1, 1));
-    assert_eq!(pool.reader().unwrap().status().unwrap().messages, 0);
+    assert_eq!(
+        pool.reader()
+            .unwrap()
+            .status()
+            .unwrap()
+            .totals
+            .unwrap()
+            .messages,
+        0
+    );
 
     let unlinked = batch("unlinked", Route::Live, 0, vec![], &["unlinked"]);
     w.store_reading(unlinked, Some(&SOURCE_RECORD)).unwrap();
@@ -304,7 +322,13 @@ fn status_totals_subtract_overlapping_hides_once_until_the_last_withdrawal() {
     let pool = ReadPool::open(&w.archive).unwrap();
     let counts = |r: &crate::Reader<'_>| {
         let s = r.status().unwrap();
-        (s.sessions, s.sessions_physical, s.messages, s.tool_calls)
+        let totals = s.totals.unwrap();
+        (
+            s.sessions,
+            s.sessions_physical,
+            totals.messages,
+            totals.tool_calls,
+        )
     };
     let target = "session:claude-code:other";
     let before = pool.reader().unwrap();

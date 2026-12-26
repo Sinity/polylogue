@@ -141,6 +141,25 @@ impl Reader<'_> {
         contracts: &[ParserContract],
         own: Option<&polylogue_model::SessionId>,
     ) -> Result<Vec<Missing>> {
+        self.gaps(contracts, own, None)
+    }
+
+    /// The archive totals need every summary, including active sessions.
+    /// Reuse the queue size already counted for those totals.
+    pub fn status_missing(
+        &self,
+        contracts: &[ParserContract],
+        pending: u64,
+    ) -> Result<Vec<Missing>> {
+        self.gaps(contracts, None, Some(pending))
+    }
+
+    fn gaps(
+        &self,
+        contracts: &[ParserContract],
+        own: Option<&polylogue_model::SessionId>,
+        pending: Option<u64>,
+    ) -> Result<Vec<Missing>> {
         let token = self.scope_token();
         let own = match own {
             Some(session) => self.session_pk(session)?,
@@ -148,34 +167,44 @@ impl Reader<'_> {
         };
         let conn = self.conn()?;
         let mut missing = self.file_counts(contracts)?.missing();
-        // Bounded counts: this runs for every reply. A pending summary
-        // counts once its session has had no new activity for the quiet
-        // interval: an agent writing continuously keeps re-marking its
-        // session, and that session is current as far as it is written.
-        let (sessions, more) = bounded(
-            conn,
-            &format!(
-                "SELECT 1 FROM main.summary_pending WHERE {MARKED_AT} <= ?1 AND session_pk IS NOT ?2"
-            ),
-            rusqlite::params![quiet_since(), own],
-        )?;
-        if sessions > 0 {
-            let behind = conn.scalar::<bool>(
+        if let Some(pending) = pending {
+            if pending > 0 {
+                missing.push(Missing::counted(
+                    MissingKind::SessionDetails,
+                    pending,
+                    false,
+                ));
+            }
+        } else {
+            // Bounded counts: this runs for every reply. A pending summary
+            // counts once its session has had no new activity for the quiet
+            // interval: an agent writing continuously keeps re-marking its
+            // session, and that session is current as far as it is written.
+            let (sessions, more) = bounded(
+                conn,
                 &format!(
-                    "SELECT EXISTS (SELECT 1 FROM main.summary_pending p
-                         WHERE {MARKED_AT} <= ?2 AND session_pk IS NOT ?3 AND {})",
-                    crate::summary::behind("p.session_pk")
+                    "SELECT 1 FROM main.summary_pending WHERE {MARKED_AT} <= ?1 AND session_pk IS NOT ?2"
                 ),
-                rusqlite::params![
-                    serde_json::to_string(&*crate::summary::VERSIONS)?,
-                    quiet_since(),
-                    own
-                ],
+                rusqlite::params![quiet_since(), own],
             )?;
-            missing.push(Missing {
-                only_new_lines: !behind,
-                ..Missing::counted(MissingKind::SessionDetails, sessions, more)
-            });
+            if sessions > 0 {
+                let behind = conn.scalar::<bool>(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM main.summary_pending p
+                         WHERE {MARKED_AT} <= ?2 AND session_pk IS NOT ?3 AND {})",
+                        crate::summary::behind("p.session_pk")
+                    ),
+                    rusqlite::params![
+                        serde_json::to_string(&*crate::summary::VERSIONS)?,
+                        quiet_since(),
+                        own
+                    ],
+                )?;
+                missing.push(Missing {
+                    only_new_lines: !behind,
+                    ..Missing::counted(MissingKind::SessionDetails, sessions, more)
+                });
+            }
         }
         let (texts, more) = bounded(
             conn,
@@ -205,20 +234,6 @@ impl Reader<'_> {
         }
         token.check()?;
         Ok(missing)
-    }
-
-    /// When each pending summary not in [`Self::missing`] yet, because its
-    /// session is still being written, becomes due (Unix ms, soonest first,
-    /// at most [`COUNT_BOUND`]): what a later reply over the same snapshot
-    /// counts as missing once that time has passed.
-    pub fn summaries_due(&self) -> Result<Vec<i64>> {
-        self.conn()?.values(
-            &format!(
-                "SELECT {MARKED_AT} + ?2 AS due FROM main.summary_pending
-                 WHERE {MARKED_AT} > ?1 ORDER BY due LIMIT {COUNT_BOUND}"
-            ),
-            rusqlite::params![quiet_since(), crate::summary::QUIET_FOR.as_millis() as i64],
-        )
     }
 
     /// Whether this index is still being filled from empty: it records why

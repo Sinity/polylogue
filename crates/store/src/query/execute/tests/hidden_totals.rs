@@ -32,7 +32,7 @@ fn status_and_the_messages_unit_agree_on_a_hidden_session() {
         options.page_size = Some(20);
         let program = crate::query::compile("messages", &options).unwrap();
         (
-            reader.status().unwrap().messages,
+            reader.status().unwrap().totals.unwrap().messages,
             reader.query_page(&program, None).unwrap().rows.len() as u64,
             reader.query_count(&program).unwrap().map(|counts| counts.0),
         )

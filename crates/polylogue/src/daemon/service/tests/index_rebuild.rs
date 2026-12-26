@@ -113,7 +113,7 @@ fn a_daemon_over_an_index_from_another_format_says_it_rebuilds_until_it_has() {
     // file parsed so far.
     assert_eq!(
         filling["headline"]["words"],
-        "rebuilding the index: 1 of about 3 messages (33%) · not enough yet to say how long",
+        "rebuilding the index: 1 of about 3 messages processed this run (33%) · not enough yet to say how long",
         "{filling}"
     );
     assert_eq!(filling["headline"]["state"], "working", "{filling}");

@@ -1163,7 +1163,6 @@ fn again_stage(
     let stage = polylogue_store::activity::StageHandle::start(name.clone());
     stage.reason(reason);
     let result = work(&stage);
-    stage.finish();
     let seconds = started.elapsed().as_secs_f64();
     let (outcome, done) = match result {
         Ok(done) => ("finished", done),
@@ -1180,10 +1179,11 @@ fn again_stage(
             ("stopped", 0)
         }
         Err(failure) => {
-            polylogue_store::log!(error, "{name} failed: {}", failure.error.message);
+            stage.fail(&failure.error.message);
             return Err(failure);
         }
     };
+    stage.finish();
     Ok(Answer::ok(AgainReply {
         stage: name,
         outcome: outcome.into(),

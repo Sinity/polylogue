@@ -122,6 +122,7 @@ fn the_overview_shows_zero_as_zero_and_what_was_not_read_as_unknown() {
         figures: polylogue_store::Status {
             sessions: 2,
             sessions_physical: 3,
+            totals: Some(polylogue_store::read::SummaryTotals { messages: 0, tool_calls: 0 }),
             ..Default::default()
         },
         ..Default::default()

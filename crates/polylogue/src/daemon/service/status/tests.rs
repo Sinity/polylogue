@@ -84,7 +84,13 @@ fn status_says_what_it_answers_from() {
         panic!("{:?}", value.figures_from);
     };
     assert!(read_at >= before, "{read_at:?} {before:?}");
-    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+    assert_eq!(
+        value
+            .store
+            .as_ref()
+            .map(|store| store.totals.unwrap().messages),
+        Some(1)
+    );
     assert!(value.notices.is_some() && value.running.is_some());
 }
 
@@ -110,13 +116,18 @@ fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     );
     assert_eq!(reply.exit_code(), 5, "{reply:?}");
     let value = reply.value().unwrap();
-    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+    assert_eq!(
+        value
+            .store
+            .as_ref()
+            .map(|store| store.totals.unwrap().messages),
+        Some(1)
+    );
     assert!(!value.caught_up);
 }
 
 /// A snapshot read before the writer's latest commit is not caught up,
-/// however recent; its headline is the caught-up one, since live
-/// sessions commit continuously.
+/// however recent. The headline must not claim otherwise.
 #[test]
 fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
     let daemon = crate::test_daemon::start("synthetic source");
@@ -159,7 +170,12 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
         settled_state,
         crate::protocol::status::HeadlineState::Working
     );
-    assert_eq!(state, settled_state, "{line}");
+    assert_eq!(
+        state,
+        crate::protocol::status::HeadlineState::Working,
+        "{line}"
+    );
+    assert!(line.contains("refreshing archive counts"), "{line}");
 }
 
 fn status_is_waiting(limit: &polylogue_store::read::limit::ReadLimit) {
@@ -184,7 +200,13 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
     let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
-    old.store.as_mut().unwrap().messages = 42;
+    old.store
+        .as_mut()
+        .unwrap()
+        .totals
+        .as_mut()
+        .unwrap()
+        .messages = 42;
     let old = std::sync::Arc::new(old);
     d.status_snapshot.clear(d);
 
@@ -301,7 +323,13 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
     let value = reply.value().unwrap();
     assert!(value.caught_up);
-    assert_eq!(value.store.as_ref().map(|store| store.messages), Some(1));
+    assert_eq!(
+        value
+            .store
+            .as_ref()
+            .map(|store| store.totals.unwrap().messages),
+        Some(1)
+    );
 }
 
 #[test]
@@ -1347,27 +1375,6 @@ fn a_running_stage_shows_each_ended_part_name_once() {
         ]
     );
     assert_eq!(shown_work(vec![running], true)[0].children.len(), 233);
-}
-
-/// A summary left out while its session was changing counts once it is
-/// due, with no commit to read the snapshot again: a stuck worker shows.
-#[test]
-fn a_summary_past_due_counts_without_a_new_snapshot() {
-    use polylogue_model::missing::MissingKind::SessionDetails;
-    let due = [1_000, 3_000];
-    assert!(with_summaries_due(Vec::new(), &due, 999).is_empty());
-    assert_eq!(
-        with_summaries_due(Vec::new(), &due, 1_000),
-        [Missing::counted(SessionDetails, 1, false)]
-    );
-    assert_eq!(
-        with_summaries_due(
-            vec![Missing::counted(SessionDetails, 4, false)],
-            &due,
-            5_000
-        ),
-        [Missing::counted(SessionDetails, 6, false)]
-    );
 }
 
 /// `status --wait` for a change made only after an index replacement

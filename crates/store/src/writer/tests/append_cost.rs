@@ -507,7 +507,7 @@ fn linked_session_under_readers() {
         let reader = pool.reader().unwrap();
         let status = reader.status().unwrap();
         assert_eq!((status.search_pending, status.summaries_pending), (0, 0));
-        assert_eq!(status.messages, u64::from(length) + 9);
+        assert_eq!(status.totals.unwrap().messages, u64::from(length) + 9);
         assert!(reads > 0);
         eprintln!(
             "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"

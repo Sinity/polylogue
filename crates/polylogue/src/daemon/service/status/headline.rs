@@ -9,13 +9,6 @@ use polylogue_store::activity::Stage;
 
 const NO_TIME: &str = "not enough yet to say how long";
 
-/// Whether the daemon has nothing in hand and no reply lacks anything. The
-/// figures can be a few seconds older than the last commit
-/// ([`super::REFRESH_GAP`]); `caught_up` says whether they are not.
-fn up_to_date(status: &Answer) -> bool {
-    super::at_rest(&status.loop_status) && status.missing().next().is_none()
-}
-
 /// The time left of all of `rows`, which run at once: the longest, soonest
 /// bound against soonest and latest against latest. None when one of them has
 /// none.
@@ -124,10 +117,12 @@ fn state(status: &Answer, problems: &[String]) -> (HeadlineState, String) {
             format!("{} · {left}", working_words(status, &gaps)),
         );
     }
-    if !up_to_date(status) {
+    if !status.caught_up {
         return (
             HeadlineState::Working,
-            if status
+            if super::at_rest(&status.loop_status) {
+                "refreshing archive counts"
+            } else if status
                 .work
                 .iter()
                 .any(|stage| stage.name == stages::IMPORT && stage.ended.is_none())
@@ -164,17 +159,17 @@ fn needs_hands(status: &Answer) -> Vec<String> {
 
 /// While the index is being filled from empty (a new archive, or one this
 /// version rebuilds): how far it is and the time parsing has left
-/// (docs/operations.md, What it shows). How far is counted in messages
-/// once parsing has an estimate of those pending, the total being those
-/// indexed plus that estimate, so it never falls below what is indexed;
-/// before that in files, once this run has counted them; before that in
-/// messages indexed so far.
+/// (docs/operations.md, What it shows). Use the same observation window
+/// as the parsing row. Writer work includes repeated and rolled-back work.
 fn rebuilding_words(status: &Answer) -> Option<String> {
     use polylogue_model::missing::thousands;
     use polylogue_store::index::file::IndexStart;
     // The record of why the index started empty is removed without a commit
     // status follows: with nothing left to do no fill is running.
-    let store = status.store.as_ref().filter(|_| !up_to_date(status))?;
+    let store = status
+        .store
+        .as_ref()
+        .filter(|_| !super::at_rest(&status.loop_status) || status.missing().next().is_some())?;
     let doing = match store.index_start.as_ref()? {
         IndexStart::NoIndex => "building the index",
         _ => "rebuilding the index",
@@ -192,22 +187,22 @@ fn rebuilding_words(status: &Answer) -> Option<String> {
                 m.kind,
                 MissingKind::IndexBuilding
                     | MissingKind::FilesNotRead
+                    | MissingKind::FilesReadAgain
                     | MissingKind::NewLinesNotRead
             )
         })
         .filter_map(|m| m.count)
         .sum();
     let progress = match (
-        parsing.and_then(|row| Some(row.total? - row.done)),
+        parsing.and_then(|row| Some((row.done, row.total?))),
         status.files.as_ref().filter(|files| !files.counting),
     ) {
-        (Some(pending), _) if pending > 0 => {
-            let total = store.messages + pending;
+        (Some((done, total)), _) if total > done => {
             format!(
-                "{} of about {} messages ({})",
-                thousands(store.messages),
+                "{} of about {} messages processed this run ({})",
+                thousands(done),
                 about(total),
-                share(store.messages, total)
+                share(done, total)
             )
         }
         (_, Some(files)) if files_left > 0 => {
@@ -218,7 +213,10 @@ fn rebuilding_words(status: &Answer) -> Option<String> {
                 thousands(parsed + files_left)
             )
         }
-        _ => format!("{} messages so far", thousands(store.messages)),
+        _ => store.totals.map_or_else(
+            || "message counts pending".into(),
+            |totals| format!("{} messages so far", thousands(totals.messages)),
+        ),
     };
     // A hook queue without an estimate does not hide the conversations'.
     let hooks = row(stages::PARSING_HOOKS).filter(|row| row.left_seconds.is_some());

@@ -1069,7 +1069,10 @@ fn milestones_wait_for_the_imports_and_convergence_for_caught_up() {
 
 #[test]
 fn stop_points_parse_and_read_status() {
-    let current = status(true, "complete", "complete", "complete", 0);
+    let mut current = status(true, "complete", "complete", "complete", 0);
+    current["counters"] = json!({"writer":{"messages": 40}});
+    current["store"]["messages"] = Value::Null;
+    current["store"]["summaries_pending"] = json!(2);
     assert!(
         "stored:0.5"
             .parse::<StopAt>()
@@ -1585,22 +1588,38 @@ fn the_measured_unit_takes_its_priority_from_arguments() {
 
 #[test]
 fn stored_replay_reports_search_before_the_last_summary_without_a_folder_walk() {
-    let poll = |seconds, missing: Value| {
+    let poll = |seconds, missing: Value, store: Value| {
         observation(
             seconds,
             json!({
                 "sources":{"watching":false}, "full_scans":0, "caught_up":missing == json!([]),
-                "store":{"search_pending":0}, "work":[{"missing":missing}],
+                "store":store, "work":[{"missing":missing}],
             }),
             &[],
             &[],
         )
     };
     let observations = [
-        poll(10.0, json!([{"kind":"files_not_read"}])),
-        poll(20.0, json!([{"kind":"session_details"}])),
-        poll(30.0, json!([])),
-        poll(40.0, json!([])),
+        poll(
+            10.0,
+            json!([{"kind":"files_not_read"}]),
+            json!({"search_pending":0}),
+        ),
+        poll(
+            20.0,
+            json!([{"kind":"session_details"}]),
+            json!({"search_pending":0, "summaries_pending":1}),
+        ),
+        poll(
+            30.0,
+            json!([]),
+            json!({"search_pending":0, "summaries_pending":0, "messages":2}),
+        ),
+        poll(
+            40.0,
+            json!([]),
+            json!({"search_pending":0, "summaries_pending":0, "messages":2}),
+        ),
     ];
     let times = cold::milestones(&observations, Some(0.0));
     assert_eq!(times.parsed, Some(20.0));
@@ -1710,7 +1729,7 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     let poll = |seconds: f64, left: Option<[u64; 2]>, pending: u64, written: u64| {
         let mut status = status(false, "incomplete", "complete", "complete", 0);
         status["work"] = json!([{"missing": [{"kind": "files_not_read"}], "unit": "messages", "done": 0, "total": pending, "estimated": true, "left_seconds": left}]);
-        status["since_start"] = json!({"messages_written": written});
+        status["counters"] = json!({"writer":{"messages": written}});
         observation(seconds, status, &[], &[])
     };
     let observations = [
@@ -1732,6 +1751,10 @@ fn the_time_left_estimate_is_checked_against_the_time_actually_left() {
     assert_eq!(check["first_number_seconds"], 10.0);
     assert_eq!(check["polls"], 5);
     assert!(cold::time_left_check(&observations, None).is_null());
+    let mut restarted = observations;
+    restarted[4].status.as_mut().unwrap()["pid"] = json!(17);
+    let check = cold::time_left_check(&restarted, Some(100.0));
+    assert!(check["at"]["50"]["messages"]["written_until_converged"].is_null());
     let mut pending = status(true, "complete", "complete", "complete", 0);
     pending["store"]["summaries_pending"] = json!(3);
     assert!(

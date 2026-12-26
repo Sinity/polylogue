@@ -66,6 +66,9 @@ pub struct Stage {
     pub started: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<Timestamp>,
+    /// The owner reported a failure when ending this stage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_progress: Option<Timestamp>,
     /// The file, session or import being worked on now.
@@ -136,6 +139,7 @@ struct State {
     started: Timestamp,
     started_at: Instant,
     ended: Option<(Timestamp, Instant)>,
+    failed: bool,
     last_progress: (Timestamp, Instant),
     subject: Option<String>,
     reached: Option<Timestamp>,
@@ -159,6 +163,7 @@ impl State {
             started: at,
             started_at: now,
             ended: None,
+            failed: false,
             last_progress: (at, now),
             subject: None,
             reached: None,
@@ -182,7 +187,7 @@ struct Owner(Arc<Cell>);
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.0.end();
+        self.0.end(None);
     }
 }
 
@@ -274,8 +279,14 @@ impl StageHandle {
         self.0.0.state.locked().reached = Some(at);
     }
 
+    /// End once, retaining the failure alongside the timing even if other
+    /// threads still hold handles.
+    pub fn fail(&self, reason: &str) {
+        self.0.0.end(Some(reason));
+    }
+
     pub fn finish(self) {
-        self.0.0.end();
+        self.0.0.end(None);
     }
 }
 
@@ -306,7 +317,7 @@ impl Cell {
         }
     }
 
-    fn end(&self) {
+    fn end(&self, failure: Option<&str>) {
         let mut state = self.state.locked();
         if state.ended.is_some() {
             return;
@@ -314,12 +325,24 @@ impl Cell {
         let now = Instant::now();
         let at = now_timestamp();
         state.ended = Some((at, now));
+        state.failed = failure.is_some();
         let elapsed = now.saturating_duration_since(state.started_at);
         let seconds = elapsed.as_secs_f64();
         let counted = state.unit.filter(|_| state.done > 0);
         let long = self.top && elapsed >= LOG_EVERY;
         let log_completion = long || !self.recurring;
         if !log_completion && !crate::log::performance_enabled() {
+            return;
+        }
+        if let Some(reason) = failure {
+            let name = format!("{}{}", self.path, state.name);
+            let start = state.started;
+            drop(state);
+            crate::log!(
+                error,
+                "{name} failed after {} (started {start}): {reason}",
+                seconds_words(seconds)
+            );
             return;
         }
         let mut line = format!(
@@ -355,6 +378,7 @@ impl Cell {
             total: state.total.map(|total| total.max(state.done)),
             started: Some(state.started),
             ended: state.ended.map(|(at, _)| at),
+            failed: state.failed,
             last_progress: Some(state.last_progress.0),
             subject: state.subject.clone(),
             reached: state.reached.filter(|_| state.newest_first),

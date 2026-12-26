@@ -1420,13 +1420,16 @@ fn assert_totals(w: &TestArchive, files: &[(FileState, u64)], unread: u64) {
         status.sessions_physical,
         count("SELECT count(*) AS n FROM session WHERE has_transcript = 1")
     );
-    assert_eq!(status.messages, count("SELECT count(*) AS n FROM message"));
+    assert_eq!(
+        status.totals.unwrap().messages,
+        count("SELECT count(*) AS n FROM message")
+    );
     assert_eq!(
         status.documents,
         count("SELECT count(*) AS n FROM document")
     );
     assert_eq!(
-        status.tool_calls,
+        status.totals.unwrap().tool_calls,
         count("SELECT count(*) AS n FROM tool_call")
     );
 }

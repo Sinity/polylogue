@@ -131,8 +131,10 @@ fn store(
         figures: polylogue_store::Status {
             sessions,
             sessions_physical: sessions,
-            messages,
-            tool_calls,
+            totals: Some(polylogue_store::read::SummaryTotals {
+                messages,
+                tool_calls,
+            }),
             documents,
             stored_bytes: 44_234_567_890,
             disk_bytes: 9_234_567_890,
@@ -332,6 +334,7 @@ fn catching_up_after_a_start() {
     status.caught_up = false;
     status.loop_status.busy = true;
     let mut figures = store(11_980, 1_240_000, 270_114, 2_040);
+    figures.last_summaries = figures.totals.take();
     figures.summaries_pending = 9_400;
     figures.search_pending = 210_000;
     status.store = Some(figures);
@@ -396,7 +399,8 @@ NOW        parsing stored files, newest first
            searchable back to 14 Nov; a search says when it may miss older matches
            more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills n…
 
-ARCHIVE    11,980 sessions · 1.24M messages · 270,114 tool calls · 2,040 documents
+ARCHIVE    11,980 sessions · message and tool counts pending · 2,040 documents
+           last published summaries · 1.24M messages · 270,114 tool calls
            latest activity in readable sessions: 13:50:00
 
 FILES      147,392 stored (41.2 GiB, 8.6 GiB on disk)
@@ -733,6 +737,7 @@ fn work_left_with_no_stage_running() {
     let text = plain(&status, &[]);
     for line in [
         "polylogue  ◐ catching up · not enough yet to say how long\n",
+        "parsing stored files · work this run\n",
         "  13%  80,000 of about 600,000 messages · 600 messages/s · 12 to 18 min left\n",
         "  0%  0 of more than 10,000 texts · no estimate yet\n",
     ] {

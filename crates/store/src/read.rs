@@ -516,6 +516,16 @@ pub struct CaptureFault {
     pub most_common_reason: String,
 }
 
+/// Counts from visible session summaries. A pending replacement can
+/// add or retract messages, so the last values are not even lower bounds.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+pub struct SummaryTotals {
+    pub messages: u64,
+    pub tool_calls: u64,
+}
+
 /// Totals for `status`. Unknown is never shown as zero: a count that could
 /// not be read is an error, not a 0.
 #[derive(
@@ -530,11 +540,17 @@ pub struct Status {
     /// continuations and resumes counted on their own; with a transcript
     /// and not hidden.
     pub sessions_physical: u64,
-    pub messages: u64,
+    /// Visible physical sessions whose ancestry stops at a missing parent transcript.
+    pub sessions_missing_ancestors: u64,
+    /// Current only once every session summary has been published.
+    #[serde(flatten)]
+    pub totals: Option<SummaryTotals>,
+    /// Last published counts while summaries are changing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_summaries: Option<SummaryTotals>,
     /// Source markers without an accepted annotation request.
     pub unapplied_markers: u64,
     pub documents: u64,
-    pub tool_calls: u64,
     /// Bytes the stored files hold, decoded, each at every version of its
     /// content that is kept.
     pub stored_bytes: u64,
@@ -552,8 +568,7 @@ pub struct Status {
     pub search_pending: u64,
     /// The count stopped at its bound: more texts than `search_pending` wait.
     pub search_pending_is_minimum: bool,
-    /// Sessions whose summaries are pending: until they are folded, their
-    /// messages and tool calls are missing from the totals.
+    /// Sessions waiting for new summaries. An earlier summary may still be visible.
     pub summaries_pending: u64,
     /// Why this index started empty, as its creation recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1877,9 +1892,16 @@ impl Reader<'_> {
         let c = self.conn()?;
         let count = |sql: &str| -> Result<u64> { c.scalar::<u64>(sql, []) };
         let (messages, tool_calls, transcripts) = self.visible_activity_counts()?;
-        let (sessions, sessions_physical) = self.session_counts(transcripts)?;
+        let (sessions, sessions_physical, sessions_missing_ancestors) =
+            self.session_counts(transcripts)?;
         let capture = self.read_capture_counts()?;
         let (search_pending, search_pending_is_minimum) = search_pending(c, SEARCH_PENDING_BOUND)?;
+        let summaries_pending = count("SELECT count(*) FROM main.summary_pending")?;
+        let rebuilding = crate::schema::groups::recompute_queued(c, "summary")?;
+        let totals = SummaryTotals {
+            messages,
+            tool_calls,
+        };
         Ok(Status {
             // Sessions (as the `sessions` unit lists them) and documents are
             // counted; messages and tool calls
@@ -1887,13 +1909,14 @@ impl Reader<'_> {
             // follow the index by the summary worker.
             sessions,
             sessions_physical,
-            messages,
+            sessions_missing_ancestors,
+            totals: (!rebuilding && summaries_pending == 0).then_some(totals),
+            last_summaries: (!rebuilding && summaries_pending > 0).then_some(totals),
             unapplied_markers: count(&format!(
                 "SELECT count(*) FROM ({})",
                 crate::annotations::markers::UNAPPLIED
             ))?,
             documents: count("SELECT count(*) FROM main.document")?,
-            tool_calls,
             stored_bytes: count("SELECT coalesce(sum(stored), 0) FROM main.chain_total")?,
             disk_bytes: count(
                 "SELECT coalesce(sum(committed_length), 0) FROM inputs.segment_file",
@@ -1903,7 +1926,7 @@ impl Reader<'_> {
             capture_faults: capture.faults,
             search_pending,
             search_pending_is_minimum,
-            summaries_pending: count("SELECT count(*) FROM main.summary_pending")?,
+            summaries_pending,
             index_start: crate::index::file::IndexStart::recorded(c)?,
         })
     }
