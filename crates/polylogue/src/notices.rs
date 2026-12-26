@@ -164,8 +164,15 @@ fn initial(
     );
     Ok(Checkpoint {
         owner: context.invocation().machine.clone(),
-        evaluator: Evaluator::new(context.clock.now.as_millisecond(), vec![], &calendar)
-            .map_err(|e| e.to_string())?,
+        evaluator: Evaluator::new(
+            context.clock.now.as_millisecond(),
+            evaluate::defaults()
+                .into_iter()
+                .filter(|rule| evaluate::status_rule(&rule.version.id))
+                .collect(),
+            &calendar,
+        )
+        .map_err(|e| e.to_string())?,
         rules: vec![],
         host: Some(host),
         notifications: None,
