@@ -13,10 +13,10 @@ const ACTION = {
 
 afterEach(() => { delete globalThis.__polylogueChatAttachments; });
 
-function setup({ submit = true, begin, renew, prepare, click, scope, capture, reply } = {}) {
+function setup({ attachment = Buffer.from("hello"), submit = true, begin, renew, prepare, click, scope, capture, reply } = {}) {
   const reports = [];
   const claim = { by: "ext-1", generation: "run" };
-  const action = { ...ACTION, submit, status: "claimed", claimed_by: claim.by };
+  const action = { ...ACTION, attachments: [{ ...ACTION.attachments[0], size: attachment.length }], submit, status: "claimed", claimed_by: claim.by };
   let offered = false;
   const operations = {
     "internal chat claim": () => {
@@ -26,7 +26,7 @@ function setup({ submit = true, begin, renew, prepare, click, scope, capture, re
     },
     "internal chat attachment": ({ claim: owner }) => {
       expect(owner).toEqual(claim);
-      return { json: { bytes: "aGVsbG8=", media_type: "text/plain" } };
+      return { json: { bytes: attachment.toString("base64"), media_type: "text/plain" } };
     },
     "internal chat report": (body) => {
       expect(body.claim).toEqual(claim);
@@ -89,6 +89,18 @@ describe("a chat action queued with `polylogue start --in chatgpt`", () => {
     expect(reports.at(-1)).toMatchObject({ model: "GPT X", attachment_count: 1 });
     expect(chrome.tabs.list).toHaveLength(1);
     expect(globalThis.__polylogueChatAttachments).toBeUndefined();
+  });
+
+  it.each([0, 524287, 524288, 524289])("delivers all %i binary bytes through the page calls", async (length) => {
+    const attachment = Buffer.alloc(length);
+    for (let i = 0; i < length; i++) attachment[i] = i % 256;
+    let file;
+    const { actions } = setup({ attachment, submit: false, prepare: (files) => {
+      file = files.entries.get("f1").file;
+      return { ok: true, outcome: "drafted", provider_evidence: { attachment_count: 1 } };
+    } });
+    await actions.step();
+    expect(Buffer.from(await file.arrayBuffer()).equals(attachment)).toBe(true);
   });
 
   it("adds the page scripts to a draft's tab that has none before it composes", async () => {

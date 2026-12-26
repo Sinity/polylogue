@@ -13,7 +13,7 @@
   const provider = globalThis.polylogueProvider;
   if (!provider) return;
   globalThis.polylogueContent = true;
-  const { encode, sha256, turnDigest } = globalThis.polylogueBytes;
+  const { PAGE_CHUNK_BYTES, encode, sha256, turnDigest } = globalThis.polylogueBytes;
   globalThis.polylogueFetch = async (...args) => {
     const permit = await chrome.runtime.sendMessage({ type: "polylogue.provider-request" });
     if (permit?.ok !== true) {
@@ -31,17 +31,14 @@
     return response;
   };
 
-  // A body is sent in chunks as it arrives, so a slow download keeps
-  // talking to the background, which Chrome would otherwise stop as idle.
-  const CHUNK_BYTES = 256 * 1024;
   // Announce a change after the messages stop changing for this long.
   const CHANGE_PAUSE_MS = 3000;
 
   /** Sends a body (a Blob, or a fetch Response read as it arrives). */
   async function sendBody(body, send) {
     if (body instanceof Blob) {
-      for (let at = 0; at < body.size; at += CHUNK_BYTES) {
-        const chunk = new Uint8Array(await body.slice(at, at + CHUNK_BYTES).arrayBuffer());
+      for (let at = 0; at < body.size; at += PAGE_CHUNK_BYTES) {
+        const chunk = new Uint8Array(await body.slice(at, at + PAGE_CHUNK_BYTES).arrayBuffer());
         await send({ type: "chunk", data: encode(chunk) });
       }
       return;
@@ -52,8 +49,8 @@
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        for (let at = 0; at < value.length; at += CHUNK_BYTES) {
-          const chunk = value.subarray(at, at + CHUNK_BYTES);
+        for (let at = 0; at < value.length; at += PAGE_CHUNK_BYTES) {
+          const chunk = value.subarray(at, at + PAGE_CHUNK_BYTES);
           await send({ type: "chunk", data: encode(chunk) });
         }
       }

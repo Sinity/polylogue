@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Host, HostError, exchange } from "../src/background/host.js";
+import { Host, HostError } from "../src/background/host.js";
 import { start } from "../src/background/main.js";
 import { IDBFactory } from "fake-indexeddb";
 import { notePayload } from "../src/background/notes.js";
@@ -107,13 +107,13 @@ it("rejects out-of-order parts and unreadable answers", async () => {
     { version: 2, type: "answer", answer: null },
   ]) {
     const runtime = { connectNative: () => scriptedPort((_message, emit) => emit(frame)) };
-    await expect(exchange(runtime, { type: "call", operation: "set", arguments: {} })).rejects.toMatchObject({ code: "host_answer_unreadable" });
+    await expect(new Host(runtime).call("set")).rejects.toMatchObject({ code: "host_answer_unreadable" });
   }
 });
 
 it("asks for an extension reload on another host version", async () => {
   const runtime = { connectNative: () => scriptedPort((_message, emit) => emit({ version: 1, type: "answer" })) };
-  await expect(exchange(runtime, { type: "spooled", provider: "chatgpt", ids: [] }))
+  await expect(new Host(runtime).spooled("chatgpt", []))
     .rejects.toMatchObject({ code: "native_version_mismatch", message: "Reload the extension to use this browser host." });
 });
 
@@ -170,4 +170,32 @@ it("returns the reader refusal sentence to the popup", async () => {
   } }) } });
   start(chrome, { indexedDB: new IDBFactory() });
   expect(await chrome.runtime.sendMessage({ type: "polylogue.reader" })).toEqual({ error: "reader_unavailable", message });
+});
+
+it("keeps the complete multipart refusal at the end of a file transfer", async () => {
+  const message = "🦀".repeat(40_000);
+  const reason = { name: "capture_unreadable", fields: { problem: "invalid receipt" } };
+  const chrome = fakeChrome({ operations: { file: () => ({ status: 400, json: { error: "bad_request", message, reason } }) } });
+  const upload = new Host(chrome.runtime).file({}, 3);
+  try {
+    await upload.start();
+    await upload.write(new Uint8Array([0, 127, 255]));
+    await expect(upload.finish()).rejects.toMatchObject({ code: "bad_request", message, reason });
+    expect([...chrome.calls[0].bytes]).toEqual([0, 127, 255]);
+  } finally { upload.close(); }
+});
+
+it("checks each file offset and stops if the host exits between grants", async () => {
+  const port = scriptedPort((message, emit) => emit({ version: 2, type: "ready", offset: message.type === "file" ? 0 : 7 }));
+  const upload = new Host({ connectNative: () => port }).file({}, 1);
+  try {
+    await upload.start();
+    await expect(upload.write(new Uint8Array([1]))).rejects.toMatchObject({ code: "unexpected_file_offset" });
+  } finally { upload.close(); }
+  const chrome = fakeChrome();
+  const native = chrome.runtime.connectNative("com.polylogue.browser_capture");
+  const interrupted = new Host({ connectNative: () => native }).file({}, 0);
+  await interrupted.start();
+  native.onDisconnect.fire();
+  await expect(interrupted.finish()).rejects.toMatchObject({ code: "host_stopped" });
 });

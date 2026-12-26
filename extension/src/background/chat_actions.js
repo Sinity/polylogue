@@ -10,8 +10,8 @@ import { submissionObservation } from "./capture.js";
 import { ProviderScheduler } from "./provider.js";
 import { PROVIDERS, askPage, loaded, providerOf } from "./tabs.js";
 
-const { decode, encode, turnDigest } = globalThis.polylogueBytes;
-const CHUNK_BYTES = 256 * 1024;
+const { PAGE_CHUNK_BYTES, turnDigest } = globalThis.polylogueBytes;
+
 const RENEW_MS = 60_000;
 // The writer's chat claim (CHAT_CLAIM_MS in the model).
 const CLAIM_MS = 180_000;
@@ -99,10 +99,13 @@ export class ChatActions {
     };
     for (const item of action.attachments || []) {
       await transfer("start", item);
-      const bytes = decode((await this.host.call("internal chat attachment", { id: action.id, attachment: item.id, claim })).bytes);
-      if (bytes.length !== item.size) throw new Error("protocol_attachment_size_mismatch");
-      for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
-        await transfer("append", item, at, encode(bytes.subarray(at, at + CHUNK_BYTES)));
+      const { bytes } = await this.host.call("internal chat attachment", { id: action.id, attachment: item.id, claim });
+      // Keep the host's base64 until the destination decodes it. Only split
+      // between complete quanta so each page call has an exact byte offset.
+      const chars = 4 * Math.floor(PAGE_CHUNK_BYTES / 3);
+      if (typeof bytes !== "string" || bytes.length !== 4 * Math.ceil(item.size / 3)) throw new Error("protocol_attachment_size_mismatch");
+      for (let at = 0; at < bytes.length; at += chars) {
+        await transfer("append", item, at / 4 * 3, bytes.slice(at, at + chars));
       }
       await transfer("finish", item);
     }
