@@ -46,7 +46,7 @@ polylogue-store = { workspace = true, features = ["fixture"] }
 proptest.workspace = true
 shuttle.workspace = true
 polylogue-sandbox.workspace = true
-polylogue-testkit.workspace = true
+polylogue-testkit = { workspace = true, features = ["archive"] }
 rusqlite.workspace = true
 
 [lints]

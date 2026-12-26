@@ -29,7 +29,7 @@ polylogue-query = { path = "crates/query" }
 polylogue-render = { path = "crates/render" }
 polylogue-reading = { path = "crates/reading" }
 polylogue-sandbox = { path = "crates/sandbox" }
-polylogue-testkit = { path = "crates/testkit" }
+polylogue-testkit = { path = "crates/testkit", default-features = false }
 hashed-blobs = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 git-identity = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }
 query-language = { git = "https://github.com/Sinity/polylogue-sinex-common", branch = "master" }

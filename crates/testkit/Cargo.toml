@@ -6,23 +6,30 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Tests build the same archive fixtures and enable the same test support
-# whether selected alone or as part of the workspace.
+# The benchmark driver needs only the file encoder and daemon client.
+# Archive fixtures depend on the writer and import engine.
+[features]
+default = ["archive"]
+archive = [
+    "dep:blake3", "dep:clap", "dep:crossbeam-channel", "dep:polylogue-engine",
+    "polylogue-model/fixture", "dep:polylogue-store", "dep:rusqlite", "dep:zstd",
+]
+
 [dependencies]
-blake3.workspace = true
-clap = { workspace = true, features = ["derive"] }
+blake3 = { workspace = true, optional = true }
+clap = { workspace = true, optional = true, features = ["derive"] }
 command-surface.workspace = true
-crossbeam-channel.workspace = true
+crossbeam-channel = { workspace = true, optional = true }
 libc.workspace = true
-polylogue-engine = { workspace = true, features = ["faults", "fixture"] }
-polylogue-model = { workspace = true, features = ["fixture"] }
+polylogue-engine = { workspace = true, optional = true, features = ["faults", "fixture"] }
+polylogue-model.workspace = true
 polylogue-sandbox.workspace = true
-polylogue-store = { workspace = true, features = ["faults", "fixture"] }
-rusqlite.workspace = true
+polylogue-store = { workspace = true, optional = true, features = ["faults", "fixture"] }
+rusqlite = { workspace = true, optional = true }
 serde_json.workspace = true
 tempfile.workspace = true
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
-zstd.workspace = true
+zstd = { workspace = true, optional = true }
 
 [lints]
 workspace = true

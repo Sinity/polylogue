@@ -20,7 +20,11 @@ agentctl job start --project "$PWD" exec -- CARGO_INCREMENTAL=1 cargo xtask test
 
 Keep the source unchanged until that command finishes. Use `focused` for a snapshot when editing concurrently or when a result must identify the submitted tree. Switching between incremental and non-incremental compilation or changing the selected features can require another build even on the same revision.
 
+The xtask executable uses only testkit's daemon client and activity encoder. Its own tests and the engine and application tests enable testkit's `archive` feature through their dev dependencies. Keep the archive fixtures there so a store or engine edit does not rebuild the test driver before Cargo builds the selected tests.
+
 For store unit tests use `cargo xtask test -p polylogue-store --lib`. These use the child-process helpers in `polylogue-sandbox` without building the engine or a second copy of the store. The query integration cases use archives built through the engine and share its test binary. Run them with `cargo xtask test -p polylogue-engine --test engine -E 'test(/^store::/)'`.
+
+Declare external files and directories that tests read under `package.metadata.devkit.read-by-tests` in the package manifest. The `docs` directory declaration covers added and deleted pages. The check verifies reader names against the reported tests in each selected package, including filtered and ignored cases.
 
 For related edits, combine cases in a warm checkout, for example `cargo xtask test -p polylogue-store --lib -E 'test(first_case) | test(second_case)'`. Select the package and target first. A name filter alone can still build unrelated test binaries. For quick feedback, a recent pass on a nearby revision can justify skipping a rerun after an unrelated edit. The [landing queue](#landing) checks the combined tree.
 

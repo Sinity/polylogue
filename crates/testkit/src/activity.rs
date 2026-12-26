@@ -1,7 +1,7 @@
 //! What the harnesses did, described once in their own terms, so a test can
 //! write the files each tool would have written ([`Activity::claude_code_files`])
-//! and, separately, the view Polylogue shows for them ([`Activity::expected`],
-//! [`View`](crate::View)). Neither shares code with the parsers or the store:
+//! and, separately, the view Polylogue shows for them (`Activity::expected`,
+//! `View`). Neither shares code with the parsers or the store:
 //! the encoder is written from the format as the golden inputs show it, and
 //! the expected view from `docs/sessions.md`.
 //!
@@ -11,6 +11,7 @@
 //! that begins its file with records copied from another session's file.
 
 mod claude_code;
+#[cfg(feature = "archive")]
 mod expected;
 
 pub use claude_code::File;

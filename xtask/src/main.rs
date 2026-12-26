@@ -7,7 +7,7 @@ use clap::Parser;
 use devkit::cli::tools;
 const PROJECT: &str = "polylogue";
 
-use devkit::select::Changes;
+use devkit::select::{Changes, Workspace};
 use devkit::{Nextest, Run, TestStatus};
 use std::path::Path;
 use std::process::ExitCode;
@@ -337,6 +337,7 @@ fn main() -> ExitCode {
                 )));
                 options.allow_no_tests = changes.is_some();
                 run.nextest("test", &options)?;
+                Workspace::read(&run.root)?.check_input_readers(&run.tests)?;
             }
             Ok(())
         }),
