@@ -19,6 +19,11 @@ rusqlite.workspace = true
 serde_json.workspace = true
 
 tempfile.workspace = true
+# zip selects flate2 without a backend. Use the same Rust backend as the engine.
+flate2 = "1"
 zip.workspace = true
 zstd.workspace = true
 workspace-hack = { version = "0.1", path = "../crates/workspace-hack" }
+
+[dev-dependencies]
+polylogue-testkit = { workspace = true, features = ["archive"] }
