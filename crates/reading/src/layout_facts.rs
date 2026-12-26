@@ -38,7 +38,7 @@ pub(super) fn backlinks(
         _ => operation.invocation().at,
     };
     for role in [LinkRole::Cites, LinkRole::Mentions, LinkRole::Embeds] {
-        let _ = reader.visit_annotation_references_linked_at(
+        let flow = reader.visit_annotation_references_linked_at(
             reference,
             &[role],
             bound,
@@ -53,6 +53,7 @@ pub(super) fn backlinks(
                 Ok(ControlFlow::Continue(()))
             },
         )?;
+        require_complete(flow)?;
     }
     Ok(links)
 }
@@ -104,12 +105,17 @@ pub(super) fn annotations(
             &mut visit,
         )?
     };
+    require_complete(flow)?;
+    Ok(annotations)
+}
+
+fn require_complete(flow: ControlFlow<()>) -> Result<(), Error> {
     if flow.is_break() {
         return Err(Error::internal(
             "annotation traversal stopped before the last reference",
         ));
     }
-    Ok(annotations)
+    Ok(())
 }
 
 pub(super) fn annotate(
