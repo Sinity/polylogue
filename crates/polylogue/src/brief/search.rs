@@ -197,7 +197,7 @@ pub(super) fn recall_brief(
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
         .filter_map(|s| {
             let parts = polylogue_model::text::tokens(s);
-            (parts.len() >= 2).then(|| {
+            (parts.len() >= 2 && s.chars().any(char::is_alphabetic)).then(|| {
                 parts
                     .into_iter()
                     .map(|(a, b)| &s[a..b])

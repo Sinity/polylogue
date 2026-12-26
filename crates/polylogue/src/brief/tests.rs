@@ -389,6 +389,16 @@ fn recall_uses_similarity_only_after_a_word_miss() {
                 .collect(),
         );
     }
+    f.write_session(
+        session_of("test:unrelated", None, None, None),
+        vec![said(
+            "test:unrelated",
+            "test:recipe",
+            Role::User,
+            None,
+            vec![text("Recipe 3 14")],
+        )],
+    );
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let key = "local/test/2/document/unit";
@@ -407,7 +417,7 @@ fn recall_uses_similarity_only_after_a_word_miss() {
         .unwrap();
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let near = |q: &str| {
-        assert_eq!(q, "shelter");
+        assert!(matches!(q, "shelter" | "explain budget change 3.14"));
         Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
     };
     let ask = |words: &str, cursor| {
@@ -443,6 +453,10 @@ fn recall_uses_similarity_only_after_a_word_miss() {
             .iter()
             .any(|i| i == "semantic")
     );
+    let decimal = ask("explain budget change 3.14", None);
+    assert_eq!(decimal.search_summary.unwrap().indexes, ["semantic"]);
+    assert!(decimal.text.contains(body));
+    assert!(!decimal.text.contains("Recipe 3 14"));
     let first = ask("shelter", None);
     assert_eq!(first.search_summary.unwrap().indexes, ["semantic"]);
     let second = ask("shelter", Some(first.next.unwrap()));
