@@ -1687,6 +1687,20 @@ impl Compiler<'_> {
         } else {
             format!("{step} r")
         };
+        // A saved result already knows its size. Filters, windows and other
+        // changes to the population invalidate the relation's count.
+        let rows_count = if group.is_none()
+            && input.kept.is_some()
+            && let Some(count) = &input.count
+            && aggregates
+                .iter()
+                .all(|a| matches!(a.function, AggregateFunction::Count) && a.arguments.is_empty())
+        {
+            input_from = format!("(WITH totals(n, missing) AS ({count}) SELECT n FROM totals) r");
+            "r.n"
+        } else {
+            rows_count
+        };
         let mut columns: Vec<RelationColumn> = vec![];
         let mut select = vec![];
         let mut keys = vec![];

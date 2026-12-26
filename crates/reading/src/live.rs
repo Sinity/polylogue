@@ -12,12 +12,12 @@ mod tests;
 /// The live card of `session` at `now`.
 pub(super) fn card(
     reader: &Reader<'_>,
-    session: &str,
+    session: &polylogue_model::SessionId,
     now: i64,
     zone: &jiff::tz::TimeZone,
 ) -> Result<Card, Error> {
     let detail = reader
-        .live_detail(session, now)?
+        .live_detail(&session.to_string(), now)?
         .ok_or_else(|| Error::not_found(format!("no session {session}")))?;
     let mut card = render(&detail, now, zone);
     if detail.view.state == LiveState::Ended
@@ -27,12 +27,8 @@ pub(super) fn card(
             ..
         } = &mut card
     {
-        let session = polylogue_model::SessionId::parse(session).map_err(Error::not_found)?;
         let reason = reader
-            .events(&session)?
-            .into_iter()
-            .filter(|event| event.kind == "registry_hosted_ended")
-            .max_by_key(|event| event.at)
+            .latest_session_event(session, "registry_hosted_ended")?
             .and_then(|event| event.data.get("detail")?.as_str().map(str::to_owned));
         if let Some(reason) = reason {
             value.push_str(" · ");
