@@ -539,6 +539,13 @@ fn write_sessions(
              commit_number=coalesce(max(session_parse.commit_number,excluded.commit_number),session_parse.commit_number,excluded.commit_number)",
         )?
         .execute(params![chain.input_pk, chain.chain, id, serde_json::to_string(&merged)?, chain.committed])?;
+        // A thread index can restate every title on each append. The
+        // source commit above still advances, but identical merged facts
+        // change neither ownership nor summaries. Messages, events and
+        // links record their own changes independently.
+        if stored.as_ref() == Some(&merged) {
+            continue;
+        }
         let before: BTreeSet<String> = stored
             .iter()
             .flat_map(|s| s.aliases.iter().map(ToString::to_string))

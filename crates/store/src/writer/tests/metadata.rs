@@ -115,3 +115,75 @@ fn a_stated_known_response_boundary_is_read_back_as_stated() {
     .unwrap();
     assert_eq!(boundaries(&w), [Some(false), Some(true), None]);
 }
+
+#[test]
+fn restating_a_title_index_advances_source_commits_but_only_summarizes_changes() {
+    let w = test_archive();
+    let names = (0..600).map(|i| format!("thread-{i}")).collect::<Vec<_>>();
+    let ids = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let mut first = batch("titles", Route::Live, 0, vec![], &ids);
+    for session in &mut first.parse[0].output.sessions {
+        session.offer_title("original", TitleSource::Generated);
+    }
+    let mut next = batch(
+        "titles",
+        Route::Live,
+        100,
+        vec![row(
+            120,
+            text_message("new", ids[1], Role::User, "appended", None),
+        )],
+        &ids,
+    );
+    next.parse[0]
+        .output
+        .sessions
+        .clone_from(&first.parse[0].output.sessions);
+    next.parse[0].output.sessions[0].offer_title("renamed", TitleSource::Generated);
+
+    w.store_reading(first, Some(&SOURCE_RECORD)).unwrap();
+    w.writer.summarize().unwrap();
+    let pool = w.reads().unwrap();
+    let commit = || {
+        pool.reader()
+            .unwrap()
+            .session_commit(&sid(ids[2]))
+            .unwrap()
+            .unwrap()
+    };
+    let prior = commit();
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let latest = || {
+        index
+            .query_row("SELECT max(summary_commit_number) FROM session", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let before = latest();
+    w.store_reading(next, Some(&[b'n'; 100])).unwrap();
+    w.writer.summarize().unwrap();
+    assert!(commit() > prior);
+    let changed = index
+        .query_row(
+            "SELECT count(*) FROM session WHERE summary_commit_number > ?1",
+            [before],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(changed, 2);
+    assert_eq!(texts(&w, ids[1]), ["appended"]);
+    let reader = pool.reader().unwrap();
+    for (id, expected) in [(ids[0], "renamed"), (ids[2], "original")] {
+        assert_eq!(
+            reader
+                .session(&sid(id))
+                .unwrap()
+                .unwrap()
+                .title
+                .unwrap()
+                .text,
+            expected
+        );
+    }
+}
