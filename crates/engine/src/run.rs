@@ -430,6 +430,16 @@ impl Engine {
     /// Ends a report: its phases' times, and a line in the performance log
     /// when anything was done.
     fn end_report(&mut self, report: &mut Report, outcome: &str) {
+        if outcome == "failed"
+            && let Some(timed) = &self.phases.0
+        {
+            let reason = report
+                .errors
+                .last()
+                .map_or_else(|| timed.phase.to_owned(), ToString::to_string);
+            timed.part.fail(&reason);
+            timed.whole.fail(&reason);
+        }
         self.phases.end(report);
         let work = &report.archive_write;
         if polylogue_store::log::performance_enabled()

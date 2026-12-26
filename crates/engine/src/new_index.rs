@@ -47,7 +47,7 @@ fn take<T>(pending: &Pending<T>) -> Result<Option<T>, EngineError> {
 pub(super) struct NewIndex {
     parent: Parent,
     reply: Option<Reply>,
-    _stage: activity::StageHandle,
+    stage: activity::StageHandle,
     state: State,
     /// No candidate dispatch, including retries at the same archive cut,
     /// between starting final derivation and the selector's decision.
@@ -216,7 +216,7 @@ impl Engine {
             engine.new_index = Some(NewIndex {
                 parent: None,
                 reply: None,
-                _stage: activity::StageHandle::start("rebuilding the index"),
+                stage: activity::StageHandle::start("rebuilding the index"),
                 state: State::Prepared,
                 settling: None,
             });
@@ -251,7 +251,7 @@ impl Engine {
                 self.new_index = Some(NewIndex {
                     parent,
                     reply: Some(reply),
-                    _stage: activity::StageHandle::start("rebuilding the index"),
+                    stage: activity::StageHandle::start("rebuilding the index"),
                     state: State::Starting(starting, serving),
                     settling: None,
                 });
@@ -270,10 +270,12 @@ impl Engine {
         match index.step(self) {
             Ok(None) => self.new_index = Some(index),
             Ok(Some(through)) => index.answer(Ok(through)),
-            Err(error) if index.prepared() => return Err(error),
             Err(error) => {
                 if polylogue_model::HasCause::cause(&error) != polylogue_model::Cause::Stopping {
-                    polylogue_store::log!(error, "rebuilding the index failed: {error}");
+                    index.stage.fail(&error.to_string());
+                }
+                if index.prepared() {
+                    return Err(error);
                 }
                 index.answer(Err(error));
             }

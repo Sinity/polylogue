@@ -26,20 +26,21 @@ fn row(name: &str, left: u64, time: Option<[u64; 2]>, missing: Vec<Missing>) -> 
     }
 }
 
-/// `status` in the middle of a rebuild: `messages` indexed, `pending`
+/// `status` in the middle of a rebuild: `messages` processed, `pending`
 /// estimated, conversation and hook files with their own time left.
 fn rebuilding(mut status: Answer, messages: u64, pending: u64) -> Answer {
     status.caught_up = false;
     let store = status.store.as_mut().unwrap();
     store.index_start = Some(IndexStart::TablesChanged);
-    store.messages = messages;
+    store.totals.as_mut().unwrap().messages = 2;
     let files = |kind, count| vec![Missing::counted(kind, count, false)];
     status.work = vec![
         Stage {
             estimated: true,
+            done: messages,
             ..row(
                 stages::PARSING,
-                pending,
+                messages + pending,
                 Some([6_424, 9_259]),
                 files(MissingKind::IndexBuilding, 25_818),
             )
@@ -65,11 +66,11 @@ fn a_rebuild_leads_the_headline_with_how_far_and_the_time_left() {
         Headline {
             state: HeadlineState::Problem,
             words: format!(
-                "rebuilding the index: 87,913 of about 16.5 million messages (0.5%) · 1 h 51 min to 4 h 18 min left · {note}"
+                "rebuilding the index: 87,913 of about 16.5 million messages processed this run (0.5%) · 1 h 51 min to 4 h 18 min left · {note}"
             ),
             problems: vec![note.clone()],
             line: format!(
-                "rebuilding the index: 87,913 of about 16.5 million messages (0.5%) · 1 h 51 min to 4 h 18 min left · {note}"
+                "rebuilding the index: 87,913 of about 16.5 million messages processed this run (0.5%) · 1 h 51 min to 4 h 18 min left · {note}"
             ),
         }
     );
@@ -78,7 +79,7 @@ fn a_rebuild_leads_the_headline_with_how_far_and_the_time_left() {
     assert_eq!(headline.state, HeadlineState::Working);
     assert_eq!(
         headline.words,
-        "rebuilding the index: 87,913 of about 16.5 million messages (0.5%) · 1 h 51 min to 4 h 18 min left"
+        "rebuilding the index: 87,913 of about 16.5 million messages processed this run (0.5%) · 1 h 51 min to 4 h 18 min left"
     );
     // An archive that had no index is being built, not rebuilt.
     let mut first = status;
@@ -93,20 +94,28 @@ fn a_rebuild_leads_the_headline_with_how_far_and_the_time_left() {
 }
 
 /// The estimate of what is pending shrinks as files are parsed: the total
-/// is never below what is indexed and the share stays below 100%.
+/// is never below the work done and the share stays below 100%.
 #[test]
-fn a_shrinking_estimate_never_shows_less_than_is_indexed() {
+fn a_shrinking_estimate_never_shows_less_than_the_work_done() {
     let daemon = crate::test_daemon::start("synthetic source");
     let status = status_of(&daemon);
     let cases = [
         (
             12_700_000,
             1,
-            "12,700,000 of about 12.8 million messages (99%)",
+            "12,700,000 of about 12.8 million messages processed this run (99%)",
         ),
-        (12_400, 50, "12,400 of about 13,000 messages (99%)"),
-        (3, 1, "3 of about 4 messages (75%)"),
-        (0, 9_000, "0 of about 9,000 messages (0.0%)"),
+        (
+            12_400,
+            50,
+            "12,400 of about 13,000 messages processed this run (99%)",
+        ),
+        (3, 1, "3 of about 4 messages processed this run (75%)"),
+        (
+            0,
+            9_000,
+            "0 of about 9,000 messages processed this run (0.0%)",
+        ),
     ];
     for (messages, pending, words) in cases {
         let headline = of(&rebuilding(status_clone(&status), messages, pending), [], 0);
@@ -142,10 +151,25 @@ fn before_an_estimate_the_rebuild_counts_files_or_messages() {
         of(&status, [], 0).words,
         "rebuilding the index: 1 of 31,408 files parsed · not enough yet to say how long"
     );
+    status.work[0]
+        .missing
+        .push(Missing::counted(MissingKind::FilesReadAgain, 2, false));
+    assert!(
+        of(&status, [], 0)
+            .words
+            .contains("1 of 31,410 files parsed")
+    );
     status.files.as_mut().unwrap().counting = true;
     assert_eq!(
         of(&status, [], 0).words,
         "rebuilding the index: 2 messages so far · not enough yet to say how long"
+    );
+    let store = status.store.as_mut().unwrap();
+    store.last_summaries = store.totals.take();
+    store.summaries_pending = 1;
+    assert_eq!(
+        of(&status, [], 0).words,
+        "rebuilding the index: message counts pending · not enough yet to say how long"
     );
 }
 
@@ -168,7 +192,7 @@ fn a_problem_that_needs_the_machine_changed_leads_a_rebuild() {
     assert_eq!(
         headline.words,
         format!(
-            "{denied} · rebuilding the index: 87,913 of about 16.5 million messages (0.5%) · 1 h 51 min to 4 h 18 min left"
+            "{denied} · rebuilding the index: 87,913 of about 16.5 million messages processed this run (0.5%) · 1 h 51 min to 4 h 18 min left"
         )
     );
     status.store.as_mut().unwrap().index_start = None;

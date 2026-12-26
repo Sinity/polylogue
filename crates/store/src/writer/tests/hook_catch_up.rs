@@ -638,9 +638,17 @@ fn a_live_capture_counts_only_once_its_session_stops_changing() {
     assert_eq!(waiting_since(&w), None, "a live capture settles its mark");
     assert_eq!(details_missing(&w, None), None);
     let reads = ReadPool::open(&w.archive).unwrap();
-    let due = reads.reader().unwrap().summaries_due().unwrap();
-    assert_eq!(due.len(), 1);
-    assert!(due[0] > now, "{due:?}");
+    let reader = reads.reader().unwrap();
+    let status = reader.status().unwrap();
+    assert!(status.totals.is_none());
+    assert_eq!(status.summaries_pending, 1);
+    let gaps = reader
+        .status_missing(&[], status.summaries_pending)
+        .unwrap();
+    assert!(gaps.iter().any(|gap| gap.kind
+        == polylogue_model::missing::MissingKind::SessionDetails
+        && gap.count == Some(1)));
+    drop(reader);
     drop(reads);
 
     age_marks(&w);

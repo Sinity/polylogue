@@ -119,11 +119,24 @@ pub fn home(
                 figures.sessions_physical
             ),
         ));
-        body.push_str(&card(
-            "Messages",
-            figures.messages,
-            &format!("{} tool calls", figures.tool_calls),
-        ));
+        if let Some(totals) = figures.totals {
+            body.push_str(&card(
+                "Messages",
+                totals.messages,
+                &format!("{} tool calls", totals.tool_calls),
+            ));
+        } else if let Some(last) = figures.last_summaries {
+            body.push_str(&card(
+                "Messages",
+                "Pending",
+                &format!(
+                    "Last summaries · messages {} · tool calls {}",
+                    last.messages, last.tool_calls
+                ),
+            ));
+        } else {
+            body.push_str(&card("Messages", "Pending", "Recomputing summaries"));
+        }
         body.push_str(&card(
             "Documents",
             figures.documents,

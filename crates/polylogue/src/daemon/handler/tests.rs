@@ -171,7 +171,7 @@ fn status_operation_uses_its_typed_answer_on_the_shared_socket_path() {
     assert_eq!(status.pid, std::process::id());
     assert_eq!(status.version.polylogue, env!("CARGO_PKG_VERSION"));
     if let Some(counts) = status.store {
-        assert_eq!(counts.messages, 1);
+        assert_eq!(counts.totals.unwrap().messages, 1);
     }
     assert!(
         serde_json::from_value::<crate::protocol::status::Arguments>(json!({"author":"operator"}))

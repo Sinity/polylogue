@@ -108,7 +108,7 @@ pub struct ColdArgs {
 #[derive(Debug, Clone, clap::Args)]
 pub struct RestartArgs {
     /// When to kill the daemon: `seconds:N`, `stored:FRACTION` (of the
-    /// sample's bytes stored), `messages:N`, or `doing:TEXT` (a daemon
+    /// sample's bytes stored), `messages:N` (writer work since process start), or `doing:TEXT` (a daemon
     /// thread's current work contains TEXT). Repeat for several stops.
     #[arg(long = "at", required = true)]
     pub at: Vec<StopAt>,
@@ -325,7 +325,7 @@ impl StopAt {
             StopAt::Stored(fraction) => status["store"]["stored_bytes"]
                 .as_u64()
                 .is_some_and(|b| input_bytes > 0 && b as f64 >= fraction * input_bytes as f64),
-            StopAt::Messages(n) => status["store"]["messages"]
+            StopAt::Messages(n) => status["counters"]["writer"]["messages"]
                 .as_u64()
                 .is_some_and(|m| m >= *n),
             StopAt::Doing(text) => status["threads"].as_array().is_some_and(|threads| {
@@ -386,13 +386,6 @@ impl Judged<'_> {
         if self.walked { &UNREAD[1..] } else { UNREAD }
     }
 
-    /// Session summaries still to compute.
-    fn summaries_left(&self) -> bool {
-        self.status["store"]["summaries_pending"]
-            .as_u64()
-            .is_some_and(|n| n > 0)
-    }
-
     /// Parsing settles independently of search and session details.
     pub fn parsed(&self) -> bool {
         // Replaying stored originals never scans source folders. Waiting
@@ -412,7 +405,10 @@ impl Judged<'_> {
     }
 
     pub fn summarized(&self) -> bool {
-        self.parsed() && !missing_any(self.status, &["session_details"]) && !self.summaries_left()
+        self.parsed()
+            && !missing_any(self.status, &["session_details"])
+            && self.status["store"]["summaries_pending"] == 0
+            && self.status["store"]["messages"].is_u64()
     }
 }
 
@@ -527,7 +523,7 @@ pub fn milestones(observations: &[Observation], imports_done: Option<f64>) -> Mi
 /// over the estimate's midpoint; the share of polls that gave no number,
 /// and when the first number came. For the kind counted in messages, its
 /// pending messages against the messages the daemon wrote from that poll to
-/// convergence (`since_start.messages_written`).
+/// convergence (`counters.writer.messages`, including retries, within one process).
 pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> Value {
     let Some(end) = converged else {
         return Value::Null;
@@ -553,9 +549,12 @@ pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> 
             })
     };
     let written = |o: &Observation| {
-        o.status
-            .as_ref()
-            .and_then(|s| s["since_start"]["messages_written"].as_f64())
+        o.status.as_ref().and_then(|s| {
+            Some((
+                s["pid"].as_u64()?,
+                s["counters"]["writer"]["messages"].as_u64()?,
+            ))
+        })
     };
     let written_at_end = observations
         .iter()
@@ -575,8 +574,11 @@ pub fn time_left_check(observations: &[Observation], converged: Option<f64>) -> 
         let actual = end - poll.seconds;
         let messages = left.iter().find(|row| row["unit"] == "messages").map(|row| {
             let pending = row["total"].as_u64().zip(row["done"].as_u64());
+            let remaining = written_at_end.zip(written(poll))
+                .filter(|((end_pid, _), (pid, _))| end_pid == pid)
+                .and_then(|((_, end), (_, start))| end.checked_sub(start));
             json!({"pending": pending.map(|(total, done)| total - done), "estimated": row["estimated"],
-                   "written_until_converged": written_at_end.zip(written(poll)).map(|(e, p)| e - p)})
+                   "written_until_converged": remaining.map(|n| n as f64)})
         });
         at.insert(
             name.into(),

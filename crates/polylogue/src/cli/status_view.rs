@@ -252,12 +252,20 @@ fn now(status: &Answer, view: &View<'_>) -> Vec<String> {
             lines.push(String::new());
         }
         if stage.ended.is_some() {
-            lines.push(view.dim(&format!("✓ {} {}", clean(&stage.name), finished(stage))));
+            let mark = if stage.failed { "✖" } else { "✓" };
+            lines.push(view.dim(&format!(
+                "{mark} {} {}",
+                clean(&stage.name),
+                finished(stage)
+            )));
             continue;
         }
         let mut title = clean(&stage.name);
         if stage.reached.is_some() {
             title.push_str(", newest first");
+        }
+        if stage.name == stages::PARSING && stage.estimated && stage.unit == Some(Unit::Messages) {
+            title.push_str(" · work this run");
         }
         if let Some(reason) = &stage.reason {
             title.push_str(&format!(": {}", clean(reason)));
@@ -385,7 +393,11 @@ fn children(stage: &Stage, view: &View<'_>) -> Vec<String> {
         if child.ended.is_some() {
             lines.push(format!(
                 "{} {}",
-                view.paint("32", "✓"),
+                if child.failed {
+                    view.paint("31", "✖")
+                } else {
+                    view.paint("32", "✓")
+                },
                 view.dim(&format!("{name}  {}", finished(child)))
             ));
             continue;
@@ -440,12 +452,33 @@ fn archive(status: &Answer, view: &View<'_>) -> Vec<String> {
         } else {
             format!("{} sessions", count_words(store.sessions))
         };
+        let activity = store.totals.map_or_else(
+            || "message and tool counts pending".to_owned(),
+            |t| {
+                format!(
+                    "{} messages · {} tool calls",
+                    count_words(t.messages),
+                    count_words(t.tool_calls)
+                )
+            },
+        );
         lines.push(format!(
-            "{sessions} · {} messages · {} tool calls · {} documents",
-            count_words(store.messages),
-            count_words(store.tool_calls),
+            "{sessions} · {activity} · {} documents",
             count_words(store.documents)
         ));
+        if let Some(last) = store.last_summaries {
+            lines.push(format!(
+                "last published summaries · {} messages · {} tool calls",
+                count_words(last.messages),
+                count_words(last.tool_calls)
+            ));
+        }
+        if store.sessions_missing_ancestors > 0 {
+            lines.push(format!(
+                "sessions with a missing parent in their history: {}",
+                count_words(store.sessions_missing_ancestors)
+            ));
+        }
         if store.unapplied_markers > 0 {
             lines.push(format!(
                 "{} markers not applied · messages where unapplied_marker:true",
