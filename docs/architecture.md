@@ -559,7 +559,9 @@ rules for what is pending and how sources are read.
   once.
 - **Session summaries follow the rows, newest first.** Each commit marks the
   sessions it touched; the summary worker computes them while the index
-  serves.
+  serves. During a serving fill from empty, the writer requests summaries
+  for the first batch of messages and defers further requests until the
+  fill ends. Summary totals can lag behind readable rows throughout the fill.
 - **Rebuilding the index is catch-up from empty.** With no index, or with a
   table group emptied by a release, the same path fills it while reads are
   served from what is already committed, and replies say what is missing
@@ -588,8 +590,10 @@ rules for what is pending and how sources are read.
   composing has begun is composed with its batch. The index cannot be
   selected before the fill has ended. The result equals an index that served
   throughout. An index that serves while it fills publishes as it goes.
-- **A part parsed from an earlier state changes nothing.** It is refused,
-  not reported as a failure, and the chain stays pending.
+- **A part parsed from an earlier state changes nothing.** Dispatch checks
+  the queued plan against its input before decoding. Publication checks
+  again for changes during parsing. A stale plan leaves its chain pending
+  without reporting a failure.
 - **Failures show only while they last.** A chain whose bytes its parser
   cannot read is failed in its state, with the reason. Anything else that
   fails (a busy file, an I/O error) is tried again and shown in `status`

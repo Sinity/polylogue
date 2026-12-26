@@ -31,7 +31,7 @@ INSERT INTO output_fts(rowid, body) VALUES (0, char(57344));
 -- The entries and tokens the index holds, the statistics row aside. FTS5
 -- does not take a removed entry out of a contentless-delete table's own
 -- totals, so every entry written or removed adjusts these in the same
--- transaction (text_rows::write_entry), and ranking reads them.
+-- transaction (text_rows::write_entries), and ranking reads them.
 CREATE TABLE totals (
   name              TEXT PRIMARY KEY,       -- output_fts
   entries           INTEGER NOT NULL,

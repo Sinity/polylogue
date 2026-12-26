@@ -230,16 +230,20 @@ pub(crate) fn write_file_entries(
         return Ok(WrittenEntries::Output(vec![]));
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let mut written = Vec::with_capacity(entries.len());
-    for entry in entries {
-        write_entry(
-            &tx,
-            "main",
-            entry.text_id,
-            entry.text.as_ref().map(|text| text.folded.as_str()),
-        )?;
-        written.push((entry.text_id, entry.text.map(|text| text.hash)));
-    }
+    write_entries(
+        &tx,
+        "main",
+        entries.iter().map(|entry| {
+            (
+                entry.text_id,
+                entry.text.as_ref().map(|text| text.folded.as_str()),
+            )
+        }),
+    )?;
+    let written = entries
+        .into_iter()
+        .map(|entry| (entry.text_id, entry.text.map(|text| text.hash)))
+        .collect();
     crate::search::publication::commit(tx, paths)?;
     if let Some(file) = conn.path().filter(|path| !path.is_empty()) {
         crate::snapshot_lock::sync_full_text(std::path::Path::new(file))?;
@@ -340,51 +344,54 @@ fn folded_text(text: String) -> (String, usize) {
 #[cfg(test)]
 fn set_entry(conn: &Connection, id: i64, folded: Option<&str>) -> Result<()> {
     let file = crate::search::files::schema(crate::search::files::file_of(id));
-    write_entry(conn, &file, id, folded)
+    write_entries(conn, &file, [(id, folded)])
 }
 
-/// [`set_entry`] in the file attached as `file` (`main` for a file opened
-/// alone), keeping the file's totals ([`crate::search::files`]): an entry
-/// removed takes its tokens, read from FTS5's record of each entry's length,
-/// out of them, and one written adds its own.
-pub(crate) fn write_entry(
+/// Apply one file's changes in order, reading the actual FTS lengths
+/// before removal and after insertion. Only the net change to ranking
+/// statistics is observable at publication.
+pub(crate) fn write_entries<'a>(
     conn: &Connection,
     file: &str,
-    id: i64,
-    folded: Option<&str>,
+    entries: impl IntoIterator<Item = (i64, Option<&'a str>)>,
 ) -> Result<()> {
+    use rusqlite::OptionalExtension as _;
     let table = crate::search::OUTPUT_TABLE;
-    let length = |conn: &Connection| -> Result<Option<i64>> {
-        let size: Option<Vec<u8>> = conn.value(
-            &format!("SELECT sz FROM {file}.{table}_docsize WHERE id = ?1"),
-            [id],
-        )?;
+    let mut sizes = conn.prepare_cached(&format!(
+        "SELECT sz FROM {file}.{table}_docsize WHERE id = ?1"
+    ))?;
+    let mut length = |id: i64| -> Result<Option<i64>> {
+        let size: Option<Vec<u8>> = sizes.query_row([id], |r| r.get(0)).optional()?;
         size.map(|size| {
             entry_length(&size)
                 .ok_or_else(|| StoreError::stored(0, "a full-text entry has no length"))
         })
         .transpose()
     };
-    let total = |conn: &Connection, entries: i64, tokens: i64| -> Result<()> {
+    let mut remove =
+        conn.prepare_cached(&format!("DELETE FROM {file}.{table} WHERE rowid = ?1"))?;
+    let mut insert = conn.prepare_cached(&format!(
+        "INSERT INTO {file}.{table}(rowid, body) VALUES (?1, ?2)"
+    ))?;
+    let (mut count, mut tokens) = (0_i64, 0_i64);
+    for (id, folded) in entries {
+        if let Some(old) = length(id)? {
+            remove.execute([id])?;
+            count -= 1;
+            tokens -= old;
+        }
+        if let Some(folded) = folded {
+            insert.execute(params![id, folded])?;
+            count += 1;
+            tokens += length(id)?
+                .ok_or_else(|| StoreError::internal("a written full-text entry has no length"))?;
+        }
+    }
+    if count != 0 || tokens != 0 {
         conn.prepare_cached(&format!(
             "UPDATE {file}.totals SET entries = entries + ?2, tokens = tokens + ?3 WHERE name = ?1"
         ))?
-        .execute(params![table, entries, tokens])?;
-        Ok(())
-    };
-    if let Some(tokens) = length(conn)? {
-        conn.prepare_cached(&format!("DELETE FROM {file}.{table} WHERE rowid = ?1"))?
-            .execute([id])?;
-        total(conn, -1, -tokens)?;
-    }
-    if let Some(folded) = folded {
-        conn.prepare_cached(&format!(
-            "INSERT INTO {file}.{table}(rowid, body) VALUES (?1, ?2)"
-        ))?
-        .execute(params![id, folded])?;
-        let tokens = length(conn)?
-            .ok_or_else(|| StoreError::internal("a written full-text entry has no length"))?;
-        total(conn, 1, tokens)?;
+        .execute(params![table, count, tokens])?;
     }
     Ok(())
 }

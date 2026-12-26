@@ -31,8 +31,9 @@ use polylogue_model::read::{
 use polylogue_model::{Message, MessageId, PromptKind, Role, SessionId, Timestamp, Usage};
 use rusqlite::types::{Null, ToSqlOutput};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
+use std::io::{Read as _, Seek as _};
 #[cfg(test)]
 pub(crate) use tests::computed_entries;
 
@@ -55,6 +56,7 @@ row! {
 #[cfg(test)]
 pub(crate) fn declared_rows(check: &mut crate::row::Check<'_>) {
     check.row::<LineState>();
+    check.row::<Line>();
 }
 
 /// The session's line state, when its lines were written.
@@ -73,57 +75,108 @@ pub(crate) fn state(conn: &Connection, session_pk: i64) -> Result<Option<LineSta
 pub(super) struct Lines {
     /// The first old line to delete, absent for a pure append.
     from: Option<i64>,
-    lines: Vec<Line>,
-    /// Kept units' first lines whose row was stored again.
-    updated_heads: Vec<UpdatedHead>,
+    lines: Output,
     state: LineState,
 }
 
-struct Line {
-    seq: i64,
-    /// On a unit's first line: its identity, message or event, and the
-    /// counts before it.
-    head: Option<Head>,
-    entry: Vec<u8>,
-    class: i64,
-    call_id: Option<String>,
+row! {
+    struct Line {
+        seq: i64,
+        unit: Option<Vec<u8>>,
+        message_pk: Option<i64>,
+        event_pk: Option<i64>,
+        counts: Option<Vec<u8>>,
+        entry: Vec<u8>,
+        class: i64,
+        call_id: Option<String>,
+    }
 }
 
-struct Head {
-    unit: Vec<u8>,
-    message_pk: Option<i64>,
-    event_pk: Option<i64>,
-    counts: Vec<u8>,
+/// A worker cannot publish until its token is checked. A rewrite needs
+/// the old lines until it has resolved the last unit. Keep a small tail
+/// in either case and stage complete pages on the index disk.
+#[derive(Default)]
+struct Output {
+    staged: Option<std::fs::File>,
+    pages: usize,
+    tail: Vec<Line>,
+    bytes: usize,
 }
 
-/// The head of a written unit whose lines stay, with what the next run
-/// finds it by.
-struct UpdatedHead {
-    seq: i64,
-    message_pk: Option<i64>,
-    event_pk: Option<i64>,
+impl Output {
+    fn push(&mut self, conn: &Connection, session_pk: i64, direct: bool, line: Line) -> Result<()> {
+        self.bytes += line.entry.len()
+            + line.unit.as_ref().map_or(0, Vec::len)
+            + line.counts.as_ref().map_or(0, Vec::len)
+            + line.call_id.as_ref().map_or(0, String::len);
+        self.tail.push(line);
+        if direct {
+            if self.tail.len() < ROWS_PER_INSERT {
+                return Ok(());
+            }
+            insert_lines(conn, session_pk, &self.tail)?;
+        } else {
+            if self.bytes < 1 << 20 && self.tail.len() < 2048 {
+                return Ok(());
+            }
+            if self.staged.is_none() {
+                self.staged = Some(
+                    match conn
+                        .path()
+                        .and_then(|path| std::path::Path::new(path).parent())
+                    {
+                        Some(dir) => tempfile::tempfile_in(dir)?,
+                        None => tempfile::tempfile()?,
+                    },
+                );
+            }
+            let file = self.staged.as_mut().expect("opened above");
+            let mut page = Vec::with_capacity(self.bytes);
+            for row in &self.tail {
+                row.to_bytes(&mut page);
+            }
+            file.write_all(&page.len().to_le_bytes())?;
+            file.write_all(&page)?;
+            self.pages += 1;
+        }
+        #[cfg(any(test, feature = "fixture"))]
+        counted::add(&counted::LINES, self.tail.len() as u64);
+        self.tail.clear();
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn visit(&self, mut write: impl FnMut(&[Line]) -> Result<()>) -> Result<()> {
+        if let Some(mut file) = self.staged.as_ref() {
+            file.rewind()?;
+            let mut page = Vec::new();
+            let mut rows = Vec::new();
+            for _ in 0..self.pages {
+                let mut size = [0; size_of::<usize>()];
+                file.read_exact(&mut size)?;
+                page.resize(usize::from_le_bytes(size), 0);
+                file.read_exact(&mut page)?;
+                let mut bytes = page.as_slice();
+                while !bytes.is_empty() {
+                    rows.push(Line::from_bytes(&mut bytes)?);
+                }
+                write(&rows)?;
+                rows.clear();
+            }
+        }
+        write(&self.tail)
+    }
 }
 
 /// Replace only the changed suffix and publish its counters.
 pub(super) fn apply(tx: &Connection, session_pk: i64, lines: &Lines) -> Result<()> {
-    let mut update_head = tx.prepare_cached(
-        "UPDATE transcript_line SET message_pk = ?3, event_pk = ?4
-         WHERE session_pk = ?1 AND position = ?2",
-    )?;
-    for head in &lines.updated_heads {
-        update_head.execute(params![
-            session_pk,
-            head.seq,
-            head.message_pk,
-            head.event_pk
-        ])?;
-    }
-    drop(update_head);
     if let Some(from) = lines.from {
         tx.prepare_cached("DELETE FROM transcript_line WHERE session_pk = ?1 AND position >= ?2")?
             .execute(params![session_pk, from])?;
     }
-    insert_lines(tx, session_pk, &lines.lines)?;
+    lines
+        .lines
+        .visit(|page| insert_lines(tx, session_pk, page))?;
     // A session without lines keeps no line state, however it came to have
     // none (never had a line, or its last line moved to another session):
     // its next run starts whole and a read finds it empty.
@@ -147,19 +200,16 @@ fn insert_lines(tx: &Connection, session_pk: i64, lines: &[Line]) -> Result<()> 
     let mut rows = Vec::with_capacity(lines.len().min(ROWS_PER_INSERT));
     for chunk in lines.chunks(ROWS_PER_INSERT) {
         rows.extend(chunk.iter().map(|line| {
-            let head = line.head.as_ref();
             [
                 ToSqlOutput::from(session_pk),
                 ToSqlOutput::from(line.seq),
-                head.map_or(Null.into(), |head| head.unit.as_slice().into()),
-                head.and_then(|head| head.message_pk)
-                    .map_or(Null.into(), Into::into),
-                head.and_then(|head| head.event_pk)
-                    .map_or(Null.into(), Into::into),
+                line.unit.as_deref().map_or(Null.into(), Into::into),
+                line.message_pk.map_or(Null.into(), Into::into),
+                line.event_pk.map_or(Null.into(), Into::into),
                 line.entry.as_slice().into(),
                 line.class.into(),
                 line.call_id.as_deref().map_or(Null.into(), Into::into),
-                head.map_or(Null.into(), |head| head.counts.as_slice().into()),
+                line.counts.as_deref().map_or(Null.into(), Into::into),
             ]
         }));
         insert_rows(
@@ -283,6 +333,10 @@ fn first_line(conn: &Connection, session_pk: i64, from: &Key, end: i64) -> Resul
                 from.row()
             ))
         })?;
+    next_head(conn, session_pk, seq, end)
+}
+
+fn next_head(conn: &Connection, session_pk: i64, seq: i64, end: i64) -> Result<i64> {
     Ok(conn
         .prepare_cached(
             "SELECT position FROM transcript_line
@@ -538,14 +592,13 @@ struct WrittenLine {
 /// The units a run places against those written from its first line on.
 struct Layout {
     publishing: bool,
-    written: Vec<WrittenLine>,
-    stored: HashMap<i64, usize>,
+    written: VecDeque<WrittenLine>,
+    more: Option<i64>,
     same: usize,
     read: u64,
     next: i64,
     running: Option<ItemCounts>,
-    updated_heads: Vec<UpdatedHead>,
-    lines: Vec<Line>,
+    lines: Output,
     content: crate::content::Reader,
     grew: bool,
     header_moved: bool,
@@ -560,50 +613,57 @@ impl Layout {
         state: Option<&LineState>,
         publishing: bool,
     ) -> Result<Self> {
-        let written: Vec<WrittenLine> = match state {
-            None => Vec::new(),
-            Some(state) => conn
-                .prepare_cached(
-                    "SELECT position, source_key, message_pk, event_pk FROM transcript_line
-                     WHERE session_pk = ?1 AND position >= ?2 AND source_key IS NOT NULL
-                     ORDER BY position",
-                )?
-                .query_map(
-                    params![
-                        session_pk,
-                        first_line(conn, session_pk, from, state.entries)?
-                    ],
-                    |row| {
-                        Ok(WrittenLine {
-                            seq: row.get(0)?,
-                            unit: row.get(1)?,
-                            message_pk: row.get(2)?,
-                            event_pk: row.get(3)?,
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<_>>()?,
+        let more = match state {
+            Some(state) => Some(first_line(conn, session_pk, from, state.entries)?),
+            None => None,
         };
-        let stored = written
-            .iter()
-            .enumerate()
-            .filter_map(|(n, unit)| unit.message_pk.map(|pk| (pk, n)))
-            .collect();
-        Ok(Self {
+        let mut layout = Self {
             publishing,
-            written,
-            stored,
+            written: VecDeque::new(),
+            more,
             same: 0,
             read: 0,
             next: 0,
             running: None,
-            updated_heads: Vec::new(),
-            lines: Vec::new(),
+            lines: Output::default(),
             content: Default::default(),
             grew: false,
             header_moved: false,
             extended: false,
-        })
+        };
+        layout.read_heads(conn, session_pk)?;
+        Ok(layout)
+    }
+
+    // Keep a successor for the last-unit extension decision, even at a
+    // page boundary. Once a mismatch is found the prefix cannot grow.
+    fn read_heads(&mut self, conn: &Connection, session_pk: i64) -> Result<()> {
+        let Some(start) = self.more else {
+            return Ok(());
+        };
+        if self.written.len() > 1 {
+            return Ok(());
+        }
+        let mut query = conn.prepare_cached(
+            "SELECT position, source_key, message_pk, event_pk FROM transcript_line
+             WHERE session_pk = ?1 AND position >= ?2 AND source_key IS NOT NULL
+             ORDER BY position LIMIT 256",
+        )?;
+        let mut rows = query.query(params![session_pk, start])?;
+        self.more = None;
+        for _ in 0..256 {
+            let Some(row) = rows.next()? else {
+                return Ok(());
+            };
+            self.written.push_back(WrittenLine {
+                seq: row.get(0)?,
+                unit: row.get(1)?,
+                message_pk: row.get(2)?,
+                event_pk: row.get(3)?,
+            });
+        }
+        self.more = self.written.back().map(|last| last.seq + 1);
+        Ok(())
     }
 
     /// Streams the units at or after `from`, messages and events merged by
@@ -706,17 +766,24 @@ impl Layout {
         let identity = unit.identity()?;
         let (message_pk, event_pk) = unit.columns();
         let end = state.map_or(0, |state| state.entries);
-        let previous = self.written.get(self.same);
+        let previous = self.written.front();
         if self.running.is_none() {
             if let Some(written) = previous.filter(|written| written.unit == identity) {
                 self.same += 1;
                 if (written.message_pk, written.event_pk) != (message_pk, event_pk) {
-                    self.updated_heads.push(UpdatedHead {
-                        seq: written.seq,
+                    conn.prepare_cached(
+                        "UPDATE transcript_line SET message_pk = ?3, event_pk = ?4
+                         WHERE session_pk = ?1 AND position = ?2",
+                    )?
+                    .execute(params![
+                        session_pk,
+                        written.seq,
                         message_pk,
-                        event_pk,
-                    });
+                        event_pk
+                    ])?;
                 }
+                self.written.pop_front();
+                self.read_heads(conn, session_pk)?;
                 return Ok(());
             }
             let (next, running) = match previous {
@@ -732,17 +799,16 @@ impl Layout {
             self.next = next;
             self.running = Some(running);
         }
-        let stored = message_pk.and_then(|pk| self.stored.get(&pk)).map(|&n| {
-            let unit = &self.written[n];
-            (
-                unit.seq,
-                self.written.get(n + 1).map_or(end, |next| next.seq),
-                unit.unit.as_slice(),
-            )
-        });
-        let entries = unit_entries(conn, session_pk, &unit, stored, message, &mut self.content)?;
-        if self.lines.is_empty()
-            && let Some(previous) = previous.filter(|_| self.same + 1 == self.written.len())
+        let entries = unit_entries(
+            conn,
+            session_pk,
+            &unit,
+            previous.map(|p| p.seq),
+            message,
+            &mut self.content,
+        )?;
+        if self.read == self.same as u64 + 1
+            && let Some(previous) = previous.filter(|_| self.written.len() == 1)
             && (previous.message_pk, previous.event_pk) == (message_pk, event_pk)
         {
             let stored = crate::items::stored_entries(conn, session_pk, previous.seq)?;
@@ -753,32 +819,27 @@ impl Layout {
             }
         }
         let running = self.running.as_mut().expect("started writing");
-        let mut head = Some(Head {
-            unit: identity,
-            message_pk,
-            event_pk,
-            counts: encode_counts(running),
-        });
+        let mut head = Some(identity);
         for (entry, class) in entries.iter().zip(entry_classes(&entries)) {
             let bytes = encode(entry, head.is_none().then(|| &entries[0]))?;
-            self.lines.push(Line {
-                seq: self.next,
-                head: head.take(),
-                entry: bytes,
-                class: i64::from(class.bits()),
-                call_id: entry.call_id.clone(),
-            });
+            let first = head.is_some();
+            self.lines.push(
+                conn,
+                session_pk,
+                self.publishing && previous.is_none(),
+                Line {
+                    seq: self.next,
+                    unit: head.take(),
+                    message_pk: if first { message_pk } else { None },
+                    event_pk: if first { event_pk } else { None },
+                    counts: first.then(|| encode_counts(running)),
+                    entry: bytes,
+                    class: i64::from(class.bits()),
+                    call_id: entry.call_id.clone(),
+                },
+            )?;
             running.add(entry, class);
             self.next += 1;
-            // The writer owns this transaction. Once past the old end,
-            // no later unit needs an old line from this suffix. A worker
-            // computing an unpublished transcript has only a read snapshot.
-            if self.publishing && previous.is_none() && self.lines.len() == ROWS_PER_INSERT {
-                insert_lines(conn, session_pk, &self.lines)?;
-                #[cfg(any(test, feature = "fixture"))]
-                counted::add(&counted::LINES, self.lines.len() as u64);
-                self.lines.clear();
-            }
         }
         Ok(())
     }
@@ -793,7 +854,7 @@ impl Layout {
     ) -> Result<Lines> {
         let prior = state.as_ref();
         let end = prior.map_or(0, |state| state.entries);
-        let replaced = self.written.get(self.same).map(|unit| unit.seq);
+        let replaced = self.written.front().map(|unit| unit.seq);
         let (next, counts) = match self.running {
             Some(running) => (self.next, encode_counts(&running)),
             None => match replaced {
@@ -812,7 +873,7 @@ impl Layout {
         };
         let after = self.same + usize::from(self.extended);
         let links_moved = state.as_ref().is_some_and(|state| state.links != links);
-        let rewritten = after < self.written.len() || links_moved;
+        let rewritten = (replaced.is_some() && !self.extended) || links_moved;
         let appended = self.grew || self.header_moved || (after as u64) < self.read;
         // A session removed and stored again never repeats an earlier
         // cursor's rewrite version.
@@ -830,12 +891,11 @@ impl Layout {
         #[cfg(any(test, feature = "fixture"))]
         {
             counted::add(&counted::UNITS, self.read);
-            counted::add(&counted::LINES, self.lines.len() as u64);
+            counted::add(&counted::LINES, self.lines.tail.len() as u64);
         }
         Ok(Lines {
             from: replaced,
             lines: self.lines,
-            updated_heads: self.updated_heads,
             state: LineState {
                 append_seq,
                 rewrite_version,
@@ -870,7 +930,7 @@ fn unit_entries(
     conn: &Connection,
     session_pk: i64,
     unit: &Unit,
-    stored: Option<(i64, i64, &[u8])>,
+    replaced: Option<i64>,
     message: Option<(&str, MessageRow)>,
     reader: &mut crate::content::Reader,
 ) -> Result<Vec<IndexEntry>> {
@@ -882,12 +942,26 @@ fn unit_entries(
             let mut entries = match row.source {
                 MessageSource::Projected(entries) => entries.into_vec(),
                 MessageSource::Stored(ref ordinals) => {
-                    let Some((seq, until, _)) =
-                        stored.filter(|(_, _, identity)| identity.get(..32) == Some(&content[..]))
+                    let stored = match replaced {
+                        None => None,
+                        Some(from) => conn
+                            .prepare_cached(
+                                "SELECT position, source_key FROM transcript_line
+                                 INDEXED BY transcript_line_message
+                                 WHERE message_pk=?1 AND session_pk=?2 AND position>=?3",
+                            )?
+                            .query_row(params![row.pk, session_pk, from], |r| {
+                                <(i64, Vec<u8>)>::try_from(r)
+                            })
+                            .optional()?,
+                    };
+                    let Some((seq, _)) =
+                        stored.filter(|(_, identity)| identity.get(..32) == Some(&content[..]))
                     else {
                         let message = message_body(conn, reader, session, &row)?;
                         return Ok(message_entries(&message, ordinals, *place));
                     };
+                    let until = next_head(conn, session_pk, seq, i64::MAX)?;
                     // The stored run was selected by this row's pk and
                     // read_entries joins that same row for the shown ID.
                     let stored =
