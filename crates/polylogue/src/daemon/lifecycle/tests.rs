@@ -1,7 +1,7 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader, Write},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 fn inputs(values: &[(&str, &str)], pid: u32) -> Result<Inputs, Error> {
@@ -104,21 +104,8 @@ fn notifications_go_to_the_captured_socket() {
     assert_eq!(&bytes[..n], b"READY=1");
 }
 
-struct Process(Child);
-impl Drop for Process {
-    fn drop(&mut self) {
-        // Most tests have already waited for the child. Never panic again
-        // while cleaning up after a failed assertion.
-        if let Err(error) = self.0.kill()
-            && error.kind() != std::io::ErrorKind::InvalidInput
-        {
-            eprintln!("stopping lifecycle fixture: {error}");
-        }
-        if let Err(error) = self.0.wait() {
-            eprintln!("reaping lifecycle fixture: {error}");
-        }
-    }
-}
+use polylogue_sandbox::Daemon as Process;
+
 /// Where the daemon `spawn` starts for `root` answers: the runtime
 /// directory of the configuration `isolated_signal_child` builds.
 fn daemon_address(root: &Path) -> crate::client::Address {
@@ -151,11 +138,7 @@ fn spawn(mode: &str, root: &Path, notify: Option<&Path>, watchdog: Option<Durati
     if let Some(period) = watchdog {
         command.env("WATCHDOG_USEC", period.as_micros().to_string());
     }
-    Process(polylogue_sandbox::spawn_daemon(&mut command).unwrap())
-}
-fn send(process: &Process, signal: rustix::process::Signal) {
-    let pid = rustix::process::Pid::from_raw(process.0.id().try_into().unwrap()).unwrap();
-    rustix::process::kill_process(pid, signal).unwrap();
+    Process::spawn(&mut command).unwrap()
 }
 fn notification(receiver: &UnixDatagram) -> io::Result<String> {
     let mut bytes = [0; 128];
@@ -173,7 +156,7 @@ fn until(receiver: &UnixDatagram, expected: &str) {
 
 #[test]
 fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
-    for signal in [rustix::process::Signal::TERM, rustix::process::Signal::INT] {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
         let dir = tempfile::tempdir().unwrap();
         let notify = dir.path().join("notify");
         let receiver = UnixDatagram::bind(&notify).unwrap();
@@ -182,7 +165,7 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             .unwrap();
         let root = dir.path().join("archive");
         let mut process = spawn("daemon", &root, Some(&notify), None);
-        let stderr = process.0.stderr.take().unwrap();
+        let stderr = process.stderr.take().unwrap();
         let log = std::thread::spawn(move || std::io::read_to_string(stderr).unwrap());
         until(&receiver, "READY=1");
         let daemon = daemon_address(&root);
@@ -209,9 +192,9 @@ fn sigterm_and_sigint_drain_daemons_keeping_accepted_writes() {
             "{answer:?}"
         );
         let stopping = std::time::Instant::now();
-        send(&process, signal);
+        process.signal(signal).unwrap();
         until(&receiver, "STOPPING=1");
-        assert!(process.0.wait().unwrap().success());
+        assert!(process.wait().unwrap().success());
         let log = log.join().unwrap();
         let position = |line| {
             log.find(line)
@@ -385,7 +368,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
         ]
     );
 
-    send(&process, rustix::process::Signal::TERM);
+    process.signal(libc::SIGTERM).unwrap();
     let mut stopping = notifications_until(&receiver, "STOPPING=1");
     stopping.clear();
     receiver
@@ -394,7 +377,7 @@ fn the_service_manager_sees_each_phase_and_its_steps() {
     while let Ok(message) = notification(&receiver) {
         stopping.push(message);
     }
-    assert!(process.0.wait().unwrap().success());
+    assert!(process.wait().unwrap().success());
     assert_eq!(
         stopping.first().map(String::as_str),
         Some("STATUS=Stopping")
@@ -459,8 +442,8 @@ fn ready_is_sent_once_the_socket_answers() {
         serde_json::from_value::<crate::protocol::status::Answer>(status.value().unwrap().clone())
             .unwrap();
     assert!(!status.caught_up, "readiness waited for catch-up");
-    send(&process, rustix::process::Signal::TERM);
-    assert!(process.0.wait().unwrap().success());
+    process.signal(libc::SIGTERM).unwrap();
+    assert!(process.wait().unwrap().success());
 }
 
 #[test]
@@ -535,7 +518,7 @@ fn a_long_step_names_what_each_busy_thread_is_doing() {
 fn a_second_signal_ends_the_process_while_startup_is_blocked() {
     let dir = tempfile::tempdir().unwrap();
     let mut process = spawn("blocked-startup", dir.path(), None, None);
-    let mut output = BufReader::new(process.0.stdout.take().unwrap());
+    let mut output = BufReader::new(process.stdout.take().unwrap());
     let mut line = String::new();
     loop {
         assert_ne!(output.read_line(&mut line).unwrap(), 0);
@@ -544,8 +527,8 @@ fn a_second_signal_ends_the_process_while_startup_is_blocked() {
         }
         line.clear();
     }
-    send(&process, rustix::process::Signal::TERM);
-    let mut errors = BufReader::new(process.0.stderr.take().unwrap());
+    process.signal(libc::SIGTERM).unwrap();
+    let mut errors = BufReader::new(process.stderr.take().unwrap());
     line.clear();
     loop {
         assert_ne!(errors.read_line(&mut line).unwrap(), 0);
@@ -557,9 +540,9 @@ fn a_second_signal_ends_the_process_while_startup_is_blocked() {
     // `Child::wait` closes the child's stdin, and end of input ends the
     // blocked startup normally. Holding stdin leaves the second signal as
     // the only way the child can exit.
-    let _blocked_startup = process.0.stdin.take().unwrap();
-    send(&process, rustix::process::Signal::INT);
-    assert_eq!(process.0.wait().unwrap().code(), Some(128 + libc::SIGINT));
+    let _blocked_startup = process.stdin.take().unwrap();
+    process.signal(libc::SIGINT).unwrap();
+    assert_eq!(process.wait().unwrap().code(), Some(128 + libc::SIGINT));
 }
 
 #[test]
@@ -583,8 +566,8 @@ fn watchdog_and_serving_status_both_report_on_the_first_tick() {
         reports.iter().any(|m| m.starts_with("STATUS=Serving")),
         "{reports:?}"
     );
-    send(&process, rustix::process::Signal::TERM);
-    assert!(process.0.wait().unwrap().success());
+    process.signal(libc::SIGTERM).unwrap();
+    assert!(process.wait().unwrap().success());
 }
 
 #[test]
@@ -607,10 +590,10 @@ fn watchdog_and_stop_do_not_wait_for_the_serving_headline() {
     for _ in 0..2 {
         assert_eq!(notification(&receiver).unwrap(), "WATCHDOG=1");
     }
-    send(&process, rustix::process::Signal::TERM);
+    process.signal(libc::SIGTERM).unwrap();
     until(&receiver, "STOPPING=1");
     // The child releases the lock only after supervision has returned.
-    assert!(process.0.wait().unwrap().success());
+    assert!(process.wait().unwrap().success());
 }
 
 #[test]
@@ -650,8 +633,8 @@ fn watchdog_requires_a_response_from_the_request_path() {
     });
     assert!(quiet, "watchdog was fed without request responses");
     drop(blackhole);
-    send(&process, rustix::process::Signal::TERM);
-    assert!(process.0.wait().unwrap().success());
+    process.signal(libc::SIGTERM).unwrap();
+    assert!(process.wait().unwrap().success());
 }
 
 #[test]
@@ -667,9 +650,9 @@ fn continuous_worker_exit_wakes_supervision_without_a_watchdog() {
             notify_enabled.then_some(notify.as_path()),
             None,
         );
-        assert!(process.0.wait().unwrap().success());
+        assert!(process.wait().unwrap().success());
         let mut output = String::new();
-        std::io::Read::read_to_string(process.0.stdout.as_mut().unwrap(), &mut output).unwrap();
+        std::io::Read::read_to_string(process.stdout.as_mut().unwrap(), &mut output).unwrap();
         assert!(
             output
                 .lines()

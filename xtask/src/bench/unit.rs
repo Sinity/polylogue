@@ -174,7 +174,7 @@ pub struct Unit {
     pub log_start: u64,
     name: String,
     stopped: bool,
-    child: Option<std::cell::RefCell<std::process::Child>>,
+    child: Option<std::cell::RefCell<devkit::daemon::Daemon>>,
 }
 
 impl Unit {
@@ -207,7 +207,7 @@ impl Unit {
                 .stdout(output.try_clone().map_err(|e| e.to_string())?)
                 .stderr(output);
             let log_start = log_length(log);
-            let child = polylogue_sandbox::spawn_daemon(&mut cmd).map_err(|e| e.to_string())?;
+            let child = devkit::daemon::Daemon::spawn(&mut cmd).map_err(|e| e.to_string())?;
             return Ok(Unit {
                 name: name.into(),
                 log_start,
@@ -348,15 +348,15 @@ impl Unit {
     /// Sends `signal` (`SIGKILL`, `SIGTERM`) to every process of the unit.
     pub fn kill(&self, signal: &str) {
         if let Some(child) = &self.child {
-            if self.running() {
-                self::signal(
-                    child.borrow().id(),
-                    if signal == "SIGTERM" {
-                        libc::SIGTERM
-                    } else {
-                        libc::SIGKILL
-                    },
-                );
+            let signal = if signal == "SIGTERM" {
+                libc::SIGTERM
+            } else {
+                libc::SIGKILL
+            };
+            if self.running()
+                && let Err(error) = child.borrow_mut().signal(signal)
+            {
+                eprintln!("cannot signal benchmark child: {error}");
             }
             return;
         }
@@ -369,6 +369,12 @@ impl Unit {
 
     /// Waits until the main process has exited, up to `limit`.
     pub fn wait_exited(&self, limit: Duration) -> bool {
+        if let Some(child) = &self.child {
+            return child
+                .borrow_mut()
+                .wait_until(Instant::now() + limit)
+                .is_ok();
+        }
         let started = Instant::now();
         while started.elapsed() < limit {
             if !self.running() {
