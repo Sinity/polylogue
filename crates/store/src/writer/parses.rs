@@ -220,8 +220,8 @@ pub(super) fn position(value: u64) -> Result<i64> {
 
 /// Starts the replacement of a chain's parse: what it states is read
 /// ([`super::statements::Named`]), and its rows in the tables that are
-/// replaced whole are removed ([`super::statements::TABLES`]). Its message
-/// and event statements stay where they are: the steps that follow compare
+/// replaced whole are removed ([`super::statements::TABLES`]). Its message,
+/// alias and event statements stay where they are: the steps that follow compare
 /// what they state with them, and those not stated again are withdrawn
 /// when the transaction's rows are finished ([`finish_replacement`]).
 /// `compared` is what the chain states, when a worker has read it already
@@ -299,14 +299,20 @@ pub(crate) fn write(
     write_documents(tx, chain, step, touched)?;
     super::session_rows::write_events(tx, chain, step, &mut groups, touched)?;
     for alias in &step.rows.aliases {
+        let name = alias.name.to_string();
+        if let Some(prior) = touched.replaced.get_mut(&(chain.input_pk, chain.chain)) {
+            prior.missing_aliases.remove(&name);
+        }
         tx.prepare_cached(
             "INSERT INTO message_alias(input_pk,chain,name,target,source_start,source_length) VALUES (?1,?2,?3,?4,?5,?6-?5)
-             ON CONFLICT(input_pk,chain,name) DO UPDATE SET target=excluded.target,source_start=excluded.source_start,source_length=excluded.source_length",
+             ON CONFLICT(input_pk,chain,name) DO UPDATE SET target=excluded.target,source_start=excluded.source_start,source_length=excluded.source_length
+             WHERE target IS NOT excluded.target OR source_start<>excluded.source_start
+                OR source_length<>excluded.source_length",
         )?
         .execute(params![
             chain.input_pk,
             chain.chain,
-            alias.name.to_string(),
+            name,
             alias.target.as_ref().map(ToString::to_string),
             position(alias.offset)?,
             position(alias.end)?
