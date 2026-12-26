@@ -26,4 +26,4 @@ zstd.workspace = true
 workspace-hack = { version = "0.1", path = "../crates/workspace-hack" }
 
 [dev-dependencies]
-polylogue-testkit = { workspace = true, features = ["archive"] }
+polylogue-testkit = { workspace = true, default-features = true }
