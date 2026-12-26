@@ -807,15 +807,10 @@ impl Drive {
             if revision.revision.as_ref().is_none_or(|accepted| {
                 state.revision(&revision.file) != Some(accepted.revision.as_str())
             }) {
-                let mut body = std::fs::File::open(&revision.body)?;
-                let mut hash = blake3::Hasher::new();
-                let length = std::io::copy(&mut body, &mut hash)?;
-                if !accepted(
-                    &self.prompt_path(&revision.file)?,
-                    polylogue_model::BlobHash(*hash.finalize().as_bytes()),
-                    length,
-                )
-                .map_err(std::io::Error::other)?
+                let body = std::fs::File::open(&revision.body)?;
+                let (hash, length) = polylogue_model::BlobHash::of_reader(body)?;
+                if !accepted(&self.prompt_path(&revision.file)?, hash, length)
+                    .map_err(std::io::Error::other)?
                 {
                     continue;
                 }

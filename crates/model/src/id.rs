@@ -214,6 +214,13 @@ impl BlobHash {
         Self(*blake3::hash(bytes).as_bytes())
     }
 
+    /// Hash all bytes through EOF and return the length of that same stream.
+    pub fn of_reader(mut reader: impl std::io::Read) -> std::io::Result<(Self, u64)> {
+        let mut hash = blake3::Hasher::new();
+        let size = std::io::copy(&mut reader, &mut hash)?;
+        Ok((Self(*hash.finalize().as_bytes()), size))
+    }
+
     pub fn parse(hex: &str) -> Result<Self, IdError> {
         let mut out = [0u8; 32];
         if ::hex::decode_to_slice(hex, &mut out).is_err() {

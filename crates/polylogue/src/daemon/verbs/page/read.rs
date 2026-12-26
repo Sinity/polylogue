@@ -697,7 +697,7 @@ fn citation(
     // it is taken as current until the hash on arrival exists.
     if link
         .seen_hash
-        .is_some_and(|seen| seen != BlobHash(*blake3::hash(text.as_bytes()).as_bytes()))
+        .is_some_and(|seen| seen != BlobHash::of(text.as_bytes()))
     {
         shown.state = TargetState::Changed;
         // The text now is shown beside the quote for passages, not for a
@@ -739,9 +739,7 @@ fn excerpt(
         .find(|link| link.role == LinkRole::About)
         .and_then(|link| link.seen_hash);
     let state = match seen {
-        Some(seen) if seen != BlobHash(*blake3::hash(text.as_bytes()).as_bytes()) => {
-            TargetState::Changed
-        }
+        Some(seen) if seen != BlobHash::of(text.as_bytes()) => TargetState::Changed,
         _ => TargetState::Current,
     };
     let message = match target.message() {

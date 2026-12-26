@@ -614,10 +614,9 @@ impl FileWork {
         if !self.file.compressed {
             return Ok(None);
         }
-        let mut hasher = blake3::Hasher::new();
-        let length = std::io::copy(&mut source.bytes(0), &mut hasher)?;
+        let (container, length) = polylogue_model::BlobHash::of_reader(source.bytes(0))?;
         Ok(Some(polylogue_store::InContainer {
-            container: polylogue_model::BlobHash(*hasher.finalize().as_bytes()),
+            container,
             format: "zstd".into(),
             container_length: length,
             member_count: 1,
