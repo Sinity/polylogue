@@ -1,6 +1,6 @@
 //! Watches recipients' transcripts for the messages handed to them.
 use super::record::{report_outcome, worker};
-use super::running::running;
+use super::running::{index_current, running};
 use crate::daemon::service::Daemon;
 use crate::hook::handed_over::{Progress, TranscriptOffset, Transcripts, Watch};
 use polylogue_model::authored::DeliveryFacts;
@@ -181,7 +181,7 @@ impl Observer {
             {
                 d.reads.reader().ok().and_then(|reader| {
                     let live = reader.live_state(&session.to_string(), now).ok()?;
-                    Some(running(d, &reader, session, live.as_ref()).running)
+                    Some(running(d, session, live.as_ref(), index_current(&reader)).running)
                 })
             } else {
                 None

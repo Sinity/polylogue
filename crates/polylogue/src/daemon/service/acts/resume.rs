@@ -2,7 +2,7 @@
 //! from whether its session runs by then.
 use super::mailbox::transfer;
 use super::record::{consume, record_outcome, report_outcome, worker};
-use super::running::running;
+use super::running::{index_current, running};
 use crate::daemon::service::{Daemon, Failure};
 use crate::live_acts::ResumeRun;
 use crate::protocol::acts::NotSentReason;
@@ -226,7 +226,7 @@ pub(super) fn queued_run(
     state: Option<&polylogue_store::LiveSession>,
     ended_at: i64,
 ) -> QueuedRun {
-    let found = running(d, reader, session, state);
+    let found = running(d, session, state, index_current(reader));
     match found.running {
         Running::Stopped => QueuedRun::Resume,
         Running::Unsettled | Running::Absent => QueuedRun::Wait,

@@ -4,7 +4,6 @@ use super::presentation::{Listing, render, restarting};
 use super::{Selection, StepDone};
 use crate::daemon::Failure;
 use crate::daemon::handler::Call;
-use crate::protocol::ProductCode as _;
 use crate::protocol::not_built;
 use crate::protocol::steps::ReadStep;
 use crate::study::{Entry, Part, Study};
@@ -14,7 +13,7 @@ use polylogue_model::read::{
     Figure, HeaderKind, ItemKind, ReadDelivery, ReadFooter, ReadHeader, ReadItem, ReadOptions,
     SelectionKey, SlotContent, SlotItem, Source, ValueState,
 };
-use polylogue_model::{BlobHash, Code, Reference, RevisionReference};
+use polylogue_model::{BlobHash, Reference, RevisionReference};
 use polylogue_reading::operation::Context;
 use polylogue_store::Reader;
 use std::sync::Arc;
@@ -248,11 +247,7 @@ fn item(
         ),
         Line::Entry(entry) => {
             let fact = &entry.annotation.fact;
-            let exact = RevisionReference::exact(fact.root.clone(), fact.id.clone());
-            let mut shows = match super::page::annotation_content(reader, &exact, false, None) {
-                Err(failure) if failure.is(Code::Internal) => return Err(failure),
-                shown => shown?,
-            };
+            let mut shows = super::page::annotation_content(reader, fact, None)?;
             // A study's records are not proposals for a page; how they stand
             // is said with their relation.
             if let SlotContent::Text { review, .. } = &mut shows {

@@ -6,7 +6,6 @@ use super::record::{
     accepted_act, act_record, act_report, consume, now, outcome_request, record_outcome, report,
 };
 use super::resume::{QueuedRun, queued_run, resume_once};
-use super::running::running;
 use super::send::{message_text, new_instance_message_text, reply_line};
 use super::*;
 use crate::hosting::SendFailure;
@@ -2332,7 +2331,10 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
     let s2 = SessionId::parse("claude-code:s2").unwrap();
     assert_eq!(
-        running(&d.daemon, &d.daemon.reads.reader().unwrap(), &s2, None).running,
+        super::session_state(&d.daemon, &s2, now)
+            .unwrap()
+            .found
+            .running,
         Running::Unsettled
     );
     // The archive does not hold it yet, which is not to say it is missing.

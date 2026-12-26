@@ -24,7 +24,17 @@ use polylogue_model::page::{
 use polylogue_model::user::{StepWrite, UserWrite};
 use polylogue_model::{Reference, RevisionReference};
 use polylogue_store::{Reader, annotations::StoredPage};
-pub(crate) use read::{annotation as annotation_content, read};
+pub(crate) use read::{annotation_content, brief_text, read};
+
+/// Only materialize text that will be displayed or edited.
+fn reference_text(reader: &Reader<'_>, target: &Reference) -> Result<Option<String>, Failure> {
+    let mut text = String::new();
+    let found = reader.visit_reference_text(target, |piece| {
+        text.push_str(piece);
+        Ok(std::ops::ControlFlow::Continue(()))
+    })?;
+    Ok(found.map(|_| text))
+}
 
 /// The page a line selects, when its selection is one `page:` reference.
 pub(crate) fn selected(selection: &Selection) -> Result<Option<&RevisionReference>, Failure> {

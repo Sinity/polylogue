@@ -67,7 +67,7 @@ The footnotes of a slot follow it. Each shows the quote, the source line (refere
 
 A re-parse that moves the cited text to other offsets shows as `changed`: the citation is not found again at its new place.
 
-States are computed when the page is read, from the text the page reads anyway to show the quote; nothing about them is stored.
+The reader computes each state from the cited text. At `--at`, a citation of an annotation family follows the revision that stood at that position. An exact revision or a span in it is visible only once that revision has been written. Captured text is checked against the current index. The contents view counts changed citations without loading entire sessions into memory.
 
 ### What a citation proves
 

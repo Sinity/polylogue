@@ -2,7 +2,7 @@
 //! stops before one does.
 use super::observer::{Scope, observe, register, transcript_offset};
 use super::record::{consume, now, worker};
-use super::running::running_apart_from_hosting;
+use super::running::{index_current, running_apart_from_hosting};
 use crate::daemon::handler::Call;
 use crate::daemon::service::{Daemon, Failure};
 use crate::hook::handed_over::TranscriptOffset;
@@ -15,7 +15,6 @@ use polylogue_model::live::channel::Channel;
 use polylogue_model::live::channel::Running;
 use polylogue_reading::operation::Invocation;
 use polylogue_store::user_writes::{Mailbox, new_request_id};
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -166,41 +165,11 @@ pub(super) fn finish_pending(
         }
         return Ok(());
     }
-    let reader = d.reads.reader()?;
-    // Every decision in this pass uses the same snapshot. An absent or
-    // apparently stopped session could still be running while files wait
-    // to be parsed, so confirm catch-up once, when a decision needs it.
-    let caught_up = OnceCell::new();
-    let index_current =
-        || *caught_up.get_or_init(|| !crate::daemon::service::status::catching_up_in(&reader));
-    for session in hosted {
-        let state = match reader.live_state(&session.to_string(), now) {
-            Ok(state) => state,
-            Err(error) => {
-                d.acts
-                    .mailbox_failed(&format!("read live state for {session}"), error);
-                continue;
-            }
-        };
-        if state
-            .as_ref()
-            .is_some_and(|s| s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended)
-            && matches!(
-                running_apart_from_hosting(d, &session, state.as_ref(), index_current).running,
-                Running::Stopped
-            )
-        {
-            d.acts.release_host(&session);
-        }
-    }
-    let mut stopped = Vec::new();
-    for (id, pending) in sessions {
-        let session = id.to_string();
-        // A session the caught-up index does not know is missing; one it
-        // knows ends only by `stopped`; neither while it runs by its live
-        // harness record or its hosted connection.
-        let ended = if !d.acts.is_hosted(&id) {
-            let state = match reader.live_state(&session, now) {
+    let stopped = {
+        let reader = d.reads.reader()?;
+        let current = index_current(&reader);
+        for session in hosted {
+            let state = match reader.live_state(&session.to_string(), now) {
                 Ok(state) => state,
                 Err(error) => {
                     d.acts
@@ -208,35 +177,60 @@ pub(super) fn finish_pending(
                     continue;
                 }
             };
-            if state
-                .as_ref()
-                .is_none_or(polylogue_store::LiveSession::stopped)
-            {
-                match running_apart_from_hosting(d, &id, state.as_ref(), index_current).running {
-                    Running::Absent if !d.acts.is_hosted(&id) => Some(None),
-                    Running::Stopped if !d.acts.is_hosted(&id) => {
-                        Some(state.map(|state| state.view.state))
+            if state.as_ref().is_some_and(|s| {
+                s.stopped() && s.view.state == polylogue_model::live::LiveState::Ended
+            }) && matches!(
+                running_apart_from_hosting(d, &session, state.as_ref(), &current).running,
+                Running::Stopped
+            ) {
+                d.acts.release_host(&session);
+            }
+        }
+        let mut stopped = Vec::new();
+        for (id, pending) in sessions {
+            let session = id.to_string();
+            // A session the caught-up index does not know is missing; one it
+            // knows ends only by `stopped`; neither while it runs by its live
+            // harness record or its hosted connection.
+            let ended = if !d.acts.is_hosted(&id) {
+                let state = match reader.live_state(&session, now) {
+                    Ok(state) => state,
+                    Err(error) => {
+                        d.acts
+                            .mailbox_failed(&format!("read live state for {session}"), error);
+                        continue;
                     }
-                    _ => None,
+                };
+                if state
+                    .as_ref()
+                    .is_none_or(polylogue_store::LiveSession::stopped)
+                {
+                    match running_apart_from_hosting(d, &id, state.as_ref(), &current).running {
+                        Running::Absent if !d.acts.is_hosted(&id) => Some(None),
+                        Running::Stopped if !d.acts.is_hosted(&id) => {
+                            Some(state.map(|state| state.view.state))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        match ended {
-            Some(state) => stopped.push((id, state, pending)),
-            None => {
-                if !pending.is_empty() {
-                    // A failed hint is retried by hand_to_hook. Continue
-                    // settling the other sessions in this snapshot.
-                    d.acts.hand_to_hook(&id).ok();
+            };
+            match ended {
+                Some(state) => stopped.push((id, state, pending)),
+                None => {
+                    if !pending.is_empty() {
+                        // A failed hint is retried by hand_to_hook. Continue
+                        // settling the other sessions in this snapshot.
+                        d.acts.hand_to_hook(&id).ok();
+                    }
                 }
             }
         }
-    }
-    drop(reader);
+        stopped
+    };
     for (session, state, expected) in stopped {
         let reason = state.map_or(NotSentReason::SessionMissing, |state| {
             NotSentReason::SessionNotLive { state }

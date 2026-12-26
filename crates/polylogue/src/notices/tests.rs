@@ -222,16 +222,23 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
     )
     .unwrap();
     fixture.restart();
-    fixture.wait_for(|_| {
-        load(&fixture.daemon)
-            .unwrap()
-            .and_then(|c| c.notifications)
-            .and_then(|state| state.attempt(&ready_id).cloned())
-            .is_some_and(|attempt| {
-                attempt.desktop
-                    == Some(shared_signals::AttemptResult::NotSent(
-                        "no_notification_server".into(),
-                    ))
+    // The durable attempt can precede the status worker's next snapshot.
+    // Wait for the public receipt itself, then check the recovered state.
+    let failed = shared_signals::AttemptResult::NotSent("no_notification_server".into());
+    let expected = json!(failed);
+    fixture.wait_for(|status| {
+        status["notices"]["latest"]
+            .as_array()
+            .is_some_and(|latest| {
+                latest.iter().any(|notice| {
+                    notice["id"] == ready_id.as_str()
+                        && notice["outlets"].as_array().is_some_and(|outlets| {
+                            outlets.iter().any(|event| {
+                                event["event"] == "desktop"
+                                    && event["receipt"]["outcome"] == expected
+                            })
+                        })
+                })
             })
     });
     fixture.pause_notices();
@@ -240,6 +247,7 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
         .unwrap()
         .notifications
         .unwrap();
+    assert_eq!(state.attempt(&ready_id).unwrap().desktop, Some(failed));
     let preserved = state.attempt(&unknown_id).unwrap();
     assert_eq!(
         preserved.desktop,
@@ -260,24 +268,6 @@ fn restart_recovers_confirmed_deliveries_and_unknown_attempts() {
         })
         .unwrap();
     assert_eq!(receipts.len(), 1);
-    // Status shows the committed desktop outcome of each recent notice,
-    // so a failed delivery reads apart from one never attempted.
-    let reply = crate::test_answers::ok(
-        crate::test_daemon::Call::new("status", json!({})).answer(&fixture.daemon),
-    );
-    let status = &reply["notices"];
-    let shown = status["latest"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|notice| notice["id"] == ready_id.as_str())
-        .unwrap_or_else(|| panic!("{status}"));
-    assert!(
-        shown["outlets"]
-            .to_string()
-            .contains("no_notification_server"),
-        "{status}"
-    );
 }
 
 /// The notices worker on its own thread, stopped and joined on drop.

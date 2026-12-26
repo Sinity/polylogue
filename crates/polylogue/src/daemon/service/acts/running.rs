@@ -14,7 +14,7 @@ pub(crate) struct Reach {
     pub cwd: Option<String>,
     /// A subagent: no channel addresses it on its own.
     pub subagent: bool,
-    /// Its live state is settled ([`live_settled`]).
+    /// The summary is complete and the index has caught up in this snapshot.
     pub settled: bool,
     pub found: Found,
 }
@@ -27,15 +27,21 @@ pub(crate) struct Found {
     pub inbox: Option<crate::inbox::Inbox>,
 }
 
-pub(crate) fn running(
+/// Decide catch-up lazily once per reader snapshot, including when a role
+/// or mailbox pass considers several sessions. A new admission or transport
+/// check opens its own reader and must observe any intervening changes.
+pub(super) fn index_current(reader: &polylogue_store::Reader<'_>) -> impl Fn() -> bool {
+    let current = std::cell::OnceCell::new();
+    move || *current.get_or_init(|| !crate::daemon::service::status::catching_up_in(reader))
+}
+
+pub(super) fn running(
     d: &Daemon,
-    reader: &polylogue_store::Reader<'_>,
     session: &SessionId,
     state: Option<&polylogue_store::LiveSession>,
+    index_current: impl FnOnce() -> bool,
 ) -> Found {
-    let mut found = running_apart_from_hosting(d, session, state, || {
-        !crate::daemon::service::status::catching_up_in(reader)
-    });
+    let mut found = running_apart_from_hosting(d, session, state, index_current);
     if found.inbox.is_none() && d.acts.is_hosted(session) {
         found.running = Running::Hosted;
     }
@@ -60,20 +66,6 @@ pub(super) fn running_apart_from_hosting(
         None => Running::Absent,
     };
     Found { running, inbox }
-}
-
-/// Whether a session's live state is settled: its summary does not wait to
-/// be computed again and the index has caught up with the archive, so its
-/// facts are computed from all its rows. While the index catches up, a
-/// session with no recorded live events may be a hook session whose hook
-/// events are not read yet rather than one of a harness without hooks.
-/// Whether the index has caught up is read in `reader`'s snapshot
-/// ([`crate::daemon::service::status::catching_up_in`]), not from the cached status snapshot.
-pub(super) fn live_settled(
-    reader: &polylogue_store::Reader<'_>,
-    state: &polylogue_store::LiveSession,
-) -> bool {
-    !state.summary_pending && !crate::daemon::service::status::catching_up_in(reader)
 }
 
 impl Reach {
@@ -111,11 +103,12 @@ pub(crate) fn session_state(d: &Daemon, session: &SessionId, now: i64) -> Result
     let reader = d.reads.reader()?;
     let subagent = is_subagent(&reader, session)?;
     let state = reader.live_state(&session.to_string(), now)?;
-    let found = running(d, &reader, session, state.as_ref());
+    let current = index_current(&reader);
+    let found = running(d, session, state.as_ref(), &current);
     Ok(match state {
         Some(s) => Reach {
             state: s.view.state,
-            settled: live_settled(&reader, &s),
+            settled: !s.summary_pending && current(),
             facts: s.facts,
             cwd: s.cwd,
             subagent,
@@ -138,7 +131,7 @@ pub(crate) fn session_state(d: &Daemon, session: &SessionId, now: i64) -> Result
 pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(), Failure> {
     let reader = d.reads.reader()?;
     let state = reader.live_state(&session.to_string(), now(d))?;
-    let how = match running(d, &reader, session, state.as_ref()).running {
+    let how = match running(d, session, state.as_ref(), index_current(&reader)).running {
         Running::Stopped | Running::Absent => return Ok(()),
         Running::Unsettled => {
             return Err(Failure::refused(

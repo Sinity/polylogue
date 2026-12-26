@@ -246,16 +246,8 @@ fn narrowed_links(
         .iter()
         .find(|link| link.role == LinkRole::About)
         .ok_or_else(|| Failure::bad_value("an excerpt needs a source"))?;
-    let mut original = String::new();
-    if reader
-        .visit_reference_text(&about.reference, |piece| {
-            original.push_str(piece);
-            Ok(std::ops::ControlFlow::Continue(()))
-        })?
-        .is_none()
-    {
-        return Err(Failure::not_found("excerpt source unavailable"));
-    }
+    let original = reference_text(reader, &about.reference)?
+        .ok_or_else(|| Failure::not_found("excerpt source unavailable"))?;
     if about
         .seen_hash
         .is_some_and(|hash| hash != polylogue_model::BlobHash::of(original.as_bytes()))
