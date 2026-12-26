@@ -471,11 +471,21 @@ impl ParseCheckpoint {
     }
 
     pub fn current(&self, reader: &crate::Reader<'_>) -> Result<bool> {
-        Ok(self
+        if self
             .receipt
             .as_ref()
-            .is_none_or(|receipt| receipt.allows(None))
-            && self.matches(reader.index_files()?, reader.conn()?)?)
+            .is_some_and(|receipt| !receipt.allows(None))
+            || !self.matches(reader.index_files()?, reader.conn()?)?
+        {
+            return Ok(false);
+        }
+        // Capture can advance while a plan waits for a parser. Avoid
+        // decoding a unit publication would already refuse.
+        match self.check_source(reader.conn()?) {
+            Ok(()) => Ok(true),
+            Err(StoreError::SourceChanged(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn stamp(&self, conn: &Connection) -> Result<Option<(i64, bool)>> {

@@ -16,12 +16,14 @@ fn index(texts: &[String], removed: &[String], place: impl Fn(usize) -> usize) -
     let conn = Connection::open_in_memory().unwrap();
     crate::schema::create_index(&conn).unwrap();
     let write = |n: usize, text: Option<&String>| {
-        crate::text_rows::write_entry(
+        crate::text_rows::write_entries(
             &conn,
             &crate::search::files::schema(place(n)),
-            n as i64 + 1,
-            text.map(|text| polylogue_model::text::fold(text))
-                .as_deref(),
+            [(
+                n as i64 + 1,
+                text.map(|text| polylogue_model::text::fold(text))
+                    .as_deref(),
+            )],
         )
         .unwrap();
     };
@@ -32,6 +34,33 @@ fn index(texts: &[String], removed: &[String], place: impl Fn(usize) -> usize) -
         write(n, None);
     }
     conn
+}
+
+#[test]
+fn publishing_mixed_output_changes_counts_only_the_final_entries() {
+    let conn = index(&["amber birch".into(), "cedar".into()], &[], |_| 0);
+    let file = crate::search::files::schema(0);
+    crate::text_rows::write_entries(
+        &conn,
+        &file,
+        [
+            (1, Some("delta")),
+            (2, None),
+            (3, Some("ember fjord")),
+            (1, Some("grove harbor birch")),
+        ],
+    )
+    .unwrap();
+    let totals: (i64, i64) = conn
+        .query_row(
+            &format!("SELECT entries,tokens FROM {file}.totals"),
+            [],
+            |r| <(_, _)>::try_from(r),
+        )
+        .unwrap();
+    assert_eq!(totals, (2, 5));
+    assert!(ranked(&conn, "delta", None).is_empty());
+    assert_eq!(ranked(&conn, "grove", None)[0].0, 1);
 }
 
 fn ranked(conn: &Connection, expression: &str, limit: Option<i64>) -> Vec<(i64, f64)> {
