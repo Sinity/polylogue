@@ -174,7 +174,7 @@ impl LoadedVectors {
                 return Err(unreadable());
             }
             let key = map_key(record.hash);
-            let number = u32::try_from(number).map_err(|_| unreadable())?;
+            let number = u32::try_from(number).map_err(|_overflow| unreadable())?;
             set.earlier
                 .push(set.newest.insert(key, number).unwrap_or(u32::MAX));
         }

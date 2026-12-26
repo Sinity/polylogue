@@ -50,7 +50,7 @@ impl StoredNode {
         if recorded.ok() != Some(id) {
             return Err(Unreadable::Damaged);
         }
-        let asked = asked::declared_in(&self.parameters).map_err(|_| Unreadable::Damaged)?;
+        let asked = asked::declared_in(&self.parameters).map_err(|_error| Unreadable::Damaged)?;
         let mut catalog = Bindings {
             asked: asked.clone(),
             ..Default::default()
@@ -58,13 +58,14 @@ impl StoredNode {
         .catalog();
         Arc::make_mut(&mut catalog).source_outputs = self.source_outputs;
         let text = query_language::format::format_query(&self.query, &catalog)
-            .map_err(|_| Unreadable::NoText)?;
-        let now = identity::normal_form(&self.query, &catalog).map_err(|_| Unreadable::NoText)?;
+            .map_err(|_error| Unreadable::NoText)?;
+        let now =
+            identity::normal_form(&self.query, &catalog).map_err(|_error| Unreadable::NoText)?;
         if now != self.normal_form {
             return Err(Unreadable::OtherMeaning);
         }
-        let edges =
-            plan::edges(&self.query, &catalog, &asked).map_err(|_| Unreadable::OtherMeaning)?;
+        let edges = plan::edges(&self.query, &catalog, &asked)
+            .map_err(|_error| Unreadable::OtherMeaning)?;
         Ok(QueryObject {
             id,
             text,

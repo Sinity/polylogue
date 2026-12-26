@@ -506,9 +506,9 @@ pub fn numbered(name: &str, n: usize) -> String {
 /// A message in variant `n`, with the names it refers to.
 pub fn message_numbered(mut message: Message, n: usize) -> Message {
     let id = |id: &MessageId| MessageId::parse(&numbered(&id.to_string(), n)).unwrap();
+    message.parent = message.parent.as_ref().map(id);
     message.id = id(&message.id);
     message.session = session_numbered(&message.session, n);
-    message.parent = message.parent.as_ref().map(id);
     for block in &mut message.blocks {
         if let Block::ToolCall { call_id, .. } | Block::ToolResult { call_id, .. } = block {
             *call_id = call_id.take().map(|call| numbered(&call, n));
