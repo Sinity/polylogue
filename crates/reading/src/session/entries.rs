@@ -14,6 +14,7 @@ pub(crate) struct PageEntry {
     pub part: usize,
     pub seq: usize,
     pub entry: IndexEntry,
+    pub previous: Option<(usize, usize)>,
 }
 impl PageEntry {
     pub(super) fn place(&self) -> (usize, usize) {
@@ -109,7 +110,12 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                 BranchState::Unknown { .. } => None,
             };
         }
-        PageEntry { part, seq, entry }
+        PageEntry {
+            part,
+            seq,
+            entry,
+            previous: None,
+        }
     }
 
     /// The shown entries before a place.
@@ -169,6 +175,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             return Ok(());
         };
         let mut window = FIRST_WINDOW;
+        let mut previous = None;
         for (n, span) in self.spans[first..].iter().enumerate() {
             let index = &self.composed.indexes[span.part];
             let profile = self.part_profile(span.part);
@@ -189,7 +196,8 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                 let Some(last) = rows.last() else { break };
                 seq = last.seq as usize + 1;
                 for stored in rows {
-                    let entry = self.entry(span.part, stored.seq as usize, stored.entry);
+                    let mut entry = self.entry(span.part, stored.seq as usize, stored.entry);
+                    entry.previous = previous.replace(entry.place());
                     if !more(&entry)? {
                         return Ok(());
                     }
@@ -230,8 +238,10 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                 window = (window * 2).min(256);
                 let Some(last) = rows.last() else { break };
                 end = last.seq as usize;
-                for stored in rows {
-                    let entry = self.entry(span.part, stored.seq as usize, stored.entry);
+                let mut rows = rows.into_iter().peekable();
+                while let Some(stored) = rows.next() {
+                    let mut entry = self.entry(span.part, stored.seq as usize, stored.entry);
+                    entry.previous = rows.peek().map(|row| (span.part, row.seq as usize));
                     if !more(&entry)? {
                         return Ok(());
                     }

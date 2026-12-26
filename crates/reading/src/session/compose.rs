@@ -41,9 +41,9 @@ pub(super) fn session_index(
 /// itself is built for the page that shows it, since a session can have
 /// thousands of children.
 pub(super) struct CardAfterEntry {
-    pub session: SessionId,
     pub seq: usize,
-    pub link: polylogue_store::lineage::SessionLink,
+    pub kind: String,
+    order: (usize, usize),
     pub child: SessionId,
 }
 
@@ -60,7 +60,8 @@ pub(super) struct ComposedSession {
     pub unstored_copy: bool,
     /// Lines shown before an entry (a `continues` line at a continuation).
     pub before: HashMap<EntryKey, Vec<ReadItem>>,
-    pub after: Vec<CardAfterEntry>,
+    // Keep link order when several hidden calls move to one visible entry.
+    pub after: HashMap<SessionId, Vec<CardAfterEntry>>,
     /// What a joint reading leaves out between the messages of the row before
     /// and this one's: the entries of the one part, in this session.
     pub gap: Option<EntryRange>,
@@ -71,6 +72,47 @@ pub(super) fn spawned(part: &CompositionPart) -> bool {
 }
 
 impl ComposedSession {
+    fn slots_in(&self, part: &CompositionPart, start: usize, end: usize) -> &[CardAfterEntry] {
+        let Some(cards) = self.after.get(&part.session) else {
+            return &[];
+        };
+        let first = cards.partition_point(|card| card.seq < start);
+        let last = cards.partition_point(|card| card.seq < end);
+        &cards[first..last]
+    }
+
+    /// The cards between consecutive visible entries, including hidden calls.
+    pub(super) fn cards_through(
+        &self,
+        previous: Option<(usize, usize)>,
+        current: (usize, usize),
+    ) -> Vec<(usize, &CardAfterEntry)> {
+        let mut cards = Vec::new();
+        for part in previous.map_or(0, |p| p.0)..=current.0 {
+            let bounds = &self.parts[part];
+            let mut start = bounds.start;
+            if let Some((i, seq)) = previous
+                && i == part
+            {
+                start = start.max(seq + 1);
+            }
+            let end = if part == current.0 {
+                bounds.end.min(current.1 + 1)
+            } else {
+                bounds.end
+            };
+            if start < end {
+                cards.extend(
+                    self.slots_in(bounds, start, end)
+                        .iter()
+                        .map(|card| (part, card)),
+                );
+            }
+        }
+        cards.sort_by_key(|(_, card)| card.order);
+        cards
+    }
+
     /// The counts of a part's session before `seq`.
     pub(super) fn counts_at(
         &self,
@@ -127,24 +169,6 @@ impl ComposedSession {
             }
         }
     }
-    /// The parts with every part outside `part`'s context made empty, so
-    /// places keep their part numbers.
-    pub(super) fn context_parts(&self, part: usize) -> Vec<CompositionPart> {
-        let same = self.same_context(part);
-        self.parts
-            .iter()
-            .map(|other| {
-                if same(other) {
-                    other.clone()
-                } else {
-                    CompositionPart {
-                        end: other.start,
-                        ..other.clone()
-                    }
-                }
-            })
-            .collect()
-    }
     pub(super) fn versions(&self, reader: &Reader<'_>) -> Result<Vec<SessionVersion>, Error> {
         let mut seen = HashSet::new();
         self.parts
@@ -162,20 +186,79 @@ impl ComposedSession {
     }
 }
 
-/// Where a session's index holds the spawning call of each spawn link that
-/// names one, by call ID. A session can have thousands of spawn links, so
-/// they are looked up together.
-fn spawning_calls(
+/// Resolve call positions together once per physical session. Inline children
+/// contribute only spawn cards. Only logical roots join continuations.
+fn child_cards(
     reader: &Reader<'_>,
+    composed: &mut ComposedSession,
+    session: &SessionId,
     index: &SessionIndex,
-    links: &[polylogue_store::lineage::SessionLink],
-) -> Result<HashMap<String, u64>, Error> {
-    let calls: Vec<&str> = links
-        .iter()
-        .filter(|link| link.kind == "spawn")
-        .filter_map(|link| link.spawning_call.as_deref())
-        .collect();
-    Ok(reader.item_call_places(index.pk, &calls)?)
+    show_spawns: bool,
+    nested: bool,
+) -> Result<Vec<(SessionId, String)>, Error> {
+    let links = reader.child_links(session)?;
+    let calls = if show_spawns {
+        let ids: Vec<_> = links
+            .iter()
+            .filter(|link| link.kind == "spawn")
+            .filter_map(|link| link.spawning_call.as_deref())
+            .collect();
+        reader.item_call_places(index.pk, &ids)?
+    } else {
+        HashMap::new()
+    };
+    let mut joins = Vec::new();
+    let mut cards = Vec::new();
+    for (order, link) in links.into_iter().enumerate() {
+        still_wanted(reader)?;
+        if link.is_reference() || (nested && link.kind != "spawn") {
+            continue;
+        }
+        let Ok(child) = SessionId::parse(&link.child) else {
+            continue;
+        };
+        let slot = match link.kind.as_str() {
+            "continuation" | "resume" => {
+                joins.push((child, link.kind));
+                continue;
+            }
+            "spawn" => link
+                .spawning_call
+                .as_deref()
+                .and_then(|call| calls.get(call))
+                .copied(),
+            _ => {
+                let Some(point) = link
+                    .branch_point
+                    .as_deref()
+                    .and_then(|point| MessageId::parse(point).ok())
+                else {
+                    continue;
+                };
+                reader
+                    .item_message_span(index.pk, &point)?
+                    .and_then(|(_, end)| end.checked_sub(1))
+            }
+        };
+        if let Some(seq) = slot {
+            cards.push(CardAfterEntry {
+                seq: seq as usize,
+                child,
+                kind: link.kind,
+                order: (composed.after.len(), order),
+            });
+        }
+    }
+    if !cards.is_empty() {
+        cards.sort_by_key(|card| card.seq);
+        if nested {
+            for (position, card) in cards.iter_mut().enumerate() {
+                card.order.1 = position;
+            }
+        }
+        composed.after.insert(session.clone(), cards);
+    }
+    Ok(joins)
 }
 
 /// Parent ranges and link issues come from the store's message selection.
@@ -225,7 +308,7 @@ pub(super) fn compose(
             issues: Vec::new(),
             unstored_copy: false,
             before: Default::default(),
-            after: Vec::new(),
+            after: HashMap::new(),
             gap: None,
         },
     };
@@ -267,7 +350,12 @@ pub(super) fn compose(
     });
     composed.indexes.push(own);
     if !reused {
-        children(reader, scope, &mut composed)?;
+        children(
+            reader,
+            scope,
+            &mut composed,
+            options.spawns() != SpawnDisplay::Hidden,
+        )?;
     }
     if let SpawnDisplay::Inline { depth } = options.spawns() {
         inline_spawns(reader, &mut composed, depth)?;
@@ -363,6 +451,7 @@ fn children(
     reader: &Reader<'_>,
     scope: &Scope,
     composed: &mut ComposedSession,
+    show_spawns: bool,
 ) -> Result<(), Error> {
     let mut visited: HashSet<SessionId> = HashSet::from([scope.session.clone()]);
     let mut at = composed.parts.len() - 1;
@@ -370,87 +459,48 @@ fn children(
         let session = composed.parts[at].session.clone();
         let index = Arc::clone(&composed.indexes[at]);
         at += 1;
-        let links = reader.child_links(&session)?;
-        let calls = spawning_calls(reader, &index, &links)?;
-        for link in links {
-            still_wanted(reader)?;
-            if link.is_reference() {
+        let joins = child_cards(reader, composed, &session, &index, show_spawns, false)?;
+        if !scope.logical {
+            continue;
+        }
+        for (child, kind) in joins {
+            if !visited.insert(child.clone()) {
+                composed.issues.push(ParentIssue::Cycle { session: child });
                 continue;
             }
-            let Ok(child) = SessionId::parse(&link.child) else {
-                continue;
-            };
-            let joins = matches!(link.kind.as_str(), "continuation" | "resume");
-            if joins && scope.logical {
-                if !visited.insert(child.clone()) {
-                    composed.issues.push(ParentIssue::Cycle { session: child });
-                    continue;
-                }
-                let Some(child_index) = session_index(reader, &child)? else {
-                    composed.issues.push(ParentIssue::MissingParent {
-                        child,
-                        parent: session.clone(),
-                    });
-                    continue;
-                };
-                let first = reader
-                    .item_window(child_index.pk, 0..child_index.entries, true, 1, |_| true)?
-                    .pop();
-                if let Some(first) = first {
-                    composed
-                        .before
-                        .entry(first.entry.key)
-                        .or_default()
-                        .push(ReadItem {
-                            source: Source::record(format!("session:{child}")),
-                            kind: ItemKind::Indicator {
-                                indicator: IndicatorKind::Continues,
-                                text: format!("continues {session} ({})", link.kind),
-                                expand: None,
-                            },
-                        });
-                }
-                composed.parts.push(CompositionPart {
-                    session: child,
-                    start: 0,
-                    end: child_index.entries as usize,
-                    inherited: false,
-                    inherited_branch: None,
-                    joined_by: Some(link.kind.clone()),
+            let Some(child_index) = session_index(reader, &child)? else {
+                composed.issues.push(ParentIssue::MissingParent {
+                    child,
+                    parent: session.clone(),
                 });
-                composed.indexes.push(child_index);
                 continue;
-            }
-            if joins {
-                continue;
-            }
-            // A card at the branch point or the spawning call.
-            let slot = match link.kind.as_str() {
-                "spawn" => link
-                    .spawning_call
-                    .as_deref()
-                    .and_then(|call| calls.get(call))
-                    .map(|seq| *seq as usize),
-                _ => {
-                    let point = link
-                        .branch_point
-                        .as_deref()
-                        .and_then(|point| MessageId::parse(point).ok());
-                    let end = match point {
-                        Some(point) => reader.item_message_span(index.pk, &point)?,
-                        None => None,
-                    };
-                    end.and_then(|(_, end)| end.checked_sub(1))
-                        .map(|seq| seq as usize)
-                }
             };
-            let Some(slot) = slot else { continue };
-            composed.after.push(CardAfterEntry {
-                session: session.clone(),
-                seq: slot,
-                link,
-                child,
+            let first = reader
+                .item_window(child_index.pk, 0..child_index.entries, true, 1, |_| true)?
+                .pop();
+            if let Some(first) = first {
+                composed
+                    .before
+                    .entry(first.entry.key)
+                    .or_default()
+                    .push(ReadItem {
+                        source: Source::record(format!("session:{child}")),
+                        kind: ItemKind::Indicator {
+                            indicator: IndicatorKind::Continues,
+                            text: format!("continues {session} ({kind})"),
+                            expand: None,
+                        },
+                    });
+            }
+            composed.parts.push(CompositionPart {
+                session: child,
+                start: 0,
+                end: child_index.entries as usize,
+                inherited: false,
+                inherited_branch: None,
+                joined_by: Some(kind),
             });
+            composed.indexes.push(child_index);
         }
     }
     Ok(())
@@ -467,124 +517,70 @@ fn inline_spawns(
     depth: Option<u32>,
 ) -> Result<(), Error> {
     let deepest = depth.unwrap_or(u32::MAX);
-    let mut levels: Vec<u32> = vec![0; composed.parts.len()];
-    // Parts whose spawns are already placed: the pieces of a split part.
-    let mut done: Vec<bool> = vec![false; composed.parts.len()];
     let mut seen: HashSet<SessionId> = composed
         .parts
         .iter()
         .map(|part| part.session.clone())
         .collect();
-    let mut at = 0;
-    while at < composed.parts.len() {
-        if done[at] || composed.parts[at].inherited {
-            at += 1;
+    // Expand depth first without shifting the remaining siblings on every
+    // split. A finished piece has no level left to expand.
+    let mut pending: Vec<_> = std::mem::take(&mut composed.parts)
+        .into_iter()
+        .zip(std::mem::take(&mut composed.indexes))
+        .rev()
+        .map(|(part, index)| (part, index, Some(0u32)))
+        .collect();
+    while let Some((part, index, level)) = pending.pop() {
+        let Some(level) = level.filter(|_| !part.inherited) else {
+            composed.parts.push(part);
+            composed.indexes.push(index);
             continue;
+        };
+        // The root and its continuations already have their cards. Resolve
+        // only newly reached sessions, even at the last displayed level.
+        if level > 0 {
+            child_cards(reader, composed, &part.session, &index, true, true)?;
         }
-        let level = levels[at];
-        let part = composed.parts[at].clone();
-        let index = Arc::clone(&composed.indexes[at]);
-        let mut spawned = Vec::new();
-        let links = reader.child_links(&part.session)?;
-        let calls = spawning_calls(reader, &index, &links)?;
-        for link in links {
-            still_wanted(reader)?;
-            if link.kind != "spawn" {
-                continue;
-            }
-            let Ok(child) = SessionId::parse(&link.child) else {
-                continue;
-            };
-            let Some(entry) = link
-                .spawning_call
-                .as_deref()
-                .and_then(|call| calls.get(call))
-                .map(|seq| *seq as usize)
-                .filter(|seq| (part.start..part.end).contains(seq))
-            else {
-                continue;
-            };
-            spawned.push((entry, child, link));
-        }
-        spawned.sort_by_key(|(entry, _, _)| *entry);
-        // (part, its index, its spawn level, whether its spawns are placed)
-        let mut pieces: Vec<(CompositionPart, Arc<SessionIndex>, u32, bool)> = Vec::new();
+        let base = pending.len();
         let mut cut = part.start;
-        for (entry, child, link) in spawned {
+        for card in composed.slots_in(&part, part.start, part.end) {
             still_wanted(reader)?;
-            // The first level's cards come from composition; deeper levels
-            // place their own.
-            if level > 0 {
-                composed.after.push(CardAfterEntry {
-                    session: part.session.clone(),
-                    seq: entry,
-                    link: link.clone(),
-                    child: child.clone(),
-                });
-            }
-            if level >= deepest || !seen.insert(child.clone()) {
+            if card.kind != "spawn" || level >= deepest || !seen.insert(card.child.clone()) {
                 continue;
             }
+            let entry = card.seq;
+            let child = card.child.clone();
             let Some(child_index) = session_index(reader, &child)? else {
                 continue;
             };
-            pieces.push((
+            pending.push((
                 CompositionPart {
                     start: cut,
                     end: entry + 1,
                     ..part.clone()
                 },
                 Arc::clone(&index),
-                level,
-                true,
+                None,
             ));
             let end = child_index.entries as usize;
-            pieces.push((
+            pending.push((
                 CompositionPart {
                     session: child,
                     start: 0,
                     end,
                     inherited: false,
                     inherited_branch: None,
-                    joined_by: Some(link.kind.clone()),
+                    joined_by: Some(card.kind.clone()),
                 },
                 child_index,
-                level + 1,
-                false,
+                Some(level + 1),
             ));
             cut = entry + 1;
         }
-        if pieces.is_empty() {
-            done[at] = true;
-            at += 1;
-            continue;
+        if base == pending.len() || cut < part.end {
+            pending.push((CompositionPart { start: cut, ..part }, index, None));
         }
-        if cut < part.end {
-            pieces.push((
-                CompositionPart {
-                    start: cut,
-                    ..part.clone()
-                },
-                Arc::clone(&index),
-                level,
-                true,
-            ));
-        }
-        let mut new_parts = Vec::new();
-        let mut new_indexes = Vec::new();
-        let mut new_levels = Vec::new();
-        let mut new_done = Vec::new();
-        for (piece, index, level, placed) in pieces {
-            new_parts.push(piece);
-            new_indexes.push(index);
-            new_levels.push(level);
-            new_done.push(placed);
-        }
-        composed.parts.splice(at..=at, new_parts);
-        composed.indexes.splice(at..=at, new_indexes);
-        levels.splice(at..=at, new_levels);
-        done.splice(at..=at, new_done);
-        at += 1;
+        pending[base..].reverse();
     }
     Ok(())
 }
@@ -763,20 +759,15 @@ pub(super) fn runs(
     let mut messages = HashSet::new();
     let mut removed_events = 0;
     for (part, start, end) in spans(&difference.left) {
-        for row in reader.item_window(
-            composed.indexes[part].pk,
-            start as u64..end as u64,
-            true,
-            usize::MAX,
-            |_| true,
-        )? {
+        reader.visit_items(composed.indexes[part].pk, start as u64..end as u64, |row| {
             match row.entry.key {
                 EntryKey::Message { message, .. } => {
                     messages.insert(message);
                 }
                 EntryKey::Event { .. } => removed_events += 1,
             }
-        }
+            std::ops::ControlFlow::<()>::Continue(())
+        })?;
     }
     Ok(Runs {
         spans: spans(&difference.entered),
@@ -954,28 +945,20 @@ fn load_context(
             continue;
         }
         previous = Some((part, end));
-        let rows = reader.item_window(
-            composed.indexes[part].pk,
-            start as u64..end as u64,
-            true,
-            usize::MAX,
-            |_| true,
-        )?;
-        loaded.push((part, rows));
+        reader.visit_items(composed.indexes[part].pk, start as u64..end as u64, |row| {
+            loaded.push((
+                CompositionPlace {
+                    part,
+                    entry: row.seq as usize,
+                },
+                row.entry,
+            ));
+            std::ops::ControlFlow::<()>::Continue(())
+        })?;
     }
     let places = loaded
         .iter()
-        .flat_map(|(part, rows)| {
-            rows.iter().map(|row| {
-                (
-                    CompositionPlace {
-                        part: *part,
-                        entry: row.seq as usize,
-                    },
-                    &row.entry,
-                )
-            })
-        })
+        .map(|(place, entry)| (*place, entry))
         .collect::<Vec<_>>();
     // Of the headers before the boundary only those retained by the
     // model should be subtracted from the prefix count.

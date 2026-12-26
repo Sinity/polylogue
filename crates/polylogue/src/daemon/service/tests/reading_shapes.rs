@@ -614,7 +614,18 @@ fn a_spawn_cut_keeps_its_header() {
     let child = place(&|kind| matches!(kind, ItemKind::Text { text } if text == "do the subtask"));
     let after =
         place(&|kind| matches!(kind, ItemKind::Text { text } if text == "spawned a checker"));
-    assert!(spawner < child && child < after);
+    let delegation = place(&|kind| {
+        matches!(kind, ItemKind::Card { card }
+        if matches!(card.as_ref(), Card::Delegation { card } if card.child == "session:claude-code:agent-y1"))
+    });
+    assert!(spawner < delegation && delegation < child && child < after);
+    assert_eq!(
+        cards(&page)
+            .iter()
+            .filter(|card| matches!(card, Card::Delegation { .. }))
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -890,8 +901,11 @@ fn a_context_stream_crosses_entry_windows_without_duplicating_its_source_message
         expected.document.items.len() > 32,
         "the fixture crosses two entry windows"
     );
+    let before = polylogue_store::items::entries_decoded();
     let (items, originals, complete) =
         super::read_annotations::context_stream(&d.daemon, "session:claude-code:wide", options);
+    let decoded = polylogue_store::items::entries_decoded() - before;
+    assert!(decoded < 10 * 40, "decoded {decoded} entries for 40 blocks");
     assert_eq!(items, expected.document.items);
     assert_eq!(complete.counts.messages, 1);
     let messages: Vec<_> = originals
@@ -1204,6 +1218,67 @@ fn session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
         })));
     }
     std::fs::write(dir.join(format!("{id}.jsonl")), lines).unwrap();
+}
+
+/// A fork adds a single card. Even after crossing several entry windows
+/// it should not make each later line decode its preceding neighbours.
+#[test]
+fn a_fork_card_does_not_reread_the_page_behind_each_entry() {
+    let d = test_daemon::start("first prompt");
+    let dir = d.home.join(".claude/projects/-p");
+    session_with_calls(&dir, "simple", 40);
+    session_with_calls(&dir, "linked", 40);
+    std::fs::write(
+        dir.join("fork.jsonl"),
+        [
+            line(json!({
+                "type":"user", "uuid":"fork-copy", "sessionId":"fork",
+                "timestamp":"2026-03-01T10:00:00Z",
+                "message":{"role":"user","content":"run them"},
+                "forkedFrom":{"sessionId":"linked","messageUuid":"linked-u"}
+            })),
+            user("f1", "fork", "2026-03-01T12:00:00Z", "forked question"),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    d.wait_for(|status| status["store"]["sessions_physical"] == 4 && status["caught_up"] == true);
+    let measure = |target| {
+        let before = polylogue_store::items::entries_decoded();
+        let mut page = read(&d, target, ReadOptions::default());
+        let mut calls = 0;
+        let mut forks = 0;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            calls += page
+                .document
+                .items
+                .iter()
+                .filter(|item| matches!(item.kind, ItemKind::Call { .. }))
+                .count();
+            forks += cards(&page).iter().filter(|card| matches!(card, Card::Session { session, .. } if session.id.to_string() == "claude-code:fork")).count();
+            let Some(next) = page.document.footer.next else {
+                break;
+            };
+            page = crate::test_answers::read(
+                crate::test_daemon::Call::from_request(&next.request).answer(&d.daemon),
+            );
+        }
+        assert_eq!(calls, 40);
+        (
+            polylogue_store::items::entries_decoded() - before,
+            forks,
+            pages,
+        )
+    };
+    let (plain, no_forks, _) = measure("session:claude-code:simple");
+    let (linked, forks, pages) = measure("session:claude-code:linked");
+    assert_eq!((no_forks, forks), (0, 1));
+    assert!(
+        linked <= plain + 40 * pages,
+        "decoded {linked} entries with one fork over {pages} pages, {plain} without"
+    );
 }
 
 /// A session read through a query (here a bare ID prefix) reads the
