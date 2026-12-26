@@ -652,7 +652,8 @@ impl<'a> Pass<'a> {
                 } else {
                     None
                 };
-                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib)? else {
+                let Some(prepared) = Prepared::read(&snapshot, pk, self.work_kib, defer.is_none())?
+                else {
                     return Ok(false);
                 };
                 drop(snapshot);
@@ -947,14 +948,31 @@ impl Prepared {
     fn at(read: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
         let snapshot = read.unchecked_transaction()?;
         let _open: crate::timing::OpenRead = crate::timing::OpenRead::begin();
-        Self::read(&snapshot, pk, work_kib)
+        Self::read(&snapshot, pk, work_kib, true)
     }
 
-    fn read(snapshot: &Connection, pk: i64, work_kib: u64) -> Result<Option<Self>> {
-        let Some((token, _)) = Token::read(snapshot, pk)? else {
+    fn read(
+        snapshot: &Connection,
+        pk: i64,
+        work_kib: u64,
+        background: bool,
+    ) -> Result<Option<Self>> {
+        let Some((token, pending)) = Token::read(snapshot, pk)? else {
             return Ok(None);
         };
-        let kib = owners::estimate_kib(snapshot, pk, work_kib)?;
+        // For a short update to a long event history, sizing the unchanged
+        // prefix can cost more than the fold. Reserve the entire background
+        // share instead. Foreground requests still need their actual estimate
+        // to decide whether to defer to the background worker.
+        let kib = if background
+            && token.summary.is_some()
+            && !pending.from.is_start()
+            && owners::short_tail(snapshot, pk, &pending.from)?
+        {
+            work_kib
+        } else {
+            owners::estimate_kib(snapshot, pk, work_kib)?
+        };
         Ok(Some(Self { pk, token, kib }))
     }
 }

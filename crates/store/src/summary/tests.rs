@@ -647,6 +647,45 @@ fn a_session_with_more_events_than_the_allowance_is_estimated_without_their_rows
     assert!(super::owners::estimate_kib(&index, 1, 200).is_err());
 }
 
+#[test]
+fn sizing_a_short_append_skips_the_long_event_history_only_in_background() {
+    let mut w = WriterArchive::new();
+    w.events = (1..=4096)
+        .map(|at| event("claude-code:s", "queue", at, None))
+        .collect();
+    w.write("s", prose("s", 0, 0, "first"));
+    let pause = w.writer.sender().pause_summary_for_test();
+    w.write_underived("s", prose("s", 1, 5000, "next"));
+    pause.wait().unwrap();
+
+    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+    let pk = index
+        .query_row("SELECT pk FROM session WHERE id='claude-code:s'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let budget = 32 * 1024;
+    let (reserved, background) = crate::fixture::steps(&index, |conn| {
+        super::Prepared::at(conn, pk, budget).unwrap().unwrap().kib
+    });
+    let (estimated, foreground) = crate::fixture::steps(&index, |conn| {
+        super::Prepared::read(conn, pk, budget, false)
+            .unwrap()
+            .unwrap()
+            .kib
+    });
+    pause.release();
+    w.writer.summarize().unwrap();
+    assert_eq!(
+        one(&w, "SELECT message_count FROM session"),
+        json!({"message_count": 2})
+    );
+    assert_eq!(reserved, budget);
+    assert!((4096..budget).contains(&estimated));
+    eprintln!("summary sizing steps: {background} background, {foreground} foreground");
+    assert!(background * 10 < foreground);
+}
+
 /// Writes sessions `from..to` from one input of their own, each a prompt and
 /// 20 shell calls, so shell calls are most of the archive's calls, as in a
 /// real one.
