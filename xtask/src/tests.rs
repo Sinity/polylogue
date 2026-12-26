@@ -95,7 +95,7 @@ polylogue-engine={path='.',features=['faults','fixture']}
 #[cfg(all(feature="faults", feature="fixture"))]
 pub fn assert_fixture() {}
 #[test] #[cfg(all(feature="faults", feature="fixture"))]
-fn engine_test() { assert_fixture(); }
+fn engine_restart() { assert_fixture(); }
 "#,
         ),
         (
@@ -193,13 +193,26 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
     let mut all = expected(&store);
     all.extend(expected(&[
         ("application_test", "passed"),
-        ("engine_test", "passed"),
+        ("engine_restart", "passed"),
         ("helper_test", "passed"),
         ("sinex_kinds", "passed"),
         ("sources_test", "passed"),
     ]));
     all.sort();
     assert_eq!(unfiltered(&run), all);
+
+    // The same binaries still include ordinary tests at landing. Only
+    // recovery runs here, while the full check above executes both.
+    let (run, result) = execute(&["-E", MERGE_TESTS]);
+    result.unwrap();
+    let outcomes: Vec<_> = run
+        .tests
+        .iter()
+        .map(|case| (case.name.as_str(), case.status.as_str()))
+        .collect();
+    assert!(outcomes.contains(&("engine_restart", "passed")));
+    assert!(outcomes.contains(&("application_test", "filtered")));
+    assert!(outcomes.contains(&("selected_write", "filtered")));
 
     let (run, result) = execute(&["-p", "polylogue-store"]);
     result.unwrap();
@@ -215,7 +228,7 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
     let (run, result) = execute(&["-p", "polylogue-store", "-p", "polylogue-engine"]);
     result.unwrap();
     let mut selected = expected(&store);
-    selected.extend(expected(&[("engine_test", "passed")]));
+    selected.extend(expected(&[("engine_restart", "passed")]));
     selected.sort();
     assert_eq!(unfiltered(&run), selected);
 
@@ -232,7 +245,7 @@ polylogue-engine={path='../polylogue-engine',features=['faults','fixture']}
     assert!(
         !unfiltered(&run)
             .iter()
-            .any(|(name, _)| name == "engine_test")
+            .any(|(name, _)| name == "engine_restart")
     );
     assert_eq!(unfiltered(&run).len(), all.len() - 1);
 

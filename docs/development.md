@@ -55,14 +55,20 @@ A Nix-only diff under either option skips Clippy and Rust tests.
 
 ## Landing
 
-Leave pull requests in draft until review passes. The queue runs the
-host's merge check of each head in a clean copy of the commit inside the
-locked Nix environment: `cargo xtask check` with every test step narrowed to
-the tests the change can affect since its merge base with master. Nextest
-retries a failed test once; tests that still fail run again, alone, at the
-merge base, and a test that fails there too does not count against the
-change. The host verifies the signed result before reporting
-`local-check`.
+Leave pull requests in draft until review passes. During pre-release the
+host runs `cargo xtask check` in a clean checkout in the locked Nix shell.
+It supplies `DEVKIT_TEST_BASE` for the merge check. Polylogue keeps the
+checks above, builds the affected test targets and runs the affected safety
+cases selected by `MERGE_TESTS` in `xtask/src/main.rs`. These cover archive
+integrity, faults, schema changes, activation and recovery. Keep new safety
+suites in that selection. Ordinary Rust cases wait for scheduled master CI.
+The report distinguishes filtered cases from passes. A signed `local-check`
+attests to this merge check on the submitted tree, not a full test run.
+
+Nextest retries failures once. The host reruns persistent failures alone,
+then compares remaining failures with the merge base. A test that also
+fails there does not count against the change. Local `check --base REF`
+and `check --changed` still run ordinary affected cases.
 
 The queue checks the proposed merge tree the same way. For one pull request
 it uses a protected squash merge and compares the resulting tree. For
