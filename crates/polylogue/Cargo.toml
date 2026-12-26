@@ -77,7 +77,7 @@ rusqlite.workspace = true
 
 polylogue-store = { workspace = true, features = ["fixture", "faults"] }
 polylogue-sandbox.workspace = true
-polylogue-testkit = { workspace = true, features = ["archive"] }
+polylogue-testkit = { workspace = true, default-features = true }
 query-language = { workspace = true, features = ["conformance"] }
 proptest.workspace = true
 rcgen.workspace = true
