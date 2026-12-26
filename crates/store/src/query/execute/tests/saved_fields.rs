@@ -8,6 +8,7 @@ use polylogue_model::{
 };
 
 mod parent_cost;
+mod triage;
 
 fn all_columns_options() -> crate::query::Options {
     let mut opts = super::options();
@@ -965,7 +966,7 @@ fn last_is_a_search_word() {
 #[test]
 fn recorded_unit_objects_execute_with_original_hash_and_body() {
     let fixture: Value = serde_json::from_str(include_str!(
-        "../../../../../query/src/plan/tests/fixtures/recorded-unit-objects.json"
+        "../../../schema/tests/fixtures/recorded-unit-objects.json"
     ))
     .unwrap();
     assert_eq!(
@@ -982,16 +983,16 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
     );
     for (n, record) in fixture["objects"].as_array().unwrap().iter().enumerate() {
         let original = record["original_json"].as_str().unwrap();
-        let object: polylogue_model::query_objects::QueryObject =
-            serde_json::from_str(original).unwrap();
+        let object = crate::schema::query_text::tests::present(original);
         assert_eq!(object.id.to_string(), record["hash"].as_str().unwrap());
-        let plan = polylogue_query::plan::rerun(&object).unwrap();
+        let stored = std::slice::from_ref(&object);
+        let plan = polylogue_query::plan::rerun(stored, Default::default()).unwrap();
         assert_eq!(plan.query_object().unwrap(), object);
         // The recorded object is kept as it arrived, before the saved name
         // whose definition re-prepares its text names it.
         f.writer
             .archive()
-            .query_object(object.clone(), None)
+            .query_objects(vec![object.clone()], None)
             .unwrap();
         f.saved_query(&format!("recorded-{n}"), &plan);
         let pool = f.reads().unwrap();
@@ -1000,12 +1001,8 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
             .query_object(&object.id.to_string())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            serde_json::to_string(&restored).unwrap(),
-            original,
-            "original sealed body bytes survive persistence"
-        );
-        let restored_plan = polylogue_query::plan::rerun(&restored).unwrap();
+        assert_eq!(restored, object);
+        let restored_plan = polylogue_query::plan::rerun(&[restored], Default::default()).unwrap();
         let program = crate::query::lower(&restored_plan, &all_columns_options()).unwrap();
         let mut got = reader.query_rows(&program).unwrap();
         for row in &mut got {
@@ -1031,22 +1028,34 @@ fn recorded_unit_objects_execute_with_original_hash_and_body() {
 }
 
 #[test]
-fn here_matches_worktrees_and_repo_root() {
+fn here_matches_worktrees_and_the_repository() {
     let mut f = WriterArchive::new();
     for (id, cwd, root) in [
         ("test:main", "/workspace/main/src", None),
         ("test:worktree", "/workspace/branch/src", None),
-        ("test:clone", "/elsewhere/clone", Some("shared-root")),
+        (
+            "test:clone",
+            "/elsewhere/clone",
+            Some((None, "shared-root")),
+        ),
+        // Its key is its remote; the scope holds only the root commit.
+        (
+            "test:remote",
+            "/elsewhere/remote",
+            Some((Some("git@example.org:op/morrow.git"), "shared-root")),
+        ),
+        (
+            "test:stranger",
+            "/elsewhere/stranger",
+            Some((Some("git@example.org:op/acme.git"), "other-root")),
+        ),
         ("test:other", "/workspace/mainly", None),
     ] {
         // A repository's root commit comes from a lookup of the directory
         // the session worked in.
-        if let Some(root) = root {
-            f.repo_lookups.push(polylogue_model::RepoLookup {
-                path: cwd.into(),
-                remote: None,
-                root_commits: vec![root.into()],
-            });
+        if let Some((remote, root)) = root {
+            f.directories
+                .push(crate::fixture::writer::checkout(cwd, remote, &[root]));
         }
         let mut session = session_of(id);
         session.offer_cwd(cwd);
@@ -1066,21 +1075,24 @@ fn here_matches_worktrees_and_repo_root() {
     opts.fields = vec!["id".into()];
     opts.here = Some(polylogue_model::query_objects::HereScope {
         paths: vec!["/workspace/main".into(), "/workspace/branch".into()],
-        repo_roots: vec!["shared-root".into()],
+        repositories: vec!["root:shared-root".into()],
     });
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     for (text, expected) in [
         (
             "here | sort by id",
-            vec!["test:clone", "test:main", "test:worktree"],
+            vec!["test:clone", "test:main", "test:remote", "test:worktree"],
         ),
         (
             "repo:here | sort by id",
-            vec!["test:clone", "test:main", "test:worktree"],
+            vec!["test:clone", "test:main", "test:remote", "test:worktree"],
         ),
         ("cwd:here | sort by id", vec!["test:main", "test:worktree"]),
-        ("NOT repo:here | sort by id", vec!["test:other"]),
+        (
+            "NOT repo:here | sort by id",
+            vec!["test:other", "test:stranger"],
+        ),
     ] {
         let p = crate::query::compile(text, &opts).unwrap();
         let got = reader.query_rows(&p).unwrap();
@@ -1174,7 +1186,7 @@ fn outlier_uses_only_the_repositorys_preceding_thirty_days() {
     ] {
         let name = format!("test:{id}");
         let mut session = session_of(&name);
-        session.repo = Some(repo.into());
+        session.offer_cwd(&format!("/checkouts/{repo}"));
         f.write_session(
             session,
             vec![priced(&name, &format!("test:{id}-m"), at, cost)],
@@ -1367,7 +1379,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .query_object(object.clone(), None)
+        .query_objects(vec![object.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
@@ -1390,8 +1402,6 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                     serde_json::json!({"id":"accepted-run","operation":"rows","arguments":{"selection":"sessions where since:1d"}}),
                 ),
                 replay: RerunBinding {
-                    bound_ast: object.query.clone(),
-                    source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: query_language::cursor::CursorContext {
                         query: object.id,
@@ -1409,7 +1419,6 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
                     },
                     access_fingerprint: None,
                     original_text: "sessions where since:1d".into(),
-                    asked: Default::default(),
                 },
             }),
         },
@@ -1427,7 +1436,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, expected.clone(), None)
+        .begin_query_run(vec![], expected.clone(), None)
         .unwrap();
     let begun = read(&archive, "runs");
     assert_eq!(begun.len(), 1);
@@ -1470,7 +1479,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, expected.clone(), None)
+        .begin_query_run(vec![], expected.clone(), None)
         .unwrap();
     archive
         .writer
@@ -1567,7 +1576,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, object_run.clone(), None)
+        .begin_query_run(vec![], object_run.clone(), None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -1583,7 +1592,7 @@ fn runs_lists_the_native_begin_completion_and_reopened_record() {
 #[test]
 fn original_kept_bodies_retain_their_recorded_units_and_reference_columns() {
     let original: Value = serde_json::from_str(include_str!(
-        "../../../../../query/src/plan/tests/fixtures/recorded-unit-objects.json"
+        "../../../schema/tests/fixtures/recorded-unit-objects.json"
     ))
     .unwrap();
     let fixture = WriterArchive::new();
@@ -1672,16 +1681,16 @@ fn shipped_queries_find_their_expected_populations() {
     opts.page_size = Some(100);
     opts.here = Some(HereScope {
         paths: vec!["/workspace/morrow".into()],
-        repo_roots: vec!["demo-root".into()],
+        repositories: vec!["root:demo-root".into()],
     });
     let now = opts.clock.now.as_millisecond();
     // The repository at the live sessions' directory has the root commit
     // the here scope names.
-    fixture.repo_lookups.push(polylogue_model::RepoLookup {
-        path: "/workspace/morrow".into(),
-        remote: None,
-        root_commits: vec!["demo-root".into()],
-    });
+    fixture.directories.push(crate::fixture::writer::checkout(
+        "/workspace/morrow",
+        None,
+        &["demo-root"],
+    ));
     for (id, cwd, live, waiting) in [
         ("test:running", "/workspace/morrow", true, None),
         (

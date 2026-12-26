@@ -1,6 +1,6 @@
 //! What one parse step writes in `index.db`: its rows into its chain's
 //! reading ([`super::parses`]), the parse position they cover and the
-//! step's counts and field shapes, all in the transaction that commits them.
+//! step's counts and unexpected fields, all in the transaction that commits them.
 //! The session rows of what the transaction's parses state are computed
 //! when it ends ([`Pending::finish`]).
 
@@ -12,24 +12,18 @@ use polylogue_model::chain::ChainState;
 
 mod state;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendMode {
-    Step,
-    ReplacementStart,
-    ReplacementPart,
-}
-
 /// How a step's rows are written.
 pub(crate) struct AppendWrite<'a> {
     /// The chain the step's bytes were stored in.
     pub chain: i64,
     /// The record commit that holds the step's bytes.
-    pub source_commit: &'a crate::wire_shapes::ParseCommit,
+    pub source_commit: &'a crate::source::ParseCommit,
     /// inputs.db, on a connection outside the index transaction: inside
     /// the writer's open batch nothing reads the attached archive files,
     /// whose state the transaction would then keep for its whole length.
     pub inputs: &'a Connection,
-    pub mode: AppendMode,
+    /// The step belongs to a parse that replaces the chain's whole.
+    pub replacement: bool,
     pub changes: &'a ChangeSummary,
     /// What the replaced chain states, if a worker has compared the
     /// replacement with it ([`super::compare`]).
@@ -38,50 +32,33 @@ pub(crate) struct AppendWrite<'a> {
 
 /// The refusals [`write_append`] would meet for `parts` of `chain`, read
 /// from the stored state before the unit changes a row: a part that does
-/// not start where the state ends, a replacement that a longer reading
-/// overtook, a range outside the stored input. An export delivery's state
-/// follows what is already applied, so the check stops at the first one.
+/// not start where the state ends, or a range outside the stored input.
 pub(crate) fn preflight<'p>(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     chain: i64,
-    mode: AppendMode,
     parts: impl IntoIterator<Item = &'p PreparedPart>,
 ) -> Result<()> {
     let mut previous = crate::parse_state::state_of_input(tx, &b.input.id, chain)?;
-    for (n, p) in parts.into_iter().enumerate() {
+    for p in parts {
         validate_range(b, p)?;
-        if p.delivery.is_some() {
-            break;
-        }
-        if n == 0 && mode == AppendMode::ReplacementStart && previous.seen_to() > b.length {
-            return Err(longer_reading());
-        }
-        state::check_start(&b.input.id, chain, &previous, p)?;
+        state::check_start(&b.input.id, chain, b.length, &previous, p)?;
         previous = state::next(&previous, p, b.length)?;
     }
     Ok(())
-}
-
-fn longer_reading() -> StoreError {
-    StoreError::SourceChanged("a longer reading of this chain committed before its replacement")
 }
 
 /// Writes a parse step's rows into its chain's parse, recording what they
 /// state in `touched`; returns the chain's state after the step.
 pub(crate) fn write_append(
     tx: &Connection,
-    b: &Batch,
+    b: &ParsedChain,
     p: &PreparedPart,
     w: AppendWrite<'_>,
     touched: &mut ChangedNames,
 ) -> Result<ChainState> {
     let chain = w.chain;
     validate_range(b, p)?;
-    let Some(accepted) = crate::wire_shapes::check_part(tx, &b.input.id, chain, b.length, p)?
-    else {
-        return crate::parse_state::state_of_input(tx, &b.input.id, chain);
-    };
     let known: Option<(i64, bool, bool)> = tx
         .prepare_cached("SELECT pk, origin IS NOT ?2, route IS NOT ?3 FROM input_key WHERE id=?1")?
         .query_row(
@@ -114,11 +91,12 @@ pub(crate) fn write_append(
             (pk, ChainState::Unparsed)
         }
     };
-    let first_replacement = w.mode == AppendMode::ReplacementStart;
-    if first_replacement && previous.seen_to() > b.length {
-        return Err(longer_reading());
+    if w.replacement && p.reset && previous.seen_to() > b.length {
+        return Err(StoreError::SourceChanged(
+            "a longer reading of this chain committed before its replacement",
+        ));
     }
-    state::check_start(&b.input.id, chain, &previous, p)?;
+    state::check_start(&b.input.id, chain, b.length, &previous, p)?;
     let source_commit = w.source_commit;
     let next = state::next(&previous, p, b.length)?;
     // A new input has no parse rows to retract. A known input can have
@@ -156,23 +134,7 @@ pub(crate) fn write_append(
         p,
         touched,
     )?;
-    crate::wire_shapes::apply_accepted(
-        tx,
-        crate::wire_shapes::Source {
-            input_pk,
-            input: &b.input.id,
-            format: &b.input.format,
-            chain,
-            length: b.length,
-            commit_sequence: source_commit.sequence,
-            commit_id: source_commit.id.as_deref(),
-            observation: source_commit.observation.as_deref(),
-            observed_at_ms: source_commit.observed_at_ms,
-        },
-        p,
-        accepted,
-        first_replacement,
-    )?;
+    crate::unexpected_fields::write(tx, input_pk, chain, p)?;
     let latest_revision = crate::parse_state::latest_revision(w.inputs, &b.input.id, chain)?;
     // A replacement can change names without moving the parser cursor.
     crate::parse_state::write(tx, input_pk, chain, &next, latest_revision, touched.counter)?;
@@ -295,9 +257,9 @@ impl Pending {
         for (source, prior) in std::mem::take(&mut touched.replaced) {
             parses::finish_replacement(tx, source, prior, touched)?;
         }
+        crate::places::compose(tx, &std::mem::take(&mut touched.directories))?;
         super::session_rows::fold_order(tx, touched)?;
-        super::session_rows::validate_sparse(tx, touched)?;
-        crate::meta_set(tx, "parsing_position", touched.counter)
+        super::session_rows::validate_sparse(tx, touched)
     }
 
     pub fn merge(&mut self, unit: Self) {
@@ -309,33 +271,35 @@ impl Pending {
     }
 
     /// Resolve the final names and dependencies together, before publication.
+    /// Returns how many message rows changed, and the sessions to summarize
+    /// first.
     pub fn finish(
         self,
         tx: &Connection,
-        work: &mut record::MessageWork,
         foreground: &HashSet<i64>,
-    ) -> Result<std::collections::BTreeSet<i64>> {
+    ) -> Result<(u64, std::collections::BTreeSet<i64>)> {
         let counter = self.names.counter;
         let context = super::session_rows::Context {
             tx,
             counter,
             changes: &self.changes,
         };
-        if !crate::summary::unread_fill::composes(tx)? {
+        if crate::summary::unread_fill::storing(tx)? {
             // The end of the fill composes every session.
             parses::remove_released_texts(tx, &self.names.released_texts)?;
             parses::remove_released_groups(tx, &self.names.released_groups)?;
             return Ok(Default::default());
         }
-        *work = super::session_rows::compose(&context, self.names)?;
+        let messages = super::session_rows::compose(&context, self.names)?;
         finish_summaries(tx, &self.changes, counter)?;
-        crate::summary::settle(
+        let foreground = crate::summary::settle(
             tx,
             &self.settling.settled,
             &self.settling.waiting,
             &self.settling.background,
             foreground,
-        )
+        )?;
+        Ok((messages, foreground))
     }
 }
 
@@ -350,7 +314,7 @@ pub(crate) fn finish_summaries(
     changes.finish_links(tx)
 }
 
-fn validate_range(batch: &Batch, step: &PreparedPart) -> Result<()> {
+fn validate_range(batch: &ParsedChain, step: &PreparedPart) -> Result<()> {
     if step.start > step.parsed_upto
         || step.parsed_upto > batch.length
         || i64::try_from(batch.length).is_err()

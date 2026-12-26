@@ -177,15 +177,20 @@ impl MeasuredBlocks {
             Block::ToolCall {
                 call_id,
                 tool,
+                action,
                 input,
                 written_text,
                 command,
                 path,
                 ..
             } => {
-                *input = Json::Null;
+                // The call's row still reads its working directory.
+                let directory =
+                    polylogue_model::place::stated_directory(*action, input).map(str::to_owned);
+                let kept = bytes(&directory);
+                *input = directory.map_or(Json::Null, |at| serde_json::json!({"workdir": at}));
                 *written_text = None;
-                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path)
+                bytes(call_id) + bytes(tool) + bytes(command) + bytes(path) + kept
             }
             Block::ToolResult {
                 call_id,
@@ -222,17 +227,16 @@ impl MeasuredBlocks {
     }
 }
 
-/// Reduce the affected destinations once at the snapshot lock.
-pub(super) fn compose(
-    context: &Context<'_>,
-    touched: ChangedNames,
-) -> Result<super::record::MessageWork> {
+/// Reduce the affected destinations once at the snapshot lock. Returns how
+/// many shown message rows changed.
+pub(super) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<u64> {
     let mut work = CompositionWork::new(context);
-    work.counts.sessions_composed_whole = touched.whole.len() as u64;
+    #[cfg(any(test, feature = "fixture"))]
+    super::counted::WHOLE_SESSIONS.add(touched.whole.len() as u64);
     let result = work.run(touched);
-    super::record::message_reads(work.reducer.reads);
+    super::facts::messages_composed(work.composed);
     result?;
-    Ok(work.counts)
+    Ok(work.written)
 }
 
 /// The row of a shown session, when it has one.
@@ -379,7 +383,6 @@ struct Reducer<'c> {
     /// The parents each message's statements state, by shown session and
     /// stated ID: statements do not change while a run composes.
     stated_parents: HashMap<(String, String), Vec<String>>,
-    reads: super::record::MessageReadWork,
     prepared: messages::PreparedValues,
     reader: crate::content::Reader,
     /// Whether messages are bound with the entries of their transcript lines.
@@ -393,7 +396,6 @@ impl<'c> Reducer<'c> {
             ids: Identities::new(conn),
             facts: ParseFacts::default(),
             stated_parents: HashMap::new(),
-            reads: Default::default(),
             prepared: Default::default(),
             reader: crate::content::Reader::with_group_cache(),
             with_entries,
@@ -431,7 +433,9 @@ struct CompositionWork<'a, 'c> {
     released_texts: BTreeSet<i64>,
     /// Shown IDs whose statement membership moved during composition.
     displaced: Vec<String>,
-    counts: super::record::MessageWork,
+    /// Messages composed, and shown message rows changed.
+    composed: u64,
+    written: u64,
 }
 
 /// What a tool call block states of its call's row.
@@ -440,6 +444,7 @@ pub(super) struct CallFacts {
     /// The tool's name; `None` when the source does not give it.
     tool: Option<String>,
     action: &'static str,
+    directory: Option<String>,
     command: Option<String>,
     path: Option<String>,
     run_by_script: bool,
@@ -451,6 +456,7 @@ pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
     let Block::ToolCall {
         tool,
         action,
+        input,
         command,
         path,
         run_by_script,
@@ -462,6 +468,7 @@ pub(super) fn call_facts(block: &Block) -> Option<CallFacts> {
     Some(CallFacts {
         tool: tool.clone(),
         action: action.as_str(),
+        directory: polylogue_model::place::stated_directory(*action, input).map(str::to_owned),
         command: command.clone(),
         path: path.clone(),
         run_by_script: *run_by_script,
@@ -539,7 +546,8 @@ impl<'a, 'c> CompositionWork<'a, 'c> {
             input_chains: HashMap::new(),
             released_texts: BTreeSet::new(),
             displaced: Vec::new(),
-            counts: Default::default(),
+            composed: 0,
+            written: 0,
         }
     }
 }
@@ -583,12 +591,11 @@ impl<'c> CompositionWork<'_, 'c> {
             order: _,
             released_texts,
             released_groups,
-            withdrawn_members: _,
-            withdrawn_events: _,
             replaced: _,
             counter: _,
+            // Composed with each chain (`rows::Pending::finish_chains`).
+            directories: _,
         } = touched;
-        self.reducer.reads.peak_prepared_charge = prepared.charge as u64;
         self.reducer.prepared = prepared;
         self.released_texts = released_texts;
         // Sessions composed whole, by the names given when each was named

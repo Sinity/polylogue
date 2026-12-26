@@ -453,7 +453,7 @@ fn a_stopped_process_resumes_its_committed_parse_positions() {
     let (archive, _lock) = Archive::open_or_create(dir.path()).unwrap();
     let pool = crate::ReadPool::open(&archive).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().messages, 1);
+    assert_eq!(reader.status().unwrap().messages, 1);
     let position = reader.latest_chain("resume-input").unwrap().unwrap();
     assert_eq!(position.state.parsed_to(), 2);
     drop(reader);
@@ -478,8 +478,8 @@ fn a_moved_group_rule_recomputes_only_that_group() {
     index
         .execute_batch(
             "INSERT INTO input_key(pk, id) VALUES (1, 'synthetic');
-             INSERT INTO repository(path, root_commits, input_pk, chain)
-               VALUES ('/synthetic/repo', '[]', 1, 0);
+             INSERT INTO directory_statement(path, input_pk, chain, position, was)
+               VALUES ('/synthetic/repo', 1, 0, 0, 'checkout');
              INSERT INTO catch_up_order(input, format, observed_at)
                VALUES ('synthetic', 'synthetic-format', 1);
              INSERT INTO meta VALUES ('index-marker', 'present');",
@@ -497,7 +497,7 @@ fn a_moved_group_rule_recomputes_only_that_group() {
     let index = open_read(&archive.index_db()).unwrap();
     let count = |sql: &str| index.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(count("SELECT count(*) FROM catch_up_order"), 0);
-    assert_eq!(count("SELECT count(*) FROM repository"), 1);
+    assert_eq!(count("SELECT count(*) FROM directory_statement"), 1);
     assert_eq!(count("SELECT count(*) FROM input_key"), 1);
     assert_eq!(
         crate::meta_get(&index, schema::groups::RECOMPUTE_QUEUE)

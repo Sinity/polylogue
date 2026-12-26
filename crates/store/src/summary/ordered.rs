@@ -2,8 +2,7 @@
 //! order, computed by one driver ([`Run`]) from a stored state.
 //!
 //! A session's rows are its messages and events, in the order of their
-//! [`Key`]: the row's place (`session_order`), then messages before events,
-//! then the row's ID. One ordered read of the rows after a stored state
+//! [`Key`]. One ordered read of the rows after a stored state
 //! serves every fold. The driver keeps the folds' state after the last row
 //! it read, and at every [`EVERY`]th row, so a change before the end starts
 //! again from the nearest state before it, not from the first row; it
@@ -12,6 +11,7 @@
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
 use crate::{Result, StoreError};
+pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::cell::RefCell;
@@ -127,81 +127,6 @@ impl EndStates {
     }
 }
 
-/// A row's place in its session's order, as stored bytes: the row's
-/// `session_order`, 0 for a message or 1 for an event, and its ID. No
-/// order is a prefix of another, so nothing separates them. The empty key comes before every row and `FF` after every row.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Key(pub(crate) Vec<u8>);
-
-impl Key {
-    pub(crate) fn start() -> Self {
-        Self(Vec::new())
-    }
-
-    /// After every row: what a cause outside the session's rows marks.
-    pub(crate) fn past_every_row() -> Self {
-        Self(vec![0xFF])
-    }
-
-    pub(crate) fn message(order: &[u8], id: &str) -> Self {
-        Self::of(order, 0, id)
-    }
-
-    pub(crate) fn event(order: &[u8], id: &str) -> Self {
-        Self::of(order, 1, id)
-    }
-
-    fn of(order: &[u8], kind: u8, id: &str) -> Self {
-        let mut bytes = Vec::with_capacity(order.len() + id.len() + 1);
-        bytes.extend_from_slice(order);
-        bytes.push(kind);
-        bytes.extend_from_slice(id.as_bytes());
-        Self(bytes)
-    }
-
-    /// The ID of the message the key names; `None` for an event or a key
-    /// that names no row.
-    pub(crate) fn message_id(&self) -> Option<&str> {
-        if self.is_start() || *self >= Self::past_every_row() {
-            return None;
-        }
-        match self.0[self.order().len()..].split_first() {
-            Some((0, id)) => std::str::from_utf8(id).ok(),
-            _ => None,
-        }
-    }
-
-    /// The `session_order` the key starts with.
-    pub(crate) fn order(&self) -> &[u8] {
-        &self.0[..crate::encoding::ORDER_LENGTH.min(self.0.len())]
-    }
-
-    pub(crate) fn is_start(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The row the key names, as a log line says it.
-    pub(crate) fn row(&self) -> String {
-        if self.is_start() {
-            return "the first row".into();
-        }
-        if *self >= Self::past_every_row() {
-            return "no row".into();
-        }
-        let order = self.order();
-        let rest = &self.0[order.len()..];
-        let order = hex::encode(order);
-        match rest.split_first() {
-            Some((kind, id)) => format!(
-                "{} {} at {order}",
-                if *kind == 0 { "message" } else { "event" },
-                String::from_utf8_lossy(id)
-            ),
-            None => format!("place {order}"),
-        }
-    }
-}
-
 /// One assembled row of a session, as the folds read it.
 pub(crate) enum SessionRow {
     Message(Box<MessageRow>),
@@ -255,6 +180,9 @@ pub(crate) struct CallRow {
     /// `None` when the source does not name the tool.
     pub tool: Option<String>,
     pub action: Option<String>,
+    /// The working directory the call itself gives.
+    pub directory: Option<String>,
+    pub path: Option<String>,
     pub command: Option<String>,
     pub command_norm: Option<String>,
     pub run_by_script: bool,
@@ -263,6 +191,12 @@ pub(crate) struct CallRow {
     pub outcome: String,
     /// A result names the call.
     pub paired: bool,
+    /// Whether it counts as an action ([`crate::session_sql::counts_as_action`]).
+    #[cfg_attr(
+        not(any(test, feature = "fixture")),
+        expect(dead_code, reason = "only the comparison of the figures reads it yet")
+    )]
+    pub counted: bool,
     /// The result's message, when the call has a result and it is stored.
     pub result: Option<ResultRow>,
 }
@@ -292,7 +226,15 @@ pub(crate) struct Context<'c> {
     reader: RefCell<crate::content::Reader>,
 }
 
-impl Context<'_> {
+impl<'c> Context<'c> {
+    pub(super) fn new(conn: &'c Connection, session_pk: i64) -> Self {
+        Self {
+            conn,
+            session_pk,
+            reader: RefCell::default(),
+        }
+    }
+
     pub(crate) fn text(&self, at: crate::content::ContentRange) -> Result<String> {
         self.reader.borrow_mut().text(self.conn, at)
     }
@@ -396,6 +338,7 @@ ordered_summaries! {
     title: super::title::Title,
     links: super::links::Links,
     live: super::live::Live,
+    work: super::work::Work,
 }
 
 /// Steps every ordered summary over one row, noting the first that has to
@@ -603,19 +546,15 @@ impl OrderedSummaryDriver<'_> {
             Some((after, rows, state)) => (read_state(&state)?, after, rows),
             None => (States::default(), Key::start(), 0),
         };
-        let cx = Context {
-            conn: self.conn,
-            session_pk,
-            reader: RefCell::default(),
-        };
+        let cx = Context::new(self.conn, session_pk);
         let mut output = super::Output::default();
         let mut kept = Vec::new();
         let mut dense_from = None;
         let mut last = None;
         let mut read = 0;
         let mut reader = Rows::after(session_pk, &after);
-        // The state before the run's first row holding a call no result
-        // names yet: where the run after a result's arrival resumes from.
+        // Prefer the open call at the tip. An older call may never get
+        // a result, while each new result reaches back to the last message.
         let mut open: Option<ResumeState> = None;
         // The state before the run's first unplaced event: every placed
         // row a later append adds comes before those events, so that run
@@ -625,7 +564,7 @@ impl OrderedSummaryDriver<'_> {
             if self.end_states.is_some()
                 && placed.is_none()
                 && let Some(before) = &last
-                && crate::encoding::is_unplaced(&row.key().0)
+                && row.key().is_unplaced()
             {
                 placed = Some(ResumeState {
                     after: Key::clone(before),
@@ -640,10 +579,10 @@ impl OrderedSummaryDriver<'_> {
             // later row reaches back before (which would start them over
             // from the first row each time).
             if self.end_states.is_some()
-                && open.is_none()
                 && let Some(before) = &last
                 && matches!(&row, SessionRow::Message(message)
                     if message.calls.iter().any(|call| !call.paired))
+                && (open.is_none() || reader.last_message(self.conn)?)
             {
                 open = Some(ResumeState {
                     after: Key::clone(before),
@@ -793,7 +732,7 @@ const PAGE: i64 = 256;
 /// A session's rows after a key, messages and events merged in key order,
 /// read a page at a time. The narrow columns of a page are read at once; a
 /// message's blocks, calls and parses when it is reached.
-struct Rows {
+pub(super) struct Rows {
     session_pk: i64,
     after: Key,
     messages: Page<MessageRow>,
@@ -819,7 +758,7 @@ impl<R> Page<R> {
 }
 
 impl Rows {
-    fn after(session_pk: i64, after: &Key) -> Self {
+    pub(super) fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
             after: after.clone(),
@@ -937,6 +876,13 @@ impl Rows {
         Ok(())
     }
 
+    // A full page might end exactly at the last message. Looking ahead
+    // fills the same buffer that the next step consumes.
+    fn last_message(&mut self, conn: &Connection) -> Result<bool> {
+        self.fill_messages(conn)?;
+        Ok(self.messages.rows.is_empty())
+    }
+
     fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
         self.fill_messages(conn)?;
         self.fill_events(conn)?;
@@ -949,7 +895,15 @@ impl Rows {
         if !message_first {
             return Ok(self.events.rows.pop_front().map(SessionRow::Event));
         }
-        let mut message = self.messages.rows.pop_front().expect("looked at");
+        Ok(self.next_message(conn)?.map(SessionRow::Message))
+    }
+
+    /// The next message, whatever events come before it.
+    pub(super) fn next_message(&mut self, conn: &Connection) -> Result<Option<Box<MessageRow>>> {
+        self.fill_messages(conn)?;
+        let Some(mut message) = self.messages.rows.pop_front() else {
+            return Ok(None);
+        };
         message.blocks = conn
             .prepare_cached("SELECT pk, kind FROM block WHERE message_pk = ?1 ORDER BY position")?
             .query_map([message.pk], |r| {
@@ -960,7 +914,7 @@ impl Rows {
             })?
             .collect::<rusqlite::Result<_>>()?;
         self.fold_fields(conn, &mut message)?;
-        Ok(Some(SessionRow::Message(Box::new(message))))
+        Ok(Some(Box::new(message)))
     }
 
     fn fold_fields(&self, conn: &Connection, m: &mut MessageRow) -> Result<()> {
@@ -973,12 +927,13 @@ impl Rows {
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
                             CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
-                            t.result_message_id IS NOT NULL
+                            t.result_message_id IS NOT NULL, t.directory, t.path, {}
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
                      ORDER BY b.position, t.call_id, t.command_norm, t.tool",
-                    crate::session_sql::own_messages("rm", None)
+                    crate::session_sql::own_messages("rm", None),
+                    crate::session_sql::counts_as_action("t"),
                 ))?
                 .query_map(params![m.pk, m.at, self.session_pk], |r| {
                     let order: Option<Vec<u8>> = r.get(9)?;
@@ -987,12 +942,15 @@ impl Rows {
                         block_pk: r.get(1)?,
                         tool: r.get(2)?,
                         action: r.get(3)?,
+                        directory: r.get(13)?,
+                        path: r.get(14)?,
                         command: r.get(4)?,
                         command_norm: r.get(5)?,
                         run_by_script: r.get(6)?,
                         at: r.get(7)?,
                         outcome: r.get(8)?,
                         paired: r.get(12)?,
+                        counted: r.get(15)?,
                         result: match order {
                             Some(order) => Some(ResultRow {
                                 order,

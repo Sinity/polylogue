@@ -272,6 +272,36 @@ fn a_bundle_message_imports_under_its_exported_id_whatever_it_is_spelled_like() 
     );
 }
 
+/// An empty list of evicted messages in a bundle says that the source
+/// recorded none of them; a list that names messages is kept.
+#[test]
+fn a_bundled_compaction_with_an_empty_evicted_list_imports_as_not_recorded() {
+    let record = |id: &str, evicted: serde_json::Value| {
+        serde_json::to_string(&json!({"record":"event", "data":{
+            "ref":format!("event:{id}"), "commit":1,
+            "identity":{"id":id, "sources":[
+                {"input":"original", "source":"codex", "source_chain":1}
+            ]},
+            "event":{"session":"codex:session", "kind":"compaction", "data":{"evicted":evicted}}
+        }}))
+        .unwrap()
+    };
+    let bytes = format!(
+        "{}\n{}\n",
+        record("empty", json!([])),
+        record("named", json!(["codex:gone"]))
+    );
+    let mut parser = open(std::path::Path::new("bundle.jsonl")).unwrap();
+    let step = crate::export::fixture::parse(&mut parser, bytes.as_bytes()).unwrap();
+    let evicted: Vec<_> = step
+        .output
+        .events
+        .iter()
+        .map(|row| row.event.data["evicted"].clone())
+        .collect();
+    assert_eq!(evicted, [json!(null), json!(["codex:gone"])]);
+}
+
 #[test]
 fn unsupported_stored_bundle_record_reports_malformed_not_callback() {
     let bytes = serde_json::to_vec(&serde_json::json!({

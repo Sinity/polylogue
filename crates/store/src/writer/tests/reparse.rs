@@ -1,4 +1,6 @@
 use super::*;
+use crate::fixture::arrivals::text_storage;
+use crate::read::FileState;
 use polylogue_model::{Document, DocumentId, DocumentPurpose, DocumentRow};
 use serde_json::json;
 
@@ -217,11 +219,11 @@ fn chain_selection_keeps_changed_readings_and_incomplete_stored_bytes() {
             .map(|v| vec![("claude-code".into(), v.into())])
             .unwrap_or_default();
         let reader = pool.reader().unwrap();
-        let through = reader.read_position().unwrap().inputs as u64;
+        let inputs = reader.pending_at_start(&versions).unwrap().unwrap();
+        let inputs: Vec<&str> = inputs.iter().map(String::as_str).collect();
         let mut chains: Vec<_> = reader
-            .pending_chains(&versions, None, through, 100)
+            .pending_chains_for(&inputs, &versions)
             .unwrap()
-            .chains
             .into_iter()
             .map(|c| (c.input, c.parse_from))
             .collect();
@@ -361,7 +363,7 @@ fn replacing_each_chain_equals_a_fresh_build_and_plan_order_does_not_matter() {
 
 /// A replacement as the engine makes it: planned from the parse the index
 /// holds, whose rows the parse worker compares with the new ones.
-fn planned(w: &TestArchive, b: &Batch) -> (Replacement, std::sync::mpsc::Receiver<Result<u64>>) {
+fn planned(w: &TestArchive, b: &Batch) -> (Replacement, std::sync::mpsc::Receiver<Result<()>>) {
     let pool = ReadPool::open(&w.archive).unwrap();
     let checkpoint = pool
         .reader()
@@ -1346,12 +1348,7 @@ fn status_lists_capture_faults_by_kind() {
     write(&w, [input.clone()]);
 
     let pool = ReadPool::open(&w.archive).unwrap();
-    let status = || {
-        pool.reader()
-            .unwrap()
-            .status(&crate::fixture::synthetic_contracts())
-            .unwrap()
-    };
+    let status = || pool.reader().unwrap().status().unwrap();
     let initial = status();
     assert_eq!(initial.unused_fields, 1);
     assert_eq!(initial.unused, [("field:hook.extra".to_owned(), 1)]);
@@ -1388,22 +1385,26 @@ fn status_lists_capture_faults_by_kind() {
 }
 
 /// The totals `status` reads, once the session summaries, which message and
-/// tool call totals are summed from, have caught up: each chain's parse state
+/// tool call totals are summed from, have caught up: each file's state
 /// and the unread `user.extra` field as the test's inputs make them, and the
 /// row totals counted again from the rows.
-fn assert_totals(w: &TestArchive, parse_states: &[(&str, u64)], unread: u64) {
+fn assert_totals(w: &TestArchive, files: &[(FileState, u64)], unread: u64) {
     w.writer.summarize().unwrap();
     let pool = ReadPool::open(&w.archive).unwrap();
     let r = pool.reader().unwrap();
-    let status = r.status(&crate::fixture::synthetic_contracts()).unwrap();
+    let status = r.status().unwrap();
     let count = |sql: &str| r.query(sql, &[]).unwrap()[0]["n"].as_u64().unwrap();
+    let counted = r
+        .file_counts(&crate::fixture::synthetic_contracts())
+        .unwrap();
     assert_eq!(
-        status.parse_states,
-        parse_states
-            .iter()
-            .map(|(state, n)| ((*state).to_owned(), *n))
-            .collect::<std::collections::BTreeMap<_, _>>()
+        counted.counts.iter().map(|count| count.count).sum::<u64>(),
+        files.iter().map(|(_, n)| n).sum::<u64>(),
+        "{counted:?}"
     );
+    for &(state, n) in files {
+        assert_eq!(counted.total(state), n, "{state:?}: {counted:?}");
+    }
     let unused: Vec<(String, u64)> = if unread == 0 {
         Vec::new()
     } else {
@@ -1452,9 +1453,9 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         // the export have none. Each first parse left `user.extra` unread.
         stored += 1;
         let parsed = stored.min(2);
-        let mut states = vec![("done", parsed)];
+        let mut states = vec![(FileState::Read, parsed)];
         if stored > 2 {
-            states.push(("no_parser", stored - 2));
+            states.push((FileState::UnknownOrigin, stored - 2));
         }
         assert_totals(&w, &states, stored);
     }
@@ -1475,7 +1476,11 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         .add("progress", &RecordOutcome::skipped("display only"));
     w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    assert_totals(&w, &[("done", 2), ("no_parser", 2)], 4);
+    assert_totals(
+        &w,
+        &[(FileState::Read, 2), (FileState::UnknownOrigin, 2)],
+        4,
+    );
     // Re-parses retract each chain's rows and counts and write the new parse's.
     let mut replaced = 0;
     for mut b in fixture(true) {
@@ -1486,7 +1491,11 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
                 w.writer.replace_chain(b.input.clone(), 1, b.length, stale),
                 Err(crate::StoreError::SourceChanged(_))
             ));
-            assert_totals(&w, &[("done", 2), ("no_parser", 2)], 4);
+            assert_totals(
+                &w,
+                &[(FileState::Read, 2), (FileState::UnknownOrigin, 2)],
+                4,
+            );
             // The new parser reads the append too and does not retain its message.
             let start = b.length;
             b.length += SOURCE_RECORD.len() as u64;
@@ -1509,41 +1518,21 @@ fn status_totals_equal_a_recount_across_imports_reparses_and_retractions() {
         // not expect, and leaves no field unread.
         replaced += 1;
         let parsing = replaced.min(2);
-        let mut states = vec![("no_parser", 2), ("parsing", parsing)];
+        let mut states = vec![
+            (FileState::UnknownOrigin, 2),
+            (FileState::ReadAgain, parsing),
+        ];
         if parsing < 2 {
-            states.push(("done", 2 - parsing));
+            states.push((FileState::Read, 2 - parsing));
         }
         assert_totals(&w, &states, 4 - replaced);
     }
     w.writer.summarize().unwrap();
-    assert_totals(&w, &[("no_parser", 2), ("parsing", 2)], 0);
-}
-
-/// Texts that have no owner or whose stored count disagrees with the parses.
-pub(super) fn text_storage(w: &TestArchive) -> Json {
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let r = pool.reader().unwrap();
-    json!(
-        r.query(
-            // A text stays while a displayed block names it or a retained
-            // statement lists it. Each statement owns one hold per text.
-            "WITH owners AS (
-               SELECT DISTINCT p.input_pk,p.chain,p.message_id,p.session_id,0 AS kind,k.value AS id
-               FROM message_parse p CROSS JOIN json_each(p.text_keys) k
-               UNION ALL
-               SELECT DISTINCT p.input_pk,p.chain,p.document_id,'',1,k.value
-               FROM document_parse p CROSS JOIN json_each(p.text_keys) k
-             ), held AS (SELECT id,count(*) AS n FROM owners GROUP BY id)
-             SELECT (SELECT count(*) FROM text t WHERE t.id NOT IN (SELECT id FROM held)
-                         AND NOT EXISTS(SELECT 1 FROM block b WHERE b.text_id=t.id)) AS texts,
-                    ((SELECT count(*) FROM text t LEFT JOIN held ON held.id=t.id
-                         WHERE t.parse_holds IS NOT coalesce(held.n,0))
-                     + (SELECT count(*) FROM held WHERE NOT EXISTS(SELECT 1 FROM text WHERE id=held.id))
-                    ) AS wrong_owner_counts",
-            &[]
-        )
-        .unwrap()
-    )
+    assert_totals(
+        &w,
+        &[(FileState::UnknownOrigin, 2), (FileState::ReadAgain, 2)],
+        0,
+    );
 }
 
 #[test]

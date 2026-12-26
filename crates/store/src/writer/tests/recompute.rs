@@ -4,6 +4,7 @@
 //! recomputed groups with the same groups filled by the ordinary writer
 //! from the same inputs.
 use super::*;
+use crate::fixture::arrivals::{recomputed, reopen_with_changed_rule, settled};
 
 fn hook(w: &TestArchive, input: &str, kind: &str, at: i64) {
     let mut hooks = batch(input, Route::Live, 0, Vec::new(), &["s"]);
@@ -103,13 +104,6 @@ fn filled() -> TestArchive {
     }
     settled(&w);
     w
-}
-
-pub(super) fn settled(w: &TestArchive) {
-    let report = w.writer.flush().unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    w.writer.summarize().unwrap();
-    w.writer.finish_search().unwrap();
 }
 
 /// The tables `group` declares.
@@ -243,36 +237,6 @@ fn rows(w: &TestArchive, groups: &[&str]) -> Vec<String> {
         }
     }
     out
-}
-
-fn reopen_with_changed_rule(w: TestArchive, group: &str) -> TestArchive {
-    w.reopen_after(|index| {
-        let conn = rusqlite::Connection::open(index).unwrap();
-        conn.execute(
-            "UPDATE meta SET value = json_set(value, '$.' || ?1 || '.rule', 0)
-             WHERE key = 'group_versions'",
-            [group],
-        )
-        .unwrap();
-    })
-}
-
-/// Opens the archive again with `group`'s stored rule moved, as a build
-/// whose rule for the group changed opens it, and runs the recompute the
-/// open queued to its end, one row per step.
-pub(super) fn recomputed(w: TestArchive, group: &str) -> (TestArchive, Vec<String>) {
-    let w = reopen_with_changed_rule(w, group);
-    let mut groups = Vec::new();
-    let mut steps = 0;
-    while let Some(progress) = w.writer.recompute_step(1).unwrap() {
-        if groups.last() != Some(&progress.group) {
-            groups.push(progress.group);
-        }
-        steps += 1;
-        assert!(steps < 1_000, "the recompute does not end");
-    }
-    settled(&w);
-    (w, groups)
 }
 
 /// Two conversations stating one message, which a live capture of the
@@ -435,7 +399,7 @@ fn a_search_rule_change_allows_replacing_calls_before_text_refill() {
     let mut parse = Replacement::new().unwrap();
     parse.push(read.parse.remove(0)).unwrap();
     w.writer
-        .replace_chain(read.input, head.chain, head.stored, parse)
+        .replace_chain(read.input, head.chain, head.length, parse)
         .unwrap();
     let conn = crate::archive::open_read(&w.archive.index_db()).unwrap();
     let count: i64 = conn
@@ -486,6 +450,7 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
         &[crate::source::ArchiveSchema::Inputs],
     )
     .unwrap();
+    crate::sql_functions::register(&conn).unwrap();
     let through: u64 = conn
         .query_row(
             "SELECT max(n) FROM (SELECT max(commit_number) AS n FROM inputs.observation
@@ -497,8 +462,10 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
     assert!(through > 3, "the fixture spans several commits");
     let taken = |conn: &mut rusqlite::Connection, steps: &[(u64, u64)]| -> Vec<String> {
         let tx = conn.transaction().unwrap();
-        tx.execute_batch("DELETE FROM catch_up_order; DELETE FROM side_file;")
-            .unwrap();
+        tx.execute_batch(
+            "DELETE FROM catch_up_order; DELETE FROM side_file; DELETE FROM stored_chain;",
+        )
+        .unwrap();
         for &(after, upto) in steps {
             crate::writer::capture::take_in_inputs(&tx, after, upto, through).unwrap();
         }
@@ -507,7 +474,12 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
                 "SELECT 'order ' || input || ' ' || format || ' ' || ifnull(observed_at, '-')
                  FROM catch_up_order
                  UNION ALL SELECT 'side ' || input || ' ' || origin || ' ' || kind || ' ' || ifnull(session_id, '-')
-                 FROM side_file ORDER BY 1",
+                 FROM side_file
+                 UNION ALL SELECT 'chain ' || input || ' ' || chain || ' ' || format || ' ' || reads || refused || finished
+                     || ' ' || stored || ' ' || parsed || ' ' || parser_version || ' ' || parsed_to || ' ' || seen_to
+                 FROM stored_chain
+                 UNION ALL SELECT 'total ' || format || ' ' || parser_version || ' ' || grew || waits || ' ' || chains || ' ' || stored
+                 FROM chain_total ORDER BY 1",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -519,10 +491,9 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
     };
     let once = taken(&mut conn, &[(0, through)]);
     assert!(once.iter().any(|row| row.starts_with("side ")), "{once:#?}");
-    assert!(
-        once.iter().any(|row| row.starts_with("order ")),
-        "{once:#?}"
-    );
+    for kind in ["order ", "chain ", "total "] {
+        assert!(once.iter().any(|row| row.starts_with(kind)), "{once:#?}");
+    }
     let newest_first: Vec<(u64, u64)> = (1..=through).rev().map(|k| (k - 1, k)).collect();
     assert_eq!(taken(&mut conn, &newest_first), once);
     let oldest_first: Vec<(u64, u64)> = (1..=through).map(|k| (k - 1, k)).collect();

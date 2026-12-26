@@ -20,6 +20,8 @@ mod tests;
 pub(crate) struct MessageStatement {
     pub pk: i64,
     pub message_pk: Option<i64>,
+    /// How it stands apart from that message's row, as last composed.
+    pub apart: Option<i64>,
     pub input_pk: i64,
     pub input: String,
     pub chain: i64,
@@ -104,7 +106,7 @@ impl MessageStatement {
     }
 
     fn display_order(&self) -> Vec<u8> {
-        crate::encoding::message_order_key(
+        polylogue_model::session_order::message_order(
             self.order_time,
             &self.input,
             self.position,
@@ -122,13 +124,14 @@ const STATEMENTS: &str =
     "SELECT p.input_pk,i.id,p.chain,p.message_id,p.session_id,p.position,p.record_position,
             p.order_time,p.at,p.route,p.finish_state,p.id_kind,p.hash,p.content_group,
             p.content_start,p.content_length,p.block_shape,p.text_keys,p.source_start,p.source_length,
-            p.response_key,p.content_name,p.pk,p.message_pk,p.blocks_hash
+            p.response_key,p.content_name,p.pk,p.message_pk,p.blocks_hash,p.apart
      FROM message_parse p JOIN input_key i ON i.pk=p.input_pk";
 
 fn statement(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageStatement> {
     Ok(MessageStatement {
         pk: r.get(22)?,
         message_pk: r.get(23)?,
+        apart: r.get(25)?,
         input_pk: r.get(0)?,
         input: r.get(1)?,
         chain: r.get(2)?,
@@ -226,13 +229,6 @@ const STATED_KEYS: &str =
 const PARENT_CONSUMERS: &str = "SELECT message_id,content_group,content_start
      FROM message_parse INDEXED BY message_parse_apart
      WHERE session_id=?1 AND apart IS NOT NULL AND apart>=?2";
-/// [`PARENT_CONSUMERS`] while the index fills from empty, which leaves
-/// `apart` unset: the same statements from the view it follows.
-const PARENT_CONSUMERS_FILLING: &str = "SELECT p.message_id,p.content_group,p.content_start
-     FROM message_parse p JOIN statement_apart a ON a.pk=p.pk
-     WHERE p.session_id=?1 AND a.apart>=?2";
-/// Whether the index is filling from empty (`index::file::IndexStart`).
-const FILLING: &str = "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')";
 /// The statements of a range of keys, as the end of a fill resolves them.
 const STATED_IN_RANGE: &str =
     "SELECT pk,message_id,session_id FROM message_parse WHERE pk BETWEEN ?1 AND ?2 ORDER BY pk";
@@ -252,7 +248,6 @@ pub(crate) fn statement_reads() -> Vec<String> {
         SHARED_PIECES,
         STATED_KEYS,
         PARENT_CONSUMERS,
-        PARENT_CONSUMERS_FILLING,
         STATED_IN_RANGE,
         SHOWN_KEYS,
         BY_PK.as_str(),
@@ -339,14 +334,7 @@ pub(super) fn visit_stated_keys(
     };
     let (sql, args) = match scope {
         MessageScope::Whole => (STATED_KEYS, params![session]),
-        _ => {
-            let sql = if conn.exists(FILLING, [])? {
-                PARENT_CONSUMERS_FILLING
-            } else {
-                PARENT_CONSUMERS
-            };
-            (sql, params![session, reach])
-        }
+        _ => (PARENT_CONSUMERS, params![session, reach]),
     };
     let mut query = conn.prepare_cached(sql)?;
     let mut rows = query.query(args)?;
@@ -431,12 +419,17 @@ fn statements_in(
     Ok(standing)
 }
 
+/// A message's header was read from content rather than from what is prepared.
+fn header_decoded() {
+    #[cfg(any(test, feature = "fixture"))]
+    super::super::counted::HEADERS_DECODED.add(1);
+}
+
 /// The distinct raw parent edges the session's statements supply, with
 /// their names resolved in that session.
 fn stated_parents(
     tx: &Connection,
     reader: &mut crate::content::Reader,
-    reads: &mut super::super::record::MessageReadWork,
     ids: &mut Identities<'_>,
     session: &str,
     id: &str,
@@ -447,7 +440,7 @@ fn stated_parents(
         if !read.insert(existing.hash) {
             continue;
         }
-        reads.header_decodes += 1;
+        header_decoded();
         let (message, _) =
             crate::encoding::read_message_fields(reader.bytes(tx, existing.stored)?)?;
         if let Some(parent) = &message.parent {
@@ -653,70 +646,16 @@ fn store_first(
     Ok(())
 }
 
-/// Primary keys one read or write of a whole table covers at the end of a
-/// fill: a bounded share of the work for each worker.
-const KEYS: i64 = 65_536;
-
-/// The ranges of [`KEYS`] primary keys that hold rows of `table`. Keys of
-/// withdrawn rows leave gaps, which are sought over.
-pub(crate) fn key_ranges(conn: &Connection, table: &str) -> Result<Vec<(i64, i64)>> {
-    let mut ranges = Vec::new();
-    let mut next =
-        conn.scalar_optional::<i64>(&format!("SELECT pk FROM {table} ORDER BY pk LIMIT 1"), [])?;
-    while let Some(first) = next {
-        let last = first.saturating_add(KEYS - 1);
-        ranges.push((first, last));
-        next = conn.scalar_optional(
-            &format!("SELECT pk FROM {table} WHERE pk>?1 ORDER BY pk LIMIT 1"),
-            [last],
-        )?;
-    }
-    Ok(ranges)
-}
-
-/// The statements that stand apart, with how, for the end of a fill from
-/// empty, which left `apart` unset. The rows are read on `workers`, each
-/// from storage once the index has outgrown memory.
-pub(crate) fn statements_apart(
-    conn: &Connection,
-    workers: Option<&crate::summary::parallel::FoldWorkers>,
-) -> Result<Vec<(i64, i64)>> {
-    fn read(conn: &Connection, range: (i64, i64)) -> Result<Vec<(i64, i64)>> {
-        Ok(conn
-            .prepare_cached(
-                "SELECT a.pk, a.apart FROM statement_apart a
-                 WHERE a.pk BETWEEN ?1 AND ?2 AND a.apart IS NOT NULL",
-            )?
-            .query_map(range, |row| <(i64, i64)>::try_from(row))?
-            .collect::<rusqlite::Result<_>>()?)
-    }
-    let ranges = key_ranges(conn, "message_parse")?;
-    let mut found = crate::summary::parallel::InOrder::new(workers, ranges.into_iter(), read);
-    let mut apart = Vec::new();
-    while let Some(rows) = found.next(conn)? {
-        apart.extend(rows);
-    }
-    Ok(apart)
-}
-
-/// Sets what [`statements_apart`] found; the other statements hold NULL.
-pub(crate) fn mark_apart(tx: &Connection, apart: &[(i64, i64)]) -> Result<()> {
-    let mut update = tx.prepare("UPDATE message_parse SET apart=?2 WHERE pk=?1")?;
-    for row in apart {
-        update.execute(*row)?;
-    }
-    Ok(())
-}
-
-pub(super) fn set_membership(
+/// Links a statement to the row it belongs to, with how it stands apart
+/// from it (`message_parse.apart`).
+fn set_membership(
     tx: &Connection,
     statement_pk: i64,
     message_pk: Option<i64>,
+    apart: Option<i64>,
 ) -> Result<()> {
-    tx.prepare_cached(
-        "UPDATE message_parse SET message_pk=?2 WHERE pk=?1 AND message_pk IS NOT ?2",
-    )?
-    .execute(params![statement_pk, message_pk])?;
+    tx.prepare_cached("UPDATE message_parse SET message_pk=?2, apart=?3 WHERE pk=?1")?
+        .execute(params![statement_pk, message_pk, apart])?;
     Ok(())
 }
 
@@ -736,7 +675,10 @@ impl ChangedMessage {
 }
 
 fn order_rank(key: &[u8]) -> (bool, &[u8]) {
-    (crate::encoding::order_time_of(key).is_none(), key)
+    (
+        polylogue_model::session_order::order_time(key).is_none(),
+        key,
+    )
 }
 
 fn touch(existing: &MessageStatement, touched: &mut ChangedNames) {
@@ -904,7 +846,6 @@ fn withdraw(
     touch(existing, touched);
     touch_member(tx, existing, touched)?;
     touched.released_groups.insert(existing.stored.group);
-    touched.withdrawn_members.extend(existing.message_pk);
     parses::release_text_keys(touched, &existing.text_keys)?;
     tx.prepare_cached("DELETE FROM message_parse WHERE pk=?1")?
         .execute([existing.pk])?;
@@ -1515,6 +1456,7 @@ fn stated_in(
     Ok(MessageStatement {
         pk: 0,
         message_pk: own.and_then(|prior| prior.message_pk),
+        apart: own.and_then(|prior| prior.apart),
         input_pk: chain.input_pk,
         input: chain.input.to_owned(),
         chain: chain.chain,
@@ -2098,26 +2040,27 @@ pub(super) struct ConversationRow<'s> {
     pub(super) reduced: ReducedMessage<'s>,
 }
 
-/// A statement as the rows it belongs to are linked to it.
+/// A statement and its link to one of the rows its ID is shown with.
 struct Member {
     pk: i64,
-    message_pk: Option<i64>,
-    retracted: bool,
+    /// Its row and how it stood apart from it before.
+    was: (Option<i64>, Option<i64>),
+    /// Its row now, as an index into [`ResolvedMessage::rows`].
+    row: Option<usize>,
+    /// How it stands apart from that row (`message_parse.apart`).
+    apart: Option<i64>,
 }
 
 /// Everything the statements of one shown message ID give, ready to write.
 pub(in crate::writer) struct ResolvedMessage {
     pub(super) shown: String,
     standing: Vec<Member>,
-    contested: bool,
     rows: Vec<ResolvedRow>,
 }
 
 struct ResolvedRow {
     /// The row is another conversation's own copy of the shown message.
     copy: bool,
-    /// Its statements, as indexes into [`ResolvedMessage::standing`].
-    members: Vec<usize>,
     session: String,
     message: NewMessage,
     /// The statements that supply field groups besides the selected one.
@@ -2132,23 +2075,6 @@ pub(super) struct ShownRows {
     copies: Vec<(i64, String, i64)>,
 }
 
-/// The row a statement belongs to among the rows `produced` for its ID: the
-/// one its conversation shows, or the origin's; none when retracted.
-pub(super) fn membership<T: Clone>(
-    produced: &[(Vec<usize>, T)],
-    i: usize,
-    retracted: bool,
-) -> Option<T> {
-    // A statement an input's newer chain supersedes still belongs to the
-    // origin's row; a retracted one belongs to none.
-    produced
-        .iter()
-        .find(|(members, _)| members.contains(&i))
-        .or(produced.first())
-        .map(|(_, row)| row.clone())
-        .filter(|_| !retracted)
-}
-
 impl<'c> Reducer<'c> {
     /// What the statements of the shown ID `shown` give.
     pub(super) fn resolve(&mut self, shown: &str) -> Result<ResolvedMessage> {
@@ -2158,6 +2084,8 @@ impl<'c> Reducer<'c> {
 
     fn resolve_selected(&mut self, shown: &str, selected: &Selected) -> Result<ResolvedMessage> {
         let mut rows = Vec::with_capacity(1);
+        // Each row's statements, and what its selected one states.
+        let mut states = Vec::with_capacity(1);
         for row in self.conversation_rows(shown, selected)? {
             let ConversationRow {
                 conversation,
@@ -2172,27 +2100,38 @@ impl<'c> Reducer<'c> {
                 .map(|(group, source)| (group.as_str(), source.pk))
                 .collect();
             groups.sort_unstable();
+            states.push((members, &reduced.content.hash));
             rows.push(ResolvedRow {
                 copy: conversation.is_some(),
-                members,
                 session: reduced.session,
                 message,
                 groups,
             });
         }
+        let mut standing = Vec::with_capacity(selected.standing.len());
+        for (i, statement) in selected.standing.iter().enumerate() {
+            // The row its conversation shows, or the origin's: a statement
+            // an input's newer chain supersedes still belongs to that one.
+            // A retracted one belongs to none.
+            let row = (!selected.retracted[i] && !rows.is_empty())
+                .then(|| states.iter().position(|(members, _)| members.contains(&i)))
+                .map(|row| row.unwrap_or(0));
+            let apart = match row {
+                Some(row) if rows[row].session == self.ids.session(&statement.session)? => {
+                    (statement.hash != *states[row].1).then_some(1)
+                }
+                _ => Some(2),
+            };
+            standing.push(Member {
+                pk: statement.pk,
+                was: (statement.message_pk, statement.apart),
+                row,
+                apart,
+            });
+        }
         Ok(ResolvedMessage {
             shown: shown.to_owned(),
-            standing: selected
-                .standing
-                .iter()
-                .zip(&selected.retracted)
-                .map(|(existing, &retracted)| Member {
-                    pk: existing.pk,
-                    message_pk: existing.message_pk,
-                    retracted,
-                })
-                .collect(),
-            contested: !selected.candidates.is_empty(),
+            standing,
             rows,
         })
     }
@@ -2224,7 +2163,8 @@ impl<'c> Reducer<'c> {
         existing: &MessageStatement,
         versions: &SparseVersions<'_>,
     ) -> Result<parses::StoredParse> {
-        self.reads.full_values += 1;
+        #[cfg(any(test, feature = "fixture"))]
+        super::super::counted::VALUES_READ.add(1);
         if !existing.layout.is_complete() {
             return parses::merge_version(
                 self.conn,
@@ -2507,13 +2447,10 @@ impl<'c> Reducer<'c> {
                 };
                 use std::collections::hash_map::Entry;
                 let header = match headers.entry((existing.session.as_str(), source)) {
-                    Entry::Occupied(slot) => {
-                        self.reads.header_hits += 1;
-                        Rc::clone(slot.get())
-                    }
+                    Entry::Occupied(slot) => Rc::clone(slot.get()),
                     Entry::Vacant(slot) => {
                         let (mut message, blocks, sparse) = if existing.layout.is_complete() {
-                            self.reads.header_decodes += 1;
+                            header_decoded();
                             let (message, blocks) = crate::encoding::read_message_fields(
                                 self.reader.bytes(tx, range)?,
                             )?;
@@ -2563,7 +2500,6 @@ impl<'c> Reducer<'c> {
                 let inputs: Vec<_> = candidates.iter().map(Candidate::parse).collect();
                 let ids = std::cell::RefCell::new(&mut self.ids);
                 let reader = std::cell::RefCell::new(&mut self.reader);
-                let reads = &mut self.reads;
                 let known = &mut self.stated_parents;
                 let mut resolved = BTreeMap::new();
                 let mut main_texts = None;
@@ -2621,7 +2557,6 @@ impl<'c> Reducer<'c> {
                         let parents = stated_parents(
                             tx,
                             &mut reader.borrow_mut(),
-                            reads,
                             &mut ids.borrow_mut(),
                             session,
                             id,
@@ -2646,7 +2581,6 @@ impl<'c> Reducer<'c> {
         // Selection already composed a header for multiple statements. A
         // singleton takes the fields its parse prepared with its blocks.
         let (mut message, value) = if let Some(mut value) = self.prepared.take(content) {
-            self.reads.prepared_values += 1;
             let prepared = value.measured.header.take();
             let message = match (header, prepared) {
                 (Some(message), _) => message,
@@ -2662,7 +2596,7 @@ impl<'c> Reducer<'c> {
                     *message
                 }
                 (None, None) => {
-                    self.reads.header_decodes += 1;
+                    header_decoded();
                     let (message, count) = crate::encoding::read_message_fields(
                         self.reader.bytes(tx, content.stored)?,
                     )?;
@@ -2875,9 +2809,9 @@ impl CompositionWork<'_, '_> {
             }
             let pks: Vec<i64> = added.iter().map(|(pk, _)| *pk).collect();
             match self.joins_shown(&id, &pks)? {
-                Some((message_pk, session_pk, key)) => {
+                Some((shown, session_pk, key)) => {
                     for pk in pks {
-                        set_membership(self.context.tx, pk, Some(message_pk))?;
+                        set_membership(self.context.tx, pk, shown.message_pk, shown.apart)?;
                     }
                     self.context.changes.repeated_message(session_pk, key);
                 }
@@ -2892,13 +2826,13 @@ impl CompositionWork<'_, '_> {
         Ok(())
     }
 
-    /// The shown message the statements `pks` of `id` join, if they change
-    /// no row: its key, its session's and its place there.
+    /// The shown statement the statements `pks` of `id` join, if they change
+    /// no row, with its session's key and its place there.
     fn joins_shown(
         &mut self,
         id: &str,
         pks: &[i64],
-    ) -> Result<Option<(i64, i64, crate::summary::Key)>> {
+    ) -> Result<Option<(MessageStatement, i64, crate::summary::Key)>> {
         let tx = self.context.tx;
         let Some((message_pk, copy_of, shown, order, session_pk)) = tx
             .prepare_cached(SHOWN_ROW)?
@@ -2981,7 +2915,7 @@ impl CompositionWork<'_, '_> {
             }
         }
         let key = crate::summary::Key::message(&order, id);
-        Ok(Some((message_pk, session_pk, key)))
+        Ok(Some((main, session_pk, key)))
     }
 
     /// Compose the projections of one shown ID from its statements at the
@@ -3039,23 +2973,17 @@ impl CompositionWork<'_, '_> {
         let ResolvedMessage {
             shown,
             standing,
-            contested,
             rows,
         } = resolved;
         if standing.is_empty() && row.is_none() && copies.is_empty() {
             return Ok(Vec::new());
         }
-        if row.is_none() && contested {
-            self.counts.inserted_messages += 1;
-        } else {
-            self.counts.composed_messages += 1;
-        }
+        self.composed += 1;
         let mut sessions = Vec::new();
-        let mut produced: Vec<(Vec<usize>, i64)> = Vec::new();
+        let mut produced: Vec<i64> = Vec::with_capacity(rows.len());
         for resolved in rows {
             let ResolvedRow {
                 copy,
-                members,
                 session,
                 mut message,
                 groups,
@@ -3077,7 +3005,8 @@ impl CompositionWork<'_, '_> {
                 && existing.is_none()
                 && copies.is_empty()
                 && standing.len() == 1
-                && standing[0].message_pk.is_none()
+                && standing[0].was.0.is_none()
+                && standing[0].apart.is_none()
             {
                 // A single statement has no exceptional supplying statements. The paged
                 // insert links it by statement_pk and pairs its calls.
@@ -3092,11 +3021,10 @@ impl CompositionWork<'_, '_> {
                 .execute(params![pk, copy_of])?
                 > 0
             {
-                self.counts.written_messages += 1;
+                self.written += 1;
             }
-            produced.push((members, pk));
+            produced.push(pk);
         }
-        let kept: Vec<i64> = produced.iter().map(|(_, pk)| *pk).collect();
         let ours: Vec<(i64, i64, String)> = row
             .map(|(pk, session_pk)| (pk, session_pk, shown))
             .into_iter()
@@ -3107,7 +3035,7 @@ impl CompositionWork<'_, '_> {
             )
             .collect();
         for (pk, session_pk, id) in &ours {
-            if !kept.contains(pk) {
+            if !produced.contains(pk) {
                 // The session that showed it is settled again: a conversation
                 // shown only by its own copy ends with it.
                 if let Some(session) = tx
@@ -3118,13 +3046,13 @@ impl CompositionWork<'_, '_> {
                     sessions.push(session);
                 }
                 self.remove_message(*pk, *session_pk, id)?;
-                self.counts.written_messages += 1;
+                self.written += 1;
             }
         }
-        for (i, existing) in standing.iter().enumerate() {
-            let membership = membership(&produced, i, existing.retracted);
-            if let Some(old) = existing.message_pk
-                && Some(old) != membership
+        for member in &standing {
+            let now = (member.row.map(|row| produced[row]), member.apart);
+            if let Some(old) = member.was.0
+                && Some(old) != now.0
                 && !ours.iter().any(|(pk, ..)| *pk == old)
                 && let Some((old_id, session_pk)) = tx
                     .prepare_cached("SELECT id,session_pk FROM message WHERE pk=?1")?
@@ -3134,8 +3062,8 @@ impl CompositionWork<'_, '_> {
                 self.displaced.push(old_id);
                 self.context.changes.whole_session(session_pk);
             }
-            if existing.message_pk != membership {
-                set_membership(tx, existing.pk, membership)?;
+            if member.was != now {
+                set_membership(tx, member.pk, now.0, now.1)?;
             }
         }
         Ok(sessions)
@@ -3153,7 +3081,7 @@ impl CompositionWork<'_, '_> {
                 ids: &mut self.reducer.ids,
             },
         )?;
-        self.counts.written_messages += fresh.len() as u64;
+        self.written += fresh.len() as u64;
         fresh.clear();
         Ok(())
     }
@@ -3224,7 +3152,7 @@ impl CompositionWork<'_, '_> {
             }
             written = true;
         }
-        self.counts.written_messages += u64::from(written);
+        self.written += u64::from(written);
         Ok(pk)
     }
 

@@ -6,6 +6,7 @@
 pub(crate) mod pages;
 
 use super::*;
+use crate::places::attribution as places;
 use polylogue_model::{
     CallOutcome, LINK_KIND_NAMES, LINK_REASON_NAMES, Reference, query_objects::RunOutcome,
 };
@@ -337,9 +338,6 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         c.measure_bound("since", &t);
     }
-    let window = units::spec(x.unit)
-        .since
-        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, true, &x.scope.a) {
         if x.unit != Unit::ToolCalls {
             return Ok(c.time_test(
@@ -397,10 +395,8 @@ pub(crate) fn since(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             )
         });
     }
-    Ok(x.scope
-        .a
-        .expand(window)
-        .replace("{v}", &t.start_ms().to_string()))
+    let at = main_time(c, x)?;
+    Ok(format!("{at} >= {}", t.start_ms()))
 }
 
 pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
@@ -408,9 +404,6 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
     if x.cx.answer().is_some() && x.unit == Unit::Sessions {
         c.measure_bound("until", &t);
     }
-    let window = units::spec(x.unit)
-        .until
-        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))?;
     if let Some(stored) = fields::time_window(x.unit, false, &x.scope.a) {
         return Ok(c.time_test(
             &stored,
@@ -421,8 +414,22 @@ pub(crate) fn until(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String
             x.cx.requires_match(),
         ));
     }
-    let bound = time::ceil_ms(t.until_bound());
-    Ok(x.scope.a.expand(window).replace("{v}", &bound.to_string()))
+    let at = main_time(c, x)?;
+    Ok(format!("{at} < {}", time::ceil_ms(t.until_bound())))
+}
+
+/// The unit's main time, which `since:` and `until:` compare.
+fn main_time(c: &Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    polylogue_query::units::spec(x.unit)
+        .main_time
+        .and_then(|name| declared(x, name))
+        .ok_or_else(|| c.unknown_field(x.name, x.unit, x.span))
+}
+
+/// The value the row's unit declares for `field`.
+fn declared(x: &Call<'_, '_, '_>, field: &str) -> Option<String> {
+    let id = fields::lookup(x.unit, field)?;
+    fields::rule(id).expr(&x.scope.a, 0)
 }
 
 impl Compiler<'_> {
@@ -534,29 +541,125 @@ pub(crate) fn changes_after(
     ))
 }
 
+/// `repo:`: a repository the session recorded or worked in, or the call
+/// worked on.
 pub(crate) fn repo(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    placed(c, x, "repo", "recorded")
+}
+
+/// `project:`: a project the session worked in, or the call worked on.
+pub(crate) fn project(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    placed(c, x, "project", "worked")
+}
+
+/// A condition on what sessions or tool calls worked on. It is unknown
+/// where nothing says what a directory was, so neither it nor its NOT
+/// matches there.
+fn placed(
+    c: &mut Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    of: &'static str,
+    population: &str,
+) -> Result<String, QueryError> {
+    let a = &x.scope.a;
     let s = x.s();
-    if let Some(presence) = x.presence(|| format!("({s}.repo IS NULL AND {s}.repo_root IS NULL)")) {
+    let of_sessions = x.unit == Unit::Sessions;
+    let known = format!(
+        "{s}.pk IN (SELECT pk FROM ({}))",
+        places::sessions_and(of, population)
+    );
+    if let Some(presence) = x.presence(|| {
+        if of_sessions {
+            format!("NOT {known}")
+        } else {
+            format!("({} IS NULL)", places::call(&a.t, &a.m, s, of))
+        }
+    }) {
         return Ok(presence);
     }
     let mut parts = vec![];
-    for v in x.values() {
-        let v = v.to_lowercase().trim_end_matches('/').to_owned();
-        if v == "here" {
+    for (of, value) in place_values(c, x, of)? {
+        if value == "here" {
             parts.push(here(c, x, false)?);
             continue;
         }
-        let p = c.text_param(&v);
-        let tail = c.text_param(&format!("%/{}", like_escape(&v)));
-        let tail_git = c.text_param(&format!("%/{}.git", like_escape(&v)));
-        parts.push(format!(
-            "CASE WHEN {s}.repo IS NOT NULL OR {s}.repo_root IS NOT NULL THEN \
-             (COALESCE(pl_lower(rtrim({s}.repo, '/')) = {p} OR pl_lower(rtrim({s}.repo, '/')) LIKE {tail} ESCAPE '\\' \
-             OR pl_lower({s}.repo) LIKE {tail_git} ESCAPE '\\', 0) OR COALESCE({s}.repo_root = {p}, 0)) END"
-        ));
+        let p = c.text_param(&value);
+        let sessions =
+            |population| format!("{s}.pk IN ({})", places::sessions_named(of, population, &p));
+        // At the top of a selection unknown and false are both left out, so
+        // the sessions named are enough, and can drive the read.
+        parts.push(match (of_sessions, x.cx.is_answer()) {
+            (true, true) => sessions(population),
+            (true, false) => format!(
+                "CASE WHEN {} THEN 1 WHEN {known} THEN 0 END",
+                sessions(population)
+            ),
+            (false, answer) => {
+                let named = places::call_named(&a.t, &a.m, s, of, &p);
+                if answer {
+                    format!("({} AND {named})", sessions("named"))
+                } else {
+                    named
+                }
+            }
+        });
     }
-    // Ordinary repository names remain unknown without repository metadata.
-    // `here` also has indexed working-directory evidence and stands on its own.
+    any_of(x, parts)
+}
+
+/// The values of a condition on places, each with what it names. `here` is
+/// the caller's repository, or without one the directories it is in;
+/// `repo:here` on sessions stays `here`, which their recorded directories
+/// answer too.
+fn place_values(
+    c: &Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+    of: &'static str,
+) -> Result<Vec<(&'static str, String)>, QueryError> {
+    let mut values = Vec::new();
+    for value in x.values() {
+        if !value.eq_ignore_ascii_case("here") {
+            let path = value.starts_with('/');
+            values.push((of, if path { value } else { value.to_lowercase() }));
+        } else if of == "repo" && x.unit == Unit::Sessions {
+            values.push((of, "here".into()));
+        } else {
+            let scope = here_scope(c, x)?;
+            if scope.repositories.is_empty() {
+                values.extend(scope.paths.into_iter().map(|path| ("project", path)));
+            } else {
+                values.extend(scope.repositories.into_iter().map(|key| ("key", key)));
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// `worked_in:`: the project a model response worked on.
+pub(crate) fn worked_in(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let (m, s) = (&x.scope.a.m, x.s());
+    if let Some(presence) = x.presence(|| format!("({} IS NULL)", places::response(m, s))) {
+        return Ok(presence);
+    }
+    let mut parts = vec![];
+    for (of, value) in place_values(c, x, "project")? {
+        let p = c.text_param(&value);
+        parts.push(places::response_named(m, s, of, &p));
+    }
+    any_of(x, parts)
+}
+
+/// `started_in:`: the project the session's tree started in.
+pub(crate) fn started_in(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let s = x.s();
+    if let Some(presence) = x.presence(|| format!("({} IS NULL)", places::started_in(s))) {
+        return Ok(presence);
+    }
+    let mut parts = vec![];
+    for (of, value) in place_values(c, x, "project")? {
+        let p = c.text_param(&value);
+        parts.push(places::started_in_named(s, of, &p));
+    }
     any_of(x, parts)
 }
 
@@ -800,23 +903,11 @@ pub(crate) fn tool_call_outcome(
     }
 }
 
-pub(crate) fn project(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    tag_with_prefix(c, x, "project:")
-}
-
 pub(crate) fn tag(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    tag_with_prefix(c, x, "")
-}
-
-fn tag_with_prefix(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-    prefix: &str,
-) -> Result<String, QueryError> {
     let s = x.s();
     let mut parts = vec![];
     for v in x.values() {
-        let p = c.text_param(&format!("{prefix}{v}").to_lowercase());
+        let p = c.text_param(&v.to_lowercase());
         parts.push(format!(
             "EXISTS (SELECT 1 FROM authored.annotation tn JOIN authored.annotation_link tt ON tt.annotation = tn.id AND tt.role = 'about' \
              WHERE tn.kind = 'tag' AND tt.ref = 'session:' || {s}.id AND {} \
@@ -1085,36 +1176,10 @@ pub(crate) fn adjacent_call(
     })
 }
 
-/// A field naming a session by ID or unique prefix in a column of the row.
-fn session_id_in(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-    column: &str,
-) -> Result<String, QueryError> {
-    let column = x.scope.a.expand(column);
-    Ok(c.session_reference(&column, "id", &x.value()?, false))
-}
-
-pub(crate) fn live_session(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-) -> Result<String, QueryError> {
-    session_id_in(c, x, "{s}.id")
-}
-
-pub(crate) fn link_parent(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}.parent_id")
-}
-
-pub(crate) fn link_child(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}c.id")
-}
-
-pub(crate) fn recipient(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    session_id_in(c, x, "{r}.recipient_id")
+/// The session the field's declared value names.
+pub(crate) fn session_id(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
+    let id = declared(x, x.name).expect("a session reference declares its value");
+    Ok(c.session_reference(&id, "id", &x.value()?, false))
 }
 
 /// A note about the reference; a bare session ID is a `session:` reference.
@@ -1332,17 +1397,24 @@ pub(crate) fn request(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
     }
     any_of(x, clauses)
 }
+fn here_scope(
+    c: &Compiler<'_>,
+    x: &Call<'_, '_, '_>,
+) -> Result<polylogue_model::query_objects::HereScope, QueryError> {
+    c.opts.here.clone().ok_or_else(|| QueryError::Invalid {
+        message: "here names the caller's repository, and this caller has no working directory"
+            .into(),
+        position: x.span.start,
+    })
+}
+
 /// Repository scope is captured from the caller when execution starts.
 pub(crate) fn here(
     c: &mut Compiler<'_>,
     x: &Call<'_, '_, '_>,
     cwd_only: bool,
 ) -> Result<String, QueryError> {
-    let scope = c.opts.here.clone().ok_or_else(|| QueryError::Invalid {
-        message: "here names the caller's repository, and this caller has no working directory"
-            .into(),
-        position: x.span.start,
-    })?;
+    let scope = here_scope(c, x)?;
     let mut parts = Vec::new();
     for path in scope.paths {
         let range = c.directory_range("session_directory.cwd", &path);
@@ -1352,9 +1424,13 @@ pub(crate) fn here(
         ));
     }
     if !cwd_only {
-        for root in scope.repo_roots {
-            let p = c.text_param(&root);
-            parts.push(format!("coalesce({}.repo_root={p},0)", x.s()));
+        for key in scope.repositories {
+            let p = c.text_param(&key);
+            parts.push(format!(
+                "{}.pk IN ({})",
+                x.s(),
+                places::sessions_named("key", "recorded", &p)
+            ));
         }
     }
     any_of(x, parts)

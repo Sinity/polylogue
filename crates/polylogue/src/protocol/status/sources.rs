@@ -12,7 +12,7 @@ pub struct SourceCoverage {
     /// Whether this daemon is configured to look at live sources.
     pub watching: bool,
     pub walks: SourceWalks,
-    /// No Drive token has been installed. Presence alone does not validate it.
+    /// Drive was collected before and its token is gone.
     pub drive_authorization_needed: bool,
     pub drive_revisions: DriveRevisions,
 }

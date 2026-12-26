@@ -13,10 +13,7 @@ fn completed_history_acknowledges_one_committed_record() {
     );
     let completed = outcome(&expected, 3);
     let sender = archive.writer.sender();
-    let pause = sender.pause_user_dispatch_for_test(
-        expected.id.as_str(),
-        crate::writer::DispatchStage::BeforeParentCheck,
-    );
+    let pause = crate::fault::pause("write.user_queued", expected.id.as_str());
     let slot = sender.archive().reserve_history().unwrap();
     let limit = crate::read::limit::ReadLimit::without_deadline(Default::default());
     let recorded = std::thread::scope(|scope| {
@@ -28,7 +25,7 @@ fn completed_history_acknowledges_one_committed_record() {
             reply
                 .send(
                     writer_limit
-                        .scope(|| slot.record(Some(write_object), write_run, write_outcome)),
+                        .scope(|| slot.record(vec![write_object], write_run, write_outcome)),
                 )
                 .unwrap();
         });
@@ -96,7 +93,7 @@ fn conflicting_history_rolls_back_its_question_and_run() {
             .archive()
             .reserve_history()
             .unwrap()
-            .record(Some(object.clone()), expected.clone(), completed)
+            .record(vec![object.clone()], expected.clone(), completed)
             .is_err()
     );
     let report = archive.writer.flush_rows().unwrap();

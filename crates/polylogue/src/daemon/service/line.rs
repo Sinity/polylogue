@@ -1432,7 +1432,7 @@ fn rows_page<'daemon>(
     let d = call.daemon;
     // Every missing item ends by itself, so waiting for rows always can.
     let missing = d.missing(&reader)?;
-    let current = !polylogue_model::missing::degrades(&missing);
+    let current = missing.is_empty();
     crate::daemon::query::with_ranking(
         &reader,
         &d.warm,
@@ -1515,11 +1515,10 @@ fn rows_page<'daemon>(
                     _ => None,
                 };
                 let count = answer.value.count();
-                let exact = answer.value.count_exact().unwrap_or_else(|| {
-                    count.is_some()
-                        && current
-                        && answer.outcome != crate::daemon::query::Outcome::Incomplete
-                });
+                let exact = answer
+                    .value
+                    .count_exact()
+                    .unwrap_or_else(|| count.is_some() && current && !answer.value.is_incomplete());
                 answer.value.set_count_exact(count.map(|_| exact));
                 Ok(polylogue_reading::execution::InvocationResult {
                     value: (

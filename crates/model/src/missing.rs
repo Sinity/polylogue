@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 /// the log and the stage record spell them.
 pub mod stages {
     pub const PARSING: &str = "parsing stored files";
+    pub const PARSING_HOOKS: &str = "parsing hook event files";
     pub const SESSION_DETAILS: &str = "computing titles and counts";
     pub const SEARCH: &str = "filling search";
     pub const LIVE_STATES: &str = "replaying live session states";
-    pub const CAPTURE_FACTS: &str = "refilling repository names and file order";
+    pub const PLACES: &str = "computing directories and repositories";
+    pub const CAPTURE_FACTS: &str = "refilling file order and counts";
     pub const CHECKING: &str = "checking watched folders";
     pub const IMPORT: &str = "importing";
     pub const OPENING: &str = "opening";
@@ -31,16 +33,17 @@ stored_names! {
         FilesReadAgain => "files_read_again",
         /// Stored files that grew; the new part is not read yet.
         NewLinesNotRead => "new_lines_not_read",
-        /// The file counts are the ones stored before the restart; the
-        /// first count of this run is not in yet. A note, never a degraded
-        /// reply.
-        CountFromPreviousRun => "count_from_previous_run",
+        /// The index is still taking in which files are stored, so files
+        /// not parsed yet can be left out of this list.
+        FilesBeingCounted => "files_being_counted",
         /// Titles and message counts not computed yet.
         SessionDetails => "session_details",
         /// Texts not in the search index yet.
         SearchText => "search_text",
         /// Live session states being replayed after an upgrade.
         LiveStates => "live_states",
+        /// Directories and repositories being computed again after an upgrade.
+        Places => "places",
         /// The index started empty (a new archive, or a version whose
         /// base or parse tables changed) and is being filled from the
         /// stored files, newest first. It stands in a reply for the
@@ -62,6 +65,9 @@ pub struct Missing {
     /// `count` stopped at its bound: there are at least this many.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_least: bool,
+    /// It is due only for new lines of sessions computed before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_new_lines: bool,
     /// Seconds until the stage that ends it finishes, soonest and latest;
     /// equal for a steady rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,12 +81,19 @@ pub struct Missing {
 }
 
 impl Missing {
+    /// Whether a reply may lack something for it. New lines of a session
+    /// read before only make the reply as old as its read position says.
+    pub fn leaves_gap(&self) -> bool {
+        self.kind != MissingKind::NewLinesNotRead && !self.only_new_lines
+    }
+
     pub fn new(kind: MissingKind) -> Self {
         Self {
             kind,
             origin: None,
             count: None,
             at_least: false,
+            only_new_lines: false,
             left_seconds: None,
             reached: None,
         }
@@ -104,22 +117,23 @@ impl Missing {
         }
     }
 
-    /// A note beside a complete reply, never a degraded one.
-    pub fn is_note(&self) -> bool {
-        self.kind == MissingKind::CountFromPreviousRun
-    }
-
     /// The stage whose time left this item takes.
-    pub fn stage(&self) -> Option<&'static str> {
+    pub fn stage(&self) -> &'static str {
         use MissingKind::*;
-        Some(match self.kind {
+        match self.kind {
             FoldersBeingChecked => stages::CHECKING,
+            FilesNotRead | FilesReadAgain | NewLinesNotRead
+                if self.origin.as_deref() == Some("hook-spool") =>
+            {
+                stages::PARSING_HOOKS
+            }
             FilesNotRead | FilesReadAgain | NewLinesNotRead | IndexBuilding => stages::PARSING,
             SessionDetails => stages::SESSION_DETAILS,
             SearchText => stages::SEARCH,
             LiveStates => stages::LIVE_STATES,
-            CountFromPreviousRun => return None,
-        })
+            Places => stages::PLACES,
+            FilesBeingCounted => stages::CAPTURE_FACTS,
+        }
     }
 
     /// The one wording a person reads.
@@ -129,7 +143,9 @@ impl Missing {
         let files = || files_of(self.origin.as_deref(), n);
         let left = self.left();
         let many = |one: &str, more: &str| {
-            if self.at_least {
+            if self.count.is_none() {
+                more.to_owned()
+            } else if self.at_least {
                 format!("more than {} {more}", thousands(n))
             } else if n == 1 {
                 format!("1 {one}")
@@ -164,7 +180,9 @@ impl Missing {
                     format!("{they} being parsed{left}")
                 }
             ),
-            CountFromPreviousRun => "the file counts are from before the restart; this run's count is still being made".to_owned(),
+            FilesBeingCounted => format!(
+                "stored files are still being counted; more files than this reply names can be waiting to be parsed{left}"
+            ),
             SessionDetails => format!(
                 "titles and message counts of {} are still being computed{left}",
                 many("session", "sessions")
@@ -174,6 +192,7 @@ impl Missing {
                 many("text", "texts")
             ),
             LiveStates => "live session states are being replayed after the upgrade; a running session can show as finished for a few seconds".to_owned(),
+            Places => "directories and repositories are being computed again after the upgrade; a query by one can miss sessions".to_owned(),
             IndexBuilding => {
                 let mut said = Vec::new();
                 if self.count.is_some() {
@@ -219,17 +238,12 @@ pub fn is_side_file_origin(origin: &str) -> bool {
     matches!(origin, "tool-context" | "tool-database" | "export-file")
 }
 
-/// Whether a reply with these items is degraded: some item is not a note.
-pub fn degrades(missing: &[Missing]) -> bool {
-    missing.iter().any(|item| !item.is_note())
-}
-
 /// `missing` as a reply carries it: the stored files not parsed yet, or
 /// whose new lines are not, become one item of each kind whatever their
 /// origins, and while the index is being filled from empty (`filling`,
 /// with the activity time its walk has reached) one
-/// [`MissingKind::IndexBuilding`] item stands for both, there even before
-/// this run has counted the files. Each folded item takes the latest time left of
+/// [`MissingKind::IndexBuilding`] item stands for both, there even while
+/// the files are being counted. Each folded item takes the latest time left of
 /// those it stands for, soonest and latest bound apart. `status` keeps the
 /// items by origin.
 pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) -> Vec<Missing> {
@@ -238,6 +252,7 @@ pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) 
     for item in missing {
         let kind = match item.kind {
             FilesNotRead | NewLinesNotRead if filling.is_some() => IndexBuilding,
+            FilesBeingCounted if filling.is_some() => continue,
             kind @ (FilesNotRead | NewLinesNotRead) => kind,
             _ => {
                 out.push(item);
@@ -274,13 +289,14 @@ pub fn folded(missing: Vec<Missing>, filling: Option<Option<crate::Timestamp>>) 
     out
 }
 
-/// The sentences of the items that degrade a reply, and of its notes.
-pub fn sentences(missing: &[Missing]) -> (Vec<String>, Vec<String>) {
-    let (notes, gaps): (Vec<&Missing>, Vec<&Missing>) = missing.iter().partition(|m| m.is_note());
-    (
-        gaps.into_iter().map(Missing::sentence).collect(),
-        notes.into_iter().map(Missing::sentence).collect(),
-    )
+/// Whether a reply missing these may lack something.
+pub fn gaps(missing: &[Missing]) -> bool {
+    missing.iter().any(Missing::leaves_gap)
+}
+
+/// The sentence of each item.
+pub fn sentences(missing: &[Missing]) -> Vec<String> {
+    missing.iter().map(Missing::sentence).collect()
 }
 
 /// Time left in words: `about 26 min left`, `20 to 45 min left`, `about 1 h

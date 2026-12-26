@@ -20,7 +20,6 @@ use crate::helpers::ConnExt;
 use polylogue_model::{Session, SessionKind, Timestamp};
 use rusqlite::types::Value;
 use rusqlite::{Connection, params};
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What the rows of one table of chain rows are.
@@ -43,8 +42,8 @@ pub(crate) enum StatementKind {
     /// That one session begins with a copy of another's messages; the item
     /// is the child.
     CopiedPrefix,
-    /// Which repository a directory is; the item is the directory.
-    RepositoryLookup,
+    /// What a directory was at a time; the item is the directory.
+    Directory,
     /// Part of another statement, read where that statement is read.
     PartOf,
     /// Stated by a chain and read as stated: nothing shown is composed
@@ -169,8 +168,8 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "repository",
-        StatementKind::RepositoryLookup,
+        "directory_statement",
+        StatementKind::Directory,
         &[],
         Some("t.path"),
         true,
@@ -201,26 +200,34 @@ pub(crate) const TABLES: &[ChainTable] = &[
         true,
     ),
     statements(
-        "field_shape_parse",
-        // The wire shapes a chain's records had, kept by parser version.
+        "unexpected_field",
+        // What the chain's records held that their parser does not declare.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
     ),
     statements(
-        "field_shape_occurrence",
-        // One parsed part's wire shapes.
+        "held_field",
+        // Which declared fields the chain's records held.
         ReadAsStated,
         &[],
         None,
-        false,
+        true,
     ),
     projection("session_link"),
     projection("document"),
     statements(
         "parse_state",
         // How far the chain is parsed.
+        Computed,
+        &[],
+        None,
+        false,
+    ),
+    statements(
+        "parser_checkpoint",
+        // What the chain's parser carries there.
         Computed,
         &[],
         None,
@@ -350,23 +357,23 @@ impl ReplacedChain {
         compared: Option<Restated>,
         touched: &mut ChangedNames,
     ) -> Result<()> {
-        // Each reset inventories the rows it replaces, including statements
-        // and text written since an earlier reset in this unit. The final
-        // ownership comparison still starts from the first reset.
+        // Only a parse's first part starts it again, and a unit holds one
+        // parse of a chain. A second start would lose the owners the first
+        // one read.
+        if touched.replaced.contains_key(&(input_pk, chain)) {
+            return Err(crate::StoreError::internal(
+                "a chain's parse starts twice in one unit",
+            ));
+        }
         let rows = match compared {
             Some(rows) => rows,
             None => Restated::of(tx, input_pk, chain)?,
         };
         Scope::ReplacedChain(input_pk, chain).affect(tx, changes, touched)?;
-        match touched.replaced.entry((input_pk, chain)) {
-            Entry::Occupied(mut prior) => prior.get_mut().rows = rows,
-            Entry::Vacant(entry) => {
-                entry.insert(Self {
-                    rows,
-                    owners: Owners::read(tx, input_pk, chain)?,
-                });
-            }
-        }
+        let owners = Owners::read(tx, input_pk, chain)?;
+        touched
+            .replaced
+            .insert((input_pk, chain), Self { rows, owners });
         Ok(())
     }
 
@@ -746,11 +753,9 @@ impl Scope {
                         }
                     }
                 }
-                StatementKind::RepositoryLookup => {
+                StatementKind::Directory => {
                     for (path, _) in items()? {
-                        if let Some(path) = text(path) {
-                            crate::repo_lookup::mark_sessions_under(tx, &path)?;
-                        }
+                        touched.directories.extend(text(path));
                     }
                 }
                 PartOf | ReadAsStated | Computed => {}
@@ -829,9 +834,18 @@ mod tests {
             "occurrences withdrawn by their copy declaration",
         ),
         ("document_block", "a shown document's blocks"),
+        ("session_tokens", "`input` counts input tokens"),
         (
             "side_file",
             "a file beside an origin's sessions, by the input observed at its path",
+        ),
+        (
+            "stored_chain",
+            "how far each archived chain is parsed, beside parse_state",
+        ),
+        (
+            "chain_total",
+            "how many chains are alike: its column chains is a count",
         ),
         (
             "catch_up_order",

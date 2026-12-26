@@ -162,13 +162,10 @@ fn restore_checks_the_kind_of_a_base_that_arrives_after_its_revision() {
     let current = reads
         .reader()
         .unwrap()
-        .annotation_family_state(&RevisionReference {
-            root: "base".into(),
-            revision: None,
-        })
+        .annotation_family_heads("base")
         .unwrap()
         .unwrap();
-    assert_eq!(current.heads, vec![r("annotation:base@child")]);
+    assert_eq!(current, ["child"]);
 }
 
 #[test]
@@ -280,13 +277,10 @@ fn restore_refuses_the_link_that_would_close_a_revision_cycle() {
     let current = reads
         .reader()
         .unwrap()
-        .annotation_family_state(&RevisionReference {
-            root: "first".into(),
-            revision: None,
-        })
+        .annotation_family_heads("first")
         .unwrap()
         .unwrap();
-    assert_eq!(current.heads, vec![r("annotation:first@middle")]);
+    assert_eq!(current, ["middle"]);
 }
 #[test]
 fn restoring_a_withdrawal_brings_back_a_merge_base_in_another_family() {
@@ -310,18 +304,13 @@ fn restoring_a_withdrawal_brings_back_a_merge_base_in_another_family() {
         writer.restore_annotation(fact, None).unwrap();
     }
     let reads = fixture.reads().unwrap();
-    let right = RevisionReference {
-        root: "right".into(),
-        revision: None,
-    };
     let heads = || {
         reads
             .reader()
             .unwrap()
-            .annotation_family_state(&right)
+            .annotation_family_heads("right")
             .unwrap()
             .unwrap()
-            .heads
     };
     assert!(heads().is_empty());
 
@@ -332,7 +321,7 @@ fn restoring_a_withdrawal_brings_back_a_merge_base_in_another_family() {
         &[(LinkRole::Withdraws, "annotation:left@merge")],
     );
     writer.restore_annotation(withdrawal, None).unwrap();
-    assert_eq!(heads(), vec![r("annotation:right@right")]);
+    assert_eq!(heads(), ["right"]);
 
     let reinstatement = annotation(
         "reinstate",
@@ -598,8 +587,8 @@ fn recorded_revisions_keep_their_base_kind_and_family() {
     apply(&conn, &[early], 3).unwrap();
     apply(&conn, &[same], 4).unwrap();
     assert_eq!(
-        current_revisions::stored_heads(&conn, Entity::Annotation, "base").unwrap(),
-        vec![r("annotation:base@next")]
+        head_ids(&conn, Entity::Annotation, "base").unwrap(),
+        ["next"]
     );
 }
 

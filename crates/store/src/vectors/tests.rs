@@ -433,7 +433,7 @@ fn pl_similarity_answers_only_inside_its_query() {
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let similarity = std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap());
     let sql = "SELECT hex(hash) AS h, pl_similarity(hash) AS s FROM text ORDER BY hash";
-    let rows = reader.with_similarity(similarity, || reader.query(sql, &[]).unwrap());
+    let rows = reader.with_similarity(Some(similarity), || reader.query(sql, &[]).unwrap());
     assert!(
         (rows[0]["s"].as_f64().unwrap() - 1.0).abs() < 0.01,
         "{rows:?}"
@@ -750,12 +750,12 @@ fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> Writer
 fn ranked_ids(f: &WriterArchive, text: &str, similarity: &Arc<Similarity>) -> Vec<String> {
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let program = crate::query::compile(text, &ranked_options()).unwrap();
+    let mut program = crate::query::compile(text, &ranked_options()).unwrap();
     assert!(program.near.is_some(), "{text}");
-    let near = |_: &str| Ok(Arc::clone(similarity));
+    program.similarity = Some(Arc::clone(similarity));
     let mut ids = Vec::new();
     reader
-        .visit_query_values(&program, Some(&near), |row| {
+        .visit_query_values(&program, |row| {
             ids.push(row["id"].as_str().unwrap().to_owned());
             Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))
         })
@@ -1077,8 +1077,8 @@ fn ranked_pages(
     let reader = pool.reader().unwrap();
     let mut options = ranked_options();
     options.page_size = Some(50);
-    let program = crate::query::compile(text, &options).unwrap();
-    let near = |_: &str| Ok(Arc::clone(similarity));
+    let mut program = crate::query::compile(text, &options).unwrap();
+    program.similarity = Some(Arc::clone(similarity));
     let ids = |page: &crate::query::execute::QueryPage| -> Vec<String> {
         page.rows
             .iter()
@@ -1092,7 +1092,7 @@ fn ranked_pages(
             .collect()
     };
     let (pages, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
-        reader.with_query_context(&program, Some(&near), || {
+        reader.with_query_context(&program, || {
             let first = reader.query_page(&program, None)?;
             let last = first.rows.last().unwrap();
             let after: Vec<serde_json::Value> = program
@@ -1283,7 +1283,7 @@ fn paged(
     crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
     let mut options = ranked_options();
     options.page_size = Some(7);
-    let program = crate::query::compile(text, &options).unwrap();
+    let mut program = crate::query::compile(text, &options).unwrap();
     let mut rows = Vec::new();
     let mut after: Option<Vec<serde_json::Value>> = None;
     let mut driven = None;
@@ -1301,9 +1301,9 @@ fn paged(
                 loaded
             }
         };
-        let near = |_: &str| Ok(Arc::clone(&similarity));
+        program.similarity = Some(Arc::clone(&similarity));
         let page = reader
-            .with_query_context(&program, Some(&near), || {
+            .with_query_context(&program, || {
                 reader.query_page_at(&program, after.as_deref(), Some(rows.len() as u64))
             })
             .unwrap();
@@ -1341,16 +1341,14 @@ fn backwards(
     let reader = pool.reader().unwrap();
     let mut options = ranked_options();
     options.page_size = Some(7);
-    let program = crate::query::compile(text, &options).unwrap();
+    let mut program = crate::query::compile(text, &options).unwrap();
     let mut rows: Vec<String> = Vec::new();
     let mut before = end;
     loop {
         let similarity = loaded_similarity(f, &[1.0, 0.0]);
-        let near = |_: &str| Ok(Arc::clone(&similarity));
+        program.similarity = Some(similarity);
         let page = reader
-            .with_query_context(&program, Some(&near), || {
-                reader.query_page_before(&program, &before)
-            })
+            .with_query_context(&program, || reader.query_page_before(&program, &before))
             .unwrap();
         let mut names: Vec<String> = page.rows.iter().map(row_name).collect();
         names.append(&mut rows);
@@ -1522,9 +1520,8 @@ fn counting_a_ranked_selection_scores_nothing() {
 #[test]
 fn records_scored_on_several_threads_are_each_scored_once() {
     let records = 300_000_i64;
-    let mut loading = super::search::LoadedVectors::empty(&Space::default())
-        .extended(1)
-        .unwrap();
+    use super::search::{LoadedVectors, Records, record_of};
+    let mut bytes = Vec::new();
     // One vector points along the query; the others stand across it.
     let nearest = 212_345;
     for id in 1..=records {
@@ -1533,9 +1530,18 @@ fn records_scored_on_several_threads_are_each_scored_once() {
         } else {
             [0.0, 1.0]
         };
-        loading.push(id, &id.to_be_bytes(), &values).unwrap();
+        bytes.extend(record_of(id, &id.to_be_bytes(), &values).unwrap());
     }
-    let similarity = Arc::new(loading.finish()).similarity(&[1.0, 0.0]).unwrap();
+    let loaded = LoadedVectors::new(
+        &Space::default(),
+        1,
+        2,
+        Records::Memory(bytes),
+        records as usize,
+        None,
+    )
+    .unwrap();
+    let similarity = Arc::new(loaded).similarity(&[1.0, 0.0]).unwrap();
     let left = std::cell::Cell::new(1);
     let stopped = similarity.best_texts(1, &|| match left.replace(left.get() - 1) {
         0 => Err(StoreError::ReadDeadlineExceeded),
@@ -1618,7 +1624,7 @@ fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
         // A row well past the ranked ones, found by reading every row.
         let mut options = ranked_options();
         options.page_size = Some(7);
-        let program = crate::query::compile(text, &options).unwrap();
+        let mut program = crate::query::compile(text, &options).unwrap();
         let listed = every_row(&f, text, 0, false, None);
         let unranked = &listed[listed.len() - 20];
         assert!(unranked["_rank"].is_null(), "{unranked}");
@@ -1631,9 +1637,9 @@ fn pages_of_rows_without_a_vector_score_nothing_of_the_selection() {
         let pool = crate::ReadPool::open(&f.archive).unwrap();
         let reader = pool.reader().unwrap();
         let similarity = loaded_similarity(&f, &[1.0, 0.0]);
-        let near = |_: &str| Ok(Arc::clone(&similarity));
+        program.similarity = Some(Arc::clone(&similarity));
         let (read, taken) = crate::fixture::steps(reader.conn().unwrap(), |_| {
-            reader.with_query_context(&program, Some(&near), || {
+            reader.with_query_context(&program, || {
                 reader.query_page(&program, None)?;
                 let page = reader.query_page_at(&program, Some(&after), None)?;
                 assert_eq!(page.rows.len(), 7);
@@ -1666,12 +1672,12 @@ fn every_row(
     crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(best_texts_from));
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
-    let program = crate::query::compile(text, &ranked_options()).unwrap();
+    let mut program = crate::query::compile(text, &ranked_options()).unwrap();
     let similarity = loaded_similarity(f, &[1.0, 0.0]);
-    let near = |_: &str| Ok(Arc::clone(&similarity));
+    program.similarity = Some(similarity);
     let mut rows = Vec::new();
     reader
-        .with_query_context(&program, Some(&near), || {
+        .with_query_context(&program, || {
             reader.visit_page(&program, before, None, reverse, -1, |row| {
                 rows.push(row);
                 Ok::<_, crate::StoreError>(std::ops::ControlFlow::Continue(()))

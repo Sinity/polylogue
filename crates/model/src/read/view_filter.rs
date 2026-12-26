@@ -1,24 +1,6 @@
 use super::{BranchState, Expansion, LayoutFacts, ReadError, ReadOptions, View};
 use crate::{Block, bundle::Record, is_harness_message};
 
-/// Whether the context view selected this record. Missing prepared membership
-/// is an error, not an empty selection.
-pub(super) fn context_selected(
-    facts: &LayoutFacts,
-    view: View,
-    reference: &str,
-) -> Result<bool, ReadError> {
-    facts
-        .context
-        .as_ref()
-        .map(|context| context.selected)
-        .ok_or_else(|| ReadError::MissingPreparedData {
-            view,
-            facts: "context membership".into(),
-            reference: reference.into(),
-        })
-}
-
 /// A document reads as `transcript` or `raw` only; every other view refuses it
 /// and names the two that fit.
 pub fn document_view(view: View, reference: &str) -> Result<(), ReadError> {
@@ -52,11 +34,8 @@ pub fn project_record(
             if !options.view.keeps_message(message) {
                 return Ok(None);
             }
-            if options.view == View::Context {
-                if !context_selected(facts, options.view, &row.reference)? {
-                    return Ok(None);
-                }
-            } else {
+            // A context holds what its reading composed, wherever it came from.
+            if options.view != View::Context {
                 if facts.inherited && !options.inherited() {
                     return Ok(None);
                 }
@@ -109,11 +88,6 @@ pub fn project_record(
                 return Ok(None);
             }
             if options.view == View::Changes && facts.cards.is_empty() {
-                return Ok(None);
-            }
-            if options.view == View::Context
-                && !context_selected(facts, options.view, record.reference().unwrap_or_default())?
-            {
                 return Ok(None);
             }
         }

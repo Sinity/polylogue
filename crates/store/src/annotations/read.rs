@@ -121,26 +121,14 @@ impl Reader<'_> {
     fn resolved_annotation_revision(
         &self,
         reference: &RevisionReference,
-    ) -> Result<Option<RevisionReference>> {
+    ) -> Result<Option<String>> {
         if reference.revision.is_some() {
-            return Ok(Some(reference.clone()));
+            return Ok(reference.revision.clone());
         }
-        let Some(state) = self.annotation_family_state(reference)? else {
-            return Ok(None);
-        };
-        if state.conflict() {
-            return Err(StoreError::Ambiguous {
-                reference: Reference::Annotation(reference.clone()).to_string(),
-                candidates: state.heads.iter().map(ToString::to_string).collect(),
-            });
-        }
-        match state.heads.into_iter().next() {
-            Some(Reference::Annotation(exact)) => Ok(Some(exact)),
-            None => Ok(None),
-            Some(_) => Err(crate::StoreError::stored_data(
-                "annotation family contains another reference kind",
-            )),
-        }
+        let heads = self
+            .annotation_family_heads(&reference.root)?
+            .unwrap_or_default();
+        one_head(&reference.root, heads)
     }
 
     /// The revision `reference` names as it stood at `at`: an exact
@@ -158,28 +146,10 @@ impl Reader<'_> {
         let mut standing = super::standing_at::StandingAt::new(conn, at)?;
         let id = match &reference.revision {
             Some(id) => id.clone(),
-            None => {
-                let heads = standing.heads(&reference.root)?;
-                if heads.len() > 1 {
-                    return Err(StoreError::Ambiguous {
-                        reference: Reference::Annotation(reference.clone()).to_string(),
-                        candidates: heads
-                            .into_iter()
-                            .map(|id| {
-                                Reference::Annotation(RevisionReference::exact(
-                                    reference.root.clone(),
-                                    id,
-                                ))
-                                .to_string()
-                            })
-                            .collect(),
-                    });
-                }
-                match heads.into_iter().next() {
-                    Some(id) => id,
-                    None => return Ok(None),
-                }
-            }
+            None => match one_head(&reference.root, standing.heads(&reference.root)?)? {
+                Some(id) => id,
+                None => return Ok(None),
+            },
         };
         let found =
             get(conn, &id)?.filter(|row| row.fact.root == reference.root && standing.written(row));
@@ -191,12 +161,7 @@ impl Reader<'_> {
     pub fn annotation(&self, reference: &RevisionReference) -> Result<Option<Annotation>> {
         let conn = self.conn()?;
         let row = match self.resolved_annotation_revision(reference)? {
-            Some(exact) => {
-                let id = exact.revision.as_ref().ok_or_else(|| {
-                    crate::StoreError::stored_data("annotation revision is not exact")
-                })?;
-                get(conn, id)?.filter(|row| row.fact.root == exact.root)
-            }
+            Some(id) => get(conn, &id)?.filter(|row| row.fact.root == reference.root),
             None => None,
         };
         self.check()?;
@@ -211,11 +176,11 @@ impl Reader<'_> {
         at: Timestamp,
     ) -> Result<bool> {
         crate::fault::check("read.annotation_validity", &reference.to_string())?;
-        let Some(exact) = self.resolved_annotation_revision(reference)? else {
+        let Some(id) = self.resolved_annotation_revision(reference)? else {
             return Ok(false);
         };
         let conn = self.conn()?;
-        let value = conn.scalar("SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE root=?1 AND id=?2 AND (valid_until IS NULL OR valid_until>?3))", params![exact.root, exact.revision, at.unix_ms()])?;
+        let value = conn.scalar("SELECT EXISTS(SELECT 1 FROM authored.annotation WHERE root=?1 AND id=?2 AND (valid_until IS NULL OR valid_until>?3))", params![reference.root, id, at.unix_ms()])?;
         self.check()?;
         Ok(value)
     }
@@ -260,6 +225,21 @@ impl Reader<'_> {
         self.check()?;
         Ok(ControlFlow::Continue(()))
     }
+}
+
+/// The one current revision of an annotation family, or `None` when all are
+/// withdrawn. Several are ambiguous and named.
+pub(crate) fn one_head(root: &str, heads: Vec<String>) -> Result<Option<String>> {
+    if heads.len() > 1 {
+        return Err(StoreError::Ambiguous {
+            reference: Entity::Annotation.reference(root, None).to_string(),
+            candidates: heads
+                .iter()
+                .map(|id| Entity::Annotation.reference(root, Some(id)).to_string())
+                .collect(),
+        });
+    }
+    Ok(heads.into_iter().next())
 }
 
 /// Whether the reference `linked` is `message` or a span or block inside it.

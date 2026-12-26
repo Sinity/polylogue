@@ -1103,13 +1103,10 @@ fn session_notes_are_visible_in_pages_and_hide_or_withdraw_removes_them() {
 
 #[test]
 fn line_deadline_still_applies_after_resolution_journal_handoff() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
+    use polylogue_store::read::limit::ReadLimit;
     use std::time::Instant;
     let d = test_daemon::start("whole line deadline");
-    let pause = d
-        .daemon
-        .writer()
-        .pause_user_dispatch_for_test("line-deadline", DispatchStage::Owned);
+    let pause = polylogue_store::fault::pause("write.user_owned", "line-deadline");
     let limit = ReadLimit::without_deadline(Default::default());
     let request = Call::new(
         "rows",
@@ -1148,6 +1145,44 @@ fn line_deadline_still_applies_after_resolution_journal_handoff() {
     assert_eq!(count(&d, "annotations"), 0);
 }
 
+/// docs/interfaces.md, Exit codes: a session with figures that gets a line is
+/// complete as of the read position, and a note says what is due.
+#[test]
+fn figures_due_for_a_new_line_leave_the_listing_ok_with_a_note() {
+    use std::io::Write as _;
+    let d = test_daemon::start("a session being written");
+    d.wait_for(|_| true);
+    let pause = d.daemon.writer().pause_summary_for_test();
+    let grown = polylogue_testkit::claude_user("u-later", "s1", "a later line");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(d.home.join(".claude/projects/-p/s1.jsonl"))
+        .unwrap()
+        .write_all(grown.as_bytes())
+        .unwrap();
+    pause.wait().unwrap();
+    // A reply counts the figures as due once the session has been quiet.
+    let due = || {
+        let reader = d.daemon.reads.reader().unwrap();
+        let missing = reader.missing(&polylogue_engine::parser_contracts(), None);
+        let kind = polylogue_model::missing::MissingKind::SessionDetails;
+        missing.unwrap().iter().any(|item| item.kind == kind)
+    };
+    while !due() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let listed = line(&d, "grown", json!({"selection":"sessions"}));
+    let notes: Vec<_> = crate::protocol::notes(&listed).cloned().collect();
+    crate::test_answers::ok(listed);
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("titles and message counts")),
+        "{notes:?}"
+    );
+    pause.release();
+}
+
 #[test]
 fn ordered_read_stream_preserves_degraded_read_outcome() {
     use polylogue_store::fault::{self, Action};
@@ -1168,10 +1203,10 @@ fn ordered_read_stream_preserves_degraded_read_outcome() {
         .reads
         .reader()
         .unwrap()
-        .missing(&polylogue_engine::parser_contracts())
+        .missing(&polylogue_engine::parser_contracts(), None)
         .unwrap();
     assert!(
-        polylogue_model::missing::degrades(&missing),
+        !missing.is_empty(),
         "a stored file not read yet degrades reads"
     );
     let finite = line(
@@ -1849,13 +1884,10 @@ fn a_save_retry_retains_original_child_revisions_and_undo_after_definition_chang
 
 #[test]
 fn an_owned_save_finishes_atomically_after_deadline_then_stops_later_steps() {
-    use polylogue_store::{read::limit::ReadLimit, writer::DispatchStage};
+    use polylogue_store::read::limit::ReadLimit;
     use std::time::Duration;
     let d = test_daemon::start("atomic Save ownership");
-    let pause = d
-        .daemon
-        .writer()
-        .pause_user_dispatch_for_test("owned-save-1", DispatchStage::Owned);
+    let pause = polylogue_store::fault::pause("write.user_owned", "owned-save-1");
     let limit = ReadLimit::new(Duration::from_secs(2), Default::default());
     let request = Call::new(
         "rows",

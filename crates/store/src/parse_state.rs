@@ -1,5 +1,6 @@
 //! A chain's state as `parse_state` stores it: one row for a chain with a
-//! parse, none for one without. Every reader reads the row back as the
+//! parse, none for one without, and what its parser carries in
+//! `parser_checkpoint`. Every reader reads the row back as the
 //! model's [`ChainState`] through [`state`], and the index writer writes it
 //! through [`write`], so the columns are interpreted in one place.
 
@@ -40,40 +41,40 @@ row! {
         pub used: u64,
         pub skipped: u64,
         pub unreadable: u64,
-        pub parser_state: Option<Vec<u8>>,
+        pub resumes: bool,
         pub failure_kind: Option<ChainFailureKind>,
         pub failure_detail: Option<String>,
-        pub incarnation: i64,
+        pub commit_number: i64,
     }
     statements {
         pub(crate) const OF_CHAIN = concat!("SELECT input_pk, chain, state, ",
             checkpoint_version!(), " AS parser_version, parsed_length,
-            waiting, used, skipped, unreadable, parser_state, failure_kind, failure_detail, incarnation
+            waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, commit_number
             FROM parse_state p WHERE input_pk = ?1 AND chain = ?2");
         pub(crate) const OF_INPUT_CHAIN = "SELECT p.input_pk, p.chain, p.state, p.parser_version,
-            p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.parser_state, p.failure_kind,
-            p.failure_detail, p.incarnation
+            p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.resumes, p.failure_kind,
+            p.failure_detail, p.commit_number
             FROM parse_state p JOIN input_key r ON r.pk = p.input_pk WHERE r.id = ?1 AND p.chain = ?2";
         pub(crate) const UPSERT = "INSERT INTO parse_state(input_pk, chain, state, parser_version,
-            parsed_length, waiting, used, skipped, unreadable, parser_state, failure_kind, failure_detail, incarnation)
+            parsed_length, waiting, used, skipped, unreadable, resumes, failure_kind, failure_detail, commit_number)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
             ON CONFLICT(input_pk, chain) DO UPDATE SET state = excluded.state,
             parser_version = excluded.parser_version, parsed_length = excluded.parsed_length,
             waiting = excluded.waiting, used = excluded.used, skipped = excluded.skipped,
-            unreadable = excluded.unreadable, parser_state = excluded.parser_state,
-            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail, incarnation = excluded.incarnation, force_reparse = 0";
+            unreadable = excluded.unreadable, resumes = excluded.resumes,
+            failure_kind = excluded.failure_kind, failure_detail = excluded.failure_detail, commit_number = excluded.commit_number, force_reparse = 0";
     }
 }
 
 /// The columns of a `parse_state` row aliased `p`, in [`ParseStateRow`]'s
-/// order, with the resume state read only as present or absent: what
-/// planning needs, without decoding every chain's parser state.
+/// order: what planning needs, which is whether a chain has a checkpoint and
+/// not the checkpoint.
 pub(crate) const PLANNED_COLUMNS: &str = concat!(
     "p.input_pk, p.chain, p.state, ",
     checkpoint_version!(),
     ",
-    p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.parser_state IS NOT NULL,
-    p.failure_kind, p.failure_detail, p.incarnation"
+    p.parsed_length, p.waiting, p.used, p.skipped, p.unreadable, p.resumes,
+    p.failure_kind, p.failure_detail, p.commit_number"
 );
 
 impl ParseStateRow {
@@ -85,7 +86,6 @@ impl ParseStateRow {
         if read::<Option<i64>>(row, first, "input_pk")?.is_none() {
             return Ok(ChainState::Unparsed);
         }
-        let kept: bool = read(row, first + 9, "parser_state")?;
         Self {
             input_pk: read(row, first, "input_pk")?,
             chain: read(row, first + 1, "chain")?,
@@ -96,24 +96,31 @@ impl ParseStateRow {
             used: read(row, first + 6, "used")?,
             skipped: read(row, first + 7, "skipped")?,
             unreadable: read(row, first + 8, "unreadable")?,
-            parser_state: None,
+            resumes: read(row, first + 9, "resumes")?,
             failure_kind: read(row, first + 10, "failure_kind")?,
             failure_detail: read(row, first + 11, "failure_detail")?,
-            incarnation: read(row, first + 12, "incarnation")?,
+            commit_number: read(row, first + 12, "commit_number")?,
         }
-        .state_with(kept.then_some(()), Ok)
+        .state_with(|_, _| Ok(()))
     }
 
-    /// The state this row stores, including the checkpoint when present.
-    pub(crate) fn state(mut self) -> Result<ChainState> {
-        let resume = self.parser_state.take();
-        self.state_with(resume, |bytes| crate::encoding::unpack_json(&bytes))
+    /// The state this row stores, including the checkpoint when it has one.
+    fn state(self, conn: &Connection) -> Result<ChainState> {
+        self.state_with(|input_pk, chain| {
+            let packed: Vec<u8> = conn
+                .prepare_cached(
+                    "SELECT state FROM parser_checkpoint WHERE input_pk = ?1 AND chain = ?2",
+                )?
+                .query_row(params![input_pk, chain], |row| row.get(0))?;
+            crate::encoding::unpack_json(&packed)
+        })
     }
 
-    fn state_with<Resume, Stored>(
+    /// The state this row stores, with its checkpoint read by `checkpoint`,
+    /// which is called only for a row that has one.
+    fn state_with<Resume>(
         self,
-        resume: Option<Stored>,
-        read_resume: impl FnOnce(Stored) -> Result<Resume>,
+        checkpoint: impl FnOnce(i64, i64) -> Result<Resume>,
     ) -> Result<ChainState<Resume>> {
         let counts = Outcomes {
             used: self.used,
@@ -124,29 +131,25 @@ impl ParseStateRow {
             .parsed_length
             .checked_add(self.waiting)
             .ok_or_else(|| StoreError::stored(5, "a stored parse length overflows"))?;
-        Ok(match (self.state, self.failure_kind, self.failure_detail) {
-            (StateWord::Parsed, None, None) => ChainState::Parsed {
+        // The table holds a failure exactly for a failed chain.
+        Ok(match self.failure_kind.zip(self.failure_detail) {
+            None => ChainState::Parsed {
                 version: self.parser_version,
                 parsed_to: self.parsed_length,
                 seen_to,
-                resume: resume.map(read_resume).transpose()?,
+                resume: self
+                    .resumes
+                    .then(|| checkpoint(self.input_pk, self.chain))
+                    .transpose()?,
                 counts,
             },
-            (StateWord::Failed, Some(kind), Some(detail)) if resume.is_none() => {
-                ChainState::Failed {
-                    version: self.parser_version,
-                    parsed_to: self.parsed_length,
-                    seen_to,
-                    failure: ChainFailure { kind, detail },
-                    counts,
-                }
-            }
-            _ => {
-                return Err(StoreError::stored(
-                    2,
-                    "a parse state's failure columns disagree with its state",
-                ));
-            }
+            Some((kind, detail)) => ChainState::Failed {
+                version: self.parser_version,
+                parsed_to: self.parsed_length,
+                seen_to,
+                failure: ChainFailure { kind, detail },
+                counts,
+            },
         })
     }
 
@@ -156,9 +159,9 @@ impl ParseStateRow {
         input_pk: i64,
         chain: i64,
         state: &ChainState,
-        incarnation: i64,
+        commit_number: i64,
     ) -> Result<Option<Self>> {
-        let (word, version, parsed_to, seen_to, counts, resume, failure) = match state {
+        let (word, version, parsed_to, seen_to, counts, resumes, failure) = match state {
             ChainState::Unparsed => return Ok(None),
             ChainState::Parsed {
                 version,
@@ -172,10 +175,7 @@ impl ParseStateRow {
                 *parsed_to,
                 *seen_to,
                 counts,
-                resume
-                    .as_ref()
-                    .map(crate::encoding::pack_json)
-                    .transpose()?,
+                resume.is_some(),
                 None,
             ),
             ChainState::Failed {
@@ -190,7 +190,7 @@ impl ParseStateRow {
                 *parsed_to,
                 *seen_to,
                 counts,
-                None,
+                false,
                 Some(failure),
             ),
         };
@@ -201,14 +201,14 @@ impl ParseStateRow {
             input_pk,
             chain,
             state: word,
-            incarnation,
+            commit_number,
             parser_version: version.clone(),
             parsed_length: parsed_to,
             waiting,
             used: counts.used,
             skipped: counts.skipped,
             unreadable: counts.unreadable,
-            parser_state: resume,
+            resumes,
             failure_kind: failure.map(|failure| failure.kind),
             failure_detail: failure.map(|failure| failure.detail.clone()),
         }))
@@ -219,13 +219,13 @@ impl ParseStateRow {
 /// continuation while leaving the recorded parser version available to readers.
 pub(crate) fn state(conn: &Connection, input_pk: i64, chain: i64) -> Result<ChainState> {
     conn.maybe(&ParseStateRow::OF_CHAIN, params![input_pk, chain])?
-        .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)
+        .map_or(Ok(ChainState::Unparsed), |row| row.state(conn))
 }
 
 /// The state of chain `chain` of the archived input named `input`.
 pub(crate) fn state_of_input(conn: &Connection, input: &str, chain: i64) -> Result<ChainState> {
     conn.maybe(&ParseStateRow::OF_INPUT_CHAIN, params![input, chain])?
-        .map_or(Ok(ChainState::Unparsed), ParseStateRow::state)
+        .map_or(Ok(ChainState::Unparsed), |row| row.state(conn))
 }
 
 /// The number of the latest revision inputs.db holds of chain `chain` of
@@ -244,9 +244,9 @@ pub(crate) fn write(
     chain: i64,
     state: &ChainState,
     latest_revision: Option<i64>,
-    incarnation: i64,
+    commit_number: i64,
 ) -> Result<()> {
-    match ParseStateRow::of(input_pk, chain, state, incarnation)? {
+    match ParseStateRow::of(input_pk, chain, state, commit_number)? {
         Some(row) => {
             conn.insert(&ParseStateRow::UPSERT, &row)?;
             conn.prepare_cached(
@@ -260,6 +260,24 @@ pub(crate) fn write(
                 .execute(params![input_pk, chain])?;
         }
     }
+    match state {
+        ChainState::Parsed {
+            resume: Some(resume),
+            ..
+        } => conn
+            .prepare_cached(
+                "INSERT INTO parser_checkpoint(input_pk, chain, state) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(input_pk, chain) DO UPDATE SET state = excluded.state",
+            )?
+            .execute(params![
+                input_pk,
+                chain,
+                crate::encoding::pack_json(resume)?
+            ])?,
+        _ => conn
+            .prepare_cached("DELETE FROM parser_checkpoint WHERE input_pk = ?1 AND chain = ?2")?
+            .execute(params![input_pk, chain])?,
+    };
     Ok(())
 }
 

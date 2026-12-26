@@ -4,15 +4,6 @@ use super::*;
 use polylogue_model::Reason;
 use polylogue_model::{Reference, query_objects::*};
 
-fn accepted(operation: &crate::operation::Context) -> Result<Option<serde_json::Value>, Error> {
-    operation
-        .invocation()
-        .accepted_request()
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Error::internal)
-}
-
 pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> {
     let target = &request.target;
     use polylogue_model::ReferenceKind as Kind;
@@ -56,10 +47,7 @@ fn execute<T>(
         polylogue_model::BlobHash,
     ) -> Result<(T, Option<ReadyCall>), Error>,
 ) -> Result<T, Error> {
-    let (reading, _) = reading(request)?;
-    let options = &reading.options;
-    let format = reading.format;
-    let budget = reading.budget;
+    let options = &request.options;
     let delivery = request.delivery;
     if matches!(&reference, Reference::Run(_)) {
         run_view(options.view, &reference)?;
@@ -78,25 +66,25 @@ fn execute<T>(
         presentation: ExecutionPresentation::Read {
             options: Box::new(options.clone()),
             delivery,
-            format,
-            page_budget: budget,
+            format: request.format,
+            page_budget: (delivery == ReadDelivery::Page).then(|| crate::page_budget(request)),
         },
-        accepted_request: accepted(operation)?,
+        accepted_request: operation
+            .invocation()
+            .accepted_value()
+            .map_err(Error::internal)?,
     };
     binding.validate().map_err(Error::internal)?;
     let id = crate::operation::new_run_id();
     let hash = binding.hash().map_err(Error::internal)?;
-    let begin = QueryRun {
-        id: id.clone(),
-        query_id: None,
-        at: operation.invocation().at,
-        read_position: positions.clone(),
-        machine: operation.invocation().machine.clone(),
-        authorship: operation.invocation().authorship.clone(),
-        binding: RunBinding::OriginalObject {
+    let begin = operation.invocation().begin_run(
+        id.clone(),
+        None,
+        positions.clone(),
+        RunBinding::OriginalObject {
             execution: Box::new(binding),
         },
-    };
+    );
     let writer = services
         .writer()
         .ok_or_else(|| Error::not_yet_available("the read's run record is unavailable"))?;
@@ -105,7 +93,7 @@ fn execute<T>(
     crate::execution::record(
         &writer,
         operation.invocation().parent_lifetime(),
-        None,
+        vec![],
         begin,
         hash,
         || services.requests().now(),
@@ -175,7 +163,7 @@ fn execute<T>(
                         }
                     } else {
                         if let Some(query_id) = record.run.query_id
-                            && reader.query_object(&query_id.to_string())?.is_some()
+                            && question_is_readable(reader, query_id)?
                         {
                             let query = Reference::Query {
                                 key: query_id.to_string(),
@@ -250,19 +238,15 @@ pub(super) fn page(
         operation,
         reference,
         |record, snapshot, header, footer, facts, content_hash| {
-            let (reading, _) = reading(request)?;
-            crate::require_page_delivery(&reading)?;
             let page = rows_page(
                 reader,
                 services,
                 request,
                 operation,
-                &reading,
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,
                 content_hash,
-                None,
                 Some(facts),
                 footer,
             )?;
@@ -288,17 +272,14 @@ pub(super) fn stream(
         operation,
         reference,
         |record, snapshot, header, footer, facts, _| {
-            let (reading, _) = reading(request)?;
             let footer = rows_stream(
                 operation,
                 reader,
                 services,
                 request,
-                &reading,
                 &rows::Rows::Object(&record, kind),
                 snapshot,
                 header,
-                None,
                 Some(facts),
                 footer,
                 output,
@@ -308,4 +289,17 @@ pub(super) fn stream(
             Ok((footer, next))
         },
     )
+}
+
+/// Whether the question of a run can be asked again. The run is shown either
+/// way.
+fn question_is_readable(
+    reader: &Reader<'_>,
+    id: query_language::identity::QueryId,
+) -> Result<bool, Error> {
+    match reader.query_object(&id.to_string()) {
+        Ok(found) => Ok(found.is_some()),
+        Err(polylogue_store::StoreError::ReferenceUnavailable { .. }) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }

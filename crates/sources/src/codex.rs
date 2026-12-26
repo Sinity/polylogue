@@ -24,7 +24,7 @@ use polylogue_model::JsonExt;
 pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("codex", 9);
 /// Rollout record interpretation, independent of the SQLite dump reader.
 pub const ROLLOUT_PART: crate::origin::ParserPart =
-    crate::origin::ParserPart::new("codex-rollout", 6);
+    crate::origin::ParserPart::new("codex-rollout", 9);
 
 mod fields;
 mod header;
@@ -41,10 +41,10 @@ use crate::time;
 use crate::{RecordOutcome, Records};
 use items::ItemCompletion;
 use polylogue_model::{
-    Block, CopyMode, CopyObservation, CopyRun, Event, IdKind, Json, Link, LinkKind, Message,
-    MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit, QuotaSample, QuotaWindow,
-    ReferenceReason, Role, Session, SessionId, SessionKind, TitleSource, ToolAction, ToolOutcome,
-    Usage,
+    Block, CopyMode, CopyObservation, CopyRun, DirectoryStatement, Event, IdKind, Json, Link,
+    LinkKind, Message, MessageId, NativeId, Origin, Production, PromptKind, QuotaLimit,
+    QuotaSample, QuotaWindow, ReferenceReason, RepositoryIdentity, Role, Session, SessionId,
+    SessionKind, TitleSource, ToolAction, ToolOutcome, Usage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -344,6 +344,13 @@ struct Call {
     completed: Option<ItemCompletion>,
 }
 
+/// The end of a copied history that its header does not state.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UnstatedBoundary {
+    /// The message of the last spawn call the copy has held so far.
+    spawned: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ParserState {
     session: Option<Session>,
@@ -358,7 +365,7 @@ pub(crate) struct ParserState {
     /// whole record count. The copy then ends at the first prompt equal to
     /// the message of the last spawn call it holds: the fork's own prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    unstated_boundary: Option<Option<String>>,
+    unstated_boundary: Option<UnstatedBoundary>,
     /// The last copied item, where the child branched.
     branch_point: Option<MessageId>,
     /// The running subagent threads whose `started` activity has stated a
@@ -450,13 +457,18 @@ fn envelope(v: &Json) -> (&str, &Json) {
 }
 
 impl Rollout {
-    fn unknown_boundaries(session: SessionId, out: &mut Output) {
-        out.push_event(Event::new(
-            Some(session),
-            "response_boundaries_unknown",
-            None,
-            serde_json::json!({}),
-        ));
+    /// The record at hand names a thread whose responses' boundaries the
+    /// rollout does not state.
+    fn unknown_boundaries(parser_state: &ParserState, session: SessionId, out: &mut Output) {
+        out.push_event(Event {
+            range: parser_state.current,
+            ..Event::new(
+                Some(session),
+                "response_boundaries_unknown",
+                None,
+                serde_json::json!({}),
+            )
+        });
     }
 
     fn own(&self, parser_state: &mut ParserState) -> Option<SessionId> {
@@ -525,8 +537,18 @@ impl Rollout {
         if let Some(branch) = p.get("git").and_then(|g| g.text("branch")) {
             s.git_branch = Some(branch.to_owned());
         }
-        if let Some(url) = p.get("git").and_then(|g| g.text("repository_url")) {
-            s.repo = Some(url.to_owned());
+        if let (Some(cwd), Some(url)) = (
+            p.text("cwd"),
+            p.get("git").and_then(|g| g.text("repository_url")),
+        ) {
+            out.directories.push(DirectoryStatement::inside(
+                cwd,
+                p.get("timestamp")
+                    .and_then(rollout_time)
+                    .or(at)
+                    .map(|at| at.timestamp()),
+                RepositoryIdentity::of_remote(url),
+            ));
         }
         s.instructions = p
             .text("instructions")
@@ -567,7 +589,7 @@ impl Rollout {
             parser_state.unstated_boundary = p
                 .str("cli_version")
                 .is_none_or(states_whole_count)
-                .then_some(None);
+                .then(UnstatedBoundary::default);
         }
         // The thread this one branched from is its fork source. The header
         // states a plain fork; subsequent evidence can locate the branch
@@ -583,7 +605,7 @@ impl Rollout {
                 ..Link::new(kind, from.clone(), id.clone(), evidence)
             };
             if copies_history.is_some() {
-                Self::unknown_boundaries(from, out);
+                Self::unknown_boundaries(parser_state, from, out);
             } else {
                 out.links.push(relation.clone());
             }
@@ -1541,42 +1563,9 @@ fn unquote(v: &Json) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn link(
-    out: &mut Output,
-    kind: LinkKind,
-    parent: SessionId,
-    child: SessionId,
-    at: Option<MessageId>,
-    call_id: Option<String>,
-    evidence: &str,
-) {
-    if parent == child {
-        return;
-    }
-    let value = Link {
-        branch_point: at,
-        call_id,
-        ..Link::new(kind, parent, child, evidence.to_owned())
-    };
-    out.links.push(value);
-}
-
-impl Parser for Rollout {
-    type ParserState = ParserState;
-
-    fn kind(&self, v: &Json) -> String {
-        let (ty, p) = envelope(v);
-        match ty {
-            "response_item" | "event_msg" => {
-                let sub = p.text("type").unwrap_or("?");
-                format!("{ty}/{sub}")
-            }
-            _ => ty.to_owned(),
-        }
-    }
-
-    fn parse_record(
+impl Rollout {
+    /// Reads one record into rows and the parser state.
+    fn record(
         &self,
         parser_state: &mut ParserState,
         record: Record<'_>,
@@ -1615,12 +1604,11 @@ impl Parser for Rollout {
                 &fields::ENVELOPE,
             );
         }
-        parser_state.current = Some(record.range());
         if first {
             parser_state.usage.start();
         }
         if Self::copied(parser_state, ordinal)
-            && let Some(spawned) = parser_state.unstated_boundary.as_mut()
+            && let Some(UnstatedBoundary { spawned }) = parser_state.unstated_boundary.as_mut()
         {
             let event_item = user_event.then(|| user_event_item(p));
             let prompt = event_item
@@ -1773,7 +1761,7 @@ impl Parser for Rollout {
                     && let Some(point) = message_id(at)
                 {
                     if parser_state.copied_until.is_some() {
-                        parser_state.branch_point = Some(point);
+                        parser_state.branch_point.get_or_insert(point);
                     } else if let Some(mut relation) = parser_state.branch_relation.take() {
                         relation.branch_point = Some(point);
                         out.links.push(relation);
@@ -1824,15 +1812,57 @@ impl Parser for Rollout {
             _ => RecordOutcome::skipped("unrecognized record type"),
         }
     }
+}
 
-    fn flush(&self, parser_state: &mut ParserState, out: &mut Output, _finished: bool) {
-        // Nothing read yet names nothing: the session's facts come with its
-        // first record.
+#[allow(clippy::too_many_arguments)]
+fn link(
+    out: &mut Output,
+    kind: LinkKind,
+    parent: SessionId,
+    child: SessionId,
+    at: Option<MessageId>,
+    call_id: Option<String>,
+    evidence: &str,
+) {
+    if parent == child {
+        return;
+    }
+    let value = Link {
+        branch_point: at,
+        call_id,
+        ..Link::new(kind, parent, child, evidence.to_owned())
+    };
+    out.links.push(value);
+}
+
+impl Parser for Rollout {
+    type ParserState = ParserState;
+
+    fn kind(&self, v: &Json) -> String {
+        let (ty, p) = envelope(v);
+        match ty {
+            "response_item" | "event_msg" => {
+                let sub = p.text("type").unwrap_or("?");
+                format!("{ty}/{sub}")
+            }
+            _ => ty.to_owned(),
+        }
+    }
+
+    fn parse_record(
+        &self,
+        parser_state: &mut ParserState,
+        record: Record<'_>,
+        v: &Json,
+        out: &mut Output,
+        records: &mut Records,
+    ) -> RecordOutcome {
+        parser_state.current = Some(record.range());
+        let outcome = self.record(parser_state, record, v, out, records);
         if !parser_state.scope_recorded
-            && parser_state.session.is_some()
-            && let Some(session) = self.own(parser_state)
+            && let Some(session) = &parser_state.session
         {
-            Self::unknown_boundaries(session, out);
+            Self::unknown_boundaries(parser_state, session.id.clone(), out);
             parser_state.scope_recorded = true;
         }
         // A partial copied prefix cannot locate its final point.
@@ -1842,6 +1872,11 @@ impl Parser for Rollout {
             relation.branch_point = parser_state.branch_point.clone();
             out.links.push(relation);
         }
+        outcome
+    }
+
+    /// The session's facts as the records so far state them.
+    fn flush(&self, parser_state: &mut ParserState, out: &mut Output, _finished: bool) {
         out.sessions = parser_state.session.iter().cloned().collect();
     }
 }

@@ -237,6 +237,15 @@ pub(crate) fn committed_through(
     Ok(None)
 }
 
+/// The inputs.db commit that captured what a parse read, and the observation
+/// of its file it came with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParseCommit {
+    pub sequence: i64,
+    pub observation: Option<String>,
+    pub observed_at_ms: Option<i64>,
+}
+
 /// The commit and location that captured a chain's prefix through `through`:
 /// the input's latest observation committed with or before its last byte.
 /// An append at an unchanged location records none of its own. `before` is
@@ -247,8 +256,8 @@ pub(crate) fn parse_commit(
     input: &str,
     chain: i64,
     through: u64,
-    before: Option<crate::wire_shapes::ParseCommit>,
-) -> Result<crate::wire_shapes::ParseCommit> {
+    before: Option<ParseCommit>,
+) -> Result<ParseCommit> {
     let sequence = committed_through(conn, input, chain, through)?
         .ok_or_else(|| StoreError::internal("a parse has no committed source prefix"))?;
     let sequence = crate::to_i64(
@@ -268,9 +277,8 @@ pub(crate) fn parse_commit(
         .optional()?;
     let (observation, observed_at_ms) =
         observation.map_or((None, None), |(id, time)| (Some(id), Some(time)));
-    Ok(crate::wire_shapes::ParseCommit {
+    Ok(ParseCommit {
         sequence,
-        id: None,
         observation,
         observed_at_ms,
     })

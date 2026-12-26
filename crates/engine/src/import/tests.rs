@@ -1,30 +1,26 @@
 use super::*;
 
-impl StagedImport {
-    /// Bytes that can be read only once, prepared as an import's are.
-    pub(crate) fn stream(
-        archive: &Archive,
-        mut reader: impl std::io::Read,
-    ) -> polylogue_store::Result<Self> {
-        Ok(Self {
-            prepared: archive.prepare_bytes(&mut reader)?,
-            member: None,
-            container: None,
-        })
-    }
-}
-
 impl Engine {
     /// Stores one captured import and brings the index to it.
     pub(crate) fn import_captured(
         &mut self,
         path: &Path,
         origin: &'static OriginSpec,
-        captured: StagedImport,
-        facts: Option<FileFacts>,
+        captured: PreparedBytes,
         report: &mut ImportReport,
     ) -> Result<(), EngineError> {
-        if let Some(due) = self.import_pending(path, origin, captured, facts, report)? {
+        let step = self.file_import().import_step(path, origin, None, captured);
+        self.import_one(path, step, report)
+    }
+
+    /// Stores one step of an import and brings the index to it.
+    pub(crate) fn import_one(
+        &mut self,
+        path: &Path,
+        step: Store,
+        report: &mut ImportReport,
+    ) -> Result<(), EngineError> {
+        if let Some(due) = self.store_one(path, step, report)? {
             self.catch_up.judge([due.input.id]);
             self.finish_catch_up(&mut report.work)?;
         }
@@ -37,19 +33,20 @@ impl Engine {
         &mut self,
         path: &Path,
         origin: &'static OriginSpec,
-        captured: StagedImport,
-        facts: Option<FileFacts>,
+        captured: PreparedBytes,
         report: &mut ImportReport,
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
-        let size = captured.prepared.len();
-        let hash = captured.prepared.hash();
-        let batch =
-            self.file_import()
-                .import_batch(path, origin, captured.member, facts, hash, size);
-        let mut admitted = self
-            .writer
-            .archive()
-            .commit_group(vec![PreparedBatch::new(batch, vec![captured.prepared])])?;
+        let step = self.file_import().import_step(path, origin, None, captured);
+        self.store_one(path, step, report)
+    }
+
+    fn store_one(
+        &mut self,
+        path: &Path,
+        step: Store,
+        report: &mut ImportReport,
+    ) -> Result<Option<crate::parse::Pending>, EngineError> {
+        let mut admitted = self.writer.archive().commit_group(vec![step])?;
         let stored = match admitted.outcome.pop().expect("one import outcome") {
             Ok(stored) => stored,
             Err(error) => {
@@ -64,7 +61,7 @@ impl Engine {
             report.already_stored.push(path.to_path_buf());
         } else {
             report.imported.push(path.to_path_buf());
-            report.work.bytes_stored += size;
+            report.work.bytes_stored += stored.length;
         }
         self.pending(&stored.input)
     }
@@ -75,11 +72,10 @@ impl Engine {
         &self,
         input: &str,
     ) -> Result<Option<crate::parse::Pending>, EngineError> {
-        let pending = self.reads.reader()?.pending_chains_for(
-            &[input],
-            crate::parser_versions(),
-            u64::MAX >> 1,
-        )?;
+        let pending = self
+            .reads
+            .reader()?
+            .pending_chains_for(&[input], crate::parser_versions())?;
         Ok(pending
             .into_iter()
             .find(|chain| chain.current)
@@ -126,8 +122,10 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
         let original = claude_user("u1", "s1", "captured");
         std::fs::write(&path, &original).unwrap();
         let (mut engine, _lock) = engine(&w, 64);
-        let captured =
-            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+        let captured = engine
+            .archive
+            .prepare_bytes(std::fs::File::open(&path).unwrap())
+            .unwrap();
         if delete {
             std::fs::remove_file(&path).unwrap();
         } else {
@@ -136,7 +134,7 @@ fn capture_keeps_original_identity_after_the_source_is_rewritten_or_deleted() {
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         let mut report = ImportReport::default();
         engine
-            .import_captured(&path, origin, captured, None, &mut report)
+            .import_captured(&path, origin, captured, &mut report)
             .unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         assert_eq!(w.texts("s1"), ["captured"]);
@@ -161,13 +159,15 @@ fn a_registered_import_retries_after_restart_without_storing_part_blobs() {
     std::fs::write(&path, &original).unwrap();
     {
         let (mut engine, _lock) = engine(&w, 64);
-        let captured =
-            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+        let captured = engine
+            .archive
+            .prepare_bytes(std::fs::File::open(&path).unwrap())
+            .unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         let mut report = ImportReport::default();
         // Simulate a stop after committing the source and before the parse job.
         let due = engine
-            .import_pending(&path, origin, captured, None, &mut report)
+            .import_pending(&path, origin, captured, &mut report)
             .unwrap()
             .unwrap();
         assert_eq!(due.stored, original.len() as u64);
@@ -204,13 +204,12 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
     let first = claude_user("one", "multipart", "first");
     let (mut engine, _lock) = engine_with_workers(&home, first.len() as u64, 1);
     let original = first + &claude_user("two", "multipart", "last");
-    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
+    let captured = engine.archive.prepare_bytes(original.as_bytes()).unwrap();
     let due = engine
         .import_pending(
             &home.dir.path().join("multipart.jsonl"),
             polylogue_sources::origin::by_name("claude-code").unwrap(),
             captured,
-            None,
             &mut ImportReport::default(),
         )
         .unwrap()
@@ -237,8 +236,7 @@ fn multipart_import_rolls_back_both_parts_and_retries_with_a_ready_summary() {
 
     // The terminal part makes this session eligible for immediate
     // summarization even though its prefix was background work.
-    let _pause: polylogue_store::writer::DispatchPause =
-        engine.writer.sender().pause_summary_for_test();
+    let _pause: polylogue_store::fault::Pause = engine.writer.sender().pause_summary_for_test();
     let mut retry = Report::default();
     engine.finish_catch_up(&mut retry).unwrap();
     assert!(retry.errors.is_empty(), "{retry:?}");
@@ -261,9 +259,9 @@ fn commit_import_prefix(
     use polylogue_store::fault::{self, Action};
     let (mut engine, _lock) = engine(home, cursor);
     let origin = polylogue_sources::origin::by_name(origin).unwrap();
-    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
+    let captured = engine.archive.prepare_bytes(original.as_bytes()).unwrap();
     let due = engine
-        .import_pending(path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
     let (input, chain) = (due.input.id.clone(), due.chain);
@@ -287,7 +285,7 @@ fn commit_import_prefix(
 #[test]
 fn reimport_replaces_the_parse_written_by_an_older_parser() {
     use polylogue_model::{Output, Session, SessionId, SessionKind};
-    use polylogue_store::staging::PreparedBatch;
+    use polylogue_store::fixture::changes::{Batch, Change, PreparedBatch};
     use polylogue_store::writer::ParsePart;
     use polylogue_testkit::{ClaudeHome, claude_user};
 
@@ -297,16 +295,12 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
     std::fs::write(&path, &original).unwrap();
     let (mut engine, _lock) = engine(&home, 64);
     let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
-    let captured = StagedImport::stream(&engine.archive, original.as_bytes()).unwrap();
+    let captured = engine.archive.prepare_bytes(original.as_bytes()).unwrap();
     let plan = engine
-        .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+        .import_pending(&path, origin, captured, &mut ImportReport::default())
         .unwrap()
         .unwrap();
-    let mut batch = crate::capture::batch(
-        plan.input,
-        Change::Reparse { chain: plan.chain },
-        plan.stored,
-    );
+
     let obsolete = SessionId::parse("claude-code:obsolete").unwrap();
     let mut part = ParsePart::new(
         Output {
@@ -318,7 +312,14 @@ fn reimport_replaces_the_parse_written_by_an_older_parser() {
         true,
     );
     part.parse_version = "obsolete-parser".into();
-    batch.parse.push(part);
+    let batch = Batch {
+        input: plan.input,
+        change: Change::Reparse { chain: plan.chain },
+        observation: None,
+        length: plan.stored,
+        parse: vec![part],
+        release: Default::default(),
+    };
     for result in engine
         .writer
         .store_group(vec![PreparedBatch::new(batch, Vec::new())])
@@ -579,11 +580,11 @@ fn pi_catch_up_parses_already_stored_bytes_without_the_original_path() {
     {
         let (mut engine, _lock) = engine(&home, 1024);
         let origin = polylogue_sources::origin::by_name("pi").unwrap();
-        let captured = StagedImport::stream(&engine.archive, bytes.as_slice()).unwrap();
+        let captured = engine.archive.prepare_bytes(bytes.as_slice()).unwrap();
         let mut report = ImportReport::default();
         assert!(
             engine
-                .import_pending(&path, origin, captured, None, &mut report)
+                .import_pending(&path, origin, captured, &mut report)
                 .unwrap()
                 .is_some()
         );
@@ -663,7 +664,7 @@ fn capture_failure_leaves_no_catalog_input() {
     }
     let w = polylogue_testkit::ClaudeHome::new();
     let (engine, _lock) = engine(&w, 64);
-    assert!(StagedImport::stream(&engine.archive, Failed).is_err());
+    assert!(engine.archive.prepare_bytes(Failed).is_err());
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.input"), 0);
     assert_eq!(w.count("SELECT COUNT(*) AS n FROM inputs.revision"), 0);
 }
@@ -811,8 +812,8 @@ fn import_reads_bounded_frames_and_keeps_only_a_recognition_prefix() {
         left: size,
         max_request: 0,
     };
-    let captured = StagedImport::stream(&engine.archive, &mut generated).unwrap();
-    assert_eq!(captured.prepared.len(), size);
+    let captured = engine.archive.prepare_bytes(&mut generated).unwrap();
+    assert_eq!(captured.len(), size);
     assert_eq!(generated.left, 0);
     assert!(generated.max_request <= hashed_blobs::DEFAULT_FRAME);
 }
@@ -826,11 +827,13 @@ fn restart_parses_a_registered_import_again_after_the_original_is_deleted() {
     std::fs::write(&path, &original).unwrap();
     {
         let (mut engine, _lock) = engine(&w, 64);
-        let captured =
-            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+        let captured = engine
+            .archive
+            .prepare_bytes(std::fs::File::open(&path).unwrap())
+            .unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
-            .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+            .import_pending(&path, origin, captured, &mut ImportReport::default())
             .unwrap();
     }
     std::fs::remove_file(&path).unwrap();
@@ -859,11 +862,13 @@ fn an_import_parsed_again_keeps_the_captured_winner() {
     {
         let (mut engine, _lock) = engine(&w, 64);
         engine.run_until_idle().unwrap();
-        let captured =
-            StagedImport::stream(&engine.archive, std::fs::File::open(&path).unwrap()).unwrap();
+        let captured = engine
+            .archive
+            .prepare_bytes(std::fs::File::open(&path).unwrap())
+            .unwrap();
         let origin = polylogue_sources::origin::by_name("claude-code").unwrap();
         engine
-            .import_pending(&path, origin, captured, None, &mut ImportReport::default())
+            .import_pending(&path, origin, captured, &mut ImportReport::default())
             .unwrap();
     }
     std::fs::remove_file(&path).unwrap();
@@ -897,24 +902,44 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
     let group = |engine: &Engine| {
         inputs
             .iter()
-            .map(|(path, text)| {
-                let captured = StagedImport::stream(&engine.archive, text.as_bytes()).unwrap();
-                ImportItem {
-                    classification: None,
-                    path: PathBuf::from(path),
+            .enumerate()
+            .map(|(run, (path, text))| {
+                let captured = engine.archive.prepare_bytes(text.as_bytes()).unwrap();
+                let path = PathBuf::from(path);
+                let step = engine
+                    .file_import()
+                    .import_step(&path, origin, None, captured);
+                let file = ImportedFile {
+                    run,
+                    classification: run,
+                    path,
                     origin,
-                    facts: None,
-                    staged: captured,
-                }
+                    member: None,
+                };
+                (file, step)
             })
             .collect::<Vec<_>>()
     };
+    let classified = || ImportReport {
+        members: inputs
+            .iter()
+            .map(|(path, _)| ImportClassification {
+                path: path.into(),
+                container_member: None,
+                origin: Some(origin.name.into()),
+                class: "parsed".into(),
+                reason: None,
+                accepted: None,
+            })
+            .collect(),
+        ..ImportReport::default()
+    };
     let (mut reference, _lock) = engine(&serial, 64);
-    let mut report = ImportReport::default();
+    let mut report = classified();
     for item in group(&reference) {
         reference
             .file_import()
-            .store_import_groups(vec![(0, item)], &mut report)
+            .store_import_groups(vec![item], &mut report)
             .unwrap();
     }
     reference.finish_catch_up(&mut report.work).unwrap();
@@ -928,10 +953,10 @@ fn batched_and_reversed_import_groups_select_the_same_overlapping_message() {
         if repeat {
             items.reverse();
         }
-        let mut report = ImportReport::default();
+        let mut report = classified();
         receiver
             .file_import()
-            .store_import_groups(items.into_iter().enumerate().collect(), &mut report)
+            .store_import_groups(items, &mut report)
             .unwrap();
         receiver.finish_catch_up(&mut report.work).unwrap();
         assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);

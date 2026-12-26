@@ -21,8 +21,6 @@ use std::path::Path;
 const SKIPPED_TABLES: &[&str] = &[
     // The index's own identity, secrets and commit positions.
     "meta",
-    // Durations of the run.
-    "stage_run",
     // Saved fold states sit where each summary run ended; the summaries they
     // produce are compared.
     "summary_resume",
@@ -42,9 +40,9 @@ const SKIPPED_TABLES: &[&str] = &[
     "event_key",
     "event_parse_key",
     "row_key_state",
-    // One row per parsed part, with the inputs.db commit and observation ID
-    // of the run.
-    "field_shape_occurrence",
+    // A declaration no chain's row names any more stays; the rows that name
+    // one are compared by what it declares.
+    "field_declaration",
 ];
 
 /// Virtual tables and the tables SQLite keeps for them.
@@ -59,12 +57,6 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
     match (table, column) {
         // Commit counters follow how the writes were divided into transactions.
         (_, "commit_number" | "summary_commit_number" | "live_commit_number") => None,
-        // A checkpoint token identifies a commit in this index generation.
-        // Compare the checkpoint and every field it protects, not its local ticket.
-        ("parse_state", "incarnation") => None,
-        // Whether `apart` is set yet follows whether the index was filling
-        // from empty; its value is `statement_apart`'s, checked apart.
-        ("message_parse", "apart") => None,
         // Row IDs are assigned in write order; rows naming one are compared
         // by what it names.
         (_, "pk") => None,
@@ -73,18 +65,9 @@ fn column_expression(table: &str, column: &str) -> Option<String> {
         ("text", "id" | "group_id" | "start") => None,
         // Where a piece lies in its group; the bytes there are compared.
         ("block" | "event_parse" | "message_parse", "content_group" | "content_start") => None,
-        // The state holds the run's inputs.db commits and observation IDs, and
-        // a shape's first and last positions count the parts its chain was
-        // parsed in; each shape's kind, path, counts and types are compared.
-        ("field_shape_parse", "state") => None,
-        ("field_shape_parse", "shapes") => Some(
-            "(SELECT json_group_array(json_array(s.value ->> '$.k', s.value ->> '$.p',
-                  s.value ->> '$.t', s.value ->> '$.uk', s.value ->> '$.ut', s.value ->> '$.u',
-                  (SELECT json_group_array(json_array(ty.key, ty.value ->> '$[0]'))
-                   FROM json_each(s.value, '$.ty') ty)))
-              FROM json_each(t.shapes) s)"
-                .to_owned(),
-        ),
+        ("held_field", "declaration") => {
+            named("(SELECT fields FROM field_declaration WHERE hash = t.{c})")
+        }
         // An observation ID holds its inputs.db commit number and a random part.
         ("import_member", "observation") => None,
         // The transcript lines' state counts how often lines were added and
@@ -159,14 +142,8 @@ fn table_query(conn: &Connection, table: &str) -> Result<String> {
                 .map(|expression| format!("'{column}=' || quote({expression})"))
         })
         .collect();
-    let rows = match table {
-        // Shapes an earlier parse of the chain counted, which one build of the
-        // final parses does not have.
-        "field_shape_parse" => " WHERE t.active = 1",
-        _ => "",
-    };
     Ok(format!(
-        "SELECT {}, {} FROM \"{table}\" t{rows}",
+        "SELECT {}, {} FROM \"{table}\" t",
         parts.join(" || ' ' || "),
         content_expression(table).unwrap_or("NULL")
     ))

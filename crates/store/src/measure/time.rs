@@ -1,10 +1,11 @@
 //! Recorded clocks and interval calculations. No notes, settings or clock reads.
 use super::Selection;
+use crate::cell::Cell;
 use crate::row::Columns as _;
 use crate::session_sql;
 use crate::{Reader, Result};
 use polylogue_model::derived::CLUSTER_GAP_MS;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -360,7 +361,7 @@ pub(crate) fn compute(conn: &Connection, pk: i64, gap_ms: i64) -> Result<(Span, 
 }
 
 /// A session without messages takes its clocks from its events.
-fn from_events(conn: &Connection, pk: i64) -> Result<Prefix> {
+pub(crate) fn from_events(conn: &Connection, pk: i64) -> Result<Prefix> {
     let (first, last): (Option<i64>, Option<i64>) = conn.query_row(
         "SELECT min(at),max(at) FROM event WHERE session_pk=?1",
         [pk],
@@ -372,7 +373,11 @@ fn from_events(conn: &Connection, pk: i64) -> Result<Prefix> {
     })
 }
 
-fn calculate(messages: &[Message], mut tools: &[Tool], gap_ms: i64) -> (Span, Vec<PartyTime>) {
+pub(crate) fn calculate(
+    messages: &[Message],
+    mut tools: &[Tool],
+    gap_ms: i64,
+) -> (Span, Vec<PartyTime>) {
     let mut prefix = Prefix::default();
     let rows = messages.iter().enumerate().map(|(index, message)| {
         let count = tools
@@ -728,8 +733,14 @@ pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTim
     for (a, b) in &span.active {
         active.execute(params![pk, a, b])?;
     }
-    conn.prepare_cached("INSERT OR REPLACE INTO session_timing(session_pk,first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)")?
-        .execute(params![pk,span.first_at,span.last_at,span.time_source,span.wall_ms,span.clustered_ms,span.tool_sum_ms,span.tool_union_ms,span.tool_overlap_ms,span.tool_untimed,span.tool_no_result,span.tool_same_timestamp,span.tool_reversed,span.timed_messages,span.untimed_messages,span.unordered_gaps,span.first_failure_at,span.prompts_to_failure,span.prompted,span.ends_with,span.ends_with_message,span.last_stop_reason])?;
+    conn.prepare_cached(&format!(
+        "INSERT OR REPLACE INTO session_timing(session_pk,{}) VALUES(?{})",
+        SPAN_COLUMNS.join(","),
+        ",?".repeat(SPAN_COLUMNS.len())
+    ))?
+    .execute(params_from_iter(
+        [pk.into()].into_iter().chain(span.cells()),
+    ))?;
     conn.prepare_cached("DELETE FROM session_party_time WHERE session_pk=?1")?
         .execute([pk])?;
     let mut statement = conn.prepare_cached(
@@ -741,7 +752,59 @@ pub(crate) fn write(conn: &Connection, pk: i64, span: &Span, parties: &[PartyTim
     Ok(())
 }
 
-const SPAN_COLUMNS: &str = "first_at,last_at,time_source,wall_ms,clustered_ms,tool_sum_ms,tool_union_ms,tool_overlap_ms,tool_untimed,tool_no_result,tool_same_timestamp,tool_reversed,timed_messages,untimed_messages,unordered_gaps,first_failure_at,prompts_to_failure,prompted,ends_with,ends_with_message,last_stop_reason";
+/// The columns of `session_timing` after its key, in the order of
+/// [`Span::cells`].
+pub(crate) const SPAN_COLUMNS: [&str; 21] = [
+    "first_at",
+    "last_at",
+    "time_source",
+    "wall_ms",
+    "clustered_ms",
+    "tool_sum_ms",
+    "tool_union_ms",
+    "tool_overlap_ms",
+    "tool_untimed",
+    "tool_no_result",
+    "tool_same_timestamp",
+    "tool_reversed",
+    "timed_messages",
+    "untimed_messages",
+    "unordered_gaps",
+    "first_failure_at",
+    "prompts_to_failure",
+    "prompted",
+    "ends_with",
+    "ends_with_message",
+    "last_stop_reason",
+];
+
+impl Span {
+    pub(crate) fn cells(&self) -> [Cell; SPAN_COLUMNS.len()] {
+        [
+            self.first_at.into(),
+            self.last_at.into(),
+            self.time_source.as_str().into(),
+            self.wall_ms.into(),
+            self.clustered_ms.into(),
+            self.tool_sum_ms.into(),
+            self.tool_union_ms.into(),
+            self.tool_overlap_ms.into(),
+            self.tool_untimed.into(),
+            self.tool_no_result.into(),
+            self.tool_same_timestamp.into(),
+            self.tool_reversed.into(),
+            self.timed_messages.into(),
+            self.untimed_messages.into(),
+            self.unordered_gaps.into(),
+            self.first_failure_at.into(),
+            self.prompts_to_failure.into(),
+            self.prompted.into(),
+            self.ends_with.as_str().into(),
+            self.ends_with_message.clone().into(),
+            self.last_stop_reason.clone().into(),
+        ]
+    }
+}
 
 fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
     Ok(Span {
@@ -772,7 +835,8 @@ fn span_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Span> {
 }
 fn stored(conn: &Connection, pk: i64) -> Result<Option<Span>> {
     conn.prepare_cached(&format!(
-        "SELECT {SPAN_COLUMNS} FROM session_timing WHERE session_pk=?1"
+        "SELECT {} FROM session_timing WHERE session_pk=?1",
+        SPAN_COLUMNS.join(",")
     ))?
     .query_row([pk], span_row)
     .optional()?
@@ -815,11 +879,7 @@ pub(crate) fn selected_spans(
         };
         return Ok((span.into_iter().collect(), 0));
     }
-    let columns = SPAN_COLUMNS
-        .split(',')
-        .map(|c| format!("f.{c}"))
-        .collect::<Vec<_>>()
-        .join(",");
+    let columns = SPAN_COLUMNS.map(|c| format!("f.{c}")).join(",");
     let spans=conn.prepare(&format!("SELECT {columns} FROM session s JOIN session_timing f ON f.session_pk=s.pk WHERE {condition} AND {}",session_sql::current("s","session_span")))?.query_map(rusqlite::params_from_iter(params.iter()),span_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let pending = count as u64 - spans.len() as u64;
     Ok((spans, pending))

@@ -159,8 +159,8 @@ fn a_count_a_summary_holds_is_one_plan_however_written() {
         "tool_calls where outcome:error | sort by at | group by tool | count",
     ]);
     one_plan(&[
-        "tool_calls where outcome:error repo:east | group by tool, repo | count",
-        "tool_calls where repo:east outcome:error | group by tool, session.repo | count",
-        "tool_calls | where repo:east | where outcome:error | group by tool, repo | agg count()",
+        "tool_calls where outcome:error session.repo:east | group by tool, session.repo | count",
+        "tool_calls where session.repo:east outcome:error | group by tool, session.repo | count",
+        "tool_calls | where session.repo:east | where outcome:error | group by tool, session.repo | agg count()",
     ]);
 }

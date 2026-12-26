@@ -1,6 +1,7 @@
 //! Particular sequences of arrivals, each stored in the orders named and
 //! compared with one build of the final parses.
 use super::*;
+use std::collections::BTreeMap;
 
 fn records_the_copy() -> Option<Header> {
     Some(Header {
@@ -134,7 +135,7 @@ fn a_replaced_parent_stops_supporting_other_messages_before_recomposition() {
         &Schedule {
             flush: vec![false],
             derive: vec![false],
-            recompute: None,
+            ..Schedule::flushed()
         },
     );
     let parent_route = |archive| {
@@ -634,6 +635,7 @@ fn blocks_joined_in_a_step_that_reorders_the_chain_take_the_new_order_time() {
             flush: vec![true],
             derive: vec![false],
             recompute: Some((2, "parse")),
+            restart: None,
         },
     );
     assert_eq!(differences(&reference, &parsed_whole), "");
@@ -897,17 +899,15 @@ fn two_revisions_followed_together_reorder_the_chains_below_the_newest() {
             .archive
             .prepare_bytes([b'1' + contents; 100].as_slice())
             .unwrap();
-        crate::staging::PreparedBatch::new(back, vec![file])
+        crate::fixture::changes::PreparedBatch::new(back, vec![file])
     };
-    let results = build
-        .w
-        .writer
-        .archive()
-        .commit_group(vec![saved_back(0), saved_back(2)])
-        .unwrap()
-        .outcome;
+    // The second save was compared with the first, which returned to chain 1.
+    let archive = build.w.writer.archive();
+    let units = [saved_back(0), saved_back(2).with_expected_head(4, 1, 100)]
+        .map(|save| archive.steps(vec![save]).unwrap());
+    let results = archive.commit_groups(units.into()).unwrap().outcome;
     assert!(results.iter().all(Result::is_ok), "{results:?}");
-    super::super::recompute::settled(&build.w);
+    crate::fixture::arrivals::settled(&build.w);
     assert_eq!(differences(&reference, &build.w), "");
     assert_eq!(
         query(
@@ -1075,10 +1075,10 @@ fn an_inputs_route_change_reselects_a_background_outcome_on_another_chain() {
     replay.change = Change::Reparse { chain: sibling };
     replay.observation = None;
     incremental.store_reading(replay, None).unwrap();
-    super::super::recompute::settled(&incremental);
+    crate::fixture::arrivals::settled(&incremental);
 
     let (rebuilt, _) = build(Route::Recorded);
-    super::super::recompute::settled(&rebuilt);
+    crate::fixture::arrivals::settled(&rebuilt);
     assert_eq!(
         query(&rebuilt, &calls()),
         [json!({"call_id": "s~t0:code1", "outcome": "error", "outcome_reason": null})]
@@ -1373,7 +1373,7 @@ fn a_session_a_capture_states_later_marks_the_same_repeated_messages() {
             flushed(&w);
             w.writer.summarize().unwrap();
         }
-        super::super::recompute::settled(&w);
+        crate::fixture::arrivals::settled(&w);
         query(&w, "SELECT id, duplicate_of FROM message ORDER BY id")
     };
     let stated_first = marked(true);
@@ -1910,7 +1910,13 @@ fn a_repository_a_replaced_parse_no_longer_states_leaves_its_sessions() {
         &[vec![part(0, 0), part(1, 0), Op::Replace { input: 1 }]],
     );
     assert_eq!(
-        query(&w, "SELECT repo FROM session WHERE id = 'claude-code:s'"),
+        query(
+            &w,
+            &format!(
+                "SELECT {} AS repo FROM session s WHERE id = 'claude-code:s'",
+                crate::places::attribution::session("s", "repo")
+            )
+        ),
         [json!({"repo": null})]
     );
 }
@@ -1948,7 +1954,7 @@ fn fifty_chains(w: &TestArchive) -> Vec<Batch> {
         w.writer.send(original).unwrap();
         replacements.push(four_messages(&stored.input, "as parsed again").into_parsed(&stored));
     }
-    super::super::recompute::settled(w);
+    crate::fixture::arrivals::settled(w);
     replacements
 }
 
@@ -1992,7 +1998,7 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     });
     w.writer.send(gate).unwrap();
     inside.recv().unwrap();
-    let before = record();
+    let before = (facts().messages, counted::WHOLE_SESSIONS.get());
     fault::arm("reparse.commit", "i49", Action::Hold, 0, 1);
     let release = fault::ReleaseOnDrop;
     let mut replies = Vec::new();
@@ -2010,8 +2016,8 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     }
     open.send(()).unwrap();
     fault::wait_held();
-    let accepted = record();
-    assert_eq!(accepted.composed_messages, before.composed_messages);
+    assert_eq!(facts().messages, before.0);
+    let batches = counted::BATCHES.get();
     assert!(
         replies
             .iter()
@@ -2026,14 +2032,10 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
         reply.recv().unwrap().unwrap();
     }
     fault::clear();
-    let published = record();
-    assert_eq!(published.batches - accepted.batches, 1);
-    assert_eq!(
-        published.sessions_composed_whole,
-        before.sessions_composed_whole
-    );
+    assert_eq!(counted::BATCHES.get() - batches, 1);
+    assert_eq!(counted::WHOLE_SESSIONS.get(), before.1);
     // The session's two hundred messages once, not once for each chain.
-    assert!(published.composed_messages - before.composed_messages <= 200);
+    assert!(facts().messages - before.0 <= 200);
     assert_eq!(
         query(&w, "SELECT count(*) AS n FROM message WHERE words=3"),
         [json!({"n":200})]
@@ -2046,10 +2048,9 @@ fn fifty_disjoint_replacements_reduce_only_the_changed_messages() {
     edit.parse[0].output.messages[2].message.blocks = vec![Block::Text {
         text: "corrected".into(),
     }];
-    let before = record();
+    let before = facts().messages;
     w.store_reading(edit, None).unwrap();
-    let after = record();
-    let composed = after.composed_messages - before.composed_messages;
+    let composed = facts().messages - before;
     assert!(
         composed <= 4,
         "{composed} messages composed for one changed"
@@ -2086,7 +2087,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let (reply, ready) = std::sync::mpsc::sync_channel(1);
         w.writer
             .sender()
-            .send_chain(batch.input, head.chain, head.stored, parse, reply)
+            .send_chain(batch.input, head.chain, head.length, parse, reply)
             .unwrap();
         ready
     };
@@ -2111,9 +2112,10 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
         let pinned = read();
         pinned.execute_batch("BEGIN").unwrap();
         assert_eq!(count(&pinned), old_rows);
-        let before = crate::writer::record::record();
+        let before = counted::WHOLE_SESSIONS.get();
         if reject_commit {
-            fault::arm("write.batch_commit", "", Action::Fail, 0, 1);
+            // The gate's own batch commits first.
+            fault::arm("write.batch_commit", "", Action::Fail, 1, 1);
         }
         if reject_first {
             fault::arm("reparse.commit", "first", Action::Fail, 0, 1);
@@ -2125,11 +2127,7 @@ fn adjacent_replacements_publish_together_and_compose_the_shared_session_once() 
             reject_commit || reject_first
         );
         assert_eq!(second.recv().unwrap().is_err(), reject_commit);
-        let after = crate::writer::record::record();
-        assert_eq!(
-            after.sessions_composed_whole - before.sessions_composed_whole,
-            1
-        );
+        assert_eq!(counted::WHOLE_SESSIONS.get() - before, 1);
         assert_eq!(count(&pinned), old_rows);
         assert_eq!(count(&read()), published_rows);
     }

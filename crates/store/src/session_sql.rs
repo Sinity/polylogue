@@ -31,7 +31,7 @@ pub fn directory_bounds(directory: &str) -> [String; 3] {
     [exact.into(), format!("{base}/"), format!("{base}0")]
 }
 
-/// A directory as `repository.path` stores it: without trailing `/`,
+/// A directory as statements store it: without trailing `/`,
 /// except the root itself.
 pub fn directory_key(directory: &str) -> &str {
     let base = directory.trim_end_matches('/');
@@ -118,21 +118,76 @@ pub(crate) fn can_wait(now: i64) -> String {
     )
 }
 
-pub fn unanswered_prompt(session_pk: &str) -> String {
+/// A column, and the SQL that computes it for a session key.
+type RowFact = (&'static str, fn(&str) -> String);
+
+/// The columns of `session_triage` that follow from a session's own rows,
+/// each with the SQL that computes it for a session key: the summary
+/// stores these values, and a read of a session whose summary is not
+/// current computes them.
+pub(crate) const ROW_FACTS: [RowFact; 4] = [
+    ("unanswered_prompt", |session_pk| {
+        format!(
+            "coalesce((SELECT m.written_by='human' AND coalesce(m.prompt_kind,'prose')<>'command' FROM message m WHERE {} ORDER BY m.session_order DESC,m.id DESC LIMIT 1),0)",
+            own_messages("m", Some(&format!("={session_pk}")))
+        )
+    }),
+    // A call's row names its session, as its call block's message does: the
+    // call's own session key lets the test read that session's calls instead
+    // of every message and block of the session, or every open call there is.
+    ("unfinished_tool_call", |session_pk| {
+        format!(
+            "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.session_pk={session_pk} AND {})",
+            unfinished_call_on_path(session_pk)
+        )
+    }),
+    ("unrecovered_failures", |session_pk| {
+        let runs = command_runs(&format!("t.session_pk={session_pk}"));
+        format!(
+            "(SELECT count(*) FROM (SELECT outcome, lead(outcome) OVER
+            (PARTITION BY command ORDER BY {RUN_ORDER}) AS following FROM ({runs}))
+            WHERE following IS NULL AND outcome='error')"
+        )
+    }),
+    ("failure_streak", |session_pk| {
+        let runs = command_runs(&format!("t.session_pk={session_pk}"));
+        format!(
+            "(SELECT coalesce(max(streak),0) FROM (SELECT count(*) AS streak FROM
+            (SELECT command,outcome,sum(outcome='ok') OVER (PARTITION BY command
+            ORDER BY {RUN_ORDER}) AS run FROM ({runs}))
+            WHERE outcome='error' GROUP BY command,run))"
+        )
+    }),
+];
+
+/// A `session_triage` column of the session `s`: the stored value while its
+/// summary is current, else computed from the rows.
+fn row_fact(s: &str, column: &str) -> String {
+    let (_, compute) = ROW_FACTS
+        .iter()
+        .find(|(name, _)| *name == column)
+        .unwrap_or_else(|| panic!("{column} is not a stored row fact"));
     format!(
-        "coalesce((SELECT m.written_by='human' AND coalesce(m.prompt_kind,'prose')<>'command' FROM message m WHERE {} ORDER BY m.session_order DESC,m.id DESC LIMIT 1),0)",
-        own_messages("m", Some(&format!("={session_pk}")))
+        "(CASE WHEN {} THEN (SELECT f.{column} FROM session_triage f WHERE f.session_pk={s}.pk) ELSE {} END)",
+        current(s, "triage"),
+        compute(&format!("{s}.pk"))
     )
 }
 
-/// A call's row names its session, as its call block's message does: the
-/// call's own session key lets the test read that session's calls instead
-/// of every message and block of the session, or every open call there is.
-pub fn unfinished_tool_call(session_pk: &str) -> String {
-    format!(
-        "EXISTS(SELECT 1 FROM tool_call t JOIN block b ON b.pk=t.call_block_pk JOIN message m ON m.pk=b.message_pk WHERE t.session_pk={session_pk} AND {})",
-        unfinished_call_on_path(session_pk)
-    )
+pub fn unanswered_prompt(s: &str) -> String {
+    row_fact(s, "unanswered_prompt")
+}
+
+pub fn unfinished_tool_call(s: &str) -> String {
+    row_fact(s, "unfinished_tool_call")
+}
+
+pub fn unrecovered_failures(s: &str) -> String {
+    row_fact(s, "unrecovered_failures")
+}
+
+pub fn failure_streak(s: &str) -> String {
+    row_fact(s, "failure_streak")
 }
 
 pub(crate) fn unfinished_call_on_path(session_pk: &str) -> String {
@@ -361,12 +416,24 @@ pub(crate) fn names_record(column: &str, root: &str) -> String {
     format!("({column}={root} OR ({column}>{root}||'@' AND {column}<{root}||'A'))")
 }
 
-/// Annotation `a` is about session `s` or something in it: one of its tool
-/// calls or messages, or a block, attachment or span inside one, as the
-/// reference parser reads them.
-fn about_session(a: &str, s: &str) -> String {
+/// How many of the annotations `a` that satisfy `condition` are about the
+/// session `s` or something in it: one of its tool calls or messages, or a
+/// block, attachment or span inside one, as the reference parser reads them.
+/// The counts of every session are taken once a statement, from the
+/// annotations, which are few; the join order is fixed so that no plan reads
+/// every session or message.
+fn annotations_about(s: &str, condition: &str) -> String {
+    let links = "authored.annotation a CROSS JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about'";
     format!(
-        "EXISTS(SELECT 1 FROM authored.annotation_link l WHERE l.annotation={a}.id AND l.role='about' AND (pl_reference_session(l.ref)={s}.id OR pl_reference_message(l.ref) IN (SELECT m.id FROM message m WHERE m.session_pk={s}.pk)))"
+        "coalesce((WITH about(session_pk, n) AS MATERIALIZED (
+            SELECT session_pk, count(*) FROM (
+              SELECT x.pk AS session_pk, a.id FROM {links}
+                CROSS JOIN session x ON x.id=pl_reference_session(l.ref) WHERE {condition}
+              UNION
+              SELECT x.session_pk, a.id FROM {links}
+                CROSS JOIN message x ON x.id=pl_reference_message(l.ref) WHERE {condition})
+            GROUP BY session_pk)
+          SELECT n FROM about WHERE session_pk={s}.pk),0)"
     )
 }
 
@@ -400,15 +467,14 @@ pub fn open_annotation(r: &str) -> String {
     )
 }
 
+/// Whether a session was left with something open. Its annotations are found
+/// from the session's reference, never by reading every one of a kind.
 pub fn ends_open(s: &str) -> String {
-    let last = format!(
-        "({} OR {})",
-        unanswered_prompt(&format!("{s}.pk")),
-        unfinished_tool_call(&format!("{s}.pk"))
-    );
     let replied = names_record("reply.ref", "pl_reference('annotation',a.root)");
     format!(
-        "(coalesce({last},0) OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation a CROSS JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply CROSS JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
+        "({prompt} OR {call} OR json_extract({s}.live_facts,'$.todo') IS NOT NULL OR EXISTS(SELECT 1 FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.role='about' AND l.ref='session:'||{s}.id AND ((a.kind='outcome' AND (json_extract(a.value,'$')='{partial}' OR json_extract(a.value,'$.text')='{partial}')) OR (a.kind='handoff' AND NOT EXISTS(SELECT 1 FROM authored.annotation_link reply CROSS JOIN authored.revision_standing rr ON rr.kind='annotation' AND rr.id=reply.annotation AND rr.state='current' WHERE reply.role ='replies_to' AND {replied})))))",
+        prompt = unanswered_prompt(s),
+        call = unfinished_tool_call(s),
         partial = polylogue_model::annotation::values::Outcome::Partial.as_str(),
     )
 }
@@ -422,8 +488,7 @@ pub(crate) fn command_runs(condition: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "SELECT t.session_pk, coalesce(sess.repo_root, 'cwd:' || sess.cwd) AS repository,
-              sess.repo, sess.cwd, sess.id AS session, t.command_norm AS command,
+        "SELECT t.session_pk, sess.cwd, sess.id AS session, t.command_norm AS command,
               t.outcome, t.exit_code, coalesce(t.at,m.at) AS at,
               m.session_order, m.id AS message, b.position, t.call_id, coalesce(b.source_position,cast(b.position AS TEXT)) AS ordinal
          FROM tool_call t JOIN block b ON b.pk=t.call_block_pk
@@ -438,57 +503,56 @@ pub(crate) fn command_runs(condition: &str) -> String {
 
 pub(crate) const RUN_ORDER: &str = "session_order, message, position";
 
-pub fn unrecovered_failures(s: &str) -> String {
-    let runs = command_runs(&format!("t.session_pk={s}.pk"));
-    format!(
-        "(SELECT count(*) FROM (SELECT outcome, lead(outcome) OVER
-        (PARTITION BY command ORDER BY {RUN_ORDER}) AS following FROM ({runs}))
-        WHERE following IS NULL AND outcome='error')"
-    )
-}
-pub fn failure_streak(s: &str) -> String {
-    let runs = command_runs(&format!("t.session_pk={s}.pk"));
-    format!(
-        "(SELECT coalesce(max(streak),0) FROM (SELECT count(*) AS streak FROM
-        (SELECT command,outcome,sum(outcome='ok') OVER (PARTITION BY command
-        ORDER BY {RUN_ORDER}) AS run FROM ({runs}))
-        WHERE outcome='error' GROUP BY command,run))"
-    )
-}
 pub fn corrections(s: &str) -> String {
-    format!(
-        "(SELECT count(DISTINCT a.id) FROM authored.annotation a JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE a.kind='correction' AND a.author='operator' AND {})",
-        about_session("a", s)
+    annotations_about(
+        s,
+        "a.kind='correction' AND a.author='operator' AND EXISTS(SELECT 1 FROM authored.revision_standing ar WHERE ar.kind='annotation' AND ar.id=a.id AND ar.state='current')",
     )
 }
 pub fn open_items(s: &str) -> String {
-    format!(
-        "(SELECT count(*) FROM authored.annotation a WHERE a.kind IN ('question','problem') AND {} AND {})",
-        open_annotation("a"),
-        about_session("a", s)
+    annotations_about(
+        s,
+        &format!(
+            "a.kind IN ('question','problem') AND {}",
+            open_annotation("a")
+        ),
     )
 }
+/// The cost the outlier comparison reads, under the reader's prices: the one
+/// place it is taken from, once for each session of the compared set.
 fn own_cost(s: &str) -> String {
     crate::measure::cost_of(&format!("{s}.pk"))
 }
-/// Compare only the same repository's preceding thirty days, never future work.
+
+/// How far back the outlier comparison reads a repository's sessions.
+const OUTLIER_WINDOW_MS: i64 = 30 * 86_400_000;
+
+/// Whether the session cost, or lasted, at least three times the median of
+/// its repository's sessions of the preceding thirty days, never of later
+/// ones; of a session that worked in several, in any of them. The set of
+/// outliers is computed once a statement, in one pass over the sessions in
+/// time order: stored, one session's change would rewrite those of the next
+/// thirty days.
 pub fn outlier(s: &str) -> String {
-    let distribution = |value: String| {
-        format!(
-            "(SELECT avg(value) FROM (SELECT value,row_number() OVER(ORDER BY value) AS n,count(*) OVER() AS total FROM (SELECT {value} AS value FROM session previous WHERE (({s}.repo_root IS NOT NULL AND previous.repo_root={s}.repo_root) OR ({s}.repo_root IS NULL AND {s}.repo IS NOT NULL AND previous.repo={s}.repo)) AND previous.last_active_at>={s}.last_active_at-2592000000 AND previous.last_active_at<{s}.last_active_at) WHERE value IS NOT NULL) WHERE n IN ((total+1)/2,(total+2)/2))"
-        )
-    };
-    let cost = distribution(own_cost("previous"));
-    let wall = distribution(span("previous", "wall_ms"));
     format!(
-        "(coalesce(({})>=3*{cost} AND {cost}>0,0) OR coalesce(({})>=3*{wall} AND {wall}>0,0))",
-        own_cost(s),
-        span(s, "wall_ms")
+        "({s}.pk IN (WITH figures AS MATERIALIZED (
+               SELECT o.pk, o.last_active_at AS at, {cost} AS cost, {wall} AS wall
+               FROM session o WHERE o.last_active_at IS NOT NULL)
+             SELECT pk FROM (
+               SELECT f.pk, f.cost, f.wall, pl_median(f.cost) OVER preceding AS usual_cost,
+                      pl_median(f.wall) OVER preceding AS usual_wall
+               FROM ({repositories}) r JOIN figures f ON f.pk = r.pk
+               WINDOW preceding AS (PARTITION BY r.value ORDER BY f.at
+                                    RANGE BETWEEN {OUTLIER_WINDOW_MS} PRECEDING AND 1 PRECEDING))
+             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)))",
+        cost = own_cost("o"),
+        wall = span("o", "wall_ms"),
+        repositories = crate::places::attribution::sessions_and("key", "worked"),
     )
 }
 pub fn triage_score(s: &str) -> String {
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation a JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about' JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||{s}.id AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
+        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.role='about' AND l.ref='session:'||{s}.id AND a.kind='tag' AND a.key='triaged' AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
         unrecovered_failures(s),
         failure_streak(s),
         outlier(s),
@@ -549,20 +613,25 @@ pub(crate) fn may_inherit(s: &str) -> String {
 pub fn cost_with_parents(s: &str) -> String {
     format!(
         "CASE WHEN {} THEN
-           (SELECT sum({cost}) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
+           (SELECT pl_nusd(sum({cost})) FROM json_each(pl_composed_keys({s}.pk,{s}.id)) k
             CROSS JOIN message m ON m.pk=k.value WHERE {})
          ELSE {} END",
         may_inherit(s),
         own_responses(),
         own_cost(s),
-        cost = crate::cost::COST,
+        cost = crate::cost::EXACT_COST,
     )
 }
 
 pub fn cost_complete(s: &str) -> String {
     format!(
-        "(NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) AND NOT {})",
-        response_cost_unknown(),
+        "(CASE WHEN pl_prices_fit() AND {}
+           THEN NOT EXISTS(SELECT 1 FROM session_tokens t WHERE t.session_pk={s}.pk AND {} IS NULL)
+           ELSE NOT EXISTS(SELECT 1 FROM message m WHERE m.session_pk={s}.pk AND m.duplicate_of IS NULL AND {}) END
+          AND NOT {})",
+        current(s, "tokens"),
+        crate::cost::TOKENS_COST,
+        message_cost_unknown(),
         session_boundaries_unknown(&format!("{s}.pk"))
     )
 }
@@ -651,20 +720,47 @@ pub(crate) fn own_responses_sum(sessions: &str, value: &str) -> String {
     )
 }
 
+/// What the sessions `sessions` (an SQL set of session keys) sum to: each
+/// from its `session_tokens` rows `t` while they are current and the prices
+/// fit them, else from its messages `m`.
+fn from_tokens(sessions: &str, rows: &str, messages: &str) -> String {
+    format!(
+        "(SELECT sum(CASE WHEN pl_prices_fit() AND {}
+                       THEN (SELECT {rows} FROM session_tokens t WHERE t.session_pk = x.pk)
+                       ELSE (SELECT {messages} FROM message m WHERE m.session_pk = x.pk) END)
+          FROM session x WHERE x.pk IN ({sessions}))",
+        current("x", "tokens")
+    )
+}
+
 /// How many own responses of the sessions `sessions` have no price: above
 /// zero, their cost is a lower bound.
 pub(crate) fn unpriced_in(sessions: &str) -> String {
     format!(
-        "(SELECT count(*) FROM message m WHERE m.session_pk IN ({sessions}) AND {})",
-        response_unpriced()
+        "coalesce({},0)",
+        from_tokens(
+            sessions,
+            &format!(
+                "sum(t.responses) FILTER (WHERE t.state <> 2 AND {} IS NULL)",
+                crate::cost::TOKENS_COST
+            ),
+            &format!("count(*) FILTER (WHERE {})", response_unpriced()),
+        )
     )
 }
 
 /// The one session cost: the known cost of the own responses of the
-/// sessions `sessions` (an SQL set of session keys); none when no response
-/// is priced. The field, `agg`, `compare` and `usage` all read it.
+/// sessions `sessions`; none when no response is priced. It is summed
+/// exactly and rounded once. The field, `agg` and `compare` read it.
 pub(crate) fn cost_of(sessions: &str) -> String {
-    own_responses_sum(sessions, crate::cost::COST)
+    format!(
+        "pl_nusd({})",
+        from_tokens(
+            sessions,
+            &format!("sum({})", crate::cost::TOKENS_COST),
+            &format!("sum({})", response_value(crate::cost::EXACT_COST)),
+        )
+    )
 }
 
 #[cfg(test)]

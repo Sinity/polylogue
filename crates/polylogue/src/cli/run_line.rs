@@ -3,8 +3,9 @@ mod editor;
 use super::{line::*, picker};
 use crate::protocol::ProductCode as _;
 use crate::protocol::line::{LineAnswer, StepAnswer, StepOutcome};
-use command_surface::{Answer, Outcome, RunnableRequest};
-use polylogue_model::Code;
+use crate::protocol::{line::Rows, steps::ReadStep, verbs::Step};
+use command_surface::{Answer, Deadline, Outcome, Request, RunnableRequest};
+use polylogue_model::{Code, read::ReadPage};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -62,7 +63,7 @@ impl Drop for OutputState {
 
 /// How the line parser read a line, in words; it needs no daemon. The
 /// daemon's reading of the selection and each step's effect follow it.
-pub(crate) fn explain(parsed: &ParsedLine) -> String {
+pub(crate) fn explain(parsed: &Line) -> String {
     let (number, rule) = first_word_rule(&parsed.first);
     let mut text = if parsed.saved_name_shaped() {
         // The daemon holds the saved names, so it says which of the two the
@@ -71,24 +72,18 @@ pub(crate) fn explain(parsed: &ParsedLine) -> String {
     } else {
         format!("first word: {rule}, rule {number}\n")
     };
-    match &parsed.selection {
-        Some(SelectionWord::Text(selection)) => {
-            text.push_str(&format!(
-                "selection:  {}\n",
-                polylogue_render::shell_quote(selection)
-            ));
-        }
-        Some(SelectionWord::References(references)) => {
-            text.push_str(&format!("selection:  {}\n", references.join(" ")));
-        }
-        Some(SelectionWord::Stdin) => {
-            text.push_str("selection:  references read from standard input\n")
-        }
-        None => {}
+    let rows = &parsed.request.arguments;
+    if parsed.stdin == Some(Stdin::References) {
+        text.push_str("selection:  references read from standard input\n");
+    } else if let Some(selection) = &rows.selection {
+        text.push_str(&format!(
+            "selection:  {}\n",
+            polylogue_render::shell_quote(selection)
+        ));
     }
-    for (index, step) in parsed.steps.iter().enumerate() {
-        let mut words = vec![step.verb.to_owned()];
-        if let Some(fields) = step.step.as_object() {
+    for (index, (step, written)) in rows.steps.iter().zip(&parsed.written).enumerate() {
+        let mut words = vec![step.verb().to_owned()];
+        if let Some(fields) = written.step.as_object() {
             for (name, value) in fields {
                 if name == "verb" || value.is_null() || *value == Value::Bool(false) {
                     continue;
@@ -105,20 +100,29 @@ pub(crate) fn explain(parsed: &ParsedLine) -> String {
         }
         text.push_str(&format!("step {}:     {}\n", index + 1, words.join(" ")));
     }
-    let line = &parsed.line;
     let mut options: Vec<String> = [
-        ("--all", line.all),
-        ("--dry-run", line.dry_run),
-        ("--fresh", line.fresh),
+        ("--all", rows.all),
+        ("--dry-run", rows.dry_run),
+        ("--fresh", parsed.request.fresh),
     ]
     .into_iter()
     .filter(|(_, set)| *set)
     .map(|(name, _)| name.to_owned())
     .collect();
+    let deadline = match parsed.request.deadline {
+        Deadline::Default => None,
+        Deadline::None => Some("none".to_owned()),
+        Deadline::Milliseconds(milliseconds) => Some(milliseconds.to_string()),
+    };
     for (name, value) in [
-        ("--deadline", &line.deadline),
-        ("--request-id", &line.request_id),
-        ("--wait", &line.wait),
+        ("--deadline", deadline),
+        (
+            "--request-id",
+            parsed
+                .names_request
+                .then(|| parsed.request.request_id.clone()),
+        ),
+        ("--wait", rows.wait.clone()),
     ] {
         if let Some(value) = value {
             options.push(format!("{name} {value}"));
@@ -133,85 +137,13 @@ pub(crate) fn explain(parsed: &ParsedLine) -> String {
 pub(crate) fn terminal() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal()
 }
-pub(crate) fn request(parsed: &ParsedLine) -> Result<RunnableRequest, Refusal> {
-    let (selection, references) = match &parsed.selection {
-        Some(SelectionWord::Stdin) => {
-            return Err(Refusal::new(
-                Code::BadRequest,
-                "standard input has not been read",
-            ));
-        }
-        Some(SelectionWord::Text(text)) => (Some(text.clone()), vec![]),
-        // No selection would mean the usual rows, which `-` did not ask for.
-        Some(SelectionWord::References(references)) if references.is_empty() => {
-            return Err(Refusal::new(
-                Code::BadRequest,
-                "standard input names no references",
-            ));
-        }
-        Some(SelectionWord::References(references)) => (None, references.clone()),
-        None => (None, vec![]),
-    };
-    let rows = crate::protocol::line::Rows {
-        selection,
-        references,
-        steps: vec![],
-        page_size: parsed.listing.page_size,
-        fields: parsed.listing.fields.clone(),
-        wait: parsed.line.wait.clone(),
-        all: parsed.line.all,
-        dry_run: parsed.line.dry_run,
-        explain: parsed.line.explain,
-        why: parsed.listing.why,
-        picked: None,
-    };
-    let mut arguments = serde_json::to_value(rows)
-        .map_err(|error| Refusal::new(Code::BadRequest, error.to_string()))?;
-    // The parser validated these steps. Retain omitted options on retries
-    // rather than serializing defaults such as the read view.
-    if !parsed.steps.is_empty() {
-        arguments["steps"] =
-            Value::Array(parsed.steps.iter().map(|step| step.step.clone()).collect());
-    }
-    let bad = |error: command_surface::Failure| Refusal::new(Code::BadRequest, error.message);
-    Ok(RunnableRequest {
-        operation: "rows".into(),
-        arguments,
-        request_id: parsed
-            .line
-            .request_id
-            .clone()
-            .unwrap_or_else(polylogue_store::user_writes::new_request_id),
-        deadline: parsed
-            .line
-            .deadline
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(bad)?
-            .unwrap_or_default(),
-        budget_tokens: parsed
-            .listing
-            .budget
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .map_err(bad)?
-            .unwrap_or_default(),
-        cursor: parsed.listing.cursor.clone(),
-        fresh: parsed.line.fresh,
-        format: if parsed.line.json {
-            command_surface::Format::Json
-        } else {
-            command_surface::Format::Text
-        },
-    })
-}
 /// `--program FILE` of an outside table: the daemon gets the file's name and
 /// the hash of its content, never the file.
-pub(crate) fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
-    for step in &mut parsed.steps {
-        let Some(given) = step.step.get("program").and_then(Value::as_str) else {
+pub(crate) fn name_programs(parsed: &mut Line) -> io::Result<()> {
+    let steps = &mut parsed.request.arguments.steps;
+    for (step, written) in steps.iter_mut().zip(&mut parsed.written) {
+        let Step::Save(save) = step else { continue };
+        let Some(given) = save.program.as_deref() else {
             continue;
         };
         if given
@@ -227,31 +159,31 @@ pub(crate) fn name_programs(parsed: &mut ParsedLine) -> io::Result<()> {
             .file_name()
             .map_or_else(|| given.into(), |name| name.to_string_lossy());
         let named = format!("{name}@{}", polylogue_model::BlobHash::of(&content));
-        step.step["program"] = named.into();
+        written.step["program"] = named.clone().into();
+        save.program = Some(named);
     }
     Ok(())
 }
-/// Consume only the input the parser marked, and clear that intent after reading.
-pub(crate) fn read_stdin(parsed: &mut ParsedLine, input: &mut impl Read) -> io::Result<()> {
-    if !matches!(parsed.selection, Some(SelectionWord::Stdin))
-        && parsed.steps.iter().all(|step| step.stdin.is_none())
-    {
+/// Reads standard input where the parser marked it, once.
+pub(crate) fn read_stdin(parsed: &mut Line, input: &mut impl Read) -> io::Result<()> {
+    let Some(stdin) = parsed.stdin.take() else {
         return Ok(());
-    }
+    };
     let mut text = String::new();
     input.read_to_string(&mut text)?;
-    if matches!(parsed.selection, Some(SelectionWord::Stdin)) {
-        parsed.selection = Some(SelectionWord::References(
-            text.lines()
+    let rows = &mut parsed.request.arguments;
+    match stdin {
+        Stdin::References => {
+            rows.references = text
+                .lines()
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
-                .collect(),
-        ));
-    } else {
-        for step in &mut parsed.steps {
-            if let Some(key) = step.stdin.take() {
-                step.step[&key] = Value::String(text.clone());
-            }
+                .collect();
+        }
+        Stdin::Field { step, name } => {
+            let written = &mut parsed.written[step].step;
+            written[&name] = Value::String(text);
+            rows.steps[step] = Step::deserialize(&*written).map_err(io::Error::other)?;
         }
     }
     Ok(())
@@ -269,19 +201,21 @@ fn call(
 fn client_failure(error: io::Error) -> command_surface::Failure {
     crate::protocol::failure(Code::Io, error.to_string())
 }
+/// Ends its exchange when whoever waits for it is dropped.
+#[derive(Default)]
+struct HangUp(Arc<crate::client::Connection>);
+impl Drop for HangUp {
+    fn drop(&mut self) {
+        self.0.hang_up();
+    }
+}
 async fn picker_call(
     daemon: &crate::client::Address,
     request: &RunnableRequest,
 ) -> picker::Result<Answer<Value>> {
     let (daemon, request) = (daemon.clone(), request.clone());
-    struct Cancel(Arc<crate::client::Connection>);
-    impl Drop for Cancel {
-        fn drop(&mut self) {
-            self.0.hang_up();
-        }
-    }
-    let cancel = Cancel(Arc::default());
-    let connection = cancel.0.clone();
+    let hang_up = HangUp::default();
+    let connection = hang_up.0.clone();
     tokio::task::spawn_blocking(move || connection.call(&daemon, &request))
         .await
         .map_err(crate::daemon::Failure::internal)?
@@ -296,15 +230,43 @@ pub(crate) fn decoded(answer: &Answer<Value>) -> Result<LineAnswer, command_surf
     if let Outcome::Error(error) = &answer.outcome {
         return Err(error.clone());
     }
-    serde_json::from_value(answer.value().cloned().unwrap_or(Value::Null))
+    LineAnswer::deserialize(answer.value().unwrap_or(&Value::Null))
         .map_err(|error| crate::protocol::protocol_mismatch("rows", error.to_string()))
 }
-pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> ExitCode {
-    let json = parsed.line.json;
-    if parsed.first == FirstWord::Nothing {
-        return super::bare_status(&parsed.line, client);
+
+/// The reply `pick` takes from the steps of a line that did not fail.
+pub(super) fn reply<T>(
+    answer: Answer<Value>,
+    what: &str,
+    pick: impl Fn(StepAnswer) -> Option<T>,
+) -> Result<T, super::Stop> {
+    if answer.is_error() {
+        return Err(super::Stop::Refused(Box::new(answer)));
     }
-    if parsed.line.explain && !json {
+    let steps = match decoded(&answer).map_err(|failure| failure.message)? {
+        LineAnswer::Steps(steps) => steps.steps,
+        _ => vec![],
+    };
+    steps
+        .into_iter()
+        .find_map(|step| match step.outcome {
+            StepOutcome::Done { reply, .. } => pick(reply),
+            _ => None,
+        })
+        .ok_or_else(|| format!("the line returned no {what}").into())
+}
+pub(super) fn reading(answer: Answer<Value>) -> Result<ReadPage, super::Stop> {
+    reply(answer, "reading", |reply| match reply {
+        StepAnswer::Read(page) => Some(*page),
+        _ => None,
+    })
+}
+pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode {
+    let json = parsed.json();
+    if parsed.first == FirstWord::Nothing {
+        return super::bare_status(&parsed.request, client);
+    }
+    if parsed.request.arguments.explain && !json {
         print!("{}", explain(&parsed));
     }
     if parsed.first == FirstWord::RowNumbers
@@ -317,17 +279,18 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
     {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
-    let mut request = match request(&parsed) {
+    let mut request = match parsed.sent() {
         Ok(request) => request,
         Err(error) => return refusal(error, client, json),
     };
+    let rows = &parsed.request.arguments;
     if terminal()
         && !json
-        && !parsed.line.dry_run
-        && !parsed.line.explain
-        && matches!(parsed.steps.as_slice(), [step] if step.opens_editor)
+        && !rows.dry_run
+        && !rows.explain
+        && matches!(rows.steps.as_slice(), [Step::Edit(edit)] if *edit == Default::default())
     {
-        return match editor::run(request, client) {
+        return match editor::run(parsed.request, client) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => super::fail(client.output, false, Code::BadRequest, &error),
         };
@@ -339,7 +302,7 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
         return exit;
     }
     deliver(
-        &Delivery::words(&request, &parsed),
+        &Delivery::words(&request, &parsed.request.arguments, &parsed),
         None,
         client,
         &mut output_state,
@@ -348,22 +311,18 @@ pub(crate) fn run(mut parsed: ParsedLine, client: &crate::config::Client) -> Exi
 
 /// Replaces row numbers in the selection with the references of the last
 /// list shown on this terminal.
-fn resolve_row_numbers(
-    parsed: &mut ParsedLine,
-    client: &crate::config::Client,
-) -> Result<(), Refusal> {
+fn resolve_row_numbers(parsed: &mut Line, client: &crate::config::Client) -> Result<(), Refusal> {
     let shown = crate::row_numbers::last_listing(&client.paths, &client.archive)
         .map_err(|error| Refusal::new(Code::BadRequest, error))?;
-    let Some(SelectionWord::Text(selection)) = &parsed.selection else {
-        unreachable!("row numbers are a text selection")
-    };
-    let references = crate::row_numbers::select(selection, &shown)
+    let rows = &mut parsed.request.arguments;
+    let selection = rows.selection.take().expect("row numbers are a selection");
+    rows.references = crate::row_numbers::select(&selection, &shown)
         .map_err(|error| Refusal::new(Code::BadRequest, error))?;
-    if parsed
+    if rows
         .steps
         .iter()
-        .any(|step| !matches!(step.verb, "read" | "brief" | "pick"))
-        && !parsed.line.explain
+        .any(|step| !matches!(step, Step::Read(_) | Step::Brief(_) | Step::Pick(_)))
+        && !rows.explain
     {
         let minutes = (client.clock.now().as_millisecond() - shown.shown_at).max(0) / 60_000;
         eprintln!(
@@ -371,117 +330,105 @@ fn resolve_row_numbers(
             polylogue_render::terminal::escape(&shown.selection)
         );
     }
-    parsed.selection = Some(SelectionWord::References(references));
     Ok(())
-}
-
-/// Whether a read step streams: to a file or directory, as a stream or
-/// bundle, or following live events.
-fn streams(step: &ParsedStep) -> bool {
-    step.verb == "read"
-        && (matches!(step.to, Some(Destination::File(_) | Destination::Dir(_)))
-            || matches!(step.step["delivery"].as_str(), Some("stream" | "bundle")))
 }
 
 /// Opens the picker for `pick` or a verb with no selection, and narrows the
 /// request to the chosen rows. `Break` ends the line with its exit.
 fn choose_in_picker(
-    parsed: &mut ParsedLine,
+    parsed: &mut Line,
     request: &mut RunnableRequest,
     client: &crate::config::Client,
     output_state: &mut OutputState,
 ) -> std::ops::ControlFlow<ExitCode> {
     use std::ops::ControlFlow::{Break, Continue};
-    let json = parsed.line.json;
+    let json = parsed.json();
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
-    let resume_candidates = parsed.selection.is_none()
-        && parsed
-            .steps
-            .first()
-            .is_some_and(|step| step.verb == "resume");
-    let needs_choice = parsed.selection.is_none()
-        && parsed.steps.first().is_some_and(|step| {
-            (step.verb == "read" && step.step["fixed_run"].is_null())
-                || (resume_candidates && step.step["cursor"].is_null() && !json)
-        });
-    let pick = parsed.steps.iter().position(|step| step.verb == "pick");
-    if (needs_choice || pick.is_some()) && !parsed.line.explain && !parsed.line.dry_run {
+    let rows = &parsed.request.arguments;
+    let without_rows = rows.selection.is_none() && rows.references.is_empty();
+    let first = rows.steps.first().filter(|_| without_rows);
+    let resume_candidates = matches!(first, Some(Step::Resume(_)));
+    let needs_choice = match first {
+        Some(Step::Read(read)) => read.fixed_run.is_none(),
+        Some(Step::Resume(resume)) => resume.cursor.is_none() && !json,
+        _ => false,
+    };
+    let pick = rows
+        .steps
+        .iter()
+        .position(|step| matches!(step, Step::Pick(_)));
+    if (needs_choice || pick.is_some()) && !rows.explain && !rows.dry_run {
         let split = pick.unwrap_or(0);
         let terminal_picker = terminal()
             || (pick.is_some() && io::stdin().is_terminal() && io::stderr().is_terminal());
         let failed = |error: &command_surface::Failure| {
             Break(super::fail_with(client.output, json, error, &[]))
         };
-        let durable = if pick.is_some() && terminal_picker && !json {
-            match crate::protocol::line::Rows::deserialize(&request.arguments) {
-                Ok(rows) => rows.access() > crate::commands::ToolAccess::Read,
-                Err(error) => return failed(&crate::protocol::protocol_mismatch("rows", error)),
-            }
-        } else {
-            false
-        };
+        let after = split + usize::from(pick.is_some());
+        let durable = pick.is_some()
+            && terminal_picker
+            && !json
+            && rows.access() > crate::commands::ToolAccess::Read;
         let frozen = durable
             || (pick.is_some()
-                && (split > 0 || matches!(parsed.selection, Some(SelectionWord::References(_))))
+                && (split > 0 || !rows.references.is_empty())
                 && terminal_picker
                 && !json);
-        let mut before = request.clone();
+        let mut before = parsed.request.clone();
         before.request_id = format!(
             "{}-pick-{}",
-            request.request_id,
+            before.request_id,
             if frozen { "prefix" } else { "listing" }
         );
         // The daemon accepts the whole intent, including any effects after
         // the picker, but stops execution at the choice boundary.
         if !frozen {
-            before.arguments["steps"] = json!([]);
+            before.arguments.steps.clear();
         }
+        let mut listing = false;
         if needs_choice {
-            if parsed.steps[0].verb == "resume" {
-                let mut step =
-                    match crate::protocol::verbs::Step::deserialize(&parsed.steps[0].step) {
-                        Ok(crate::protocol::verbs::Step::Resume(step)) => step,
-                        _ => {
-                            return failed(&crate::protocol::protocol_mismatch(
-                                "rows",
-                                "invalid resume step",
-                            ));
-                        }
-                    };
-                let listing = step.take_listing();
-                before.arguments["steps"] = json!([crate::protocol::verbs::Step::Resume(listing)]);
-                parsed.steps[0].step = json!(crate::protocol::verbs::Step::Resume(step));
-            } else {
-                before.arguments["selection"] = json!(format!(
-                    "query:{}",
-                    crate::protocol::steps::usual_read_selection(
-                        parsed.steps[0].step["follow"] == true
-                    )
-                ));
+            match &mut parsed.request.arguments.steps[0] {
+                Step::Resume(step) => {
+                    before.arguments.steps = vec![Step::Resume(step.take_listing())];
+                    parsed.written[0].step = json!(Step::Resume(step.clone()));
+                    listing = true;
+                }
+                Step::Read(read) => {
+                    before.arguments.selection = Some(format!(
+                        "query:{}",
+                        crate::protocol::steps::usual_read_selection(read.follow)
+                    ));
+                }
+                _ => unreachable!("only a read or a resume chooses its rows"),
             }
         }
-        let selection = before.arguments["selection"]
-            .as_str()
-            .unwrap_or(if needs_choice {
+        let before_sent = if frozen && !listing {
+            parsed.sent_as(&before, 0..parsed.written.len())
+        } else {
+            sent(&before)
+        };
+        let selection = before.arguments.selection.clone().unwrap_or_else(|| {
+            if needs_choice {
                 "unfinished"
             } else {
                 "references"
-            })
-            .to_owned();
+            }
+            .to_owned()
+        });
         let directory = client.paths.runtime_dir(&client.archive);
         let mut choices = if frozen {
             output_state.spool = Some(match picker::Spool::new(&directory) {
                 Ok(spool) => spool,
                 Err(error) => return failed(&client_failure(error)),
             });
-            let delivery = Delivery::words(&before, parsed);
+            let delivery = Delivery::words(&before_sent, &before.arguments, parsed);
             let code = super::write_out::line_stream(client, &delivery, output_state);
             if output_state.local_exit.is_some()
                 || output_state.outcome.failure().is_some()
                 || !matches!(code, 0 | 1 | 5)
             {
-                for step in &parsed.steps[split..] {
-                    eprintln!("{} not run", step.verb);
+                for step in &parsed.request.arguments.steps[split..] {
+                    eprintln!("{} not run", step.verb());
                 }
                 return Break(ExitCode::from(code));
             }
@@ -501,7 +448,7 @@ fn choose_in_picker(
                 Err(error) => return failed(&error.error),
             }
         } else {
-            match call(&daemon, &before).and_then(|answer| candidates(&answer, 0)) {
+            match call(&daemon, &before_sent).and_then(|answer| candidates(&answer, 0)) {
                 Ok(page) => page,
                 Err(error) => return failed(&error),
             }
@@ -534,21 +481,11 @@ fn choose_in_picker(
                     5
                 })
                 .map(|row| {
-                    let mut suggested = request.clone();
+                    let mut suggested = parsed.request.clone();
                     suggested.cursor = None;
-                    suggested.arguments["selection"] = json!(row.reference);
-                    suggested
-                        .arguments
-                        .as_object_mut()
-                        .expect("rows arguments")
-                        .remove("references");
-                    let after = split + usize::from(pick.is_some());
-                    suggested.arguments["steps"] = json!(
-                        parsed.steps[after..]
-                            .iter()
-                            .map(|step| &step.step)
-                            .collect::<Vec<_>>()
-                    );
+                    suggested.arguments.selection = Some(row.reference.clone());
+                    suggested.arguments.references.clear();
+                    let suggested = parsed.sent_as(&suggested, after..parsed.written.len());
                     let line = crate::protocol::person_line(&suggested);
                     if resume_candidates {
                         format!("{line}\n    {}", row.description)
@@ -579,19 +516,19 @@ fn choose_in_picker(
                 request: before.clone(),
                 frozen,
                 spool: Arc::new(tokio::sync::Mutex::new(output_state.spool.take())),
-                gather: Arc::default(),
+                gather: HangUp::default(),
             });
             let options = picker::Options {
                 selection,
-                enter: parsed.steps[split + usize::from(pick.is_some())..]
+                enter: parsed.request.arguments.steps[after..]
                     .iter()
-                    .map(|s| s.verb)
+                    .map(Step::verb)
                     .collect::<Vec<_>>()
                     .join(" "),
-                multiple: parsed
-                    .steps
-                    .first()
-                    .is_none_or(|step| step.verb != "resume"),
+                multiple: !matches!(
+                    parsed.request.arguments.steps.first(),
+                    Some(Step::Resume(_))
+                ),
             };
             match picker::open(source, options, choices) {
                 Ok(picker::Choice::Selected(references)) => references,
@@ -610,8 +547,7 @@ fn choose_in_picker(
                 Err(error) => return failed(&error.error),
             }
         };
-        let after = split + usize::from(pick.is_some());
-        if after == parsed.steps.len() {
+        if after == parsed.written.len() {
             let mut out = io::stdout().lock();
             let written = chosen
                 .into_iter()
@@ -628,25 +564,22 @@ fn choose_in_picker(
         }
         output_state.spool = None;
         let (ordinals, references): (Vec<_>, Vec<_>) = chosen.into_iter().unzip();
+        let rows = &mut parsed.request.arguments;
         if durable {
-            request.arguments["picked"] = json!(crate::protocol::line::Picked {
+            rows.picked = Some(crate::protocol::line::Picked {
                 line: before.request_id,
-                ordinals
+                ordinals,
             });
         }
-        request.cursor = None;
-        request.arguments["selection"] = Value::Null;
-        request.arguments["references"] = json!(references);
-        request.arguments["steps"] = json!(
-            parsed.steps[after..]
-                .iter()
-                .map(|step| &step.step)
-                .collect::<Vec<_>>()
-        );
-        parsed.steps.drain(..after);
+        rows.selection = None;
+        rows.references = references;
+        rows.steps.drain(..after);
+        parsed.written.drain(..after);
+        parsed.request.cursor = None;
+        parsed.request.request_id.push_str("-pick-suffix");
+        *request = parsed.sent_as(&parsed.request, 0..parsed.written.len());
         output_state.offset = 0;
         output_state.connection = Default::default();
-        request.request_id = format!("{}-pick-suffix", request.request_id);
     }
     Continue(())
 }
@@ -673,49 +606,41 @@ impl crate::protocol::steps::ResumeStep {
 /// already has its wire arguments and never needs a reconstructed command.
 pub(crate) struct Delivery<'a> {
     pub request: &'a RunnableRequest,
+    pub rows: &'a Rows,
+    line: Option<&'a Line>,
     pub json: bool,
-    pub steps: &'a [Value],
-    local: &'a [ParsedStep],
-    listing: Option<&'a Destination>,
     pub may_rank: bool,
     streaming: bool,
-    explained_locally: bool,
 }
 
 impl<'a> Delivery<'a> {
-    fn new(request: &'a RunnableRequest, json: bool, streaming: bool) -> Self {
+    fn new(request: &'a RunnableRequest, rows: &'a Rows, json: bool) -> Self {
         Self {
             request,
+            rows,
+            line: None,
             json,
-            streaming,
-            steps: request.arguments["steps"]
-                .as_array()
-                .map_or(&[], Vec::as_slice),
-            local: &[],
-            listing: None,
-            explained_locally: false,
-            may_rank: request.arguments["selection"]
-                .as_str()
+            streaming: crate::daemon::service::line::streams(rows),
+            may_rank: rows
+                .selection
+                .as_deref()
                 .is_none_or(|text| polylogue_model::Reference::parse(text).is_err())
-                && request.arguments["references"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty),
+                && rows.references.is_empty(),
         }
     }
 
-    pub(crate) fn words(request: &'a RunnableRequest, parsed: &'a ParsedLine) -> Self {
-        let mut delivery = Self::new(request, parsed.line.json, false);
-        delivery.local = &parsed.steps[..delivery.steps.len()];
-        delivery.listing = parsed.listing.to.as_ref();
-        delivery.explained_locally = parsed.line.explain;
-        delivery.streaming = !parsed.line.explain
-            && !parsed.line.dry_run
-            && delivery
-                .local
-                .iter()
-                .any(|step| streams(step) || step.follow);
+    pub(crate) fn words(request: &'a RunnableRequest, rows: &'a Rows, line: &'a Line) -> Self {
+        let mut delivery = Self::new(request, rows, line.json());
+        delivery.line = Some(line);
+        delivery.streaming = !rows.explain
+            && !rows.dry_run
+            && rows.steps.iter().enumerate().any(|(index, step)| {
+                matches!(step, Step::Read(read) if read.follow
+                    || matches!(delivery.destination(index),
+                        Some(Destination::File(_) | Destination::Dir(_))))
+            });
         delivery.may_rank = !matches!(
-            parsed.first,
+            line.first,
             FirstWord::Nothing
                 | FirstWord::Stdin
                 | FirstWord::Command
@@ -728,30 +653,50 @@ impl<'a> Delivery<'a> {
     /// The journal can replay an accepted picker and its confirmed suffix.
     /// Follow and JSON events may already be visible outside a committed step.
     pub(super) fn reconnect(&self) -> bool {
+        let rows = self.rows;
         !self.json
-            && (!self.request.arguments["picked"].is_null()
-                || self.steps.iter().any(|step| step["verb"] == "pick"))
-            && !self.steps.iter().any(|step| step["follow"] == true)
-            && crate::protocol::line::Rows::deserialize(&self.request.arguments).is_ok_and(|rows| {
-                !rows.dry_run && !rows.explain && rows.access() > crate::commands::ToolAccess::Read
-            })
+            && (rows.picked.is_some()
+                || rows.steps.iter().any(|step| matches!(step, Step::Pick(_))))
+            && !rows
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::Read(read) if read.follow))
+            && !rows.dry_run
+            && !rows.explain
+            && rows.access() > crate::commands::ToolAccess::Read
+    }
+
+    /// The read at `index` of the line.
+    pub fn read(&self, index: usize) -> Option<&ReadStep> {
+        match self.rows.steps.get(index)? {
+            Step::Read(read) => Some(read),
+            _ => None,
+        }
     }
 
     pub fn destination(&self, index: usize) -> Option<&Destination> {
-        self.local.get(index)?.to.as_ref()
+        self.line?.written.get(index)?.to.as_ref()
+    }
+
+    fn listing(&self) -> Option<&Destination> {
+        self.line?.to.as_ref()
+    }
+
+    /// The grammar part of `--explain` was printed without the daemon.
+    fn explained_locally(&self) -> bool {
+        self.line.is_some() && self.rows.explain
     }
 }
 
 pub(crate) fn ready(
     request: &RunnableRequest,
-    rows: crate::protocol::line::Rows,
+    rows: Rows,
     json: bool,
     socket: Option<&std::path::Path>,
     client: &crate::config::Client,
 ) -> ExitCode {
-    let streaming = crate::daemon::service::line::streams(&rows);
     deliver(
-        &Delivery::new(request, json, streaming),
+        &Delivery::new(request, &rows, json),
         socket,
         client,
         &mut OutputState::default(),
@@ -763,10 +708,7 @@ pub(crate) fn write_json(answer: &Answer<Value>) -> io::Result<()> {
     writeln!(
         stdout,
         "{}",
-        polylogue_render::terminal::json(
-            &serde_json::to_value(answer).map_err(io::Error::other)?,
-            false
-        )
+        polylogue_render::terminal::json(answer, false)
     )?;
     stdout.flush()
 }
@@ -789,9 +731,9 @@ fn deliver(
 ) -> ExitCode {
     let json = delivery.json;
     let request = delivery.request;
-    if !delivery.explained_locally
-        && request.arguments["dry_run"] != true
-        && super::attachment::reads_attachment(request)
+    if !delivery.explained_locally()
+        && !delivery.rows.dry_run
+        && super::attachment::reads_attachment(delivery.rows)
         && let Some(destination) = delivery
             .destination(0)
             .filter(|destination| **destination != Destination::Stdout)
@@ -847,7 +789,7 @@ fn deliver(
     let answer = match result.map_err(client_failure) {
         // The grammar part of `--explain` was printed without the daemon.
         Ok(answer)
-            if delivery.explained_locally
+            if delivery.explained_locally()
                 && !json
                 && answer
                     .failure()
@@ -899,14 +841,14 @@ pub(crate) fn output(
         LineAnswer::Listing(found) => {
             let eligible = terminal()
                 && !matches!(
-                    delivery.listing,
+                    delivery.listing(),
                     Some(Destination::File(_) | Destination::Dir(_))
                 );
             if eligible {
                 crate::row_numbers::invalidate(&client.paths, &client.archive);
             }
             let text = crate::print::query(found, super::style(client.output));
-            let displayed = match text_output(&text, delivery.listing, client) {
+            let displayed = match text_output(&text, delivery.listing(), client) {
                 Ok(displayed) => displayed,
                 Err(error) => {
                     super::fail_with(client.output, false, &error, &[]);
@@ -923,9 +865,7 @@ pub(crate) fn output(
             {
                 remember(
                     client,
-                    delivery.request.arguments["selection"]
-                        .as_str()
-                        .unwrap_or("references"),
+                    delivery.rows.selection.as_deref().unwrap_or("references"),
                     rows,
                 );
             }
@@ -965,12 +905,9 @@ pub(crate) fn output(
                                 page,
                                 state,
                                 index,
-                                index + 1 == delivery.steps.len(),
+                                index + 1 == delivery.rows.steps.len(),
                                 to,
-                                delivery
-                                    .steps
-                                    .get(index)
-                                    .and_then(|step| step["format"].as_str()),
+                                delivery.read(index).and_then(|read| read.format.as_deref()),
                             ),
                             StepAnswer::Streamed(_) | StepAnswer::Followed(_) => Ok(()),
                             StepAnswer::Attachment(page) => text_output(
@@ -999,7 +936,7 @@ pub(crate) fn output(
                             .map(drop),
                             StepAnswer::Resume(resume) => {
                                 if terminal()
-                                    && delivery.request.arguments["dry_run"] != true
+                                    && !delivery.rows.dry_run
                                     && let crate::protocol::resume::Answer::Plan(plan) =
                                         resume.as_ref()
                                 {
@@ -1217,16 +1154,10 @@ fn candidates(
 struct Source {
     client: crate::config::Client,
     selection: String,
-    request: RunnableRequest,
+    request: Request<Rows>,
     frozen: bool,
     spool: Arc<tokio::sync::Mutex<Option<picker::Spool>>>,
-    gather: Arc<crate::client::Connection>,
-}
-
-impl Drop for Source {
-    fn drop(&mut self) {
-        self.gather.hang_up();
-    }
+    gather: HangUp,
 }
 
 impl picker::Source for Source {
@@ -1250,7 +1181,7 @@ impl picker::Source for Source {
         {
             let directory = self.client.paths.runtime_dir(&self.client.archive);
             let mut slot = self.spool.clone().lock_owned().await;
-            let connection = self.gather.clone();
+            let connection = self.gather.0.clone();
             let mut call = self.request.clone();
             let (send, receive) = tokio::sync::oneshot::channel();
             // The gather belongs to the picker. Dropping a superseded filter
@@ -1260,10 +1191,8 @@ impl picker::Source for Source {
                     if slot.is_none() {
                         call.cursor = None;
                         call.request_id = polylogue_store::user_writes::new_request_id();
-                        call.arguments["steps"]
-                            .as_array_mut()
-                            .expect("picker input")
-                            .push(json!({"verb":"pick"}));
+                        call.arguments.steps.push(Step::Pick(Default::default()));
+                        let call = sent(&call);
                         let mut rows = picker::Spool::new(&directory).map_err(Failure::io)?;
                         let answer = crate::client::Exchange {
                             connection: Some(&connection),
@@ -1312,11 +1241,11 @@ impl picker::Source for Source {
                 if request.fuzzy.is_none() && request.selection != self.selection {
                     call.cursor = None;
                     call.request_id = polylogue_store::user_writes::new_request_id();
-                    call.arguments["steps"] = json!([]);
-                    call.arguments["selection"] = json!(request.selection);
-                    call.arguments["references"] = json!([]);
+                    call.arguments.steps.clear();
+                    call.arguments.selection = Some(request.selection);
+                    call.arguments.references.clear();
                 }
-                (call, 0)
+                (sent(&call), 0)
             }
         };
         loop {
@@ -1393,34 +1322,21 @@ impl picker::Source for Source {
                 &request,
             )
             .map_err(crate::daemon::Failure::io)?;
-        let line = decoded(&answer).map_err(crate::daemon::Failure::from)?;
-        let LineAnswer::Steps(steps) = line else {
-            return Err(crate::daemon::Failure::internal("expected a reading"));
-        };
-        let Some(StepOutcome::Done {
-            reply: StepAnswer::Read(page),
-            ..
-        }) = steps.steps.first().map(|report| &report.outcome)
-        else {
-            return Err(answer
-                .failure()
-                .cloned()
-                .map(crate::daemon::Failure::from)
-                .unwrap_or_else(|| crate::daemon::Failure::internal("missing picker reading")));
-        };
+        let notes: Vec<_> = crate::protocol::notes(&answer).cloned().collect();
+        let page = reading(answer).map_err(|stop| {
+            let answer = stop.answer(Code::Internal);
+            crate::daemon::Failure::from(answer.failure().expect("a refusal").clone())
+        })?;
         super::write_out::line_page(
             &self.client,
-            page,
+            &page,
             &mut state,
             0,
             true,
             Some(&Destination::Pager),
             None,
         )?;
-        super::notes(
-            &crate::protocol::notes(&answer).cloned().collect::<Vec<_>>(),
-            self.client.output,
-        );
+        super::notes(&notes, self.client.output);
         Ok(())
     }
     fn shown(&self, selection: &str, rows: &[picker::Candidate]) -> picker::Result<()> {

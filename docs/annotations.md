@@ -227,6 +227,10 @@ A tag the row already has with that value is skipped and the reply says
 without creating an annotation. A retry returns its original written and skipped rows, even if
 the current tags have since changed.
 
+A tag `project:NAME` on a directory (`cwd:PATH`) or a repository
+(`repo:NAME`) makes that place part of the project NAME, which `project:` and
+`worked_in:` then answer ([measures.md](measures.md#session-structure)).
+
 Completion after `tag` lists the tags in use with counts, so tags converge.
 A uniform label over a query is one line:
 `polylogue 'sessions where repo:sinex ends_open:true' tag needs-look --all`.

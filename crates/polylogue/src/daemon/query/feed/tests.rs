@@ -169,7 +169,7 @@ fn the_archive_side_continues_across_an_index_rebuild() {
         reader.validate_selection(&program).unwrap();
         let mut refs = Vec::new();
         reader
-            .visit_query_values(&program, None, |change| -> Result<_, Failure> {
+            .visit_query_values(&program, |change| -> Result<_, Failure> {
                 refs.push(change["ref"].as_str().unwrap().to_owned());
                 Ok(std::ops::ControlFlow::Continue(()))
             })

@@ -17,7 +17,6 @@ use polylogue_model::Reason;
 use polylogue_model::{MessageId, Reference, SessionId, bundle::Record, read::*};
 use polylogue_store::Reader;
 use polylogue_store::requests::{RequestAttribution, ShapeEvidence};
-use polylogue_store::selection::SESSION_RESPONSE_FIELDS;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -29,16 +28,30 @@ mod lay_out;
 mod range;
 mod window;
 use compose::ComposedSession;
+pub(crate) use entries::PageEntry;
 use entries::ShownEntries;
 
 /// What a session read covers.
+#[derive(Clone)]
 pub(super) struct Scope {
     pub session: SessionId,
     /// For a message or message range: the first and last message read.
     pub range: Option<(MessageId, MessageId)>,
     /// `root:SESSION`: the logical session the root names.
     pub logical: bool,
-    pub selected: Option<Source>,
+    /// The items inside its message a reading marks: more than one when
+    /// neighbouring rows of a selection name items of one message.
+    pub selected: Vec<Source>,
+}
+
+/// The rows beside one row of a selection, when they read messages of the
+/// same session, and what is known of the row itself.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Neighbours<'a> {
+    pub before: Option<&'a (MessageId, MessageId)>,
+    pub after: Option<&'a (MessageId, MessageId)>,
+    /// The reading starts at the hit a word search's listing shows.
+    pub from_hit: bool,
 }
 
 impl Scope {
@@ -66,7 +79,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
             session,
             range: None,
             logical: true,
-            selected: None,
+            selected: Vec::new(),
         }));
     }
     let Ok(reference) = Reference::parse(target) else {
@@ -82,7 +95,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
             session,
             range: None,
             logical: false,
-            selected: None,
+            selected: Vec::new(),
         }),
         Reference::Message(message) => {
             let message = reader.canonical_message_id(&message)?;
@@ -90,7 +103,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
                 session: session_of(&message)?,
                 range: Some((message.clone(), message)),
                 logical: false,
-                selected: None,
+                selected: Vec::new(),
             })
         }
         Reference::MessageRange { first, last } => {
@@ -104,7 +117,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
                 session,
                 range: Some((first, last)),
                 logical: false,
-                selected: None,
+                selected: Vec::new(),
             })
         }
         reference if reference.is_message_item() => {
@@ -120,7 +133,7 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
                 session: session.clone(),
                 range: Some((message.clone(), message.clone())),
                 logical: false,
-                selected: Some(source),
+                selected: vec![source],
             })
         }
         _ => None,
@@ -192,6 +205,11 @@ const SUMMARY_FIELDS: &[&str] = &[
     "live",
 ];
 
+/// The header fields that depend on the session's responses, cheapest
+/// first: costs come from its stored token sums while they are current, and
+/// `model` reads every message.
+const RESPONSE_FIELDS: &[&str] = &["cost", "cost_complete", "subagent_cost", "model"];
+
 /// The parties of a session's time its header names. A session has one for
 /// every distinct command it ran, and the header is part of every page.
 const HEADER_PARTIES: usize = 8;
@@ -211,8 +229,7 @@ pub const FIGURE_STEPS: u64 = 25_000;
 ///
 /// Under a deadline the summary and each response field have separate
 /// allowances of [`FIGURE_STEPS`]. A response field that needs more and
-/// those after it are deferred with the command that computes them. With
-/// the deadline lifted all response fields can share one scan.
+/// those after it are deferred with the command that computes them.
 pub(super) fn figures(
     reader: &Reader<'_>,
     session: &SessionId,
@@ -224,12 +241,8 @@ pub(super) fn figures(
     let mut deferred = vec![false; HEADER_FIELDS.len()];
     let limit = polylogue_store::read::limit::ReadLimit::current()
         .filter(|limit| limit.deadline().is_some());
-    let mut groups = vec![SUMMARY_FIELDS];
-    if limit.is_some() {
-        groups.extend(SESSION_RESPONSE_FIELDS.iter().map(std::slice::from_ref));
-    } else {
-        groups.push(SESSION_RESPONSE_FIELDS);
-    }
+    let groups =
+        std::iter::once(SUMMARY_FIELDS).chain(RESPONSE_FIELDS.iter().map(std::slice::from_ref));
     // Once one row field needs more than its allowance, the costlier ones
     // after it would too: they are deferred without reading.
     let mut rows_deferred = false;
@@ -372,7 +385,7 @@ fn make_header(
 
 /// A session reading composed from one pinned reader, before any of its
 /// entries is laid out.
-struct SessionReading {
+pub(super) struct SessionReading {
     /// The request as accepted: its seen marks bound to every physical owner.
     request: ReadRequest,
     /// An explicit start in the prefix makes that prefix part of the layout.
@@ -384,11 +397,10 @@ struct SessionReading {
     addressed: Reference,
     composed: ComposedSession,
     runs: compose::Runs,
-    header: ReadHeader,
     /// The lines that open the reading, before its first entry.
     lead: Vec<ReadItem>,
     omission: Option<PositionedItem>,
-    selection: Option<PositionedItem>,
+    selection: Vec<PositionedItem>,
 }
 
 struct PositionedItem {
@@ -398,15 +410,17 @@ struct PositionedItem {
 }
 
 impl SessionReading {
-    /// Compose, bind to the accepted start, choose the shown runs, and
-    /// prepare the header and lead lines. `opened` is the verified cursor
-    /// of a continuation page.
+    /// Compose, bind to the accepted start and choose the shown runs.
+    /// `opened` is the verified cursor of a continuation page. `kept` is the
+    /// reading of the row before in a joint reading.
     fn open(
         reader: &Reader<'_>,
         request: &ReadRequest,
         operation: &crate::operation::Context,
         resolved: Scope,
         opened: Option<&PageCursor>,
+        neighbours: Neighbours<'_>,
+        kept: Option<Self>,
     ) -> Result<Self, Error> {
         let options = &request.options;
         // Only an authenticated continuation may carry the original root's
@@ -424,20 +438,33 @@ impl SessionReading {
                     session: bound.session.clone(),
                     range: None,
                     logical: true,
-                    selected: None,
+                    selected: Vec::new(),
                 },
                 None => Scope {
                     logical: resolved.logical && !options.physical,
                     ..resolved
                 },
             };
-        let mut composed = compose::compose(reader, &scope, options)?;
+        let mut composed = compose::compose(
+            reader,
+            &scope,
+            options,
+            neighbours,
+            kept.map(|kept| kept.composed),
+        )?;
         polylogue_store::read::limit::ReadLimit::set_stage("read message selection");
         let mut accepted = request.clone();
         let inherited_from = range::trim(reader, &mut accepted, operation, &scope, &mut composed)?;
+        if neighbours.from_hit {
+            composed.gap = composed
+                .parts
+                .iter()
+                .find(|part| part.session == scope.session && part.start < part.end)
+                .map(|part| (0, part.start));
+        }
         let mut accepted = bind::bind_seen(reader, accepted, operation, &composed)?;
         // An item already binds the context to its containing message.
-        let bound = if scope.selected.is_none()
+        let bound = if scope.selected.is_empty()
             && options.view == View::Context
             && options.annotation_at().is_some()
         {
@@ -459,68 +486,41 @@ impl SessionReading {
             &composed,
             options,
             &request.target,
-            scope.selected.as_ref(),
+            scope.selected.first(),
         )?;
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
-        polylogue_store::read::limit::ReadLimit::set_stage("read header");
-        let (read_session, title) = reader
-            .session_header(&scope.session)?
-            .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
-        let inherited_messages = if !options.inherited() && options.view != View::Context {
-            let mut total = 0;
-            for (at, part) in composed.parts.iter().enumerate() {
-                if part.inherited {
-                    total += composed.count(
-                        reader,
-                        at,
-                        (part.start, part.end),
-                        EntryClass::is_header,
-                    )?;
-                }
-            }
-            total
-        } else {
-            0
-        };
         // The pager hashes each item's source, including opening lines. Cite the
         // bound context message from the first page, even when the header names
         // the session or root that selected it.
         let continuation = bound.unwrap_or_else(|| accepted.clone());
-        let mut lead = lay_out::lead_items(
-            &composed,
-            &runs,
-            options,
-            &continuation.target,
-            &read_session,
-            inherited_messages,
-            if options.annotations() {
-                layout_facts::annotations(
-                    reader,
-                    &Reference::Session(read_session.id.clone()),
-                    operation.invocation().at,
-                    options.annotation_at(),
-                )?
-            } else {
-                vec![]
-            },
-        );
-        let kind = if scope.logical {
-            compose::logical_header(reader, &scope.session, &composed)?
-        } else {
-            HeaderKind::Session {
-                session: Box::new(read_session),
+        let mut lead = Vec::new();
+        if let Some(gap) = composed.gap
+            && let Some(part) = composed
+                .parts
+                .iter()
+                .position(|part| part.session == scope.session)
+        {
+            let profile = ShowProfile::of(options);
+            let count = composed.count(reader, part, gap, |class| {
+                class.is_header() && profile.shows(class)
+            })?;
+            if count > 0 {
+                lead.push(ReadItem {
+                    source: Source::record(&continuation.target),
+                    kind: ItemKind::Omission {
+                        count: ValueState::known(count),
+                        unit: "message".into(),
+                        why: if neighbours.from_hit {
+                            "before the hit the search lists"
+                        } else {
+                            "between the selected rows"
+                        }
+                        .into(),
+                        continue_call: None,
+                    },
+                });
             }
-        };
-        let mut header = make_header(
-            &request.target,
-            options,
-            operation,
-            title.map(ValueState::known).unwrap_or_default(),
-            kind,
-        );
-        if !scope.logical {
-            header.figures = figures(reader, &scope.session, options, operation)?;
         }
         let omission = if let Some(omission) = omission {
             let item = ReadItem {
@@ -556,10 +556,11 @@ impl SessionReading {
         };
         let selection = scope
             .selected
-            .as_ref()
-            .map(|source| selected_item(reader, &composed, &runs, options, source))
-            .transpose()?
-            .flatten();
+            .iter()
+            .filter_map(|source| {
+                selected_item(reader, &composed, &runs, options, source).transpose()
+            })
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             continuation,
             request: accepted,
@@ -568,11 +569,121 @@ impl SessionReading {
             addressed,
             composed,
             runs,
-            header,
             lead,
             omission,
             selection,
         })
+    }
+
+    /// One row of a selection read as its own session reading, beside its
+    /// neighbours. Rows after the first of a session continue under its card.
+    pub(super) fn for_row(
+        reader: &Reader<'_>,
+        request: &ReadRequest,
+        operation: &crate::operation::Context,
+        scope: Scope,
+        neighbours: Neighbours<'_>,
+        kept: Option<Self>,
+    ) -> Result<Self, Error> {
+        let mut reading = Self::open(reader, request, operation, scope, None, neighbours, kept)?;
+        if neighbours.before.is_none() {
+            reading.introduce(reader, operation)?;
+        }
+        Ok(reading)
+    }
+
+    /// Open with the session's card and what the reading leaves out of its
+    /// lineage. The session as stored and its display title.
+    fn introduce(
+        &mut self,
+        reader: &Reader<'_>,
+        operation: &crate::operation::Context,
+    ) -> Result<(polylogue_model::Session, Option<String>), Error> {
+        polylogue_store::read::limit::ReadLimit::set_stage("read header");
+        let id = &self.scope.session;
+        let (session, title) = reader
+            .session_header(id)?
+            .ok_or_else(|| Error::not_found(format!("no session {id}")))?;
+        let options = self.layout_options();
+        let mut inherited_messages = 0;
+        if !options.inherited() && options.view != View::Context {
+            for (at, part) in self.composed.parts.iter().enumerate() {
+                if part.inherited {
+                    inherited_messages += self.composed.count(
+                        reader,
+                        at,
+                        (part.start, part.end),
+                        EntryClass::is_header,
+                    )?;
+                }
+            }
+        }
+        let annotations = if options.annotations() {
+            layout_facts::annotations(
+                reader,
+                &Reference::Session(session.id.clone()),
+                operation.invocation().at,
+                options.annotation_at(),
+            )?
+        } else {
+            vec![]
+        };
+        let lead = lay_out::lead_items(
+            &self.composed,
+            &self.runs,
+            options,
+            &self.continuation.target,
+            &session,
+            inherited_messages,
+            annotations,
+        );
+        self.lead.splice(0..0, lead);
+        Ok((session, title))
+    }
+
+    /// The header of a reading of this session alone.
+    fn header(
+        &mut self,
+        reader: &Reader<'_>,
+        operation: &crate::operation::Context,
+    ) -> Result<ReadHeader, Error> {
+        let (session, title) = self.introduce(reader, operation)?;
+        if let Some(text) = layout_facts::annotation_notice(self.layout_options()) {
+            let notice = ReadItem {
+                source: Source::record(&self.continuation.target),
+                kind: ItemKind::Text { text },
+            };
+            self.lead.insert(1, notice);
+        }
+        let id = &self.scope.session;
+        let options = self.layout_options();
+        let (kind, figures) = if self.scope.logical {
+            let kind = compose::logical_header(reader, id, &self.composed)?;
+            (kind, Vec::new())
+        } else {
+            let figures = figures(reader, id, options, operation)?;
+            let session = Box::new(session);
+            (HeaderKind::Session { session }, figures)
+        };
+        Ok(ReadHeader {
+            figures,
+            ..make_header(
+                &self.request.target,
+                options,
+                operation,
+                title.map(ValueState::known).unwrap_or_default(),
+                kind,
+            )
+        })
+    }
+
+    /// The rewrite versions of every session composed here.
+    pub(super) fn versions(&self, reader: &Reader<'_>) -> Result<polylogue_model::BlobHash, Error> {
+        Ok(PageCursor::version(&self.composed.versions(reader)?))
+    }
+
+    pub(super) fn accepted_start(&self) -> Option<&SessionRead> {
+        bind::session_read(&self.request)
     }
 
     fn layout_options(&self) -> &ReadOptions {
@@ -580,7 +691,10 @@ impl SessionReading {
     }
 
     /// The entries the reading shows, in order.
-    fn shown<'r>(&'r self, reader: &'r Reader<'r>) -> Result<ShownEntries<'r, 'r>, Error> {
+    pub(super) fn shown<'r>(
+        &'r self,
+        reader: &'r Reader<'r>,
+    ) -> Result<ShownEntries<'r, 'r>, Error> {
         ShownEntries::new(
             reader,
             &self.composed,
@@ -635,7 +749,7 @@ impl SessionReading {
                 .iter()
                 .any(|item| matches!(item.kind, ItemKind::Raw { .. }));
         }
-        for positioned in [&self.omission, &self.selection].into_iter().flatten() {
+        for positioned in self.omission.iter().chain(&self.selection) {
             if entry.place() == positioned.place {
                 let items = &mut laid.items;
                 if positioned.after {
@@ -724,16 +838,26 @@ pub(super) fn page(
             Ok::<_, Error>(opened)
         })
         .transpose()?;
-    let mut reading = SessionReading::open(reader, request, operation, scope, opened.as_ref())?;
+    let mut reading = SessionReading::open(
+        reader,
+        request,
+        operation,
+        scope,
+        opened.as_ref(),
+        Neighbours::default(),
+        None,
+    )?;
     // The options as executed, with a relative `at` resolved, so a page's
     // own links stay within this reading; the page budget counts them.
-    reading.header.options = Some(Box::new(request.options.clone()));
+    let mut header = reading.header(reader, operation)?;
+    header.options = Some(Box::new(request.options.clone()));
     let (page, marks) = cut::page(
         reader,
         services,
         request,
         operation,
         &reading,
+        header,
         (opened.as_ref(), &key),
     )?;
     Ok((page, marks, reading.addressed))
@@ -750,11 +874,17 @@ pub(super) fn stream(
     scope: Scope,
     output: &mut dyn std::io::Write,
 ) -> Result<ReadFooter, Error> {
-    let mut reading = SessionReading::open(reader, request, operation, scope, None)?;
-    let attribution = reading.runs.request.take();
-    let shown = reading.shown(reader)?;
+    let mut reading = SessionReading::open(
+        reader,
+        request,
+        operation,
+        scope,
+        None,
+        Neighbours::default(),
+        None,
+    )?;
     let check = || still_wanted(reader);
-    let mut header = reading.header.clone();
+    let mut header = reading.header(reader, operation)?;
     header.snapshot = Some(Box::new(super::addressed_snapshot(
         reader,
         services,
@@ -764,96 +894,136 @@ pub(super) fn stream(
     )?));
     header.options = Some(Box::new(request.options.clone()));
     let mut stream = output::Stream::begin(output, &check, &header)?;
-    let mut emitted = HashSet::new();
-    // A composed header does not replace its physical sources' metadata. The
-    // main session may occur again in the parts; send its original only once.
-    let session = &reading.scope.session;
-    for id in
-        std::iter::once(session).chain(reading.composed.parts.iter().map(|part| &part.session))
-    {
-        if emitted.insert(format!("session:{id}")) {
-            stream.record(&ReadRecord::Original {
-                record: Box::new(super::records::session_record(reader, id)?),
-                parts: vec![],
-            })?;
-        }
-    }
-    if let Some((_, RequestAttribution::Recorded(request))) = attribution {
-        // The source records can follow the selected response in the
-        // transcript, so the ordinary context membership need not include them.
-        if let polylogue_store::requests::History::Reconstructed { messages, .. } = request.history
-        {
-            for message in messages {
-                if let Some(id) = message.reference.strip_prefix("event:")
-                    && emitted.insert(message.reference.clone())
-                {
-                    let event = reader
-                        .event_record(id)?
-                        .ok_or_else(|| Error::not_found(format!("no event {id}")))?;
-                    stream.record(&ReadRecord::Original {
-                        record: Box::new(Record::Event(event)),
-                        parts: vec![],
-                    })?;
-                }
-            }
-        }
-        let shape = match request.shape {
-            ShapeEvidence::Recorded(shape) => Some(*shape),
-            _ => None,
+    let mut blobs = (request.delivery == ReadDelivery::Bundle)
+        .then(|| super::blobs::Blobs::new(reader))
+        .transpose()?;
+    reading.stream_into(
+        reader,
+        services,
+        operation,
+        &mut stream,
+        None,
+        blobs.as_mut(),
+    )?;
+    check()?;
+    stream.finish(ReadFooter::default())
+}
+
+impl SessionReading {
+    /// The reading's source records and items. Only a small entry window and
+    /// its current source body are held; each source record goes out once,
+    /// before the first item it holds. A joint reading shares the set of
+    /// physical sources across session rows, but each message row is its
+    /// own occurrence, even when it names an earlier message again.
+    pub(super) fn stream_into(
+        &self,
+        reader: &Reader<'_>,
+        services: &impl ReadServices,
+        operation: &crate::operation::Context,
+        stream: &mut output::Stream<'_>,
+        shared: Option<&mut HashSet<String>>,
+        mut blobs: Option<&mut super::blobs::Blobs<'_, '_>>,
+    ) -> Result<(), Error> {
+        let shown = self.shown(reader)?;
+        let check = || still_wanted(reader);
+        let message_row = shared.is_some()
+            && self.scope.range.is_some()
+            && !matches!(self.layout_options().view, View::Raw | View::Context);
+        let mut local = HashSet::new();
+        let emitted = if message_row {
+            &mut local
+        } else {
+            shared.unwrap_or(&mut local)
         };
-        for event in std::iter::once(request.request).chain(shape) {
-            if emitted.insert(event.reference.clone()) {
+        // A composed header does not replace its physical sources' metadata. The
+        // main session may occur again in the parts; send its original only once.
+        let session = &self.scope.session;
+        for id in
+            std::iter::once(session).chain(self.composed.parts.iter().map(|part| &part.session))
+        {
+            if !message_row && emitted.insert(format!("session:{id}")) {
                 stream.record(&ReadRecord::Original {
-                    record: Box::new(Record::Event(event)),
+                    record: Box::new(super::records::session_record(reader, id)?),
                     parts: vec![],
                 })?;
             }
         }
-    }
-    for item in &reading.lead {
-        stream.item(item.clone())?;
-    }
-    let mut blobs = (request.delivery == ReadDelivery::Bundle)
-        .then(|| super::blobs::Blobs::new(reader))
-        .transpose()?;
-    let mut cache = None;
-    shown.walk(shown.start(), |entry| {
-        check()?;
-        let laid = reading.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;
-        if let Some((record, attachments)) = laid.original {
-            let reference = record
-                .record()
-                .and_then(Record::reference)
-                .ok_or_else(|| Error::internal("a composed source has no reference"))?;
-            if emitted.insert(reference.to_owned()) {
-                // An inherited message can belong to a session outside
-                // the display parts. Include the header that owns its order.
-                let source_session = match record.record() {
-                    Some(Record::Message(row)) => Some(&row.owner),
-                    Some(Record::Event(row)) => row.event.session.as_ref(),
-                    _ => None,
-                };
-                if let Some(id) = source_session
-                    && emitted.insert(format!("session:{id}"))
-                {
+        if let Some((_, RequestAttribution::Recorded(request))) = &self.runs.request {
+            // The source records can follow the selected response in the
+            // transcript, so the ordinary context membership need not include them.
+            if let polylogue_store::requests::History::Reconstructed { messages, .. } =
+                &request.history
+            {
+                for message in messages {
+                    if let Some(id) = message.reference.strip_prefix("event:")
+                        && emitted.insert(message.reference.clone())
+                    {
+                        let event = reader
+                            .event_record(id)?
+                            .ok_or_else(|| Error::not_found(format!("no event {id}")))?;
+                        stream.record(&ReadRecord::Original {
+                            record: Box::new(Record::Event(event)),
+                            parts: vec![],
+                        })?;
+                    }
+                }
+            }
+            let shape = match &request.shape {
+                ShapeEvidence::Recorded(shape) => Some(shape.as_ref()),
+                _ => None,
+            };
+            for event in std::iter::once(&request.request).chain(shape) {
+                if emitted.insert(event.reference.clone()) {
                     stream.record(&ReadRecord::Original {
-                        record: Box::new(super::records::session_record(reader, id)?),
+                        record: Box::new(Record::Event(event.clone())),
                         parts: vec![],
                     })?;
                 }
-                stream.record(&record)?;
-                if let Some(blobs) = &mut blobs {
-                    blobs.record(&record, attachments.as_ref(), &mut stream, &check)?;
-                }
             }
         }
-        for item in laid.items {
-            stream.item(item)?;
+        for item in &self.lead {
+            stream.item(item.clone())?;
         }
-        Ok(true)
-    })?;
-    check()?;
-    stream.finish(ReadFooter::default())
+        let mut cache = None;
+        shown.walk(shown.start(), |entry| {
+            check()?;
+            let laid =
+                self.lay_out(reader, services, &shown, entry, operation, &mut cache, true)?;
+            if let Some((record, attachments)) = laid.original {
+                let reference = record
+                    .record()
+                    .and_then(Record::reference)
+                    .ok_or_else(|| Error::internal("a composed source has no reference"))?;
+                if emitted.insert(reference.to_owned()) {
+                    // An inherited message can belong to a session outside
+                    // the display parts. Include the header that owns its order.
+                    let source_session = match record.record() {
+                        Some(Record::Message(row)) => Some(&row.owner),
+                        Some(Record::Event(row)) => row.event.session.as_ref(),
+                        _ => None,
+                    };
+                    if !message_row
+                        && let Some(id) = source_session
+                        && emitted.insert(format!("session:{id}"))
+                    {
+                        stream.record(&ReadRecord::Original {
+                            record: Box::new(super::records::session_record(reader, id)?),
+                            parts: vec![],
+                        })?;
+                    }
+                    stream.record(&record)?;
+                    if let Some(blobs) = blobs.as_deref_mut() {
+                        blobs.record(&record, attachments.as_ref(), stream, &check)?;
+                    }
+                }
+            }
+            for item in laid.items {
+                stream.item(item)?;
+            }
+            Ok(true)
+        })?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

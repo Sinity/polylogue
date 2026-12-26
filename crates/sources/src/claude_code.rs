@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 8);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 10);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -473,6 +473,14 @@ impl ClaudeCode {
         }
         if let Some(branch) = v.text("gitBranch") {
             s.git_branch = Some(branch.to_owned());
+            // `HEAD` is written outside a checkout too.
+            if let Some(cwd) = v.text("cwd").filter(|_| branch != "HEAD") {
+                let at = v.get("timestamp").and_then(time::rfc3339);
+                let at = at.map(|at| at.timestamp());
+                let unnamed = polylogue_model::RepositoryIdentity::default();
+                let inside = polylogue_model::DirectoryStatement::inside(cwd, at, unnamed);
+                out.state_directory(inside);
+            }
         }
         if let Some(version) = v.text("version") {
             s.tool_version = Some(version.to_owned());
@@ -665,6 +673,10 @@ impl ClaudeCode {
         let Some(session) = self.session(parser_state, v, record_session, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
+        for text in v.get("attachment").into_iter().flat_map(hook_context) {
+            out.links
+                .extend(crate::session_references::injected(&session, text));
+        }
         let at = v.get("timestamp").and_then(time::rfc3339);
         let mut invalid = None;
         if let Some(failed) = v.get("attachment").and_then(|a| a.get("failedMcpServers")) {
@@ -1198,6 +1210,18 @@ fn link_at(
         call_id,
         ..Link::new(kind, parent, child, evidence.to_owned())
     });
+}
+
+/// The texts of an attachment that holds a hook's context.
+fn hook_context(attachment: &Json) -> Vec<&str> {
+    if attachment.str("type") != Some("hook_additional_context") {
+        return Vec::new();
+    }
+    match attachment.get("content") {
+        Some(Json::Array(texts)) => texts.iter().filter_map(Json::as_str).collect(),
+        Some(Json::String(text)) => vec![text],
+        _ => Vec::new(),
+    }
 }
 
 /// The record's parent as the source names it.

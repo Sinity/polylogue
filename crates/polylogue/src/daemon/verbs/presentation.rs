@@ -163,6 +163,7 @@ pub(super) fn render(
                 count: ValueState::known(count as u64),
                 ..ReadFooter::default()
             },
+            start,
             continue_at,
         )
         .map_err(page_failure)?;

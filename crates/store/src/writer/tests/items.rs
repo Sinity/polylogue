@@ -81,155 +81,32 @@ fn message(id: &str, role: Role, text: &str) -> Message {
 }
 
 #[test]
-fn equal_length_context_boundary_changes_refresh_typed_event_items() {
-    for kind in ["compaction", "microcompaction"] {
+fn an_unrecorded_eviction_and_an_empty_one_stay_apart_when_stored() {
+    for evicted in [None, Some(Vec::new())] {
         let w = test_archive();
-        let (before, after) = if kind == "compaction" {
-            (
-                serde_json::to_value(polylogue_model::CompactionBoundary {
-                    pre_tokens: Some(111),
-                    ..Default::default()
-                })
-                .unwrap(),
-                serde_json::to_value(polylogue_model::CompactionBoundary {
-                    pre_tokens: Some(222),
-                    ..Default::default()
-                })
-                .unwrap(),
-            )
-        } else {
-            (
-                serde_json::to_value(polylogue_model::MicrocompactionBoundary {
-                    removed_calls: vec!["call-a".into()],
-                    ..Default::default()
-                })
-                .unwrap(),
-                serde_json::to_value(polylogue_model::MicrocompactionBoundary {
-                    removed_calls: vec!["call-b".into()],
-                    ..Default::default()
-                })
-                .unwrap(),
-            )
-        };
-        let mut packer = crate::encoding::RowPacker::new().unwrap();
-        assert_eq!(
-            packer.pack_json(&before).unwrap().len(),
-            packer.pack_json(&after).unwrap().len(),
-            "the fixture must discriminate equal stored length for {kind}"
-        );
         let mut input = batch("boundary", Route::Live, 0, vec![], &["s"]);
         input.parse[0].output.push_event(Event {
-            at_quality: polylogue_model::TimeQuality::Unknown,
-            at_precision: None,
-            at_until: None,
-            session: Some(sid("s")),
-            kind: kind.into(),
-            at: None,
-            after: None,
             range: Some((0, 1)),
-            data: before,
+            ..Event::new(
+                Some(sid("s")),
+                "compaction",
+                None,
+                serde_json::to_value(polylogue_model::CompactionBoundary {
+                    evicted: evicted.clone(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
         });
-        input.parse[0].output.events[0].id = Some("synthetic-boundary".into());
-        w.store_reading(input.clone(), Some(&SOURCE_RECORD))
-            .unwrap();
+        w.store_reading(input, Some(&SOURCE_RECORD)).unwrap();
         assert!(w.writer.flush().unwrap().errors.is_empty());
-        let original = stored(&w, "s");
-        input.parse[0].output.events[0].event.data = after;
-        input.parse[0].parse_version = "synthetic=2".into();
-        let expected = input.parse[0].output.events[0].event.clone();
-        let mut replacement = Replacement::new().unwrap();
-        replacement.push(input.parse.remove(0)).unwrap();
-        w.writer
-            .replace_chain(input.input.clone(), 1, 100, replacement)
-            .unwrap();
-        w.writer.summarize().unwrap();
-        let pool = ReadPool::open(&w.archive).unwrap();
-        assert_eq!(
-            pool.reader()
-                .unwrap()
-                .event_record("synthetic-boundary")
-                .unwrap()
-                .unwrap()
-                .event,
-            expected
-        );
-        assert_ne!(
-            stored(&w, "s").entries,
-            original.entries,
-            "typed {kind} payload must refresh"
-        );
-        assert_matches_rows(&w, "s");
-    }
-}
-
-#[test]
-fn selected_event_changes_keep_their_payload_fields_and_placement() {
-    for change in 0..6 {
-        let w = test_archive();
-        let mut input = batch(
-            "events",
-            Route::Live,
-            0,
-            vec![
-                row(0, message("anchor", Role::User, "first")),
-                row(1, message("next", Role::User, "second")),
-            ],
-            &["s"],
-        );
-        let event = Event {
-            at_quality: polylogue_model::TimeQuality::Unknown,
-            at_precision: None,
-            at_until: None,
-            session: Some(sid("s")),
-            kind: "synthetic.observation".into(),
-            at: None,
-            after: Some(MessageId::parse("claude-code:anchor").unwrap()),
-            range: Some((0, 1)),
-            data: serde_json::json!({"value": 1}),
-        };
-        input.parse[0].output.push_event(event);
-        input.parse[0].output.events[0].id = Some("synthetic-event".into());
-        w.store_reading(input.clone(), Some(&SOURCE_RECORD))
-            .unwrap();
-        assert!(w.writer.flush().unwrap().errors.is_empty());
-        let event = &mut input.parse[0].output.events[0].event;
-        match change {
-            0 => {
-                event.data =
-                    serde_json::json!({"value": "a payload with a different stored length"})
-            }
-            1 => event.kind = "synthetic.revised".into(),
-            2 => event.at = Timestamp::from_unix_ms(1000),
-            3 => event.after = Some(MessageId::parse("claude-code:next").unwrap()),
-            4 => event.range = Some((1, 2)),
-            5 => input.parse[0].order_from = Some(9),
-            _ => unreachable!(),
-        }
-        input.parse[0].parse_version = "synthetic=2".into();
-        let expected = input.parse[0].output.events[0].event.clone();
-        let mut replacement = Replacement::new().unwrap();
-        replacement.push(input.parse.remove(0)).unwrap();
-        w.writer
-            .replace_chain(input.input, 1, 100, replacement)
-            .unwrap();
-        w.writer.summarize().unwrap();
-        let pool = ReadPool::open(&w.archive).unwrap();
-        let reader = pool.reader().unwrap();
-        assert_eq!(
-            reader
-                .event_record("synthetic-event")
-                .unwrap()
-                .unwrap()
-                .event,
-            expected,
-            "changed event field {change}"
-        );
-        if change == 5 {
-            assert_eq!(
-                reader.query("SELECT position FROM event", &[]).unwrap()[0]["position"],
-                9
-            );
-        }
+        let boundaries: Vec<_> = stored(&w, "s")
+            .entries
+            .into_iter()
+            .filter_map(|entry| entry.compaction)
+            .collect();
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(boundaries[0].evicted, evicted);
         assert_matches_rows(&w, "s");
     }
 }
@@ -338,72 +215,6 @@ fn a_new_citation_chain_does_not_reread_unchanged_message_items() {
 }
 
 #[test]
-fn unchanged_shown_message_still_moves_events_to_its_new_source_sequence() {
-    let w = test_archive();
-    let rows = vec![row(10, message("anchor", Role::User, "anchor"))];
-    // The shown place comes from the input that sorts first.
-    let first = input_sorting_before("z-main", "a-order");
-    w.store_reading(
-        batch(&first, Route::Capture, 0, rows.clone(), &["s"]),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    let mut main = batch("z-main", Route::Live, 0, rows, &["s"]);
-    main.parse[0].order_from = Some(9);
-    w.store_reading(main.clone(), Some(&SOURCE_RECORD)).unwrap();
-    let mut events = batch("events", Route::Live, 0, vec![], &[]);
-    events.parse[0].output.push_event(Event {
-        at_quality: polylogue_model::TimeQuality::Unknown,
-        at_precision: None,
-        at_until: None,
-        session: Some(sid("s")),
-        kind: "message_position".into(),
-        at: None,
-        after: Some(MessageId::parse("claude-code:anchor").unwrap()),
-        range: None,
-        data: serde_json::json!({}),
-    });
-    w.store_reading(events, Some(&SOURCE_RECORD)).unwrap();
-    w.writer.flush().unwrap();
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let shown = || {
-        pool.reader()
-            .unwrap()
-            .query(
-                "SELECT i.id AS input,chosen.chain,chosen.message_id,chosen.session_id,m.session_order,m.in_progress
-                 FROM message m JOIN message_parse chosen ON chosen.pk=m.statement_pk
-                 JOIN input_key i ON i.pk=chosen.input_pk ORDER BY m.id",
-                &[],
-            )
-            .unwrap()
-    };
-    let before = shown();
-    assert_eq!(
-        pool.reader()
-            .unwrap()
-            .query("SELECT position FROM event", &[])
-            .unwrap()[0]["position"],
-        9
-    );
-    main.parse[0].order_from = Some(1);
-    let mut replacement = Replacement::new().unwrap();
-    replacement.push(main.parse[0].clone()).unwrap();
-    w.writer
-        .replace_chain(main.input, 1, 100, replacement)
-        .unwrap();
-    w.writer.summarize().unwrap();
-    assert_eq!(shown(), before);
-    assert_eq!(
-        pool.reader()
-            .unwrap()
-            .query("SELECT position FROM event", &[])
-            .unwrap()[0]["position"],
-        1
-    );
-    assert_matches_rows(&w, "s");
-}
-
-#[test]
 fn removing_a_redundant_source_invalidates_derivations() {
     let w = test_archive();
     let replacement = MessageRow {
@@ -468,42 +279,6 @@ fn removing_a_redundant_source_invalidates_derivations() {
     let (entries, counted) = lines_counted(|| stored(&w, "s").entries);
     assert_eq!(entries, before);
     assert_eq!((counted[2], counted[3]), (0, 0), "{counted:?}");
-}
-
-#[test]
-fn every_committed_batch_leaves_the_index_equal_to_the_rows() {
-    let w = test_archive();
-    w.store_reading(
-        batch(
-            "i1",
-            Route::Live,
-            0,
-            vec![
-                row(10, message("a", Role::User, "first question")),
-                row(20, message("b", Role::Assistant, "first answer")),
-            ],
-            &["s"],
-        ),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    w.writer.flush().unwrap();
-    assert_matches_rows(&w, "s");
-    assert_eq!(stored(&w, "s").entries.len(), 4);
-    w.store_reading(
-        batch(
-            "i1",
-            Route::Live,
-            100,
-            vec![row(110, message("c", Role::User, "second question"))],
-            &["s"],
-        ),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    w.writer.flush().unwrap();
-    assert_matches_rows(&w, "s");
-    assert_eq!(stored(&w, "s").entries.len(), 6);
 }
 
 #[test]
@@ -710,262 +485,106 @@ fn hook_event(at: i64, range: (u64, u64)) -> polylogue_model::Event {
     }
 }
 
+/// An event moves with the message it names: when another reading gives the
+/// message another time, when a repeat hides it and when the repeat is
+/// withdrawn. The transcript's lines and the stored orders agree each time.
 #[test]
-fn transcript_uses_event_time_until_its_anchor_is_shown() {
-    use polylogue_model::read::EntryKey;
-
+fn an_event_moves_with_the_message_it_names() {
     let w = test_archive();
-    let timed_message = |id, session, at| {
-        let mut m = text_message(id, session, Role::User, id, None);
+    let said = |id: &str, text: &str, at| {
+        let mut m = message(id, Role::User, text);
         m.at = Timestamp::from_unix_ms(at);
         m
     };
-    let open = batch(
-        "messages",
-        Route::Live,
-        0,
-        vec![
-            row(10, timed_message("first", "s", 10_000)),
-            row(20, timed_message("second", "s", 20_000)),
-            row(30, timed_message("foreign", "other", 30_000)),
-        ],
-        &["s", "other"],
-    );
-    w.store_reading(open, Some(&SOURCE_RECORD)).unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
-
-    let mut early = hook_event(5_000, (1, 2));
-    early.after = Some(MessageId::parse("claude-code:late").unwrap());
-    let mut foreign = hook_event(15_000, (2, 3));
-    foreign.after = Some(MessageId::parse("claude-code:foreign").unwrap());
-    let mut unknown = hook_event(0, (3, 4));
-    unknown.at = None;
-    unknown.at_quality = polylogue_model::TimeQuality::Unknown;
-    unknown.after = Some(MessageId::parse("claude-code:missing").unwrap());
-    let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
-    events.parse[0].output.events = vec![early, foreign, unknown]
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    for (n, id) in ["early-event", "foreign-event", "unknown-event"]
-        .into_iter()
-        .enumerate()
-    {
-        events.parse[0].output.events[n].id = Some(id.into());
-    }
-    w.store_reading(events, Some(&SOURCE_RECORD)).unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
-
-    let units = || {
-        stored(&w, "s")
-            .entries
-            .into_iter()
-            .filter_map(|entry| match entry.key {
-                EntryKey::Message {
-                    message,
-                    block: None,
-                } => Some(message.native().to_string()),
-                EntryKey::Message { .. } => None,
-                EntryKey::Event { event } => Some(event),
-            })
-            .collect::<Vec<_>>()
+    let units = || -> Vec<String> {
+        assert_matches_rows(&w, "s");
+        let pool = ReadPool::open(&w.archive).unwrap();
+        let reader = pool.reader().unwrap();
+        let ids = |sql: &str| -> Vec<String> {
+            let conn = reader.conn().unwrap();
+            let mut statement = conn.prepare(sql).unwrap();
+            statement
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let lines = ids("SELECT coalesce(m.id, e.id) FROM transcript_line l
+             LEFT JOIN message m ON m.pk = l.message_pk LEFT JOIN event e ON e.pk = l.event_pk
+             WHERE l.source_key IS NOT NULL ORDER BY l.position");
+        let stored = ids(
+            "SELECT id FROM (SELECT id, session_order FROM message WHERE duplicate_of IS NULL
+                             UNION ALL SELECT id, session_order FROM event)
+             ORDER BY session_order, id",
+        );
+        assert_eq!(lines, stored);
+        lines
+            .iter()
+            .map(|id| id.trim_start_matches("claude-code:").to_owned())
+            .collect()
     };
-    assert_eq!(
-        units(),
-        [
-            "early-event",
-            "first",
-            "foreign-event",
-            "second",
-            "unknown-event"
-        ]
-    );
-
-    let mut reveal = batch(
+    let store = |read: Batch| {
+        let stored = w.store_reading(read, Some(&SOURCE_RECORD)).unwrap();
+        let report = w.writer.flush().unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        stored
+    };
+    let mut captured = batch(
         "capture",
         Route::Capture,
         0,
-        vec![row(10, timed_message("late", "s", 30_000))],
+        vec![
+            row(10, said("named", "plan the work", 10_000)),
+            row(20, said("next", "and then test it", 20_000)),
+        ],
         &["s"],
     );
-    reveal.input.format = "browser-capture".into();
-    let (report, counted) = lines_counted(|| {
-        w.store_reading(reveal, Some(&SOURCE_RECORD)).unwrap();
-        w.writer.flush().unwrap()
-    });
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(counted[2], 0, "{counted:?}");
-    assert_eq!(
-        units(),
-        [
-            "first",
-            "foreign-event",
-            "second",
-            "late",
-            "early-event",
-            "unknown-event"
-        ]
-    );
+    captured.input.format = "browser-capture".into();
+    let mut event = hook_event(50_000, (1, 2));
+    event.after = Some(MessageId::parse("claude-code:named").unwrap());
+    let mut events = batch("events", Route::Live, 0, Vec::new(), &["s"]);
+    events.parse[0].output.push_event(event);
+    events.parse[0].output.events[0].id = Some("event".into());
+    store(captured);
+    store(events);
+    // Its own time is later than both messages.
+    assert_eq!(units(), ["named", "event", "next"]);
 
-    let mut exported = timed_message("exported", "s", 40_000);
-    exported.blocks = vec![Block::Text {
-        text: "late".into(),
-    }];
-    let export = batch(
-        "messages",
-        Route::Live,
-        100,
-        vec![row(110, exported)],
-        &["s"],
-    );
-    let (report, counted) = lines_counted(|| {
-        w.store_reading(export, Some(&SOURCE_RECORD)).unwrap();
-        w.writer.flush().unwrap()
-    });
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(counted[2], 0, "{counted:?}");
-    // The archive now shows the other parse of the same turn.
-    assert_eq!(
-        units(),
-        [
-            "early-event",
-            "first",
-            "foreign-event",
-            "second",
-            "exported",
-            "unknown-event"
-        ]
-    );
-}
-
-#[test]
-fn fresh_sparse_message_places_lines_without_reading_bodies() {
-    use polylogue_model::bundle::ShownBlocks;
-    use polylogue_model::read::{EntryKey, EntryKind};
-
-    let w = test_archive();
-    let mut anchor = message("sparse-anchor", Role::Assistant, "step α");
-    anchor.at = Timestamp::from_unix_ms(3_000);
-    anchor.usage = Usage {
-        input: Some(17),
-        cached_input: Some(5),
-        cache_write: Some(11),
-        ..Usage::default()
-    };
-    let omitted = Block::Text {
-        text: "omitted".into(),
-    };
-    anchor.blocks.extend([
-        omitted.clone(),
-        Block::ToolCall {
-            call_id: Some("sparse-call".into()),
-            tool: Some("Bash".into()),
-            action: polylogue_model::ToolAction::Shell,
-            input: serde_json::json!({"command": "printf x"}),
-            written_text: None,
-            command: Some("printf x".into()),
-            path: None,
-            run_by_script: false,
-        },
-        omitted,
-        Block::ToolResult {
-            reported_duration_ms: None,
-            call_id: Some("sparse-call".into()),
-            outcome: ToolOutcome::Ok,
-            output: Some("one\ntwo".into()),
-            data: None,
-            attachments: vec![],
-            output_file: None,
-        },
-    ]);
-    let selection = ShownBlocks {
-        source_version: anchor.content_hash().unwrap(),
-        block_count: 5,
-        block_ordinals: vec![0, 2, 4],
-    };
-    anchor.blocks.remove(3);
-    anchor.blocks.remove(1);
-
-    let mut opening = batch(
-        "messages",
+    let earlier = batch(
+        "earlier",
         Route::Live,
         0,
-        vec![row(10, message("turn", Role::User, "question"))],
+        vec![row(10, said("next", "and then test it", 5_000))],
         &["s"],
     );
-    let mut hook = hook_event(500, (20, 21));
-    hook.after = Some(anchor.id.clone());
-    opening.parse[0].output.push_event(hook);
-    opening.parse[0].output.events[0].id = Some("anchored-hook".into());
-    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
-    let before = stored(&w, "s");
-    assert_eq!(before.entries.len(), 3);
-    assert_eq!(
-        before.entries[0].key,
-        EntryKey::Event {
-            event: "anchored-hook".into()
-        }
+    store(earlier);
+    assert_eq!(units(), ["next", "named", "event"]);
+
+    let repeat = batch(
+        "repeat",
+        Route::Live,
+        0,
+        vec![row(10, said("other", "plan the work", 60_000))],
+        &["s"],
     );
+    let stored = store(repeat.clone());
+    // The event names a hidden message, so it goes by its own time.
+    assert_eq!(units(), ["next", "event", "other"]);
 
-    let mut part = row(110, anchor.clone());
-    part.attributes.block_selection = Some(selection.clone());
-    let append = batch("messages", Route::Live, 100, vec![part], &[]);
-    let (report, counted) = lines_counted(|| {
-        w.store_reading(append, Some(&SOURCE_RECORD)).unwrap();
-        w.writer.flush().unwrap()
-    });
-    assert!(report.errors.is_empty(), "{report:?}");
-    assert_eq!(counted[2], 0, "{counted:?}");
-
-    let after = stored(&w, "s");
-    assert!(after.rewrite_version > before.rewrite_version);
-    assert_eq!(after.entries.len(), 7);
-    assert_eq!(after.entries[..2], before.entries[1..]);
-    assert_eq!(after.entries[6], before.entries[0]);
-    let [header, text, call, result] = &after.entries[2..6] else {
-        unreachable!()
-    };
-    assert_eq!(header.context_tokens, Some(33));
-    assert_eq!(call.target.as_deref(), Some("printf x"));
-    assert_eq!(call.call_id.as_deref(), Some("sparse-call"));
-    assert_eq!(result.call_id, call.call_id);
-    assert_eq!(result.output_lines, 2);
-    for (entry, block, kind, bytes, line, full) in [
-        (header, None, EntryKind::Header, 0, 15, 15),
-        (text, Some(0), EntryKind::Text, 7, 3, 3),
-        (call, Some(2), EntryKind::Call, 22, 9, 15),
-        (result, Some(4), EntryKind::Result, 7, 0, 3),
-    ] {
-        assert_eq!(
-            entry.key,
-            EntryKey::Message {
-                message: anchor.id.clone(),
-                block
-            }
-        );
-        assert_eq!(entry.kind, kind);
-        assert_eq!(
-            (entry.body_bytes, entry.tokens_line, entry.tokens_full),
-            (bytes, line, full)
-        );
-    }
-
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let reader = pool.reader().unwrap();
-    let (shown, blocks) = reader
-        .message_with_block_selection(&anchor.id)
-        .unwrap()
+    let mut withdrawn = repeat.parse[0].clone();
+    withdrawn.output.messages.clear();
+    let mut replacement = Replacement::new().unwrap();
+    replacement.push(withdrawn).unwrap();
+    w.writer
+        .replace_chain(
+            repeat.input.clone(),
+            stored.chain,
+            repeat.length,
+            replacement,
+        )
         .unwrap();
-    assert_eq!(shown.blocks, anchor.blocks);
-    assert_eq!(blocks, selection);
-    let state = reader.item_state(&sid("s")).unwrap().unwrap();
-    assert_eq!(state.counts.count(|_| true), 7);
-    assert_eq!(
-        state.counts.tokens_full,
-        before.entries.iter().map(|e| e.tokens_full).sum::<u64>() + 36
-    );
-    assert_matches_rows(&w, "s");
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    assert_eq!(units(), ["next", "named", "event"]);
 }
 
 #[test]
@@ -1003,9 +622,9 @@ fn long_session_append_visits_only_suffix() {
         w.writer.flush().unwrap()
     });
     assert!(report.errors.is_empty(), "{report:?}");
-    // The last earlier message and its hook line, then the two new units.
-    // Layout reuses the earlier lines and the fresh message's composition.
-    assert_eq!(counted[1..], [4, 0, 3], "{counted:?}");
+    // The two new units alone: the unit before them gives the line they
+    // start at, and layout reuses the fresh message's composition.
+    assert_eq!(counted[1..], [2, 0, 3], "{counted:?}");
     let after = stored(&w, "s");
     assert_eq!(after.rewrite_version, before.rewrite_version);
     assert_eq!(after.append_seq, before.append_seq + 1);
@@ -1141,90 +760,86 @@ fn a_late_hook_line_is_placed_by_its_time_from_the_suffix() {
     assert_matches_rows(&w, "s");
 }
 
+/// A sparse message, one an event already follows and another statement of
+/// its turn are placed from their rows: no message is made from its blocks.
 #[test]
-fn reply_batches_keep_changed_and_unchanged_parent_branch_points_current() {
+fn placing_a_message_reads_no_bodies() {
+    use polylogue_model::bundle::ShownBlocks;
+
     let w = test_archive();
-    let mut root = message("root", Role::User, "question");
-    root.at = Timestamp::from_unix_ms(1000);
-    let mut tail = message("old-tail", Role::Assistant, "first reply");
-    tail.at = Timestamp::from_unix_ms(2000);
-    tail.parent = Some(root.id.clone());
-    w.store_reading(
-        batch(
-            "replies",
-            Route::Live,
-            0,
-            vec![row(0, root.clone()), row(1, tail)],
-            &["s"],
-        ),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    assert!(w.writer.flush().unwrap().errors.is_empty());
-    let before = stored(&w, "s");
-    assert!(!before.entries[0].branch_point);
-    assert_eq!(before.entries[0].at, Some(1000));
-    let rows = (0..128)
-        .map(|n| {
-            let mut reply = message(&format!("reply-{n}"), Role::Assistant, "more work");
-            reply.at = Timestamp::from_unix_ms(3000 + n as i64 * 10);
-            reply.parent = Some(if n == 0 {
-                root.id.clone()
-            } else {
-                MessageId::parse(&format!("claude-code:reply-{}", n - 1)).unwrap()
-            });
-            row(110 + n / 3, reply)
-        })
-        .collect();
-    w.store_reading(
-        batch("replies", Route::Live, 100, rows, &["s"]),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
-    let report = w.writer.flush().unwrap();
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    let after = stored(&w, "s");
-    assert!(after.entries[0].branch_point);
-    assert_eq!(after.entries[0].key, before.entries[0].key);
-    assert_eq!(after.entries[0].at, Some(1000));
-    assert!(
-        after.rewrite_version > before.rewrite_version,
-        "the unchanged root gained a second child"
+    let said = |name: &str, text: &str, at| {
+        let mut message = message(name, Role::User, text);
+        message.at = Timestamp::from_unix_ms(at);
+        message
+    };
+    let mut opening = batch(
+        "messages",
+        Route::Live,
+        0,
+        vec![row(10, said("first", "first", 10_000))],
+        &["s"],
     );
-    assert_matches_rows(&w, "s");
-    // A parent that changes in the same transaction is covered by its own
-    // old header, while the reply chain still contributes its own rows.
-    root.blocks = vec![Block::Text {
-        text: "corrected question".into(),
-    }];
-    let mut reply = message("last-reply", Role::Assistant, "another root reply");
-    reply.parent = Some(root.id.clone());
-    reply.at = Timestamp::from_unix_ms(6000);
-    let mut corrected = row(0, root.clone());
-    corrected.end = 211;
-    w.store_reading(
-        batch(
-            "replies",
-            Route::Live,
-            200,
-            vec![corrected, row(211, reply)],
-            &["s"],
-        ),
-        Some(&SOURCE_RECORD),
-    )
-    .unwrap();
+    let mut hook = hook_event(5_000, (20, 21));
+    hook.after = Some(MessageId::parse("claude-code:late").unwrap());
+    opening.parse[0].output.push_event(hook);
+    let mut whole = said("sparse", "kept", 20_000);
+    whole.blocks.push(Block::Text {
+        text: "omitted".into(),
+    });
+    let selection = ShownBlocks {
+        source_version: whole.content_hash().unwrap(),
+        block_count: 2,
+        block_ordinals: vec![0],
+    };
+    whole.blocks.truncate(1);
+    let mut sparse = row(110, whole);
+    sparse.attributes.block_selection = Some(selection);
+    let sparse = batch("messages", Route::Live, 100, vec![sparse], &["s"]);
+    let late = vec![row(10, said("late", "late", 30_000))];
+    let mut late = batch("capture", Route::Capture, 0, late, &["s"]);
+    late.input.format = "browser-capture".into();
+    let exported = vec![row(210, said("exported", "late", 40_000))];
+    let exported = batch("messages", Route::Live, 200, exported, &["s"]);
+
+    w.store_reading(opening, Some(&SOURCE_RECORD)).unwrap();
     assert!(w.writer.flush().unwrap().errors.is_empty());
-    let pool = ReadPool::open(&w.archive).unwrap();
-    let selected = pool
-        .reader()
-        .unwrap()
-        .message_with_block_selection(&root.id)
-        .unwrap()
-        .unwrap()
-        .0;
-    assert_eq!(selected.blocks, root.blocks);
-    assert_eq!(selected.at, Timestamp::from_unix_ms(1000));
-    assert_matches_rows(&w, "s");
+    for (how, arrival) in [("sparse", sparse), ("late", late), ("exported", exported)] {
+        let (report, counted) = lines_counted(|| {
+            w.store_reading(arrival, Some(&SOURCE_RECORD)).unwrap();
+            w.writer.flush().unwrap()
+        });
+        assert!(report.errors.is_empty(), "{how}: {report:?}");
+        assert!(counted[3] > 0, "{how}: its lines were written");
+        assert_eq!(counted[2], 0, "{how}: {counted:?}");
+    }
+}
+
+/// A second reply changes the line of the message it answers, which is not
+/// stated again: a cursor held on the session must notice.
+#[test]
+fn a_second_reply_to_an_unchanged_message_moves_the_rewrite_version() {
+    let w = test_archive();
+    let said = |name: &str, parent: Option<&str>, at| {
+        let mut message = message(name, Role::Assistant, name);
+        message.at = Timestamp::from_unix_ms(at);
+        message.parent = parent.map(|id| MessageId::parse(&format!("claude-code:{id}")).unwrap());
+        message
+    };
+    let opening = vec![
+        row(0, said("root", None, 1_000)),
+        row(1, said("first", Some("root"), 2_000)),
+    ];
+    let second = vec![row(110, said("second", Some("root"), 3_000))];
+    let mut versions = Vec::new();
+    for (start, rows) in [(0, opening), (100, second)] {
+        let part = batch("replies", Route::Live, start, rows, &["s"]);
+        w.store_reading(part, Some(&SOURCE_RECORD)).unwrap();
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+        let stored = stored(&w, "s");
+        versions.push((stored.entries[0].branch_point, stored.rewrite_version));
+    }
+    assert!(!versions[0].0 && versions[1].0);
+    assert!(versions[1].1 > versions[0].1);
 }
 
 /// An append reads from the event table only the events it reaches. Events
@@ -1296,11 +911,10 @@ fn an_append_reads_no_event_rows_of_stored_history() {
     );
 }
 
-/// An event without a time of its own is placed by the order time of the
-/// message it follows, whichever of the two arrives first: it never sorts
-/// before the session's timed rows (docs/sessions.md, order).
+/// An event goes right after the message it names, whichever of the two
+/// arrives first (docs/sessions.md, messages).
 #[test]
-fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_order() {
+fn an_untimed_event_goes_after_the_message_it_names_in_either_arrival_order() {
     let orders = |event_first: bool| -> (Vec<u8>, Vec<u8>) {
         let w = test_archive();
         let mut followed = message("m1", Role::Assistant, "work");
@@ -1337,12 +951,9 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
         )
     };
     let (message_order, event_order) = orders(false);
-    assert_eq!(
-        crate::encoding::order_time_of(&event_order),
-        Some(7_000),
-        "the event takes its message's order time"
-    );
-    assert_eq!(crate::encoding::order_time_of(&message_order), Some(7_000));
+    use polylogue_model::session_order::{event_order as placed, order_time};
+    assert_eq!(event_order, placed(Some(&message_order), None, 20, 20));
+    assert_eq!(order_time(&message_order), Some(7_000));
     assert_eq!(
         orders(true),
         (message_order, event_order),
@@ -1358,6 +969,15 @@ fn an_untimed_event_is_placed_with_the_message_it_follows_in_either_arrival_orde
 /// read only their own rows, not the whole session again each time.
 #[test]
 fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
+    check_open_call(false);
+}
+
+#[test]
+fn a_missing_old_result_does_not_make_later_results_fold_the_session_again() {
+    check_open_call(true);
+}
+
+fn check_open_call(missing_result: bool) {
     const FIRST: u64 = 1_201;
     const APPENDS: u64 = 4;
     const PER_APPEND: u64 = 8;
@@ -1396,6 +1016,7 @@ fn appends_after_a_message_out_of_time_order_fold_from_the_open_call() {
     // Past two stored states; one message near the end is stated with a
     // time from early in the session.
     let rows = (0..FIRST)
+        .filter(|&n| !missing_result || n != 3)
         .map(|n| {
             let at = 1_000_000 + n as i64 * 1_000;
             row(n / 13, said(n, at))

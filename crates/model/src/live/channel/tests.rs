@@ -8,10 +8,27 @@ fn probe(hosted: bool, hooks: bool, permission_hook: bool, headless_resume: bool
         permission_hook,
         headless_resume,
         subagent: false,
-        settled: true,
-        inbox: false,
+        running: Running::Unsettled,
         idle: None,
     }
+}
+
+/// The channel to a session of which only settled live state and hosting say
+/// whether it runs.
+fn settled(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Channel, Refusal> {
+    let running = if probe.hosted {
+        Running::Hosted
+    } else {
+        Running::by_settled(state)
+    };
+    channel(
+        act,
+        state,
+        &Probe {
+            running,
+            ..probe.clone()
+        },
+    )
 }
 
 /// The channel is a function of the act, the state and the probe; an
@@ -26,25 +43,25 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
     let send = SessionAct::Send { live: false };
     let live_message = SessionAct::Send { live: true };
     for state in [Working, Waiting, Idle, Unknown] {
-        assert_eq!(channel(send, state, &observed), Ok(Channel::Hook));
-        assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
+        assert_eq!(settled(send, state, &observed), Ok(Channel::Hook));
+        assert_eq!(settled(send, state, &hosted), Ok(Channel::Protocol));
         assert_eq!(
-            channel(SessionAct::Answer, state, &observed),
+            settled(SessionAct::Answer, state, &observed),
             Ok(Channel::Hook)
         );
         assert_eq!(
-            channel(SessionAct::Interrupt, state, &observed)
+            settled(SessionAct::Interrupt, state, &observed)
                 .unwrap_err()
                 .reason
                 .as_str(),
             "unsupported"
         );
         assert_eq!(
-            channel(SessionAct::Interrupt, state, &hosted),
+            settled(SessionAct::Interrupt, state, &hosted),
             Ok(Channel::Protocol)
         );
         assert_eq!(
-            channel(SessionAct::Resume, state, &observed)
+            settled(SessionAct::Resume, state, &observed)
                 .unwrap_err()
                 .reason
                 .as_str(),
@@ -52,24 +69,24 @@ fn the_channel_is_a_function_of_act_state_and_probe() {
         );
     }
     for state in [Ended, Stale] {
-        assert_eq!(channel(send, state, &observed), Ok(Channel::Resume));
+        assert_eq!(settled(send, state, &observed), Ok(Channel::Resume));
         assert_eq!(
-            channel(SessionAct::Resume, state, &observed),
+            settled(SessionAct::Resume, state, &observed),
             Ok(Channel::Resume)
         );
         assert_eq!(
-            channel(live_message, state, &observed)
+            settled(live_message, state, &observed)
                 .unwrap_err()
                 .reason
                 .as_str(),
             "session_not_live"
         );
-        let refused = channel(send, state, &bare).unwrap_err();
+        let refused = settled(send, state, &bare).unwrap_err();
         assert_eq!(refused.reason.as_str(), "unsupported");
         assert!(refused.detail.contains("claude-code"));
     }
     assert_eq!(
-        channel(SessionAct::Answer, Working, &bare)
+        settled(SessionAct::Answer, Working, &bare)
             .unwrap_err()
             .reason
             .as_str(),
@@ -116,7 +133,7 @@ fn every_act_on_a_subagent_is_refused() {
 fn a_message_takes_the_inbox_that_reaches_the_session() {
     let with = |harness: &str, hooks: bool, hosted: bool, idle: Option<bool>| Probe {
         harness: harness.into(),
-        inbox: true,
+        running: Running::LiveRecord,
         idle,
         ..probe(hosted, hooks, true, true)
     };
@@ -164,7 +181,7 @@ fn a_message_takes_the_inbox_that_reaches_the_session() {
     );
     assert_eq!(
         lagging(&Probe {
-            inbox: false,
+            running: Running::Stopped,
             ..with("claude-code", true, false, None)
         }),
         Ok(Channel::Resume)
@@ -190,20 +207,20 @@ fn a_notice_never_starts_or_resumes_a_session() {
     let everything = probe(true, true, true, true);
     let observed = probe(false, true, true, true);
     for state in [Ended, Stale] {
-        let refused = channel(SessionAct::Notice, state, &observed).unwrap_err();
+        let refused = settled(SessionAct::Notice, state, &observed).unwrap_err();
         assert_eq!(refused.reason.as_str(), "session_not_live");
         assert_eq!(
-            channel(SessionAct::Notice, state, &everything),
+            settled(SessionAct::Notice, state, &everything),
             Ok(Channel::Protocol)
         );
     }
     for state in [Working, Waiting, Idle, Unknown] {
         assert_eq!(
-            channel(SessionAct::Notice, state, &observed),
+            settled(SessionAct::Notice, state, &observed),
             Ok(Channel::Hook)
         );
         assert_eq!(
-            channel(SessionAct::Notice, state, &everything),
+            settled(SessionAct::Notice, state, &everything),
             Ok(Channel::Protocol)
         );
     }
@@ -226,46 +243,75 @@ fn new_sessions_start_on_the_declared_control_protocol() {
 }
 
 /// A session whose live state is not settled may be running whatever its
-/// state reads: a message takes the running session's channel where one is
-/// known, is refused `session_unsettled` where none is, and nothing resumes
-/// it; settled, the same session is resumed.
+/// state reads: a message takes the channel a running session would, is
+/// refused `session_unsettled` where none is known, and nothing resumes it.
 #[test]
 fn an_unsettled_session_is_never_resumed() {
     use LiveState::*;
-    let unsettled = |p: Probe| Probe {
-        settled: false,
-        ..p
-    };
-    let observed = unsettled(probe(false, true, true, true));
-    let hosted = unsettled(probe(true, false, false, true));
-    let no_hooks = unsettled(probe(false, false, false, true));
-    for state in [Ended, Stale] {
+    let observed = probe(false, true, true, true);
+    let no_hooks = probe(false, false, false, true);
+    let refused = |act, state, probe: &Probe| channel(act, state, probe).unwrap_err().reason;
+    for state in [Working, Waiting, Idle, Unknown, Ended, Stale] {
         for live in [false, true] {
             let send = SessionAct::Send { live };
             assert_eq!(channel(send, state, &observed), Ok(Channel::Hook));
-            assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
             assert_eq!(
-                channel(send, state, &no_hooks).unwrap_err().reason.as_str(),
-                "session_unsettled"
+                refused(send, state, &no_hooks),
+                RefusalReason::SessionUnsettled
             );
         }
         assert_eq!(
-            channel(SessionAct::Resume, state, &observed)
-                .unwrap_err()
-                .reason
-                .as_str(),
-            "session_unsettled"
+            refused(SessionAct::Resume, state, &observed),
+            RefusalReason::SessionUnsettled
         );
-        assert!(!resumable(state, false));
-        assert!(resumable(state, true));
-        let settled = Probe {
-            settled: true,
-            ..no_hooks.clone()
-        };
-        assert_eq!(
-            channel(SessionAct::Send { live: false }, state, &settled),
-            Ok(Channel::Resume)
-        );
+    }
+    assert_eq!(
+        settled(SessionAct::Send { live: false }, Ended, &no_hooks),
+        Ok(Channel::Resume)
+    );
+}
+
+/// Whether a session runs is the probe's one answer: whatever the state last
+/// read says, only a session it calls stopped is resumed, and one that is
+/// not there is refused as missing.
+#[test]
+fn only_a_stopped_session_is_resumed_whatever_its_state_reads() {
+    use LiveState::*;
+    let send = SessionAct::Send { live: false };
+    for state in [Working, Waiting, Idle, Unknown, Ended, Stale] {
+        for (running, message, resume) in [
+            (Running::LiveRecord, Ok(Channel::Inbox), "session_running"),
+            (Running::Archive, Ok(Channel::Hook), "session_running"),
+            (Running::Unsettled, Ok(Channel::Hook), "session_unsettled"),
+            (Running::Stopped, Ok(Channel::Resume), "resumed"),
+            (Running::Absent, Err("session_missing"), "session_missing"),
+        ] {
+            let probe = Probe {
+                running,
+                ..probe(false, true, true, true)
+            };
+            let reach = |act| channel(act, state, &probe).map_err(|no| no.reason.as_str());
+            assert_eq!(reach(send), message, "{state:?} {running:?}");
+            match reach(SessionAct::Resume) {
+                Ok(way) => assert_eq!((way, resume), (Channel::Resume, "resumed")),
+                Err(reason) => assert_eq!(reason, resume, "{state:?} {running:?}"),
+            }
+        }
+        // Hosted here, with or without its harness's own live record: the
+        // connection takes the message, never the inbox.
+        for running in [Running::Hosted, Running::LiveRecord] {
+            let hosted = Probe {
+                running,
+                ..probe(true, false, false, true)
+            };
+            assert_eq!(channel(send, state, &hosted), Ok(Channel::Protocol));
+            assert_eq!(
+                channel(SessionAct::Resume, state, &hosted)
+                    .unwrap_err()
+                    .reason,
+                RefusalReason::SessionRunning
+            );
+        }
     }
 }
 
@@ -275,9 +321,9 @@ fn an_unsettled_session_is_never_resumed() {
 #[test]
 fn a_hosted_session_is_never_resumed_whatever_its_state_reads() {
     for harness in HARNESSES.iter().filter(|harness| harness.host.is_some()) {
-        let mut probe = declared_probe(harness, true);
-        probe.hooks = false;
         for state in [LiveState::Ended, LiveState::Stale] {
+            let mut probe = declared_probe(harness, true, state);
+            probe.hooks = false;
             assert_eq!(
                 channel(SessionAct::Send { live: false }, state, &probe),
                 Ok(Channel::Protocol),

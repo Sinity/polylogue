@@ -333,6 +333,9 @@ pub fn construct(field: &Field) -> Option<polylogue_model::derived::Construct> {
         "wall_span" | "clustered_time" | "tool_time" | "tool_time_union" | "tool_untimed"
         | "ends_with" | "last_stop_reason" | "time_source" => Some(derived::SESSION_SPAN),
         "waiting_model" | "waiting_human" => Some(derived::SESSION_TIME),
+        "ends_open" | "unrecovered_failures" | "failure_streak" | "outlier" | "triage_score" => {
+            Some(derived::SESSION_TRIAGE)
+        }
         _ => None,
     }
 }

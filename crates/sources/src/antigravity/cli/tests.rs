@@ -181,9 +181,9 @@ fn transcript_identity_is_scoped_and_unknown_shapes_are_accounted() {
     // NEW_SOURCE and NEW_TYPE are the only two values outside the known kinds.
     assert_eq!(
         step.counts
-            .wire_shapes
-            .values()
-            .map(|shape| shape.unknown_kind_count)
+            .unexpected_fields
+            .iter()
+            .map(|field| field.unknown_kinds)
             .sum::<u64>(),
         2
     );

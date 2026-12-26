@@ -1,5 +1,6 @@
 use super::*;
-fn parsed(words: &[&str]) -> ParsedLine {
+use command_surface::Deadline;
+fn parsed(words: &[&str]) -> Line {
     parse(
         &words.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
         true,
@@ -25,7 +26,7 @@ fn first_word_order_matches_design() {
         assert_eq!(first_word_rule(&parse(&args, true).unwrap().first).0, rule);
     }
     let line = parsed(&["recent", "read"]);
-    assert_eq!(line.selection, Some(SelectionWord::Text("recent".into())));
+    assert_eq!(line.request.arguments.selection, Some("recent".into()));
     assert!(line.saved_name_shaped());
     assert!(!parsed(&["sessions"]).saved_name_shaped());
 }
@@ -33,18 +34,23 @@ fn first_word_order_matches_design() {
 fn chain_parses_fixed_arity_left_to_right() {
     let line = parsed(&["sessions", "note", "read", "tag", "later", "read"]);
     assert_eq!(
-        line.steps.iter().map(|s| s.verb).collect::<Vec<_>>(),
+        line.request
+            .arguments
+            .steps
+            .iter()
+            .map(Step::verb)
+            .collect::<Vec<_>>(),
         ["note", "tag", "read"]
     );
-    assert_eq!(line.steps[0].step["text"], "read");
+    assert_eq!(line.written[0].step["text"], "read");
 }
 #[test]
 fn save_name_optional_before_verb() {
     let line = parsed(&["sessions", "save", "read"]);
-    assert_eq!(line.steps.len(), 2);
-    assert_eq!(line.steps[0].step["name"], Value::Null);
+    assert_eq!(line.written.len(), 2);
+    assert_eq!(line.written[0].step["name"], Value::Null);
     assert_eq!(
-        parsed(&["sessions", "save", "later", "read"]).steps[0].step["name"],
+        parsed(&["sessions", "save", "later", "read"]).written[0].step["name"],
         "later"
     );
 }
@@ -67,19 +73,21 @@ fn leading_options_accept_the_equals_spelling() {
         "--why=true",
         "sessions",
     ]);
-    assert_eq!(equals.line.deadline.as_deref(), Some("5000"));
-    assert_eq!(equals.line.deadline, spaced.line.deadline);
-    assert_eq!(equals.listing.page_size.map(|size| size.get()), Some(10));
-    assert_eq!(equals.listing.fields, ["id", "at"]);
+    let rows = &equals.request.arguments;
+    assert_eq!(equals.request.deadline, Deadline::Milliseconds(5000));
+    assert_eq!(rows, &spaced.request.arguments);
+    assert_eq!(rows.page_size.map(|size| size.get()), Some(10));
+    assert_eq!(rows.fields, ["id", "at"]);
+    assert!(rows.why);
+    assert!(!parsed(&["--why=false", "sessions"]).request.arguments.why);
     assert_eq!(
         parsed(&["--fields", "id", "--fields", "at", "sessions"])
-            .listing
+            .request
+            .arguments
             .fields,
         ["id", "at"]
     );
     crate::fuzz::line("\x07,sesi\n--fields\n-,");
-    assert!(equals.listing.why);
-    assert!(!parsed(&["--why=false", "sessions"]).listing.why);
 }
 
 #[test]
@@ -87,15 +95,15 @@ fn options_belong_to_the_verb_before_them() {
     let line = parsed(&[
         "sessions", "read", "--budget", "200", "brief", "--budget", "100", "--json",
     ]);
-    assert_eq!(line.steps[0].step["budget"], 200);
-    assert_eq!(line.steps[1].step["budget"], 100);
-    assert!(line.line.json);
+    assert_eq!(line.written[0].step["budget"], 200);
+    assert_eq!(line.written[1].step["budget"], 100);
+    assert!(line.json());
 }
 #[test]
 fn read_keeps_its_directory_and_format() {
     let line = parsed(&["sessions", "read", "--to", "out/", "--format", "jsonl"]);
-    assert_eq!(line.steps[0].to, Some(Destination::Dir("out/".into())));
-    let request = super::super::run_line::request(&line).unwrap();
+    assert_eq!(line.written[0].to, Some(Destination::Dir("out/".into())));
+    let request = line.sent().unwrap();
     let rows: crate::protocol::line::Rows = serde_json::from_value(request.arguments).unwrap();
     let [crate::protocol::verbs::Step::Read(step)] = rows.steps.as_slice() else {
         panic!("one read")
@@ -150,23 +158,23 @@ fn stdin_is_read_once() {
 fn literal_verb_words_and_option_words_stay_text() {
     for text in ["read", "--hidden"] {
         let line = parsed(&["sessions", "edit", "--", text, "read"]);
-        assert_eq!(line.steps[0].step["text"], text);
-        assert_eq!(line.steps[1].verb, "read");
+        assert_eq!(line.written[0].step["text"], text);
+        assert_eq!(line.request.arguments.steps[1].verb(), "read");
     }
 }
 #[test]
 fn literal_selection_and_stdin_are_distinct() {
     for text in ["status", "read", "-", "--"] {
         let line = parsed(&["--", text, "read"]);
-        assert_eq!(line.selection, Some(SelectionWord::Text(text.into())));
+        assert_eq!(line.request.arguments.selection, Some(text.into()));
         assert_eq!(line.first, FirstWord::QueryText);
     }
     let line = parsed(&["-", "note", "--", "-", "read"]);
-    assert_eq!(line.steps[0].step["text"], "-");
-    assert_eq!(line.steps[0].stdin, None);
+    assert_eq!(line.written[0].step["text"], "-");
+    assert_eq!(line.stdin, Some(Stdin::References));
     let line = parsed(&["sessions", "edit", "--", "--", "read", "--budget", "100"]);
-    assert_eq!(line.steps[0].step["text"], "--");
-    assert_eq!(line.steps[1].step["budget"], 100);
+    assert_eq!(line.written[0].step["text"], "--");
+    assert_eq!(line.written[1].step["budget"], 100);
 }
 
 #[test]
@@ -175,13 +183,10 @@ fn stdin_intent_is_consumed_once_and_literal_hyphens_do_not_read_it() {
     let mut input = std::io::Cursor::new(b"session:codex:first\nsession:codex:second\n".as_slice());
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
     assert_eq!(
-        line.selection,
-        Some(SelectionWord::References(vec![
-            "session:codex:first".into(),
-            "session:codex:second".into()
-        ]))
+        line.request.arguments.references,
+        ["session:codex:first", "session:codex:second"]
     );
-    assert_eq!(line.steps[0].step["text"], "-");
+    assert_eq!(line.written[0].step["text"], "-");
     let position = input.position();
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
     assert_eq!(input.position(), position);
@@ -189,7 +194,7 @@ fn stdin_intent_is_consumed_once_and_literal_hyphens_do_not_read_it() {
     let mut untouched = std::io::Cursor::new(b"untouched".as_slice());
     super::super::run_line::read_stdin(&mut literal, &mut untouched).unwrap();
     assert_eq!(untouched.position(), 0);
-    assert_eq!(literal.selection, Some(SelectionWord::Text("-".into())));
+    assert_eq!(literal.request.arguments.selection, Some("-".into()));
 }
 
 pub(crate) fn shell_arguments(command: &str) -> (Vec<String>, Vec<u8>) {
@@ -227,7 +232,7 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
     let mut line = parse(&words, false).unwrap();
     let mut input = std::io::Cursor::new(bytes.as_slice());
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
-    let actual = super::super::run_line::request(&line).unwrap();
+    let actual = line.sent().unwrap();
     let expected_rows: crate::protocol::line::Rows =
         serde_json::from_value(request.arguments.clone()).unwrap();
     let actual_rows: crate::protocol::line::Rows =
@@ -243,7 +248,7 @@ fn formatted(request: &command_surface::RunnableRequest) -> command_surface::Run
 
 #[test]
 fn declared_line_format_round_trips_options_literals_references_and_deadline_units() {
-    use command_surface::{Deadline, Format, TokenBudget};
+    use command_surface::TokenBudget;
     for selection in ["status", "read", "mine", "-", "--", "a quoted ' word"] {
         let mut request = command_surface::RunnableRequest::new(
             "rows",
@@ -279,7 +284,7 @@ fn read_budget_null_zero_and_absence_round_trip_the_real_line_boundary() {
         false,
     )
     .unwrap();
-    assert_eq!(brief.steps[0].step["budget"], Value::Null);
+    assert_eq!(brief.written[0].step["budget"], Value::Null);
     for budget in [
         None,
         Some(Value::Null),
@@ -352,7 +357,7 @@ fn generated_cli_next_and_previous_requests_reach_the_real_reader() {
         "none",
         "--json",
     ]);
-    let request = super::super::run_line::request(&first).unwrap();
+    let request = first.sent().unwrap();
     let mut unsupported = request.clone();
     unsupported.fresh = true;
     let refused = crate::client::call_ready(&daemon.daemon.address(), &unsupported).unwrap();
@@ -459,10 +464,17 @@ fn every_docs_example_parses() {
             } else {
                 super::super::run_line::read_stdin(&mut parsed, &mut std::io::Cursor::new(bytes))
                     .unwrap();
-                super::super::run_line::request(&parsed).unwrap_or_else(|error| {
+                parsed.sent().unwrap_or_else(|error| {
                     panic!("{}:{}: {}", path.display(), line_number + 1, error.message)
                 });
-                verbs.extend(parsed.steps.iter().map(|step| step.verb.to_owned()));
+                verbs.extend(
+                    parsed
+                        .request
+                        .arguments
+                        .steps
+                        .iter()
+                        .map(|step| step.verb().to_owned()),
+                );
             }
         }
     }
@@ -621,18 +633,14 @@ fn a_deadline_written_as_a_duration_is_refused_with_its_milliseconds() {
     );
     assert_eq!(error.try_line, None);
     assert_eq!(
-        parsed(&["--deadline", "none", "sessions"])
-            .line
-            .deadline
-            .as_deref(),
-        Some("none")
+        parsed(&["--deadline", "none", "sessions"]).request.deadline,
+        Deadline::None
     );
     assert_eq!(
         parsed(&["--deadline", "40000", "sessions"])
-            .line
-            .deadline
-            .as_deref(),
-        Some("40000")
+            .request
+            .deadline,
+        Deadline::Milliseconds(40000)
     );
 }
 
@@ -670,10 +678,16 @@ fn every_verb_example_parses() {
             }
             super::super::run_line::read_stdin(&mut parsed, &mut std::io::Cursor::new(bytes))
                 .unwrap();
-            super::super::run_line::request(&parsed)
+            parsed
+                .sent()
                 .unwrap_or_else(|error| panic!("{line}: {}", error.message));
             assert!(
-                parsed.steps.iter().any(|step| step.verb == verb.verb()),
+                parsed
+                    .request
+                    .arguments
+                    .steps
+                    .iter()
+                    .any(|step| step.verb() == verb.verb()),
                 "{line} does not run {}",
                 verb.verb()
             );
@@ -686,7 +700,7 @@ fn empty_standard_input_is_refused_rather_than_read_as_the_usual_rows() {
     let mut line = parsed(&["-", "note", "--", "-"]);
     super::super::run_line::read_stdin(&mut line, &mut std::io::Cursor::new(b"\n".as_slice()))
         .unwrap();
-    let refusal = super::super::run_line::request(&line).unwrap_err();
+    let refusal = line.sent().unwrap_err();
     assert_eq!(
         refusal.failure().code.as_deref(),
         Some(Code::BadRequest.as_str())
@@ -698,15 +712,21 @@ fn fill_takes_its_answers_from_standard_input_or_as_lines() {
     let mut line = parsed(&["fill", "-"]);
     let answers = "{\"target\":\"@1\"}\n{\"target\":\"@2\"}";
     crate::cli::run_line::read_stdin(&mut line, &mut answers.as_bytes()).unwrap();
-    assert_eq!(line.steps[0].step["lines"], answers);
-    assert_eq!(parsed(&["fill", answers]).steps[0].step["lines"], answers);
+    assert_eq!(line.written[0].step["lines"], answers);
+    assert_eq!(parsed(&["fill", answers]).written[0].step["lines"], answers);
 }
 
 #[test]
 fn annotation_lines_take_targets_from_standard_input() {
     let input = parsed(&["import-lines", "-"]);
-    assert!(input.selection.is_none());
-    assert_eq!(input.steps[0].stdin.as_deref(), Some("lines"));
+    assert!(input.request.arguments.selection.is_none());
+    assert_eq!(
+        input.stdin,
+        Some(Stdin::Field {
+            step: 0,
+            name: "lines".into()
+        })
+    );
 }
 
 #[test]
@@ -731,7 +751,7 @@ fn an_outside_table_is_read_from_standard_input_with_the_hash_of_its_program() {
     super::super::run_line::read_stdin(&mut line, &mut input).unwrap();
     let hash = polylogue_model::BlobHash::of(b"print(1)\n");
     assert_eq!(
-        line.steps[0].step,
+        line.written[0].step,
         serde_json::json!({
             "verb": "save", "name": "scores", "table": "{\"score\":1}\n",
             "program": format!("score.py@{hash}"), "input": ["result:orders"],

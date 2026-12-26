@@ -21,6 +21,7 @@ use std::collections::HashSet;
 pub mod archive_file;
 mod delivery_facts;
 pub mod groups;
+pub(crate) mod query_text;
 
 pub use groups::{
     BASE_VERSION, CAPTURE_FACTS_VERSION, GROUPS, Group, GroupCheck, GroupIdentity, LIVE_VERSION,
@@ -178,6 +179,12 @@ DROP TABLE chat_action;",
   PRIMARY KEY (field, target, annotation)
 ) STRICT, WITHOUT ROWID;
 ALTER TABLE saved_result ADD COLUMN origin_json TEXT;",
+        // The bytes of each request `query_text::requests` changes, as they
+        // were accepted.
+        "CREATE TABLE request_before_text (
+  id      TEXT PRIMARY KEY REFERENCES request(id),
+  request BLOB NOT NULL
+) STRICT, WITHOUT ROWID;",
     ],
     conversions: &[
         Conversion {
@@ -191,6 +198,10 @@ ALTER TABLE saved_result ADD COLUMN origin_json TEXT;",
         Conversion {
             format: 8,
             run: refuse_separate_chat_turns,
+        },
+        Conversion {
+            format: 11,
+            run: query_text::requests,
         },
     ],
 };
@@ -217,8 +228,33 @@ fn refuse_separate_chat_turns(conn: &Connection, schema: &str) -> Result<()> {
 pub const QUERIES: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Queries,
     base: include_str!("schema/queries.sql"),
-    additions: &[],
-    conversions: &[],
+    additions: &[
+        // A query is stored as its text (`query.text`), which names saved
+        // queries by their identity, with the archive's fields it reads
+        // (`query.parameters`, JSON). `definition` held its syntax tree, and
+        // so did each run. The `_before_text` tables keep the bytes of every
+        // record `query_text::queries` changes. `unreadable` says why a
+        // record of that form has no present one (`Unreadable`).
+        "CREATE TABLE query_before_text (
+  hash       TEXT PRIMARY KEY REFERENCES query(hash),
+  definition BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+INSERT INTO query_before_text SELECT hash, definition FROM query;
+CREATE TABLE query_run_before_text (
+  id           TEXT PRIMARY KEY REFERENCES query_run(id),
+  begin_record BLOB NOT NULL
+) STRICT, WITHOUT ROWID;
+INSERT INTO query_run_before_text SELECT id, begin_record FROM query_run WHERE query IS NOT NULL AND begin_record IS NOT NULL;
+ALTER TABLE query DROP COLUMN definition;
+ALTER TABLE query ADD COLUMN text TEXT;
+ALTER TABLE query ADD COLUMN parameters TEXT;
+ALTER TABLE query ADD COLUMN unreadable TEXT;
+ALTER TABLE query_run ADD COLUMN unreadable TEXT;",
+    ],
+    conversions: &[Conversion {
+        format: 2,
+        run: query_text::queries,
+    }],
 };
 pub const VECTORS: ArchiveFile = ArchiveFile {
     schema: ArchiveSchema::Vectors,

@@ -6,7 +6,7 @@ use crate::protocol::status::{
 };
 use polylogue_model::Timestamp;
 use polylogue_model::missing::{Missing, MissingKind};
-use polylogue_store::activity::{EstimateFrom, Stage, Unit};
+use polylogue_store::activity::{Stage, Unit};
 use polylogue_store::log::Record;
 use polylogue_store::read::{FileCount, FileCounts, FileState, SideFiles};
 
@@ -52,10 +52,13 @@ fn answer() -> Answer {
             polylogue: "0.41.0".into(),
             revision: None,
             protocol: "0123456789abcdef".into(),
-            parsers: [("claude-code", "claude_code=12"), ("codex", "codex=7")]
-                .into_iter()
-                .map(|(origin, version)| (origin.to_owned(), version.to_owned()))
-                .collect(),
+            parsers: [
+                ("claude-code", "record-readers=1,claude-code=12"),
+                ("codex", "codex=7"),
+            ]
+            .into_iter()
+            .map(|(origin, version)| (origin.to_owned(), version.to_owned()))
+            .collect(),
         },
         prices: Prices {
             hash: "4f1c2a9be07d55e3a1".into(),
@@ -68,10 +71,7 @@ fn answer() -> Answer {
         },
         changes: 0,
         caught_up: true,
-        caught_up_recently: false,
         sources: None,
-        missing: Vec::new(),
-        time_left: None,
         work: Vec::new(),
         files: None,
         side_files: Vec::new(),
@@ -120,7 +120,7 @@ fn answer() -> Answer {
     }
 }
 
-/// Archive figures with `sessions` sessions and 41.2 GiB stored.
+/// Archive figures with `sessions` sessions and 41.2 GiB stored in 8.6 GiB.
 fn store(
     sessions: u64,
     messages: u64,
@@ -135,6 +135,7 @@ fn store(
             tool_calls,
             documents,
             stored_bytes: 44_234_567_890,
+            disk_bytes: 9_234_567_890,
             ..Default::default()
         },
         ..Default::default()
@@ -152,7 +153,7 @@ fn files(counts: &[(&str, FileState, u64)]) -> FileCounts {
                 bytes: 0,
             })
             .collect(),
-        from_previous_run: false,
+        counting: false,
     }
 }
 
@@ -160,20 +161,12 @@ fn files(counts: &[(&str, FileState, u64)]) -> FileCounts {
 fn stage(name: &str, unit: Unit, done: u64, total: u64, minutes: i64) -> Stage {
     Stage {
         name: name.into(),
-        reason: None,
         unit: Some(unit),
         done,
         total: Some(total),
         started: Some(at(NOW - minutes * MINUTE)),
-        ended: None,
         last_progress: Some(at(NOW - 1_000)),
-        subject: None,
-        reached: None,
-        per_second: None,
-        rate_seconds: None,
-        left_seconds: None,
-        estimate_from: None,
-        children: Vec::new(),
+        ..Stage::default()
     }
 }
 
@@ -182,13 +175,13 @@ fn rated(mut stage: Stage, per_second: f64, left: [u64; 2]) -> Stage {
     stage.per_second = Some(per_second);
     stage.rate_seconds = Some(300.);
     stage.left_seconds = Some(left);
-    stage.estimate_from = Some(EstimateFrom::Recent);
     stage
 }
 
-fn left(mut missing: Missing, left: [u64; 2]) -> Missing {
-    missing.left_seconds = Some(left);
-    missing
+/// `stage`, which ends what `missing` says replies lack.
+fn ends(mut stage: Stage, missing: Missing) -> Stage {
+    stage.missing = vec![missing];
+    stage
 }
 
 static UTC: jiff::tz::TimeZone = jiff::tz::TimeZone::UTC;
@@ -218,20 +211,12 @@ fn line(status: &Answer, reasons: &[String], now_ms: i64) -> String {
     crate::daemon::service::headline_of(status, reasons.iter().cloned(), now_ms).line
 }
 
-/// The view, with the reply's degraded reasons as the daemon gives them:
-/// its problems, then the sentence of each missing item.
+/// The view, with the reply's problems.
 fn plain(status: &Answer, problems: &[&str]) -> String {
-    let mut reasons: Vec<String> = problems
+    let reasons: Vec<String> = problems
         .iter()
         .map(|problem| (*problem).to_owned())
         .collect();
-    reasons.extend(
-        status
-            .missing
-            .iter()
-            .filter(|m| !m.is_note())
-            .map(Missing::sentence),
-    );
     render(status, &reasons, &view(TextStyle::Plain))
 }
 
@@ -322,7 +307,7 @@ polylogue  ✓ up to date · checked 13:58, nothing new
 ARCHIVE    18,204 sessions · 1.92M messages · 412,330 tool calls · 3,110 documents
            search ready
 
-FILES      147,391 stored (41.2 GiB)
+FILES      147,391 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 112,592 files parsed
            1 partly read, waiting for a trailing record
            34,100 side files, kept beside their sessions (30,402 linked to one):
@@ -377,19 +362,18 @@ fn catching_up_after_a_start() {
         [1_500, 1_500],
     );
     search.reached = Some(at(NOW - 10 * DAY));
-    status.work = vec![parsing, details, search];
-    status.missing = vec![
-        left(
+    status.work = vec![
+        ends(
+            parsing,
             Missing::files(MissingKind::FilesNotRead, "codex", 34_800),
-            [600, 600],
         ),
-        left(
+        ends(
+            details,
             Missing::counted(MissingKind::SessionDetails, 9_400, false),
-            [300, 420],
         ),
-        left(
+        ends(
+            search,
             Missing::counted(MissingKind::SearchText, 10_000, true),
-            [1_500, 1_500],
         ),
     ];
     assert_eq!(
@@ -401,20 +385,21 @@ polylogue  ◐ catching up · about 25 min left
 NOW        parsing stored files, newest first
            ######################........  76%  112,592 of 147,392 files · 61 files/s · about 10 min left
            latest batch reached files observed on 3 Oct
+           34,800 codex files are stored but not parsed yet; they are being parsed now, newest first
 
            computing titles and counts
            ##############................  48%  8,804 of 18,204 sessions · 30 sessions/s · 5 to 7 min left
+           titles and message counts of 9,400 sessions are still being computed
 
            filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
            searchable back to 14 Nov; a search says when it may miss older matches
+           more than 10,000 texts are not in the search index yet, so a search can miss matches in them; search fills n…
 
-ARCHIVE    11,980 sessions so far · 1.24M messages · 270,114 tool calls · 2,040 documents
+ARCHIVE    11,980 sessions · 1.24M messages · 270,114 tool calls · 2,040 documents
            latest activity in readable sessions: 13:50:00
-           titles and counts pending for 9,400 sessions
-           search filling · 210,000 entries pending
 
-FILES      147,392 stored (41.2 GiB)
+FILES      147,392 stored (41.2 GiB, 8.6 GiB on disk)
            112,592 of 147,392 files parsed · 34,800 pending
 "
     );
@@ -432,10 +417,9 @@ fn a_group_recomputed_after_an_upgrade() {
         [720, 720],
     );
     details.reason = Some("their rules changed in this version".into());
-    status.work = vec![details];
-    status.missing = vec![left(
+    status.work = vec![ends(
+        details,
         Missing::counted(MissingKind::SessionDetails, 10_000, true),
-        [720, 720],
     )];
     assert_eq!(
         plain(&status, &[]),
@@ -445,6 +429,7 @@ polylogue  ◐ computing titles and counts after the upgrade · about 12 min lef
 
 NOW        computing titles and counts: their rules changed in this version
            #########.....................  30%  5,640 of 18,204 sessions · 18 sessions/s · about 12 min left
+           titles and message counts of more than 10,000 sessions are still being computed
 "
     );
 }
@@ -461,10 +446,9 @@ fn search_still_filling() {
         [1_500, 1_500],
     );
     search.reached = Some(at(NOW - 52 * DAY));
-    status.work = vec![search];
-    status.missing = vec![left(
+    status.work = vec![ends(
+        search,
         Missing::counted(MissingKind::SearchText, 210_000, false),
-        [1_500, 1_500],
     )];
     assert_eq!(
         plain(&status, &[]),
@@ -475,6 +459,7 @@ polylogue  ◐ search is filling: 210,000 texts not searchable yet · about 25 m
 NOW        filling search, newest first
            ##########################....  89%  1.84M of 2.05M texts · 1,400 texts/s · about 25 min left
            searchable back to 3 Oct; a search says when it may miss older matches
+           210,000 texts are not in the search index yet, so a search can miss matches in them; search fills newest fir…
 "
     );
 }
@@ -496,7 +481,7 @@ PROBLEMS   ⚠ /home/op/.codex/sessions: cannot be read
     status.files = Some(files(&[("codex", FileState::Failed, 12)]));
     assert!(
         plain(&status, &[problem])
-            .contains("           12 could not be parsed (PROBLEMS says which)\n")
+            .contains("           12 could not be parsed (PROBLEMS says why)\n")
     );
 }
 
@@ -513,8 +498,10 @@ fn a_stalled_stage() {
     );
     parsing.last_progress = Some(at(NOW - 14 * MINUTE));
     parsing.subject = Some("/home/op/.codex/sessions/rollout.jsonl.zst".into());
-    status.work = vec![parsing];
-    status.missing = vec![Missing::files(MissingKind::FilesNotRead, "codex", 86_992)];
+    status.work = vec![ends(
+        parsing,
+        Missing::files(MissingKind::FilesNotRead, "codex", 86_992),
+    )];
     assert_eq!(
         plain(&status, &["parsing stored files: no progress for 14 min"]),
         "\
@@ -524,6 +511,7 @@ polylogue  ⚠ parsing stored files: no progress for 14 min
 NOW        parsing stored files
            ############..................  40%  60,400 of 147,392 files · no progress for 14m
            last: /home/op/.codex/sessions/rollout.jsonl.zst
+           86,992 codex files are stored but not parsed yet; they are being parsed now, newest first
 
 PROBLEMS   ⚠ parsing stored files: no progress for 14 min
 "
@@ -531,8 +519,7 @@ PROBLEMS   ⚠ parsing stored files: no progress for 14 min
 }
 
 /// Before a snapshot is read the headline says since when; the stages to
-/// come of a running one carry estimates from earlier runs, and the count
-/// from before the restart is a note.
+/// come of a running one are named.
 #[test]
 fn a_reply_without_figures_and_stages_to_come() {
     let mut status = answer();
@@ -551,11 +538,8 @@ fn a_reply_without_figures_and_stages_to_come() {
     to_come.unit = None;
     to_come.total = None;
     to_come.started = None;
-    to_come.left_seconds = Some([60, 60]);
-    to_come.estimate_from = Some(EstimateFrom::EarlierRuns);
     opening.children = vec![done, to_come];
     status.work = vec![opening];
-    status.missing = vec![Missing::new(MissingKind::CountFromPreviousRun)];
     assert_eq!(
         plain(&status, &["figures not read yet since the daemon started"]),
         "\
@@ -564,9 +548,7 @@ polylogue  ◐ figures not read yet since the daemon started
 
 NOW        opening
            ✓ opening the index    in 2s
-           · starting the writer  about 1 min, judging by earlier runs
-           whole: about 1 min left
-           the file counts are from before the restart; this run's count is still being made
+           · starting the writer
 "
     );
 }
@@ -607,28 +589,27 @@ fn archived_text_is_escaped_in_the_view() {
     );
 }
 
-/// The view shows the newest warnings and errors; `--details` shows every
+/// The view shows the newest warnings, errors and long work; `--details` shows every
 /// record.
 #[test]
 fn recent_shows_warnings_and_points_at_the_rest() {
     let mut status = answer();
     status.recent_log = (0..7)
         .map(|n| record(today(13, n, 0), Priority::Warning, &format!("record {n}")))
-        .chain([record(
-            today(13, 8, 0),
-            Priority::Info,
-            "a stage took 1.000 s",
-        )])
+        .chain([
+            record(today(13, 7, 0), Priority::Notice, "importing took 3 min"),
+            record(today(13, 8, 0), Priority::Info, "a stage took 1.000 s"),
+        ])
         .collect();
     assert!(
         plain(&status, &[]).ends_with(
             "\
-RECENT     2 earlier in `polylogue status --log`
-           13:02:00  ⚠ record 2
+RECENT     3 earlier in `polylogue status --log`
            13:03:00  ⚠ record 3
            13:04:00  ⚠ record 4
            13:05:00  ⚠ record 5
            13:06:00  ⚠ record 6
+           13:07:00  importing took 3 min
 "
         ),
         "{}",
@@ -647,7 +628,7 @@ RECENT     2 earlier in `polylogue status --log`
         "{details}"
     );
     assert!(
-        details.contains("READERS    claude-code claude_code=12\n           codex codex=7\n"),
+        details.contains("READERS    claude-code 12\n           codex 7\n"),
         "{details}"
     );
 }
@@ -658,17 +639,15 @@ RECENT     2 earlier in `polylogue status --log`
 fn color_marks_the_state_and_the_running_stage() {
     let mut status = answer();
     status.caught_up = false;
-    status.work = vec![rated(
-        stage(stages::PARSING, Unit::Files, 5, 10, 2),
-        1.,
-        [300, 300],
-    )];
-    status.missing = vec![left(
+    status.work = vec![ends(
+        rated(
+            stage(stages::PARSING, Unit::Files, 5, 10, 2),
+            1.,
+            [300, 300],
+        ),
         Missing::files(MissingKind::FilesNotRead, "codex", 5),
-        [300, 300],
     )];
-    let reasons: Vec<String> = status.missing.iter().map(Missing::sentence).collect();
-    let text = render(&status, &reasons, &view(TextStyle::Ansi));
+    let text = render(&status, &[], &view(TextStyle::Ansi));
     assert!(
         text.contains("\x1b[1;33m◐ catching up · about 5 min left\x1b[0m"),
         "{text:?}"
@@ -715,67 +694,50 @@ fn threads_are_listed_when_worth_a_look() {
     assert!(!text.contains("writer  parsing"), "{text}");
 }
 
-/// Status's own estimate leads NOW: the whole, the longest of the kinds
-/// since they run at once, then each kind in the unit it is paid in; the
-/// headline carries the whole.
+/// Work with no stage running: a count computed from stored bytes and one
+/// that stopped at its bound say so, and without a time for each the headline
+/// has none.
 #[test]
-fn catching_up_with_status_estimating_the_time_left() {
-    use crate::protocol::status::time_left::{KindLeft, TimeLeft, WorkKind};
-    let kind = |kind, pending, unit: &str, left, words: &str| KindLeft {
-        kind,
-        pending,
-        unit: unit.into(),
-        estimated: kind == WorkKind::Parsing,
-        at_least: false,
-        per_second: Some(600.),
-        rate_seconds: Some(300.),
-        left_seconds: left,
-        words: words.into(),
-    };
+fn work_left_with_no_stage_running() {
     let mut status = answer();
     status.caught_up = false;
-    status.missing = vec![
-        left(
+    let row = |name: &str, unit, total, missing| Stage {
+        name: name.to_owned(),
+        unit: Some(unit),
+        total: Some(total),
+        missing: vec![missing],
+        ..Stage::default()
+    };
+    let parsing = Stage {
+        done: 80_000,
+        estimated: true,
+        per_second: Some(600.),
+        left_seconds: Some([720, 1_080]),
+        ..row(
+            stages::PARSING,
+            Unit::Messages,
+            600_000,
             Missing::files(MissingKind::FilesNotRead, "codex", 34_800),
-            [720, 1_080],
-        ),
-        Missing::counted(MissingKind::SearchText, 10_000, true),
-    ];
-    status.time_left = Some(TimeLeft {
-        kinds: vec![
-            kind(
-                WorkKind::Parsing,
-                520_000,
-                "messages",
-                Some([720, 1_080]),
-                "about 12 to 18 min left for parsing conversation files (an estimated 520,000 messages in 34,800 files, 600/s)",
-            ),
-            kind(
-                WorkKind::Search,
-                10_000,
-                "texts",
-                None,
-                "not enough yet to say how long search will take (more than 10,000 texts)",
-            ),
-        ],
-        left_seconds: None,
-        words: "not enough yet to estimate the queued work".into(),
-    });
+        )
+    };
+    let search = Stage {
+        at_least: true,
+        ..row(
+            stages::SEARCH,
+            Unit::Texts,
+            10_000,
+            Missing::counted(MissingKind::SearchText, 10_000, true),
+        )
+    };
+    status.work = vec![parsing, search];
     let text = plain(&status, &[]);
-    assert!(
-        text.starts_with("polylogue  ◐ catching up · not enough yet to say how long\n"),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "\
-NOW        not enough yet to estimate the queued work
-           about 12 to 18 min left for parsing conversation files (an estimated 520,000 messages in 34,800 files, 600/s)
-           not enough yet to say how long search will take (more than 10,000 texts)
-"
-        ),
-        "{text}"
-    );
+    for line in [
+        "polylogue  ◐ catching up · not enough yet to say how long\n",
+        "  13%  80,000 of about 600,000 messages · 600 messages/s · 12 to 18 min left\n",
+        "  0%  0 of more than 10,000 texts · no estimate yet\n",
+    ] {
+        assert!(text.contains(line), "{line}\nis not in\n{text}");
+    }
 }
 
 /// The line below the headline names the build revision and how the
@@ -879,12 +841,10 @@ fn memory_shows_each_component_against_its_size_and_unknown_figures_as_unknown()
 }
 
 /// `--details` shows the daemon process since it started: its CPU,
-/// the stages' seconds, CPU per kind of thread and the append cost by the
-/// size of the session appended to.
+/// the stages' seconds, CPU per kind of thread and the index writer's work.
 #[test]
-fn details_show_the_process_counters_and_append_cost() {
+fn details_show_the_process_counters() {
     use polylogue_store::timing::{ProcessCounters, ThreadKind};
-    use polylogue_store::writer::{AppendBucket, AppendCost, PerMessage};
     let thread = |kind: &str, started: u64, cpu: f64| ThreadKind {
         kind: kind.into(),
         started,
@@ -892,11 +852,6 @@ fn details_show_the_process_counters_and_append_cost() {
         seconds: 600.,
         cpu_seconds: Some(cpu),
         run_queue_seconds: None,
-    };
-    let per = |median: f64| PerMessage {
-        total: 0,
-        median: Some(median),
-        bins: Vec::new(),
     };
     let mut status = answer();
     status.counters = Some(crate::protocol::status::Counters {
@@ -915,17 +870,12 @@ fn details_show_the_process_counters_and_append_cost() {
             }),
             index_log_bytes: Some(3 << 29),
         },
-        append_cost: AppendCost {
-            buckets: vec![AppendBucket {
-                session_messages: "100-1k".into(),
-                batches: 3,
-                messages: 7,
-                vm_steps: per(2_971.),
-                pages_read: per(3.4),
-                rows_written: per(25.),
-            }],
-            several_sessions: 2,
-            new_sessions: 0,
+        writer: polylogue_store::writer::WriterFacts {
+            messages: 7,
+            statements: 210,
+            vm_steps: 20_797,
+            pages_written: 14,
+            ..Default::default()
         },
     });
     let mut wide = view(TextStyle::Plain);
@@ -937,8 +887,7 @@ fn details_show_the_process_counters_and_append_cost() {
         "           index log 1.5 GiB · oldest read open 61 s on polylogue-parse-3",
         "           stages parse 22 s",
         "           thread CPU writer 24 s · parse ×12 4.8 s",
-        "           appends to sessions of 100-1k messages: 3 batches, 7 messages; median per message 2971 steps, 3.4 pages read, 25 rows written",
-        "           appends not by session size: 2 batches to several sessions, 0 to new sessions",
+        "           index writer 7 messages, 210 statements (30.0 per message), 20797 VM steps (2971 per message), 14 pages written (2.00 per message)",
     ] {
         assert!(text.contains(expected), "{expected}\nin\n{text}");
     }

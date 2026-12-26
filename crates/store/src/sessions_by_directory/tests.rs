@@ -1,6 +1,8 @@
 use super::*;
 use crate::fixture::writer::{WriterArchive, event, message_in};
-use polylogue_model::{Block, Role, Session, SessionId, SessionKind};
+use polylogue_model::{
+    Block, DirectoryStatement, RepositoryIdentity, Role, Session, SessionId, SessionKind,
+};
 
 const NOW: i64 = 1_790_856_000_000;
 
@@ -16,7 +18,11 @@ fn session_of_kind(
 ) -> i64 {
     let mut s = Session::new(SessionId::parse(id).unwrap(), kind);
     s.cwd = vec![cwd.into()];
-    s.repo = repo.map(str::to_owned);
+    if let Some(repo) = repo {
+        let repository = RepositoryIdentity::of_remote(repo);
+        f.directories
+            .push(DirectoryStatement::inside(cwd, None, repository));
+    }
     f.write_session(
         s,
         vec![message_in(
@@ -115,10 +121,6 @@ fn sessions_under_a_directory_match_whole_path_components_newest_first() {
             .sessions_under(&dirs(&["/work/pro"]), None, None)
             .unwrap()
             .is_empty()
-    );
-    assert_eq!(
-        reader.repos_under(&dirs(&["/work"])).unwrap(),
-        ["proj", "old"]
     );
 }
 
@@ -352,8 +354,8 @@ fn typed_order_in_global_prefix_and_path_fallback() {
         );
     }
     assert_eq!(reader.count_under(&dirs).unwrap(), 3);
-    assert!(reader.repo_under("/work", "repo").unwrap());
-    assert!(!reader.repo_under("/work/pro", "repo").unwrap());
+    assert!(reader.repository_named("/work/proj/src", "repo").unwrap());
+    assert!(!reader.repository_named("/work/pro", "repo").unwrap());
     assert_eq!(
         ids(reader.sessions_under(&dirs, Some("codex:x"), None).unwrap()),
         ["codex:z", "codex-database:y"]
@@ -380,7 +382,6 @@ fn live_uses_recorded_directories_visibility_and_clock_but_recent_uses_latest() 
         session.offer_cwd("/work/d5/src");
         if id == "test:moved" {
             session.offer_cwd("/else");
-            session.repo = Some("else".into());
         }
         f.write_session(
             session,
@@ -421,7 +422,6 @@ fn live_uses_recorded_directories_visibility_and_clock_but_recent_uses_latest() 
             .unwrap()
             .is_empty()
     );
-    assert!(!reader.repo_under("/work/d5", "else").unwrap());
     assert_eq!(reader.count_under(&dirs).unwrap(), 4);
     assert_eq!(
         ids(reader

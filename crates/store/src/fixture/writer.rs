@@ -3,14 +3,17 @@
 //! parser's output and reads back the rows. Its synthetic record bytes use
 //! the production source store; no provider file or parser is involved.
 
-use crate::staging::{PreparedBatch, PreparedBytes, StoredInput};
-use crate::writer::{Batch, InputKey, Observation, ParsePart};
-use crate::{Archive, ReadPool, Writer};
+use super::changes::{Batch, Change, PreparedBatch};
+use crate::staging::{PreparedBytes, StoredInput};
+use crate::writer::{InFlight, InputKey, Observation, ParsePart, Replacement, WriterSender};
+use crate::{Archive, ReadPool, StoreError, Writer};
+use polylogue_model::LockExt as _;
 use polylogue_model::{
     Block, CopyMode, CopyObservation, CopyRun, ErrorReason, Json, Message, MessageId, MessageRow,
-    Output, PromptKind, RecordCounts, RecordOutcome, Role, Session, SessionId, SessionKind,
+    Output, PromptKind, RecordCounts, RecordOutcome, Role, Route, Session, SessionId, SessionKind,
     Timestamp, ToolAction, ToolOutcome, Usage,
 };
+use std::sync::mpsc::sync_channel;
 
 /// An archive in a temporary directory with its writer running.
 pub struct WriterArchive {
@@ -24,13 +27,27 @@ pub struct WriterArchive {
     /// Events sent with the next write.
     pub events: Vec<polylogue_model::Event>,
     /// Repository lookups sent with the next write.
-    pub repo_lookups: Vec<polylogue_model::RepoLookup>,
+    pub directories: Vec<polylogue_model::DirectoryStatement>,
     /// The last request time [`WriterArchive::user`] gave, in ms.
     requests: std::sync::atomic::AtomicI64,
+    figures: FiguresChecked,
     /// The next write's parse stops short of its input's stored end, as a
     /// chain still being parsed does: its session waits for its summary.
     pub mid_parse: bool,
     _dir: tempfile::TempDir,
+}
+
+/// The figures compared with the rows after each write, and those left out
+/// at the end.
+#[derive(Default)]
+struct FiguresChecked(std::sync::Mutex<crate::summary::figures::Checked>);
+
+impl Drop for FiguresChecked {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.0.locked().end();
+        }
+    }
 }
 
 impl Default for WriterArchive {
@@ -81,6 +98,114 @@ pub fn message_in(session: &str, id: &str, role: Role, at: i64, blocks: Vec<Bloc
     }
 }
 
+/// A message of `claude-code:<session>` holding one text, at one second.
+pub fn text_message(
+    id: &str,
+    session: &str,
+    role: Role,
+    text: &str,
+    stop: Option<&str>,
+) -> Message {
+    Message {
+        at_quality: polylogue_model::TimeQuality::Intrinsic,
+        at_precision: Some(polylogue_model::Precision::Instant),
+        at_until: None,
+        id: MessageId::parse(&format!("claude-code:{id}")).unwrap(),
+        session: sid(session),
+        parent: None,
+        role,
+        at: Timestamp::from_unix_ms(1_000),
+        model: None,
+        prompt_kind: (role == Role::User).then_some(PromptKind::Prose),
+        blocks: vec![Block::Text { text: text.into() }],
+        usage: Usage::default(),
+        stop_reason: stop.map(Into::into),
+        reported_cost_usd: None,
+        duration_ms: None,
+        production: Default::default(),
+        attrs: Default::default(),
+    }
+}
+
+/// The counts of `n` user records, all used.
+pub fn counts(n: u64) -> RecordCounts {
+    let mut a = RecordCounts {
+        records: n,
+        ..RecordCounts::default()
+    };
+    for _ in 0..n {
+        a.add("user", &RecordOutcome::Used);
+    }
+    a
+}
+
+/// One parse step of `input`: the 100 bytes from `start` on, stating `rows`
+/// and these sessions.
+pub fn batch(
+    input: &str,
+    route: Route,
+    start: u64,
+    rows: Vec<MessageRow>,
+    sessions: &[&str],
+) -> Batch {
+    let n = rows.len() as u64;
+    Batch {
+        input: InputKey {
+            id: input.into(),
+            format: "claude-code".into(),
+            route,
+        },
+        change: if start == 0 {
+            Change::First
+        } else {
+            Change::Appended { from: start }
+        },
+        observation: Some(Observation {
+            machine: "m".into(),
+            host: "h".into(),
+            path: format!("/p/{input}"),
+            path_bytes: format!("/p/{input}").into_bytes(),
+            facts: None,
+            seen_at_ms: 1,
+            import: None,
+            container: None,
+            database: None,
+        }),
+        length: start + 100,
+        parse: vec![{
+            let mut step = ParsePart::new(
+                Output {
+                    sessions: sessions
+                        .iter()
+                        .map(|s| Session::new(sid(s), SessionKind::Main))
+                        .collect(),
+                    messages: rows,
+                    ..Output::default()
+                },
+                counts(n),
+                start..start + 100,
+                true,
+            );
+            step.parse_version = "synthetic=1".into();
+            step
+        }],
+        release: InFlight::default(),
+    }
+}
+
+/// `message` as the record at `offset` states it.
+pub fn row(offset: u64, message: Message) -> MessageRow {
+    MessageRow {
+        response: None,
+        page_text: false,
+        id_kind: polylogue_model::IdKind::Native,
+        offset,
+        end: offset,
+        message,
+        attributes: Default::default(),
+    }
+}
+
 /// The input a session is written from when a test names none.
 fn input_key(session: &Session) -> String {
     format!("input-{}", session.id.native().as_str())
@@ -100,6 +225,29 @@ fn message_rows(messages: Vec<Message>, start: u64) -> Vec<MessageRow> {
             attributes: Default::default(),
         })
         .collect()
+}
+
+/// The directory of a synthetic checkout whose remote is `repo`. A session
+/// the fixture writes there comes with its source's statement of that
+/// repository, as a Codex header's.
+pub fn checkout_of(repo: &str) -> String {
+    format!("{CHECKOUTS}{repo}")
+}
+
+const CHECKOUTS: &str = "/checkouts/";
+
+/// What the source of `s` states about a directory of [`checkout_of`].
+pub fn checkout_statement(s: &Session) -> Option<polylogue_model::DirectoryStatement> {
+    let cwd = s.cwd.first()?;
+    let remote = cwd.strip_prefix(CHECKOUTS)?;
+    let at = s
+        .started
+        .filter(|_| s.started_quality == polylogue_model::TimeQuality::Intrinsic);
+    Some(polylogue_model::DirectoryStatement::inside(
+        cwd,
+        at,
+        polylogue_model::RepositoryIdentity::of_remote(remote),
+    ))
 }
 
 fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
@@ -123,6 +271,7 @@ fn session_output(s: Session, messages: Vec<Message>, start: u64) -> Output {
         })
         .collect();
     Output {
+        directories: checkout_statement(&s).into_iter().collect(),
         sessions: vec![s],
         messages: rows,
         copies,
@@ -217,6 +366,26 @@ pub fn result_block(call_id: &str, outcome: ToolOutcome, output: &str) -> Block 
         data: None,
         attachments: vec![],
         output_file: None,
+    }
+}
+
+/// An undated statement that `path` holds a checkout.
+pub fn checkout(
+    path: &str,
+    remote: Option<&str>,
+    roots: &[&str],
+) -> polylogue_model::DirectoryStatement {
+    polylogue_model::DirectoryStatement {
+        path: path.into(),
+        at: None,
+        until: None,
+        was: polylogue_model::DirectoryWas::Checkout {
+            repository: polylogue_model::RepositoryIdentity {
+                remote: remote.map(Into::into),
+                root_commits: roots.iter().map(|root| (*root).into()).collect(),
+            },
+            main: None,
+        },
     }
 }
 
@@ -376,7 +545,6 @@ impl WriterArchive {
     }
 
     /// An archive whose empty index nobody reads until its fill ends.
-    #[cfg(test)]
     pub(crate) fn preparing() -> Self {
         let dir = tempfile::tempdir().expect("temporary directory");
         let root = dir.path().join("archive");
@@ -387,7 +555,6 @@ impl WriterArchive {
     }
 
     /// Stops the writer and goes on filling an index nobody reads.
-    #[cfg(test)]
     pub(crate) fn restart_preparing(&mut self) {
         self.writer.stop();
         self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
@@ -445,14 +612,46 @@ impl WriterArchive {
             links: vec![],
             events: vec![],
             mid_parse: false,
-            repo_lookups: vec![],
+            directories: vec![],
             requests: Default::default(),
+            figures: FiguresChecked::default(),
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (Writer, Archive, crate::ArchiveLock, tempfile::TempDir) {
         (self.writer, self.archive, self._lock, self._dir)
+    }
+
+    /// Close every handle before changing the index, then take a fresh lock.
+    pub(crate) fn reopen_after(self, change: impl FnOnce(&std::path::Path)) -> Self {
+        let (mut writer, archive, lock, dir) = self.into_parts();
+        writer.stop();
+        drop(writer);
+        let root = archive.root.clone();
+        let index = archive.paths.index_db();
+        let summary_work = archive.summary_work_kib();
+        let log = archive.index_log_limit();
+        let catalog = archive.state.prices.catalog.clone();
+        drop(archive);
+        drop(lock);
+        change(&index);
+        // Another test spawning a process can briefly inherit the lock
+        // until exec closes the descriptor.
+        let (archive, lock, _) = loop {
+            match Archive::open_with_prepared_index(&root, None, catalog.clone(), |_| {}) {
+                Err(StoreError::Locked { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                opened => break opened.unwrap(),
+            }
+        };
+        Self::start(
+            dir,
+            archive
+                .with_summary_work_kib(summary_work)
+                .with_index_log_limit(log),
+            lock,
+        )
     }
 
     fn source_reader(&self) -> crate::read::Reader<'_> {
@@ -463,13 +662,13 @@ impl WriterArchive {
     }
 
     /// The archive's current head, including bytes accepted without a parse.
-    pub fn head(&self, input: &str) -> Option<crate::read::ArchivedChain> {
+    pub fn head(&self, input: &str) -> Option<crate::read::RevisionPoint> {
         self.source_reader().latest_stored_chain(input).unwrap()
     }
 
     /// First byte of the next synthetic record of this input.
     pub fn next_byte(&self, input: &str) -> u64 {
-        self.head(input).map_or(0, |head| head.stored)
+        self.head(input).map_or(0, |head| head.length)
     }
 
     /// Stops the writer and starts a new one on the same archive.
@@ -589,7 +788,7 @@ impl WriterArchive {
         let mut output = session_output(s, messages, start);
         output.links = std::mem::take(&mut self.links);
         output.events = self.events.drain(..).map(Into::into).collect();
-        output.repo_lookups = std::mem::take(&mut self.repo_lookups);
+        output.directories.append(&mut self.directories);
         let batch = step(input, "claude-code", &path, output, start, records);
         self.write_step(batch, snapshot_from, derive);
     }
@@ -678,16 +877,19 @@ impl WriterArchive {
         readings: impl IntoIterator<Item = (Batch, PreparedBytes)>,
     ) -> crate::Result<Vec<(StoredInput, Batch)>> {
         let mut parses = Vec::new();
-        let mut units = Vec::new();
+        let mut group = Vec::new();
         for (mut batch, file) in readings {
             // Clone only the source metadata. The commit callback stays
             // with the parsed payload until the index accepts or refuses it.
             let parts = std::mem::take(&mut batch.parse);
-            units.push(vec![PreparedBatch::new(batch.clone(), vec![file])]);
+            group.push(PreparedBatch::new(batch.clone(), vec![file]));
             batch.parse = parts;
             parses.push(batch);
         }
-        let receipts = self.writer.archive().commit_groups(units)?.outcome;
+        let archive = self.writer.archive();
+        let steps = archive.steps(group)?;
+        let units = steps.into_iter().map(|step| vec![step]).collect();
+        let receipts = archive.commit_groups(units)?.outcome;
         assert_eq!(receipts.len(), parses.len());
         receipts
             .into_iter()
@@ -699,6 +901,47 @@ impl WriterArchive {
                 Ok((stored, parse))
             })
             .collect()
+    }
+
+    pub(crate) fn commit_reading(
+        &self,
+        batch: Batch,
+        bytes: &[u8],
+    ) -> crate::Result<(StoredInput, Batch)> {
+        self.commit_readings([(batch, self.archive.prepare_bytes(bytes)?)])?
+            .pop()
+            .ok_or_else(|| StoreError::internal("no source receipt"))
+    }
+
+    /// Wait for this reading's own result. No implicit summary or search flush.
+    pub(crate) fn store_reading(
+        &self,
+        mut batch: Batch,
+        bytes: Option<&[u8]>,
+    ) -> crate::Result<StoredInput> {
+        let original = if let Some(bytes) = bytes {
+            let (stored, parse) = self.commit_reading(batch, bytes)?;
+            if parse.parse.is_empty() {
+                return Ok(stored);
+            }
+            batch = parse;
+            Some(stored)
+        } else {
+            assert!(matches!(batch.change, Change::Reparse { .. }));
+            batch.observation = None;
+            None
+        };
+        let committed = self
+            .writer
+            .store_group(vec![PreparedBatch::new(batch, vec![])])?
+            .pop()
+            .expect("one reading")?;
+        Ok(original.unwrap_or(committed.stored))
+    }
+
+    /// Return the parse at the raw acknowledgment boundary, before queueing it.
+    pub(crate) fn commit_source(&self, batch: Batch, bytes: &[u8]) -> crate::Result<Batch> {
+        self.commit_reading(batch, bytes).map(|(_, parse)| parse)
     }
 
     fn commit_inputs(&self, batches: impl IntoIterator<Item = Batch>, derive: bool) {
@@ -727,21 +970,18 @@ impl WriterArchive {
         .expect("flush");
         assert!(report.errors.is_empty(), "{report:?}");
         self.assert_statements_apart();
+        if derive {
+            let index = self.archive.paths.index_db();
+            self.figures.0.locked().check(&index);
+        }
     }
 
     /// Each statement's stored `apart` is what its message row says now:
     /// composition finds a session's parent readers by it alone.
     fn assert_statements_apart(&self) {
         let index = rusqlite::Connection::open(self.archive.paths.index_db()).unwrap();
-        // A fill from empty sets `apart` at its end.
-        let filling: bool = index
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='index_start')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        if filling {
+        // Until the end of a fill nobody reads, its statements belong to no row.
+        if crate::summary::unread_fill::running(&index).unwrap() {
             return;
         }
         let wrong: Vec<(String, String, Option<i64>, Option<i64>)> = index
@@ -817,7 +1057,7 @@ impl WriterArchive {
             )
             .unwrap();
         drop(reader);
-        let length = head.stored;
+        let length = head.length;
         assert!(
             output.messages.iter().all(|row| row.end < length),
             "a re-parse reads only the stored bytes"
@@ -1171,7 +1411,7 @@ impl WriterArchive {
                             .expect("prepare source bytes"),
                     ]
                 };
-                crate::staging::PreparedBatch::new(
+                PreparedBatch::new(
                     Batch {
                         input: InputKey {
                             id: step.input.to_owned(),
@@ -1180,11 +1420,7 @@ impl WriterArchive {
                         },
                         change: step.change,
                         observation: step.observation,
-                        continues: false,
-                        new_blob: None,
-                        blobs: vec![],
                         length: step.length,
-                        capture_read: None,
                         release: Default::default(),
                         parse: vec![],
                     },
@@ -1195,7 +1431,7 @@ impl WriterArchive {
         let owners = self
             .writer
             .archive()
-            .commit_group(group)
+            .commit_batches(group)
             .expect("commit source bytes");
         self.writer
             .followed(owners.position, None)
@@ -1238,11 +1474,7 @@ pub fn step(
             crate::Change::Appended { from: start }
         },
         observation: Some(seen("m", path, 1)),
-        continues: false,
-        new_blob: None,
-        blobs: vec![],
         length,
-        capture_read: None,
         release: Default::default(),
         parse: vec![{
             let mut step = ParsePart::new(output, counts, start..length, true);
@@ -1280,5 +1512,22 @@ pub fn hook_event(session: &str, kind: &str, at: i64) -> polylogue_model::Event 
         after: None,
         range: None,
         data: serde_json::json!({}),
+    }
+}
+
+impl WriterSender {
+    /// Replaces one chain's parsed rows in one index transaction and waits
+    /// for its commit, as a replacement's `end` does.
+    pub(crate) fn replace_chain(
+        &self,
+        input: InputKey,
+        chain: i64,
+        length: u64,
+        parse: Replacement,
+    ) -> crate::Result<()> {
+        let (reply, wait) = sync_channel(1);
+        self.send_chain(input, chain, length, parse, reply)?;
+        wait.recv()
+            .map_err(|std::sync::mpsc::RecvError| StoreError::WriterGone)?
     }
 }

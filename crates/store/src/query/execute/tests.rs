@@ -843,7 +843,11 @@ fn recorded_history_only_invalidates_counts_that_read_it() {
         .unwrap()
         .query_object()
         .unwrap();
-    fixture.writer.archive().query_object(object, None).unwrap();
+    fixture
+        .writer
+        .archive()
+        .query_objects(vec![object], None)
+        .unwrap();
 
     let mut fresh = opts;
     fresh.clock.now = "2026-10-29T12:00:01Z".parse().unwrap();
@@ -985,7 +989,7 @@ fn cached_counts_follow_the_vector_snapshot() {
     // Both counts run after the write notification, but their vectors differ.
     assert_eq!(
         old_reader
-            .with_similarity(old_similarity, || old_reader.query_count(&program))
+            .with_similarity(Some(old_similarity), || old_reader.query_count(&program))
             .unwrap(),
         Some((1, 1))
     );
@@ -994,7 +998,7 @@ fn cached_counts_follow_the_vector_snapshot() {
     let similarity = Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap());
     assert_eq!(
         new_reader
-            .with_similarity(similarity, || new_reader.query_count(&program))
+            .with_similarity(Some(similarity), || new_reader.query_count(&program))
             .unwrap(),
         Some((1, 0))
     );

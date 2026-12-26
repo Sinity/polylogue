@@ -608,7 +608,7 @@ pub(crate) fn query_sessions(
         if page.unit != "sessions" || page.shape != polylogue_query::Shape::Rows {
             return Err(Failure::bad_request("embed takes session rows"));
         }
-        if answer.outcome == crate::daemon::query::Outcome::Incomplete {
+        if answer.value.is_incomplete() {
             return Err(Failure::not_yet_available(
                 "embedding selection requires complete query results",
             ));

@@ -105,6 +105,17 @@ impl Answer {
         }
     }
 
+    /// Whether a part of the rows failed; `incomplete` names it.
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self, Self::Rows(rows) if !rows.incomplete.is_empty())
+    }
+
+    /// Whether every part ran and nothing matched, on this page or a later one.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Rows(rows)
+            if rows.incomplete.is_empty() && rows.rows.is_empty() && rows.next.is_none())
+    }
+
     pub fn next(&self) -> Option<&str> {
         match self {
             Self::Rows(rows) => rows.next.as_deref(),

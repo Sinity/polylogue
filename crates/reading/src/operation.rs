@@ -129,6 +129,30 @@ impl Invocation {
     pub fn accepted_request(&self) -> Option<&command_surface::RunnableRequest> {
         self.accepted_request.as_deref()
     }
+    /// The accepted request as a run's record keeps it.
+    pub fn accepted_value(&self) -> serde_json::Result<Option<serde_json::Value>> {
+        self.accepted_request()
+            .map(serde_json::to_value)
+            .transpose()
+    }
+    /// The record of a run this call begins, over the archive at `read_position`.
+    pub fn begin_run(
+        &self,
+        id: polylogue_model::RunId,
+        query_id: Option<query_language::identity::QueryId>,
+        read_position: polylogue_model::ReadPosition,
+        binding: polylogue_model::query_objects::RunBinding,
+    ) -> polylogue_model::query_objects::QueryRun {
+        polylogue_model::query_objects::QueryRun {
+            id,
+            query_id,
+            at: self.at,
+            read_position,
+            machine: self.machine.clone(),
+            authorship: self.authorship.clone(),
+            binding,
+        }
+    }
     pub fn with_parent(mut self, parent: Option<Arc<ParentLifetime>>) -> Self {
         self.parent = parent;
         self

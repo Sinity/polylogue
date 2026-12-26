@@ -7,6 +7,7 @@
 //! Both use the same commit and fold and publish through the index writer.
 
 use super::*;
+use crate::activity::follow;
 use crate::summary::{ask::SummaryRequest, owners::SessionOwners};
 use std::sync::mpsc::{Sender, channel};
 
@@ -261,6 +262,37 @@ impl BackgroundFailures {
     }
 }
 
+/// Whether a later pass has sessions to take that no commit will ask for:
+/// those whose changes are still settling. During a fill only until the first
+/// summaries are visible, since its end asks for the rest.
+fn waits_to_settle(conn: &Connection) -> Result<bool> {
+    if !crate::summary::any_waiting(conn)? {
+        return Ok(false);
+    }
+    let filling = crate::index::file::IndexStart::recorded(conn)?.is_some();
+    Ok(!filling || !conn.exists("SELECT EXISTS(SELECT 1 FROM summary_state)", [])?)
+}
+
+/// Has status name the failure of the latest pass until one succeeds. The
+/// sessions it left stay due for the next commit's pass or the next start.
+fn show(state: &mut follow::Worker, error: Option<&StoreError>) {
+    let next = match (error.map(polylogue_model::Failure::of), &*state) {
+        (None, _) => follow::Worker::Running,
+        (Some(error), follow::Worker::Failing { error: shown, .. }) if *shown == error => return,
+        (Some(error), _) => {
+            crate::log!(error, "summaries: a pass failed: {error}");
+            follow::Worker::Failing {
+                error,
+                since: jiff::Timestamp::now().into(),
+            }
+        }
+    };
+    if next != *state {
+        *state = next;
+        crate::activity::worker(state.clone());
+    }
+}
+
 impl Worker {
     fn run(
         &mut self,
@@ -268,6 +300,7 @@ impl Worker {
         large_requests: &Receiver<Vec<SummaryRequest>>,
     ) {
         let mut waiting_left = false;
+        let mut state = follow::Worker::Running;
         let mut cache_warm = false;
         loop {
             let next = if waiting_left {
@@ -311,18 +344,12 @@ impl Worker {
             let result = crate::timing::time(crate::timing::TimedStage::Summarize, || {
                 self.pass(every, large_requests)
             });
-            waiting_left = self.conn.as_ref().is_some_and(|conn| {
-                // During a fill retry the initial quiet interval only until
-                // the first summaries are visible. The fill wakes us at its end.
-                crate::summary::any_waiting(conn).unwrap_or(false)
-                    && !(crate::index::file::IndexStart::recorded(conn)
-                        .is_ok_and(|start| start.is_some())
-                        && conn
-                            .query_row("SELECT EXISTS(SELECT 1 FROM summary_state)", [], |row| {
-                                row.get::<_, bool>(0)
-                            })
-                            .unwrap_or(false))
-            });
+            let waits = self.conn.as_ref().map_or(Ok(false), waits_to_settle);
+            // Unknown is not none: nobody else may ask again.
+            waiting_left = *waits.as_ref().unwrap_or(&true);
+            if !self.stopping.is_cancelled() {
+                show(&mut state, result.as_ref().err().or(waits.as_ref().err()));
+            }
             cache_warm = self.conn.is_some();
             for waiting in waiting {
                 match waiting {
@@ -406,10 +433,10 @@ impl Worker {
         if let Err(error) = pass.answer(
             conn,
             &mut |write| {
-                #[cfg(any(test, feature = "fixture"))]
-                self.queue
-                    .dispatch
-                    .reach(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)?;
+                crate::fault::check(
+                    "summary.requested_computed",
+                    &self.queue.location.root.to_string_lossy(),
+                )?;
                 self.publish(write, true)
             },
             &|| self.stopping.is_cancelled(),
@@ -472,10 +499,10 @@ impl Worker {
         let result = pass.run(
             conn,
             &mut |write| {
-                #[cfg(any(test, feature = "fixture"))]
-                self.queue
-                    .dispatch
-                    .reach(SUMMARY_COMPUTED, DispatchStage::Owned)?;
+                crate::fault::check(
+                    "summary.computed",
+                    &self.queue.location.root.to_string_lossy(),
+                )?;
                 // Background folds can share the open batch. Any earlier
                 // step that the folds read is answered after it commits.
                 self.publish(write, every)
@@ -501,34 +528,18 @@ impl Worker {
     }
 }
 
-/// The pause point between a step's computation and its write, for tests
-/// that hold a derivation as if it computed slowly.
-#[cfg(any(test, feature = "fixture"))]
-pub(super) const SUMMARY_COMPUTED: &str = "summary: computed";
-
-#[cfg(any(test, feature = "fixture"))]
-const REQUESTED_SUMMARY_COMPUTED: &str = "requested summary: computed";
-
 #[cfg(any(test, feature = "fixture"))]
 impl WriterSender {
     /// Holds the summary thread once it computed its next step, before the
     /// writer is sent anything, until the pause is released.
-    #[cfg(any(test, feature = "fixture"))]
-    pub fn pause_summary_for_test(&self) -> DispatchPause {
-        self.index
-            .dispatch
-            .pause(SUMMARY_COMPUTED, DispatchStage::Owned)
+    pub fn pause_summary_for_test(&self) -> crate::fault::Pause {
+        let archive = self.index.location.root.to_string_lossy();
+        crate::fault::pause("summary.computed", archive)
     }
 
     /// Holds the step computed for a summary request before it is applied.
-    pub fn pause_requested_summary_for_test(&self) -> DispatchPause {
-        self.index
-            .dispatch
-            .pause(REQUESTED_SUMMARY_COMPUTED, DispatchStage::Owned)
-    }
-
-    /// Holds the archive writer at `phase` of the user write `id`.
-    pub fn pause_user_dispatch_for_test(&self, id: &str, phase: DispatchStage) -> DispatchPause {
-        self.archive.pause_user_dispatch_for_test(id, phase)
+    pub fn pause_requested_summary_for_test(&self) -> crate::fault::Pause {
+        let archive = self.index.location.root.to_string_lossy();
+        crate::fault::pause("summary.requested_computed", archive)
     }
 }

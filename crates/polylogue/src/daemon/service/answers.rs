@@ -20,28 +20,33 @@ pub(crate) fn query_outcome(
 ) -> Answer<crate::protocol::query::Answer> {
     let crate::daemon::query::QueryAnswer {
         value,
-        outcome,
-        notes,
+        measure_notes,
         ..
     } = answer;
-    let (gaps, missing_notes) = polylogue_model::missing::sentences(missing);
-    let mut notes = notes;
+    let gaps = polylogue_model::missing::sentences(missing);
+    let (empty, incomplete) = (value.is_empty(), value.is_incomplete());
+    // As under the rows: first what is missing from them, then what explains them.
+    let mut notes = match &value {
+        crate::protocol::query::Answer::Rows(rows) => {
+            [&rows.incomplete[..], &rows.notes[..]].concat()
+        }
+        _ => measure_notes,
+    };
     // While the index is rebuilt an empty answer covers only what it holds
     // so far; the rebuild's own sentence says how far that reaches.
-    if outcome == crate::daemon::query::Outcome::Empty
+    if empty
         && missing
             .iter()
             .any(|item| item.kind == polylogue_model::missing::MissingKind::IndexBuilding)
     {
         notes.push("nothing matched in the part of the archive indexed so far".to_owned());
     }
-    let degraded = !gaps.is_empty();
+    let degraded = polylogue_model::missing::gaps(missing);
     notes.extend(gaps);
-    notes.extend(missing_notes);
-    if degraded || outcome == crate::daemon::query::Outcome::Incomplete {
+    if degraded || incomplete {
         return Answer::degraded(value, notes);
     }
-    let mut answer = if outcome == crate::daemon::query::Outcome::Empty {
+    let mut answer = if empty {
         Answer::empty(value)
     } else {
         Answer::ok(value)
@@ -380,23 +385,16 @@ pub(crate) fn context(
     }
     // A brief made before the archive caught up is degraded, as a listing
     // or a read over the same snapshot is.
-    let (gaps, notes) = coverage
+    let missing = coverage
         .as_ref()
-        .map(|coverage| polylogue_model::missing::sentences(&coverage.missing))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |coverage| coverage.missing.clone());
     let reply = crate::brief::BriefReply {
         delivery: record.is_some().then_some(request_id),
         record,
         prepared,
         coverage,
     };
-    let mut answer = if gaps.is_empty() {
-        Answer::ok(reply)
-    } else {
-        Answer::degraded(reply, gaps)
-    };
-    answer.envelope.notes.extend(notes);
-    answer
+    crate::protocol::read(reply, &missing)
 }
 
 /// A claimed delivery waits for its committed receipt. Prepared context

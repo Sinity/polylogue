@@ -53,11 +53,11 @@ fn run_q(w: &WriterArchive, a: QueryRequest<'_>) -> Result<Value, Failure> {
 fn run(r: &Reader<'_>, a: QueryRequest<'_>) -> Result<Value, Failure> {
     super::run(r, a).map(|answer| {
         let mut value = serde_json::to_value(&answer.value).unwrap();
-        value["outcome"] = json!(match answer.outcome {
-            Outcome::Rows => "rows",
-            Outcome::Empty => "empty",
-            Outcome::Incomplete => "incomplete",
-            Outcome::Measure => "measure",
+        value["outcome"] = json!(match &answer.value {
+            value if value.is_incomplete() => "incomplete",
+            value if value.is_empty() => "empty",
+            crate::protocol::query::Answer::Rows(_) => "rows",
+            _ => "measure",
         });
         value
     })
@@ -128,7 +128,7 @@ fn accepted_keyed_rows_hydrate_after_their_prefix_becomes_ambiguous() {
         .versions
         .insert("catalog".into(), "past-catalog".into());
     assert!(matches!(
-        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        polylogue_query::plan::check_declarations(&retained.binding.replay),
         Err(polylogue_query::QueryError::StaleCursor { .. })
     ));
     write(&mut archive, SECOND);
@@ -171,7 +171,7 @@ fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
         .versions
         .insert("catalog".into(), "historical-catalog-edition".into());
     assert!(matches!(
-        polylogue_query::plan::rerun_binding(&retained.binding.replay),
+        polylogue_query::plan::check_declarations(&retained.binding.replay),
         Err(polylogue_query::QueryError::StaleCursor { .. })
     ));
     let result = save_selected(

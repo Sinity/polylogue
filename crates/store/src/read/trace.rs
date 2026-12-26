@@ -1,6 +1,5 @@
 //! The message's recorded source routes, without guessing a byte range or blob.
 use super::{tool_pairs::call_source, *};
-use crate::archive::writer::agreement;
 use polylogue_model::{
     FieldGroup, Reference, Route,
     read::{Source, TraceCard, TraceStep},
@@ -281,7 +280,7 @@ impl Reader<'_> {
                 reason: "record source is unavailable".into(),
             });
         }
-        let matching = matching_input_bytes(conn, &sources)?;
+        let matching = self.matching_input_bytes(&sources)?;
         let multiple = sources.len() > 1;
         for TraceSource {
             input,
@@ -369,44 +368,57 @@ impl Reader<'_> {
         card.chain.extend(matching);
         Ok(Some(card))
     }
-}
 
-fn matching_input_bytes(conn: &Connection, sources: &[TraceSource]) -> Result<Vec<TraceStep>> {
-    let mut parse_ranges = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
-    for source in sources {
-        if source.source_end > source.source_start {
-            parse_ranges
-                .entry((&source.input, source.source_start, source.source_end))
-                .or_default()
-                .insert(source.chain);
-        }
-    }
-    let mut by_input = BTreeMap::new();
-    let mut steps = Vec::new();
-    for ((input, start, end), read_chains) in parse_ranges {
-        let agreements = match by_input.entry(input) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(agreement::recorded(conn, input)?)
+    /// The other chains of each cited input that hold the same bytes at the
+    /// same place, found by reading them: a rewrite or an appended copy that
+    /// still contains the record.
+    fn matching_input_bytes(&self, sources: &[TraceSource]) -> Result<Vec<TraceStep>> {
+        let mut parse_ranges = BTreeMap::<(&str, u64, u64), BTreeSet<i64>>::new();
+        for source in sources {
+            if source.source_end > source.source_start {
+                parse_ranges
+                    .entry((&source.input, source.source_start, source.source_end))
+                    .or_default()
+                    .insert(source.chain);
             }
-        };
-        let chains: Vec<_> = agreements
-            .known_from(read_chains.iter().copied())
-            .into_iter()
-            .filter_map(|(chain, prefix)| {
-                (prefix >= end && !read_chains.contains(&chain)).then_some(chain)
-            })
-            .collect();
-        if !chains.is_empty() {
-            steps.push(TraceStep::MatchingInputBytes {
-                input: input.to_owned(),
-                chains,
-                start,
-                end,
-            });
         }
+        let conn = self.conn()?;
+        let mut steps = Vec::new();
+        for ((input, start, end), read_chains) in parse_ranges {
+            let others: Vec<i64> = conn
+                .prepare_cached(&format!(
+                    "SELECT number FROM inputs.chain c WHERE input = ?1 AND {} >= ?2 ORDER BY number",
+                    crate::source::chain_length_sql("c.input", "c.number")
+                ))?
+                .query_map(params![input, end], |row| row.get(0))?
+                .filter(|chain| chain.as_ref().map_or(true, |n| !read_chains.contains(n)))
+                .collect::<rusqlite::Result<_>>()?;
+            if others.is_empty() {
+                continue;
+            }
+            let store = self.blob_reader()?;
+            let mut cited = Vec::new();
+            for &chain in &read_chains {
+                cited.push(self.stored_range(input, chain, start, end, &store)?);
+            }
+            let mut chains = Vec::new();
+            for chain in others {
+                self.check()?;
+                if cited.contains(&self.stored_range(input, chain, start, end, &store)?) {
+                    chains.push(chain);
+                }
+            }
+            if !chains.is_empty() {
+                steps.push(TraceStep::MatchingInputBytes {
+                    input: input.to_owned(),
+                    chains,
+                    start,
+                    end,
+                });
+            }
+        }
+        Ok(steps)
     }
-    Ok(steps)
 }
 
 /// The rows this module declares statements for, for the every-statement test.

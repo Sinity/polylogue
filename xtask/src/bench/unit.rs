@@ -730,82 +730,29 @@ pub fn opening_stages(log: &str) -> Vec<(String, f64)> {
         .collect()
 }
 
-/// Figures from the writer's shutdown record. Recognize the counts and
-/// timings by their labels, since a binary under test may omit some fields.
+/// Figures from the line the index writer logs when it stops: each count by
+/// the label after it.
 pub fn writer_record(log: &str) -> BTreeMap<String, f64> {
-    let Some(line) = log
+    let Some((_, line)) = log
         .lines()
         .rev()
-        .find_map(|l| l.split_once("polylogue: writer: ").map(|(_, r)| r))
+        .find_map(|l| l.split_once("polylogue: writer: "))
     else {
         return BTreeMap::new();
     };
-    let before = |text: &str, label| {
-        text.match_indices(label).find_map(|(at, _)| {
-            text[..at]
-                .split([' ', '('])
-                .next_back()?
-                .parse::<f64>()
-                .ok()
-        })
-    };
-    let after = |text: &str, label| {
-        text.split_once(label)?
-            .1
-            .split([' ', ',', ';', ')'])
-            .next()?
-            .parse::<f64>()
-            .ok()
-    };
-    let mut figures = BTreeMap::new();
-    for (name, label) in [
-        ("transactions", " transactions"),
-        ("batches", " batches,"),
-        ("groups_of_parsed_rows", " groups of parsed rows"),
+    [
         ("messages", " messages"),
-        ("new_messages", " new,"),
-        ("reconsidered_messages", " reconsidered)"),
-        ("batches_lost", " lost to a unit's failure"),
-        ("groups_refused", " refused)"),
-        ("rows", " rows,"),
         ("statements", " statements"),
         ("vm_steps", " VM steps"),
         ("pages_written", " pages written"),
-        ("sessions_composed_whole", " sessions composed whole"),
-        ("message_values_read", " full message values read"),
-        ("prepared_values", " prepared projections reused"),
-        ("folds_read", " folds read"),
-        ("session_rows", " session rows"),
-        ("borrowed_folds", " borrowed folds read"),
-        ("checkpoints_copied", " checkpoints copied"),
-    ] {
-        figures.extend(before(line, label).map(|number| (name.to_owned(), number)));
-    }
-    for (name, label) in [
-        ("time.parse_rows", "; parse rows "),
-        ("time.compose", ", compose "),
-        ("time.commit", ", commit "),
-        (
-            "content_groups_decoded_on_the_writer",
-            "content groups decoded on the writer ",
-        ),
-        ("on_the_summary_thread", ", on the summary thread "),
-        ("on_the_summary_thread", ", for summaries "),
-        (
-            "peak_prepared_bytes",
-            " prepared projections reused, peak charge ",
-        ),
-        ("borrowed_fold_rows", " borrowed folds read "),
-        ("checkpoint_pages", " checkpoints copied "),
-    ] {
-        figures.extend(after(line, label).map(|number| (name.to_owned(), number)));
-    }
-    if let Some((_, checkpoint)) = line.split_once(" checkpoints copied ") {
-        figures.extend(
-            after(checkpoint, " pages in ").map(|number| ("time.checkpoint".into(), number)),
-        );
-    }
-    figures
+    ]
+    .into_iter()
+    .filter_map(|(name, label)| {
+        let (before, _) = line.split_once(label)?;
+        let number = before.split(' ').next_back()?.parse().ok()?;
+        Some((name.to_owned(), number))
+    })
+    .collect()
 }
 
 /// The seconds of each pipeline stage and the CPU seconds of the daemon's

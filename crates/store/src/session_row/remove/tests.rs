@@ -35,7 +35,7 @@ fn message(tx: &Connection, pk: i64, session: i64) {
             pk,
             id,
             session,
-            crate::encoding::message_order_key(None, "fixture", pk, 0),
+            polylogue_model::session_order::message_order(None, "fixture", pk, 0),
             source
         ],
     )

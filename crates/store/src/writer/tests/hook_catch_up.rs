@@ -2,7 +2,7 @@
 //! continue to arrive. Transcript reads see the committed rows immediately.
 //! Live changes and explicit summary requests can bypass the quiet window.
 use super::*;
-use crate::staging::PreparedBatch;
+use crate::fixture::changes::PreparedBatch;
 use polylogue_model::read::{EntryKey, IndexEntry};
 
 fn opening(w: &TestArchive, messages: u64) {
@@ -556,19 +556,39 @@ fn a_finished_foreground_summary_releases_its_priority_for_background_hooks() {
 }
 
 fn details_missing(w: &TestArchive, leaving_out: Option<&str>) -> Option<u64> {
+    details(w, leaving_out).and_then(|item| item.count)
+}
+
+fn details(
+    w: &TestArchive,
+    leaving_out: Option<&str>,
+) -> Option<polylogue_model::missing::Missing> {
     use polylogue_model::missing::MissingKind;
     let reads = ReadPool::open(&w.archive).unwrap();
     let read = reads.reader().unwrap();
-    let missing = match leaving_out {
-        Some(session) => read
-            .missing_during_catch_up_leaving_out(&[], &sid(session))
-            .unwrap(),
-        None => read.missing(&[]).unwrap(),
-    };
-    missing
+    let own = leaving_out.map(sid);
+    read.missing(&[], own.as_ref())
+        .unwrap()
         .into_iter()
         .find(|item| item.kind == MissingKind::SessionDetails)
-        .and_then(|item| item.count)
+}
+
+/// docs/interfaces.md, Exit codes: a session that never had figures leaves a
+/// gap in a reply; one that had them and got a line does not.
+#[test]
+fn figures_due_only_for_new_lines_leave_no_gap() {
+    let w = test_archive();
+    let pause = w.writer.pause_summary_for_test();
+    opening(&w, 4);
+    pause.wait().unwrap();
+    age_marks(&w);
+    assert!(details(&w, None).unwrap().leaves_gap());
+    assert_eq!(summaries(&w, true), 1);
+    assert_eq!(details(&w, None), None);
+    background(&w, hooks("later-hook", [0]));
+    age_marks(&w);
+    assert!(!details(&w, None).unwrap().leaves_gap());
+    pause.release();
 }
 
 /// Make every pending mark's session last change long ago.
@@ -618,12 +638,7 @@ fn a_live_capture_counts_only_once_its_session_stops_changing() {
     assert_eq!(waiting_since(&w), None, "a live capture settles its mark");
     assert_eq!(details_missing(&w, None), None);
     let reads = ReadPool::open(&w.archive).unwrap();
-    let due = reads
-        .reader()
-        .unwrap()
-        .missing_and_summaries_due(&[])
-        .unwrap()
-        .summaries_due;
+    let due = reads.reader().unwrap().summaries_due().unwrap();
     assert_eq!(due.len(), 1);
     assert!(due[0] > now, "{due:?}");
     drop(reads);

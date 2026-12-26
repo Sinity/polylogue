@@ -11,7 +11,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "capture.after_commit",
     "capture.between_put_and_commit",
     "capture.writer_taken",
-    "catch_up.walk_page",
+    "catch_up.list",
     "database.after_gone",
     "database.after_row",
     "drive.before_retire",
@@ -26,6 +26,7 @@ pub const DECLARED_POINTS: &[&str] = &[
     "index.install.before_rename",
     "index.new.before_reading",
     "index.new.finished",
+    "loop.summaries_pending",
     "parse",
     "parser.checkpoint",
     "pool.give_way",
@@ -51,6 +52,8 @@ pub const DECLARED_POINTS: &[&str] = &[
     "status.live_spool",
     "status_snapshot.refresh",
     "summary.before_apply",
+    "summary.computed",
+    "summary.requested_computed",
     "tool_database.replay",
     "vectors.call",
     "vectors.put",
@@ -69,10 +72,13 @@ pub const DECLARED_POINTS: &[&str] = &[
     "write.unit_rows",
     "write.input",
     "write.archive_sync",
+    "write.batch_answered",
     "write.batch_commit",
     "write.catch_up_rows",
     "write.fill_step",
     "write.user",
+    "write.user_owned",
+    "write.user_queued",
 ];
 
 /// What an armed point does when reached.
@@ -100,6 +106,7 @@ pub enum Action {
 mod armed {
     use super::Action;
     use polylogue_model::LockExt;
+    use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
     use std::sync::{Condvar, Mutex};
 
     /// `(point, subject substring, action, reaches to let pass, hits left)`.
@@ -243,6 +250,70 @@ mod armed {
         HOLD_CHANGED.notify_all();
     }
 
+    /// One pause of the next thread that reaches a point for one subject.
+    /// Several can be armed at once, and dropping one lets its thread go on.
+    pub struct Pause {
+        reached: Receiver<()>,
+        release: SyncSender<()>,
+    }
+
+    struct Paused {
+        point: &'static str,
+        subject: String,
+        reached: SyncSender<()>,
+        release: Receiver<()>,
+    }
+
+    static PAUSES: Mutex<Vec<Paused>> = Mutex::new(Vec::new());
+
+    pub fn pause(point: &'static str, subject: impl Into<String>) -> Pause {
+        assert!(
+            super::DECLARED_POINTS.contains(&point),
+            "undeclared fault point: {point}"
+        );
+        let (reached, wait) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        PAUSES.locked().push(Paused {
+            point,
+            subject: subject.into(),
+            reached,
+            release: resume,
+        });
+        Pause {
+            reached: wait,
+            release,
+        }
+    }
+
+    impl Pause {
+        /// Waits until a thread is stopped here.
+        pub fn wait(&self) -> Result<(), RecvTimeoutError> {
+            self.reached.recv_timeout(std::time::Duration::from_secs(5))
+        }
+
+        pub fn release(self) {
+            // The paused thread may already have ended.
+            self.release.send(()).ok();
+        }
+    }
+
+    pub(super) fn stop_if_paused(point: &str, subject: &str) {
+        let paused = {
+            let mut pauses = PAUSES.locked();
+            let at = pauses
+                .iter()
+                .position(|pause| pause.point == point && pause.subject == subject);
+            at.map(|at| pauses.remove(at))
+        };
+        // The list is not locked while the thread is stopped. A test that
+        // dropped the pause has disconnected both ends.
+        if let Some(paused) = paused
+            && paused.reached.send(()).is_ok()
+        {
+            paused.release.recv().ok();
+        }
+    }
+
     pub fn take(point: &str, subject: &str) -> Option<Action> {
         let mut points = POINTS.locked();
         let i = points
@@ -260,8 +331,8 @@ mod armed {
 
 #[cfg(any(test, feature = "faults"))]
 pub use armed::{
-    ReleaseOnDrop, arm, clear, held, recorded, release, release_held, wait_held, wait_held_within,
-    wait_recorded,
+    Pause, ReleaseOnDrop, arm, clear, held, pause, recorded, release, release_held, wait_held,
+    wait_held_within, wait_recorded,
 };
 
 /// Reaching `point` for `subject` (a path, a table): fails, panics, stops the
@@ -275,6 +346,7 @@ pub fn check(point: &str, subject: &str) -> crate::Result<()> {
             DECLARED_POINTS.contains(&point),
             "undeclared fault point: {point}"
         );
+        armed::stop_if_paused(point, subject);
         let action = armed::take(point, subject);
         if action.is_some() {
             armed::record(point, subject);

@@ -2,7 +2,7 @@
 //! inherited prefix, the session itself, joined continuations and inline
 //! spawned sessions), the cards placed after entries, and the runs of
 //! entries the view shows.
-use super::{Scope, still_wanted};
+use super::{Neighbours, Scope, still_wanted};
 use crate::Error;
 use polylogue_model::Reason;
 use polylogue_model::{MessageId, SessionId, read::*};
@@ -47,6 +47,9 @@ pub(super) struct CardAfterEntry {
     pub child: SessionId,
 }
 
+/// Half-open range of entries in one session.
+type EntryRange = (usize, usize);
+
 /// One composed session reading: its parts, each with the index of its
 /// session, and the link problems found while composing.
 pub(super) struct ComposedSession {
@@ -58,6 +61,9 @@ pub(super) struct ComposedSession {
     /// Lines shown before an entry (a `continues` line at a continuation).
     pub before: HashMap<EntryKey, Vec<ReadItem>>,
     pub after: Vec<CardAfterEntry>,
+    /// What a joint reading leaves out between the messages of the row before
+    /// and this one's: the entries of the one part, in this session.
+    pub gap: Option<EntryRange>,
 }
 /// A part that reads a spawned session inline.
 pub(super) fn spawned(part: &CompositionPart) -> bool {
@@ -190,62 +196,65 @@ pub(super) fn prefix(
     Ok(())
 }
 
-/// Composes the reading from its resolved scope.
+/// Composes the reading from its resolved scope. `kept` is the composition
+/// of the row before in a joint reading: another range of the same session
+/// has its index and its cards.
 pub(super) fn compose(
     reader: &Reader<'_>,
     scope: &Scope,
     options: &ReadOptions,
+    neighbours: Neighbours<'_>,
+    kept: Option<ComposedSession>,
 ) -> Result<ComposedSession, Error> {
-    let around = options.around.unwrap_or(0) as usize;
-    let own = session_index(reader, &scope.session)?
-        .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?;
-    let mut composed = ComposedSession {
-        parts: Vec::new(),
-        indexes: Vec::new(),
-        issues: Vec::new(),
-        unstored_copy: false,
-        before: Default::default(),
-        after: Vec::new(),
-    };
+    let around = options.around.unwrap_or(0);
     // The prefix is composed always: hidden, it is one `continues` line.
     let context = options.view == View::Context && scope.has_context_anchor() && around == 0;
+    let inline = matches!(options.spawns(), SpawnDisplay::Inline { .. });
+    let kept = kept.filter(|kept| {
+        scope.range.is_some()
+            && !context
+            && !inline
+            && matches!(kept.parts.as_slice(), [part] if part.session == scope.session)
+    });
+    let reused = kept.is_some();
+    let mut composed = match kept {
+        Some(kept) => kept,
+        None => ComposedSession {
+            parts: Vec::new(),
+            indexes: Vec::new(),
+            issues: Vec::new(),
+            unstored_copy: false,
+            before: Default::default(),
+            after: Vec::new(),
+            gap: None,
+        },
+    };
+    let own = match composed.indexes.pop() {
+        Some(own) => own,
+        None => session_index(reader, &scope.session)?
+            .ok_or_else(|| Error::not_found(format!("no session {}", scope.session)))?,
+    };
+    composed.parts.clear();
+    composed.issues.clear();
+    composed.unstored_copy = false;
     if scope.range.is_none() || context {
         prefix(reader, &scope.session, &mut composed)?;
     }
+    composed.gap = None;
     let (start, end) = match &scope.range {
         None => (0, own.entries as usize),
-        Some((first, last)) => {
-            let header = |message: &MessageId| -> Result<usize, Error> {
-                reader
-                    .item_place(own.pk, &EntryKey::header(message))?
-                    .map(|seq| seq as usize)
-                    .ok_or_else(|| {
-                        Error::not_found(format!("message {message} is not in the reading"))
-                    })
-            };
-            let start = header(first)?;
-            let last_at = header(last)?;
-            if last_at < start {
+        Some(range) => {
+            let window = Window::of(reader, &own, range, around)?;
+            if window.last < window.first {
                 return Err(Reason::RangeEndsBeforeStart {}.into());
             }
-            // `--around N`: N messages either side, as far as there are.
-            let (start, last_at) = if around > 0 {
-                let headers = |range: std::ops::Range<u64>, forward: bool| {
-                    reader.item_window(own.pk, range, forward, around, EntryClass::is_header)
-                };
-                let earlier = headers(0..start as u64, false)?;
-                let later = headers(last_at as u64 + 1..own.entries, true)?;
-                (
-                    earlier.last().map_or(start, |stored| stored.seq as usize),
-                    later.last().map_or(last_at, |stored| stored.seq as usize),
-                )
+            if context {
+                (0, window.end)
             } else {
-                (start, last_at)
-            };
-            (
-                if context { 0 } else { start },
-                reader.item_unit_end(own.pk, last_at as u64)? as usize,
-            )
+                let (shown, gap) = window.between(reader, &own, neighbours, around)?;
+                composed.gap = gap;
+                shown
+            }
         }
     };
     composed.parts.push(CompositionPart {
@@ -257,11 +266,93 @@ pub(super) fn compose(
         joined_by: None,
     });
     composed.indexes.push(own);
-    children(reader, scope, &mut composed)?;
+    if !reused {
+        children(reader, scope, &mut composed)?;
+    }
     if let SpawnDisplay::Inline { depth } = options.spawns() {
         inline_spawns(reader, &mut composed, depth)?;
     }
     Ok(composed)
+}
+
+/// Where a range of messages lies in its session's entries: the headers of
+/// its first and last message, and its entries with `around` messages
+/// either side, as far as there are.
+struct Window {
+    first: usize,
+    last: usize,
+    start: usize,
+    end: usize,
+}
+
+impl Window {
+    fn of(
+        reader: &Reader<'_>,
+        own: &SessionIndex,
+        (first, last): &(MessageId, MessageId),
+        around: u64,
+    ) -> Result<Self, Error> {
+        let header = |message: &MessageId| -> Result<usize, Error> {
+            reader
+                .item_place(own.pk, &EntryKey::header(message))?
+                .map(|seq| seq as usize)
+                .ok_or_else(|| Error::not_found(format!("message {message} is not in the reading")))
+        };
+        let (first, last) = (header(first)?, header(last)?);
+        let (mut start, mut last_at) = (first, last);
+        if around > 0 {
+            let headers = |range: std::ops::Range<u64>, forward: bool| {
+                reader.item_window(
+                    own.pk,
+                    range,
+                    forward,
+                    around as usize,
+                    EntryClass::is_header,
+                )
+            };
+            if let Some(stored) = headers(0..first as u64, false)?.last() {
+                start = stored.seq as usize;
+            }
+            if let Some(stored) = headers(last as u64 + 1..own.entries, true)?.last() {
+                last_at = stored.seq as usize;
+            }
+        }
+        Ok(Self {
+            first,
+            last,
+            start,
+            end: reader.item_unit_end(own.pk, last_at as u64)? as usize,
+        })
+    }
+
+    /// The entries this row shows of its window beside its neighbours in the
+    /// same session, and the entries left out since the row before. Where
+    /// windows meet, each entry is shown once, and a row's own messages
+    /// always in that row. Rows out of the session's order show whole windows.
+    fn between(
+        &self,
+        reader: &Reader<'_>,
+        own: &SessionIndex,
+        neighbours: Neighbours<'_>,
+        around: u64,
+    ) -> Result<(EntryRange, Option<EntryRange>), Error> {
+        let (mut start, mut end, mut gap) = (self.start, self.end, None);
+        if let Some(before) = neighbours.before {
+            let before = Self::of(reader, own, before, around)?;
+            if before.last < self.first {
+                let shown = before.end.min(self.first);
+                gap = (shown < start).then_some((shown, start));
+                start = start.max(shown);
+            }
+        }
+        if let Some(after) = neighbours.after {
+            let after = Self::of(reader, own, after, 0)?;
+            if after.first > self.last {
+                end = end.min(after.first);
+            }
+        }
+        Ok(((start, end), gap))
+    }
 }
 
 /// Continuations and resumes follow their parent in a logical reading,

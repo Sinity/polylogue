@@ -369,55 +369,49 @@ impl MailRequest {
     }
 }
 
-/// These deliveries already carry their complete body. They need no authored
-/// snapshot, target selection or post-write readback to fix their effect.
-pub(crate) fn prepare_delivery(
+/// The deliveries a request carries whole, with the events it records on
+/// them. They need no target selection and no readback to fix their effect.
+pub(crate) fn literal_deliveries(
     r: &UserRequest,
-) -> Option<polylogue_model::authored::PreparedRequest> {
-    use polylogue_model::authored::{
-        AuthoredEffect, DeliveryChange, DeliveryEvent, DeliveryRecord, PreparedRequest,
-    };
-    let delivery = match &r.write {
-        UserWrite::Deliver(delivery) | UserWrite::Delivered(delivery) => delivery,
-        _ => return None,
-    };
+) -> Vec<polylogue_model::authored::DeliveryChange> {
+    use polylogue_model::authored::{DeliveryChange, DeliveryEvent, DeliveryFacts, DeliveryRecord};
     // Delivery rows and their results store Unix milliseconds;
     // the original request keeps its full timestamp and retry identity.
     let at = polylogue_model::Timestamp::from_unix_ms(r.at.unix_ms())
         .expect("a stored millisecond timestamp remains representable");
-    let events = if matches!(r.write, UserWrite::Delivered(_)) {
-        vec![DeliveryEvent {
-            request: r.id.clone(),
-            at,
-            facts: polylogue_model::authored::DeliveryFacts::new(
-                polylogue_model::DeliveryOutcome::Delivered,
-                Some(polylogue_model::live::channel::Channel::Hook),
-                "written to the harness hook output",
-            ),
-        }]
-    } else {
-        Vec::new()
-    };
-    Some(PreparedRequest {
-        request: r.clone(),
-        outcome: UserOutcome {
-            id: r.id.clone(),
-            repeat: false,
-        },
-        effect: AuthoredEffect {
-            deliveries: vec![DeliveryChange {
-                delivery: DeliveryRecord {
-                    signal: None,
-                    id: r.id.clone(),
-                    prepared: delivery.clone(),
-                    at,
-                    events: Vec::new(),
-                },
-                added_events: events,
+    let change =
+        |id: String, delivery: &polylogue_model::user::Delivery, added_events| DeliveryChange {
+            delivery: DeliveryRecord {
+                signal: None,
+                id,
+                prepared: delivery.clone(),
+                at,
+                events: Vec::new(),
+            },
+            added_events,
+        };
+    match &r.write {
+        UserWrite::Send { deliveries, .. } => deliveries
+            .iter()
+            .enumerate()
+            .map(|(n, delivery)| change(UserWrite::sent_id(&r.id, n), delivery, Vec::new()))
+            .collect(),
+        UserWrite::Deliver(delivery) => vec![change(r.id.clone(), delivery, Vec::new())],
+        UserWrite::Delivered(delivery) => vec![change(
+            r.id.clone(),
+            delivery,
+            vec![DeliveryEvent {
+                request: r.id.clone(),
+                at,
+                facts: DeliveryFacts::new(
+                    polylogue_model::DeliveryOutcome::Delivered,
+                    Some(polylogue_model::live::channel::Channel::Hook),
+                    "written to the harness hook output",
+                ),
             }],
-            ..AuthoredEffect::default()
-        },
-    })
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// Applies one new request in `tx`, which the writer commits. `seq` is the
@@ -454,17 +448,6 @@ pub(crate) fn apply_resolving(
     } else {
         None
     };
-    if let Some(prepared) = prepare_delivery(r) {
-        crate::authored_records::require_new_delivery(tx, &r.id)?;
-        crate::authored_records::apply(tx, &prepared, seq)?;
-        return Ok(WriteResult {
-            outcome: prepared.outcome,
-            save: None,
-            written: WriteResult::references(&prepared.effect),
-            already: Vec::new(),
-            unrevised: None,
-        });
-    }
     let at = r.at.unix_ms();
     let mode = polylogue_model::settings::SettingMode::Standalone;
     let hash = |reference: &polylogue_model::Reference| {
@@ -487,7 +470,11 @@ pub(crate) fn apply_resolving(
         crate::reference::reading_version(original, reference)
     };
     let reused_page = preparation.reused_page;
-    let mut effect = AuthoredEffect::default();
+    let mut effect = AuthoredEffect {
+        deliveries: literal_deliveries(r),
+        ..AuthoredEffect::default()
+    };
+    crate::authored_records::insert_new_deliveries(tx, &effect.deliveries, seq)?;
     let mut saved = preparation.saved;
     let mut resolve_saved = |input: crate::annotations::SavedInput<'_>| {
         saved
@@ -649,9 +636,19 @@ pub(crate) fn apply_resolving(
         }
         UserWrite::NoticeCommit(commit) => crate::notices::write(tx, r, commit, seq),
         UserWrite::Alternate { alternate } => crate::alternates::write(tx, r, alternate, seq),
-        UserWrite::Deliver(_) | UserWrite::Delivered(_) => {
-            unreachable!("literal deliveries are applied before resolving other writes")
+        UserWrite::Send { deliveries, .. } if deliveries.is_empty() => {
+            Err(StoreError::Invalid("a message needs a recipient".into()))
         }
+        UserWrite::Send { message, .. } => crate::annotations::write_preparing(
+            tx,
+            std::slice::from_ref(&**message),
+            context,
+            &mut resolve_saved,
+        ),
+        UserWrite::Deliver(_) | UserWrite::Delivered(_) => Ok(UserOutcome {
+            id: r.id.clone(),
+            repeat: false,
+        }),
         UserWrite::DeliveryEvent {
             delivery,
             outcome,
@@ -782,6 +779,9 @@ pub(crate) fn apply_resolving(
             | UserWrite::WithdrawAnnotations { .. }
             | UserWrite::SetSetting { .. }
             | UserWrite::MarkSeen { .. }
+            | UserWrite::Send { .. }
+            | UserWrite::Deliver(_)
+            | UserWrite::Delivered(_)
     ) {
         effect = crate::authored_records::capture(tx, r, seq)?;
     }

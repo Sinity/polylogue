@@ -21,11 +21,16 @@
 //! - `pl_random(text_key, decimal_seed)`: a seeded integer order value;
 //! - `pl_percentile(x, p)`, `pl_integer_percentile(x, p)`: nearest-rank
 //!   percentiles of the known values; a `p` outside 0 to 100 is refused;
+//! - `pl_median(x)`: the median of the known values, the mean of the middle
+//!   two of an even number, also over a moving window;
 //! - `pl_day(ms)`, `pl_week(ms)`, `pl_month(ms)`, `pl_weekday(ms)`,
 //!   `pl_month_day(ms)`, `pl_hour(ms)`, `pl_year(ms)`: calendar labels and
 //!   numbers of an instant on the logical day ([`register_calendar`]);
+//! - `pl_reads(origin, path)`: whether the origin reads an input at `path`
+//!   ([`crate::read::reads_path`]); true with no path for an origin that
+//!   reads every input it stores;
 //! - `pl_directories_above(path)`: a JSON array of the directory and each
-//!   one above it, in the stored `repository.path` form;
+//!   one above it, in the form directories are stored in;
 //! - `pl_summary_current(name, version)`, `pl_is_prompt(role, kind)`,
 //!   `pl_source_alias(values, fallback)`: model rules over stored names;
 //! - `pl_reference(…)`, `pl_reference_message(reference)`,
@@ -46,6 +51,8 @@
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
 //! Calendar labels and similarities depend on the explicit operation scope.
+//! The functions over directories ([`crate::places::attribution`]) read the
+//! index's `checkout` rows once per revision of them.
 //! `pl_composed_keys(session_pk, id)` reads the current snapshot's ordered
 //! message keys, NULL for an incomplete history.
 
@@ -64,6 +71,15 @@ pub(crate) fn register_index(conn: &Connection) -> rusqlite::Result<()> {
         Ok(ctx
             .get::<Option<String>>(0)?
             .map(|text| text.to_lowercase()))
+    })?;
+    conn.create_scalar_function("pl_reads", 2, FLAGS, |ctx| {
+        let origin: String = ctx.get(0)?;
+        let path: Option<Vec<u8>> = ctx.get(1)?;
+        let path = path.map(|bytes| {
+            let path: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(bytes);
+            std::path::PathBuf::from(path)
+        });
+        Ok(crate::read::reads_path(&origin, path.as_deref()))
     })?;
     conn.create_scalar_function("pl_directories_above", 1, FLAGS, |ctx| {
         Ok(ctx.get::<Option<String>>(0)?.map(|path| {
@@ -118,6 +134,7 @@ pub(crate) fn register_with_prices(
     register_index(conn)?;
     crate::cost::register(conn, std::sync::Arc::clone(&prices.catalog))?;
     crate::row_keys::register_rows_found(conn)?;
+    crate::places::attribution::register(conn)?;
     conn.create_scalar_function(
         "pl_composed_keys",
         2,

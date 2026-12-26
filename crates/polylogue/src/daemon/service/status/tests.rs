@@ -1,5 +1,4 @@
 use super::*;
-use polylogue_store::read::FileState;
 
 /// The reply without a snapshot, as `answer` composes it while none is read.
 fn unread(
@@ -90,61 +89,11 @@ fn status_says_what_it_answers_from() {
 }
 
 #[test]
-fn after_a_start_status_shows_figures_before_it_has_counted_the_files() {
-    let daemon = crate::test_daemon::start("synthetic source");
-    daemon.wait_for(|status| status["caught_up"] == true);
-    let d = &daemon.daemon;
-    let reader = d.reads.reader().unwrap();
-    let commits = d.writer().commits_made();
-    let counted = reader
-        .file_counts(&polylogue_engine::parser_contracts())
-        .unwrap();
-    // The daemon's own snapshot stored its counts, as the run before a
-    // restart did.
-    daemon.wait_for(|_| {
-        reader
-            .stored_file_counts()
-            .is_ok_and(|stored| stored.total(FileState::Read) == counted.total(FileState::Read))
-    });
-
-    let started = StatusSnapshot::default();
-    started.show_before_counting(d, &reader, commits);
-    let LatestSnapshot::Read(earlier) = started.latest() else {
-        panic!("status has no figures while the files are counted");
-    };
-    let files = earlier.files.as_ref().unwrap();
-    assert!(files.from_previous_run);
-    assert_eq!(files.total(FileState::Read), 1);
-    assert_eq!(earlier.store.as_ref().unwrap().messages, 1);
-    // Planning still takes the archive as catching up until the count is in.
-    assert!(started.catching_up());
-
-    started.refresh(d, &reader, commits);
-    let LatestSnapshot::Read(now) = started.latest() else {
-        panic!("the count was not published");
-    };
-    assert_eq!(now.files, Ok(counted));
-    assert!(!started.catching_up());
-
-    // The stored counts stand in only until the first count.
-    started.show_before_counting(d, &reader, commits);
-    let LatestSnapshot::Read(kept) = started.latest() else {
-        panic!("the count was dropped");
-    };
-    assert!(std::sync::Arc::ptr_eq(&now, &kept));
-}
-
-#[test]
 fn status_is_not_caught_up_when_it_cannot_read_completeness() {
     let daemon = crate::test_daemon::start("synthetic source");
     daemon.wait_for(|status| status["caught_up"] == true);
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(
-        d,
-        &d.reads.reader().unwrap(),
-        d.writer().commits_made(),
-        None,
-    );
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), d.writer().commits_made());
     snapshot.missing = Err(polylogue_store::StoreError::ScopeChanged);
     let reply = compose(
         d,
@@ -180,7 +129,7 @@ fn a_snapshot_missing_the_latest_commit_is_not_caught_up() {
     let made = d.writer().commits_made();
     assert!(made > 0);
     let compose_from = |commits_read| {
-        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read, None);
+        let snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), commits_read);
         let mut reply = compose(
             d,
             crate::protocol::status::FiguresFrom::Snapshot {
@@ -234,7 +183,7 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
     // wait before the index changes, so it is settled first.
     daemon.wait_for(|status| status["store"]["summaries_pending"] == 0);
     let d = &daemon.daemon;
-    let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0, None);
+    let mut old = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     old.store.as_mut().unwrap().messages = 42;
     let old = std::sync::Arc::new(old);
     d.status_snapshot.clear(d);
@@ -297,12 +246,8 @@ fn a_plain_status_wait_crosses_a_generation_change_without_old_figures() {
 
 #[test]
 fn a_current_status_does_not_inherit_a_replaced_scope_read() {
-    use polylogue_store::completion::CommitEvents;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    };
+    use polylogue_store::completion::{CommitEvents, CommitWait};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     let daemon = crate::test_daemon::start("synthetic source");
@@ -314,23 +259,21 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
         .refresh(d, &d.reads.reader().unwrap(), d.writer().commits_made());
 
     let events = CommitEvents::default();
+    let stop = polylogue_store::cancellation::Cancellation::default();
     let subscription = events.subscribe();
-    let wake = subscription.wake_handle();
     // The second attempt starts only after the follower has handled the
     // old token's error. Hold it before it can report a successful read.
-    wake.try_send(()).unwrap();
+    subscription.wake_handle().try_send(()).unwrap();
+    let commits = CommitWait::new(subscription, &stop);
     let (retrying, retry) = mpsc::channel();
     let (release, released) = mpsc::channel::<()>();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
     let worker = std::thread::Builder::new()
         .name("replaced scope read test".into())
         .spawn(move || {
             let mut first = true;
             polylogue_store::activity::follow::follow(
                 "replaced scope read test",
-                Some(&subscription),
-                &stopped,
+                &commits,
                 || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                 || {},
                 || None,
@@ -350,11 +293,9 @@ fn a_current_status_does_not_inherit_a_replaced_scope_read() {
         .unwrap();
     let reached = retry.recv_timeout(Duration::from_secs(10));
     let reply = answer(d, None, false, false);
-    stop.store(true, Ordering::Release);
+    stop.cancel();
     drop(release);
-    // The worker may already have observed stop. Its join checks the exit.
-    wake.try_send(()).ok();
-    assert!(worker.join().unwrap());
+    worker.join().unwrap();
     reached.unwrap();
 
     assert_eq!(reply.exit_code(), 0, "{reply:?}");
@@ -433,27 +374,45 @@ fn a_status_waiting_on_one_lock_holds_no_other() {
     });
 }
 
+/// What a Drive collector that ran before leaves behind, with no token.
+fn drive_was_set_up(daemon: &mut crate::test_daemon::TestDaemon) {
+    let spool = daemon.daemon.state_dir.join("drive/ai-studio");
+    // The first status snapshot must see the collector state. A direct
+    // snapshot read over a running daemon can race an unrelated commit.
+    daemon.restart_after_stop(|| {
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(
+            spool.join(".revisions.json"),
+            br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
+        )
+        .unwrap();
+    });
+}
+
 /// One caught-up daemon asked over the socket and over MCP: each reply
-/// holds the same headline. Nothing is missing and nothing is degraded, so
-/// what needs attention is exactly the reply's notes (this home has no
-/// Drive authorization), and the one-line form is the first of them.
+/// holds the same headline, whose problems are the reasons that end the
+/// reply with 5. A note is no problem.
 #[test]
 fn every_client_gets_the_headline_the_daemon_composed() {
     use crate::protocol::status::{Headline, HeadlineState};
-    let daemon = crate::test_daemon::start("synthetic source");
+    let mut daemon = crate::test_daemon::start("synthetic source");
+    drive_was_set_up(&mut daemon);
     daemon.wait_for(|status| status["caught_up"] == true);
     let answer =
         crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&daemon.daemon);
-    let notes = answer.envelope.notes.clone();
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(answer.exit_code(), 5, "{answer:?}");
+    assert_eq!(answer.envelope.notes.len(), 1, "{answer:?}");
+    let (socket, problems) = crate::test_answers::degraded(answer);
+    let [problem] = problems.as_slice() else {
+        panic!("the lost authorization alone: {problems:?}");
+    };
     let expected = serde_json::to_value(Headline {
         state: HeadlineState::Problem,
-        words: notes[0].clone(),
-        problems: notes.clone(),
-        line: notes[0].clone(),
+        words: problem.clone(),
+        problems: problems.clone(),
+        line: problem.clone(),
     })
     .unwrap();
-    let socket = crate::test_answers::ok(answer);
     assert_eq!(socket["headline"], expected, "{socket}");
     let archive = polylogue_store::paths::HomePaths::of(&daemon.daemon.archive.root);
     let mcp = crate::mcp::tests::structured_call_as(
@@ -464,7 +423,33 @@ fn every_client_gets_the_headline_the_daemon_composed() {
     );
     assert_eq!(mcp.value().unwrap()["headline"], expected, "{mcp:?}");
     // The service manager's line carries the same words.
-    assert_eq!(headline(&daemon.daemon).as_deref(), Some(notes[0].as_str()));
+    assert_eq!(headline(&daemon.daemon).as_deref(), Some(problem.as_str()));
+}
+
+/// A tool's folder made after the walk is no longer called absent once a
+/// file from it is stored.
+#[test]
+fn a_folder_made_after_the_walk_is_present_once_a_file_in_it_is_found() {
+    let daemon = crate::test_daemon::start("synthetic source");
+    let status_of_codex = |status: &serde_json::Value| {
+        status["sources"]["walks"]["machines"][0]["roots"]
+            .as_array()
+            .and_then(|roots| {
+                roots
+                    .iter()
+                    .find(|root| root["path"].as_str().unwrap().ends_with("/.codex"))
+            })
+            .map(|root| root["status"].clone())
+    };
+    daemon.wait_for(|status| status_of_codex(status) == Some("absent".into()));
+    let dir = daemon.home.join(".codex/sessions/2026/11/01");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("rollout-2026-11-01T10-00-00-0a0a0a0a-0000-7000-8000-000000000001.jsonl"),
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":5}}\n",
+    )
+    .unwrap();
+    daemon.wait_for(|status| status_of_codex(status) == Some("accessible".into()));
 }
 
 #[test]
@@ -488,8 +473,8 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
     let command_surface::Outcome::Degraded { value, missing } = combined.outcome else {
         panic!("{combined:?}");
     };
-    // The headline counts what was added to the reply after it was
-    // composed: its reasons, then its notes.
+    // The headline counts the reasons added to the reply after it was
+    // composed. A note is no problem.
     assert_eq!(
         value.headline,
         crate::protocol::status::Headline {
@@ -498,9 +483,8 @@ fn verification_retains_runtime_pending_and_named_problem_outcomes() {
             problems: vec![
                 "awaiting source confirmation".into(),
                 "synthetic storage problem".into(),
-                "synthetic runtime note".into(),
             ],
-            line: "awaiting source confirmation (+2 more)".into(),
+            line: "awaiting source confirmation (+1 more)".into(),
         }
     );
     assert_eq!(
@@ -798,28 +782,24 @@ fn status_lists_what_each_busy_thread_is_doing() {
 #[test]
 fn lasting_worker_failure_is_a_status_problem() {
     use polylogue_model::{Cause, Code, Failure};
-    use polylogue_store::{StoreError, completion::CommitEvents};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+    use polylogue_store::{
+        StoreError,
+        completion::{CommitEvents, CommitWait},
     };
+    use std::sync::mpsc;
 
     let daemon = crate::test_daemon::start("synthetic source");
     for cause in [Cause::Transient, Cause::Environment] {
         let events = CommitEvents::default();
-        let subscription = events.subscribe();
-        let wake = subscription.wake_handle();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let stop = polylogue_store::cancellation::Cancellation::default();
+        let commits = CommitWait::new(events.subscribe(), &stop);
         let (sent, changed) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("status failure test".into())
             .spawn(move || {
                 polylogue_store::activity::follow::follow(
                     "status failure test",
-                    Some(&subscription),
-                    &stopped,
+                    &commits,
                     || polylogue_model::Timestamp::from_unix_ms(1_700_000_000_000).unwrap(),
                     || sent.send(()).unwrap(),
                     || None,
@@ -871,10 +851,8 @@ fn lasting_worker_failure_is_a_status_problem() {
                 Some(expected.clone())
             );
         }
-        stop.store(true, Ordering::Release);
-        // The worker may already have observed stop. Its join checks the exit.
-        wake.try_send(()).ok();
-        assert!(thread.join().unwrap());
+        stop.cancel();
+        thread.join().unwrap();
     }
 }
 
@@ -996,12 +974,7 @@ fn status_summarizes_twenty_roots_and_details_are_explicit() {
         "pattern-99/**"
     );
 
-    let mut store = d
-        .reads
-        .reader()
-        .unwrap()
-        .status(&polylogue_engine::parser_contracts())
-        .unwrap();
+    let mut store = d.reads.reader().unwrap().status().unwrap();
     store.unused = vec![("synthetic:field".into(), 2)];
     store.unused_fields = 1;
     let compact = crate::protocol::status::Store::from_snapshot(store.clone(), false);
@@ -1030,7 +1003,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
         panic!("expected an unavailable source observation: {reply:?}");
     };
     assert_eq!(value["caught_up"], true, "{value}");
-    assert_eq!(value["store"]["inputs"], 0);
+    assert_eq!(value["store"]["stored_bytes"], 0);
     assert!(value.get("totals_error").is_none());
     assert_eq!(value["sources"]["walks"]["state"], "unavailable");
     assert!(
@@ -1044,7 +1017,7 @@ fn unavailable_source_observation_leaves_a_settled_archive_readable() {
 fn status_names_update_errors_and_failed_snapshot_parts() {
     let daemon = crate::test_daemon::start("synthetic source");
     let d = &daemon.daemon;
-    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0, None);
+    let mut snapshot = Snapshot::read(d, &d.reads.reader().unwrap(), 0);
     snapshot.notices = Err("synthetic notices read failed".into());
     snapshot.source_walks = Ok([d.config.identity.machine.clone(), "other-machine".into()]
         .into_iter()
@@ -1164,39 +1137,79 @@ fn status_keeps_a_root_error_until_a_scan_finds_the_root_readable() {
 }
 
 #[test]
-fn drive_revision_gaps_are_reported_without_degrading_caught_up_status() {
+fn revisions_drive_declined_are_a_note_and_a_lost_authorization_is_a_problem() {
     let mut daemon = crate::test_daemon::start("synthetic source");
-    let spool = daemon.daemon.state_dir.join("drive/ai-studio");
-    // The first status snapshot must see the collector state. A direct
-    // snapshot read over a running daemon can race an unrelated commit.
-    daemon.restart_after_stop(|| {
-        std::fs::create_dir_all(&spool).unwrap();
-        std::fs::write(
-            spool.join(".revisions.json"),
-            br#"{"version":1,"accepted":{"synthetic-prompt":"head"},"undownloadable_revisions":{"synthetic-prompt":{"old":"2026-05-17T12:01:00Z","older":"2026-05-17T12:00:00Z"}}}"#,
-        )
-        .unwrap();
-    });
+    drive_was_set_up(&mut daemon);
     let mut request = crate::test_daemon::Call::new("status", serde_json::json!({"wait":"60s"}));
     request.request.deadline = command_surface::Deadline::None;
     let reply = request.answer(&daemon.daemon);
-    assert_eq!(reply.exit_code(), 0, "{reply:?}");
-    let value = reply.value().unwrap();
-    assert_eq!(value["caught_up"], true, "{reply:?}");
-    assert_eq!(
-        value["sources"]["drive_revisions"],
-        serde_json::json!({"state":"observed", "undownloadable":2}),
-    );
+    assert_eq!(reply.exit_code(), 5, "{reply:?}");
     assert_eq!(
         reply
             .envelope
             .notes
             .iter()
             .map(|note| note.as_str())
-            .filter(|note| note.contains("declined"))
             .collect::<Vec<_>>(),
         ["Drive declined to serve 2 AI Studio prompt revisions"]
     );
+    let (value, problems) = crate::test_answers::degraded(reply);
+    assert_eq!(value["caught_up"], true, "{value}");
+    assert_eq!(
+        value["sources"]["drive_revisions"],
+        serde_json::json!({"state":"observed", "undownloadable":2}),
+    );
+    assert_eq!(
+        problems,
+        [
+            "AI Studio through Drive is no longer authorized; run `polylogue install drive` to go on collecting it"
+        ]
+    );
+}
+
+/// The files that could not be parsed are one line: a single file with its
+/// path and reason, several with their count and the newest.
+#[test]
+fn files_that_could_not_be_parsed_are_one_problem() {
+    use polylogue_store::read::{FailedChain, FileCount, FileCounts, FileState};
+    let counts = |rows: &[(&str, FileState, u64)]| FileCounts {
+        counts: rows
+            .iter()
+            .map(|(origin, state, count)| FileCount {
+                origin: (*origin).into(),
+                state: *state,
+                count: *count,
+                bytes: 1,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let newest = FailedChain {
+        input: "i1".into(),
+        path: Some("/home/op/a.jsonl".into()),
+        detail: "no session id".into(),
+    };
+    assert_eq!(
+        file_problems(&counts(&[("codex", FileState::Failed, 1)]), Some(&newest)),
+        [
+            "1 codex file could not be parsed: /home/op/a.jsonl: no session id; it is parsed again when the file or its reader changes"
+        ]
+    );
+    assert_eq!(
+        file_problems(
+            &counts(&[
+                ("claude-code", FileState::Failed, 1_200),
+                ("codex", FileState::Failed, 2),
+                ("codex", FileState::Refused, 1),
+            ]),
+            Some(&newest)
+        ),
+        [
+            "1,203 files could not be parsed (1,200 claude-code, 3 codex), the newest /home/op/a.jsonl: no session id; they are parsed again when the file or its reader changes"
+        ]
+    );
+    // Its state is read again: nothing is failed now.
+    assert!(file_problems(&counts(&[]), Some(&newest)).is_empty());
 }
 
 /// The snapshot follows commits on a cadence, not after each one: commits
@@ -1244,21 +1257,71 @@ fn stage(name: &str, ended: bool) -> polylogue_store::activity::Stage {
     let at = polylogue_model::Timestamp::from_unix_ms(1_000).expect("time");
     polylogue_store::activity::Stage {
         name: name.into(),
-        reason: None,
-        unit: None,
-        done: 0,
-        total: None,
         started: Some(at),
         ended: ended.then_some(at),
-        last_progress: None,
-        subject: None,
-        reached: None,
-        per_second: None,
-        rate_seconds: None,
-        left_seconds: None,
-        estimate_from: None,
-        children: Vec::new(),
+        ..Default::default()
     }
+}
+
+/// Each piece of work is one row: the running stage of its name, with what
+/// replies lack until it ends, or a row of its own when none runs. A fill
+/// from empty is said once, by parsing.
+#[test]
+fn what_replies_lack_stands_with_the_work_that_ends_it() {
+    let missing = [
+        Missing::files(MissingKind::FilesNotRead, "codex", 3),
+        Missing::files(MissingKind::FilesNotRead, "claude-code", 4),
+        Missing::files(MissingKind::FilesNotRead, "hook-spool", 5),
+        Missing::new(MissingKind::FilesBeingCounted),
+    ];
+    let snapshot = StatusSnapshot::default();
+    let rows = |filling| {
+        let running = vec![stage(stages::PARSING, true), stage(stages::PARSING, false)];
+        let rows = snapshot.work(running, &missing, filling, 1_000);
+        rows.into_iter()
+            .map(|row| {
+                let lacking = row.missing.iter().map(|item| (item.kind, item.count));
+                (row.name, row.ended.is_some(), lacking.collect())
+            })
+            .collect::<Vec<(String, bool, Vec<_>)>>()
+    };
+    let row = |name: &str, ended, lacking| (name.to_owned(), ended, lacking);
+    let hooks = || {
+        row(
+            stages::PARSING_HOOKS,
+            false,
+            vec![(MissingKind::FilesNotRead, Some(5))],
+        )
+    };
+    assert_eq!(
+        rows(false),
+        [
+            row(stages::PARSING, true, Vec::new()),
+            row(
+                stages::PARSING,
+                false,
+                vec![(MissingKind::FilesNotRead, Some(7))]
+            ),
+            hooks(),
+            row(
+                stages::CAPTURE_FACTS,
+                false,
+                vec![(MissingKind::FilesBeingCounted, None)]
+            ),
+        ]
+    );
+    assert_eq!(
+        rows(true),
+        [
+            row(stages::PARSING, true, Vec::new()),
+            row(
+                stages::PARSING,
+                false,
+                vec![(MissingKind::IndexBuilding, Some(7))]
+            ),
+            hooks(),
+        ]
+    );
 }
 
 #[test]

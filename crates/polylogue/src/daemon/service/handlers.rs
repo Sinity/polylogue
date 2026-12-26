@@ -479,7 +479,7 @@ impl Operation for SchemaInfer {
 pub(crate) struct SchemaUnread;
 impl Operation for SchemaUnread {
     type Arguments = protocol::schema::UnreadArguments;
-    type Reply = polylogue_store::wire_shapes::Report;
+    type Reply = polylogue_store::unexpected_fields::Report;
     fn policy(_: &Self::Arguments, _: Channel) -> Result<Policy, Failure> {
         Ok(Policy::READ)
     }
@@ -1179,7 +1179,10 @@ fn again_stage(
         {
             ("stopped", 0)
         }
-        Err(failure) => return Err(failure),
+        Err(failure) => {
+            polylogue_store::log!(error, "{name} failed: {}", failure.error.message);
+            return Err(failure);
+        }
     };
     Ok(Answer::ok(AgainReply {
         stage: name,

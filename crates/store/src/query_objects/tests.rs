@@ -16,12 +16,18 @@ use query_language::{
     cursor::CursorContext,
     time::{Clock, DaySetting},
 };
+use std::collections::BTreeMap;
 
 pub(crate) fn sample_object(text: &str) -> QueryObject {
     polylogue_query::plan::prepare(text, &polylogue_query::Bindings::default())
         .unwrap()
         .query_object()
         .unwrap()
+}
+
+/// Stores one query, whose saved names the test stored before.
+pub(crate) fn apply_object(conn: &Connection, object: &QueryObject, number: i64) -> Result<()> {
+    apply_objects(conn, std::slice::from_ref(object), number)
 }
 
 /// The binding of a run that names its own execution.
@@ -84,8 +90,6 @@ pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     serde_json::json!({"id":"accepted-request-id","operation":"rows","arguments":{"selection":"sessions"}}),
                 ),
                 replay: RerunBinding {
-                    bound_ast: object.query.clone(),
-                    source_outputs: object.source_outputs.clone(),
                     definitions: vec![],
                     context: CursorContext {
                         query: object.id,
@@ -103,7 +107,6 @@ pub(crate) fn run(object: &QueryObject, id: &str, at: i64, position: ReadPositio
                     },
                     access_fingerprint: None,
                     original_text: "sessions".into(),
-                    asked: Default::default(),
                 },
             }),
         },
@@ -130,14 +133,14 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
     archive
         .writer
         .archive()
-        .query_object(first.clone(), None)
+        .query_objects(vec![first.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let position = pool.reader().unwrap().read_position().unwrap();
     archive
         .writer
         .archive()
-        .query_object(first.clone(), None)
+        .query_objects(vec![first.clone()], None)
         .unwrap();
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let read = pool
@@ -158,12 +161,18 @@ fn query_objects_keep_one_body_and_reject_forged_identity() {
     archive
         .writer
         .archive()
-        .query_object(equivalent, None)
+        .query_objects(vec![equivalent], None)
         .unwrap();
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let mut forged = sample_object("sessions where title:focus | limit 6");
     forged.id = first.id;
-    assert!(archive.writer.archive().query_object(forged, None).is_err());
+    assert!(
+        archive
+            .writer
+            .archive()
+            .query_objects(vec![forged], None)
+            .is_err()
+    );
     assert_eq!(
         pool.reader()
             .unwrap()
@@ -185,7 +194,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     archive
         .writer
         .archive()
-        .begin_query_run(Some(object.clone()), expected.clone(), None)
+        .begin_query_run(vec![object.clone()], expected.clone(), None)
         .unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(
@@ -200,7 +209,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     archive
         .writer
         .archive()
-        .begin_query_run(Some(object.clone()), expected.clone(), None)
+        .begin_query_run(vec![object.clone()], expected.clone(), None)
         .unwrap();
     assert_eq!(pool.reader().unwrap().read_position().unwrap(), position);
     let mut reordered = expected.binding.original().unwrap().clone();
@@ -237,7 +246,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
     let rejected = archive
         .writer
         .archive()
-        .begin_query_run(Some(other.clone()), conflicting, None);
+        .begin_query_run(vec![other.clone()], conflicting, None);
     assert!(
         matches!(rejected, Err(StoreError::Conflict(_))),
         "{rejected:?}"
@@ -262,7 +271,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         archive
             .writer
             .archive()
-            .begin_query_run(None, contradictory, None)
+            .begin_query_run(vec![], contradictory, None)
             .is_err()
     );
     let mut conflicting = expected.clone();
@@ -274,7 +283,7 @@ fn run_begin_is_visible_before_completion_and_both_facts_are_immutable() {
         archive
             .writer
             .archive()
-            .begin_query_run(None, conflicting, None)
+            .begin_query_run(vec![], conflicting, None)
             .is_err()
     );
     let mut conflicting = completed.clone();
@@ -317,7 +326,10 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
     {
         let (archive, _lock) = crate::Archive::open_or_create(&path).unwrap();
         let writer = crate::Writer::start(&archive).unwrap();
-        writer.archive().query_object(object.clone(), None).unwrap();
+        writer
+            .archive()
+            .query_objects(vec![object.clone()], None)
+            .unwrap();
         let pool = crate::ReadPool::open(&archive).unwrap();
         let mut binding = run(
             &object,
@@ -341,7 +353,7 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
         );
         writer
             .archive()
-            .begin_query_run(None, binding.clone(), None)
+            .begin_query_run(vec![], binding.clone(), None)
             .unwrap();
         expected = binding;
     }
@@ -356,125 +368,6 @@ fn a_large_question_and_replay_body_survive_writer_restart_whole() {
         object
     );
     assert_eq!(reader.query_run(&expected.id).unwrap().unwrap(), expected);
-}
-
-#[test]
-fn result_output_schemas_require_the_kept_columns() {
-    let archive = WriterArchive::new();
-    let columns = vec![polylogue_query::Column {
-        name: "title".into(),
-        kind: polylogue_query::ColKind::Text,
-        reference: None,
-    }];
-    let request = polylogue_model::user::UserRequest {
-        id: "kept".into(),
-        machine: "synthetic-machine".into(),
-        at: Timestamp::from_unix_ms(1).unwrap(),
-        authorship: Authorship { author: Author::Unattributed, via: Channel::Cli },
-        write: polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
-            origin: None,
-            name: None,
-            query: "sessions | select title".into(),
-            read_position: "synthetic-read".into(),
-            rows_json: serde_json::json!({"unit":"sessions","columns":columns,"rows":[{"title":"synthetic"}]}).to_string(),
-            denominator: None,
-            watch: None,
-            outcomes: None,
-        })),
-    };
-    archive.writer.archive().user(request).unwrap();
-    let mut bindings = polylogue_query::Bindings::default();
-    bindings.saved_results.insert(
-        "kept".into(),
-        polylogue_query::SavedResultSource {
-            output_metadata: Default::default(),
-            shape: None,
-            row_identity: false,
-            unit: "sessions".into(),
-            columns: columns.clone(),
-            match_columns: vec![],
-        },
-    );
-    let genuine = polylogue_query::plan::prepare("result:kept", &bindings)
-        .unwrap()
-        .query_object()
-        .unwrap();
-    bindings.saved_results.get_mut("kept").unwrap().columns[0].name = "invented".into();
-    let forged = polylogue_query::plan::prepare("result:kept", &bindings)
-        .unwrap()
-        .query_object()
-        .unwrap();
-    assert_eq!(forged.id, genuine.id);
-    assert!(
-        archive
-            .writer
-            .archive()
-            .query_object(forged.clone(), None)
-            .is_err()
-    );
-    archive
-        .writer
-        .archive()
-        .query_object(genuine.clone(), None)
-        .unwrap();
-    assert!(
-        archive
-            .writer
-            .archive()
-            .query_object(forged.clone(), None)
-            .is_err()
-    );
-    let pool = crate::ReadPool::open(&archive.archive).unwrap();
-    assert_eq!(
-        pool.reader()
-            .unwrap()
-            .query_object(&genuine.id.to_string())
-            .unwrap()
-            .unwrap(),
-        genuine
-    );
-
-    // Simulate a previously stored query with the same normal form but a
-    // different stored result. Checking the proposed question alone passes.
-    let db = crate::authored_records::test_db::writer(&archive.archive.paths);
-    db.execute(
-        "UPDATE queries.query SET definition=?1 WHERE hash=?2",
-        params![pack(&forged).unwrap(), genuine.id.to_string()],
-    )
-    .unwrap();
-    let before = archive.writer.archive().committed_position();
-    let request = crate::fixture::authored::operator_request(
-        "dependent".into(),
-        polylogue_model::user::UserWrite::Save(Box::new(polylogue_model::user::Save {
-            origin: None,
-            name: Some("dependent".into()),
-            query: "result:kept".into(),
-            read_position: "synthetic-read".into(),
-            rows_json: r#"{"unit":"sessions","columns":[],"rows":[]}"#.into(),
-            denominator: Some("sessions".into()),
-            watch: None,
-            outcomes: None,
-        })),
-    );
-    let result = archive.writer.archive().submit(
-        crate::writer::CheckedRequest {
-            request,
-            scope: None,
-            preparation: Some(crate::user_writes::PreparationContext::new(vec![])),
-            parent: None,
-        },
-        None,
-    );
-    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
-    assert_eq!(archive.writer.archive().committed_position(), before);
-    assert!(
-        archive
-            .writer
-            .archive()
-            .committed_for("dependent")
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[test]
@@ -496,24 +389,19 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         };
         let text = "sessions where since:7d";
         let selection = reader.prepare_query_selection(text, &options).unwrap();
-        let object = selection.query_object().unwrap();
+        let object = selection.query_objects().unwrap().pop().unwrap();
         let read_position = reader.read_position().unwrap();
         archive
             .writer
             .archive()
-            .query_object(object.clone(), None)
+            .query_objects(vec![object.clone()], None)
             .unwrap();
         let mut count = 0;
         reader
-            .visit_selection::<crate::StoreError>(
-                &selection,
-                crate::read::VisitFrom::First,
-                None,
-                |_| {
-                    count += 1;
-                    Ok(std::ops::ControlFlow::Continue(()))
-                },
-            )
+            .visit_selection::<crate::StoreError>(&selection, crate::read::VisitFrom::First, |_| {
+                count += 1;
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
             .unwrap();
         assert_eq!(count, 0);
         let context = selection.cursor_context();
@@ -538,7 +426,11 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         );
         assert_eq!(binding.replay.access_fingerprint, None);
         assert_eq!(binding.replay.original_text, text);
-        let restored = polylogue_query::plan::rerun_binding(&binding.replay).unwrap();
+        let restored = pool
+            .reader()
+            .unwrap()
+            .rerun(&binding.replay, &options)
+            .unwrap();
         assert_eq!(restored.query_id(), object.id);
         assert_eq!(restored.query_object().unwrap(), object);
         let rerun_options = crate::query::execute::options_from_snapshot(
@@ -564,7 +456,7 @@ fn executed_selection_records_its_clock_resolution_and_read_context() {
         archive
             .writer
             .archive()
-            .begin_query_run(None, execution.clone(), None)
+            .begin_query_run(vec![], execution.clone(), None)
             .unwrap();
         archive
             .writer
@@ -595,7 +487,7 @@ fn recorded_span_read_keeps_the_canonical_run_and_binding_hashes() {
     archive
         .writer
         .archive()
-        .query_object(object.clone(), None)
+        .query_objects(vec![object.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let mut execution = run(
@@ -627,7 +519,7 @@ fn recorded_span_read_keeps_the_canonical_run_and_binding_hashes() {
     archive
         .writer
         .archive()
-        .begin_query_run(None, run.clone(), None)
+        .begin_query_run(vec![], run.clone(), None)
         .unwrap();
     let stored = pool.reader().unwrap().query_run(&run.id).unwrap().unwrap();
     let run_domain = "polylogue-query-run-begin-v1";
@@ -717,7 +609,7 @@ fn query_commit_positions_share_the_source_cursor() {
     archive
         .writer
         .archive()
-        .query_object(first.clone(), None)
+        .query_objects(vec![first.clone()], None)
         .unwrap();
     subscription.try_recv().unwrap();
     let reader = reads.reader().unwrap();
@@ -728,7 +620,7 @@ fn query_commit_positions_share_the_source_cursor() {
     archive
         .writer
         .archive()
-        .query_object(first.clone(), None)
+        .query_objects(vec![first.clone()], None)
         .unwrap();
     assert!(matches!(
         subscription.try_recv(),
@@ -750,7 +642,7 @@ fn query_commit_positions_share_the_source_cursor() {
     let error = archive
         .writer
         .archive()
-        .query_object(second.clone(), None)
+        .query_objects(vec![second.clone()], None)
         .unwrap_err();
     assert!(
         matches!(&error,StoreError::Sqlite(rusqlite::Error::SqliteFailure(code,Some(message))) if code.extended_code==rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER && message=="stop query"),
@@ -765,7 +657,7 @@ fn query_commit_positions_share_the_source_cursor() {
     archive
         .writer
         .archive()
-        .query_object(second.clone(), None)
+        .query_objects(vec![second.clone()], None)
         .unwrap();
     subscription.try_recv().unwrap();
     let reader = reads.reader().unwrap();
@@ -802,7 +694,7 @@ fn composition_edges_are_read_from_the_stored_source() {
     archive
         .writer
         .archive()
-        .query_object(object.clone(), None)
+        .query_objects(vec![object.clone()], None)
         .unwrap();
     let pool = crate::ReadPool::open(&archive.archive).unwrap();
     let mut expected = object.edges.clone();
@@ -832,7 +724,7 @@ fn question_saved_before_first_run_is_pre_registered() {
             .writer
             .archive()
             .begin_query_run(
-                Some(object.clone()),
+                vec![object.clone()],
                 run(&object, id, at, position.clone()),
                 None,
             )
@@ -864,40 +756,4 @@ fn question_saved_before_first_run_is_pre_registered() {
             .unwrap()
             .pre_registered()
     );
-}
-
-/// A question first stored by a build whose catalog described a saved
-/// source differently (a field's help reworded, as a later build may) is
-/// the same question: storing it again keeps the first record and is no
-/// conflict, so a later build can run it.
-#[test]
-fn a_question_stored_under_an_earlier_catalog_is_asked_again() {
-    let mut bindings = polylogue_query::Bindings::default();
-    let saved = polylogue_query::plan::prepare("sessions where title:focus", &bindings).unwrap();
-    bindings
-        .add_saved("focus", &saved, "revision", "root")
-        .unwrap();
-    let current = polylogue_query::plan::prepare("query:focus | limit 5", &bindings)
-        .unwrap()
-        .query_object()
-        .unwrap();
-    assert!(!current.source_outputs.is_empty());
-    let mut earlier = current.clone();
-    for output in &mut earlier.source_outputs {
-        for field in &mut output.schema.fields {
-            field.help = format!("{} (as an earlier build put it)", field.help);
-        }
-    }
-    let conn = crate::authored_records::test_db::archive();
-    assert_eq!(apply_object(&conn, &earlier, 1).unwrap(), None);
-    assert_eq!(apply_object(&conn, &current, 2).unwrap(), None);
-    let stored: Vec<u8> = conn
-        .query_row(
-            "SELECT definition FROM queries.query WHERE hash=?1",
-            [current.id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let stored: QueryObject = crate::encoding::unpack_json(&stored).unwrap();
-    assert_eq!(stored, earlier);
 }

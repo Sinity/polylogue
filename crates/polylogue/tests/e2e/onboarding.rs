@@ -198,7 +198,7 @@ fn demo_steps_run_through_rows() {
             polylogue_store::ReadPool::observe(&polylogue_store::paths::HomePaths::of(&archive))
                 .unwrap();
         let reader = pool.reader().unwrap();
-        reader.status(&[]).unwrap()
+        reader.status().unwrap()
     };
     let daemon = super::cli::start_daemon(&env);
     let status = super::cli::wait_status(&env, |_| true);
@@ -208,9 +208,8 @@ fn demo_steps_run_through_rows() {
     // logical session).
     assert_eq!(status["store"]["sessions"], 6);
     assert_eq!(status["store"]["sessions_physical"], 8);
-    assert_eq!(status["store"]["inputs"], before.inputs);
-    assert_eq!(status["store"]["revisions"], before.revisions);
     assert_eq!(status["store"]["stored_bytes"], before.stored_bytes);
+    assert_eq!(status["store"]["disk_bytes"], before.disk_bytes);
     // Run the displayed queries against the restarted daemon through the
     // declared alias, including the quoted reference in the annotation query.
     for step in [&steps[2], &steps[8]] {

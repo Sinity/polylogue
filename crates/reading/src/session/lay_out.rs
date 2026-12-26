@@ -47,12 +47,6 @@ pub(super) fn lead_items(
             }),
         },
     }];
-    if let Some(text) = layout_facts::annotation_notice(options) {
-        out.push(ReadItem {
-            source: Source::record(target),
-            kind: ItemKind::Text { text },
-        });
-    }
     let source = Source::record(target);
     for issue in composed.issues.iter().filter(|_| options.inherited()) {
         out.push(ReadItem {
@@ -1010,15 +1004,6 @@ fn project_layout(
     }
     if options.annotations() {
         layout_facts::annotate(reader, &record, &mut facts, at, options.annotation_at())?;
-    }
-    if options.view == View::Context {
-        facts.context = Some(ContextState {
-            selected: true,
-            complete: true,
-            reason: None,
-            evicted: Vec::new(),
-            not_recorded: Vec::new(),
-        });
     }
     let Some(mut record) = output::project(
         SelectedRecord::Original(Box::new(record)),

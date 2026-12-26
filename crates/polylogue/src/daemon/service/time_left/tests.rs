@@ -15,7 +15,8 @@ fn sampled(
         samples.record(
             start + Duration::from_secs(at),
             vec![Measured {
-                kind: WorkKind::SessionDetails,
+                name: stages::SESSION_DETAILS,
+                unit: Unit::Sessions,
                 done: done(at),
                 pending: pending(at),
                 estimated: false,
@@ -28,11 +29,16 @@ fn sampled(
     samples
 }
 
-fn only(left: &TimeLeft) -> &KindLeft {
-    let [kind] = left.kinds.as_slice() else {
-        panic!("one kind expected: {left:?}");
+fn only(rows: &[Stage]) -> &Stage {
+    let [row] = rows else {
+        panic!("one kind expected: {rows:?}");
     };
-    kind
+    row
+}
+
+/// The rows `seconds` after `start`, at that Unix time.
+fn rows(samples: &Samples, start: Instant, seconds: u64) -> Vec<Stage> {
+    samples.rows(start + Duration::from_secs(seconds), seconds as i64 * 1000)
 }
 
 /// A steady 10 sessions a second with 6,000 left: ten minutes, one figure.
@@ -46,16 +52,11 @@ fn a_known_rate_gives_the_expected_range() {
         |at| at as f64 * 10.,
         |at| 9_000. - at as f64 * 10.,
     );
-    let left = samples.time_left(start + Duration::from_secs(300));
+    let left = rows(&samples, start, 300);
     let kind = only(&left);
     assert_eq!(kind.per_second, Some(10.));
     assert_eq!(kind.left_seconds, Some([600, 600]));
-    assert_eq!(left.left_seconds, Some([600, 600]));
-    assert_eq!(
-        kind.words,
-        "about 10 min left for titles and counts (6,000 sessions, 10/s)"
-    );
-    assert_eq!(left.words, "about 10 min left for queued work");
+    assert_eq!((kind.done, kind.total), (3_000, Some(9_000)));
 }
 
 #[test]
@@ -63,19 +64,15 @@ fn capped_queue_has_a_lower_bound_without_a_rate_or_stall() {
     let start = Instant::now();
     let mut samples = Samples::default();
     for s in (0..=300).step_by(10) {
-        let measured = measure(None, None, 0, None, Some((1_000_000, true)), &[], None);
+        let measured = measure(None, None, 0, None, Some((1_000_000, true)), None);
         samples.record(start + Duration::from_secs(s), measured);
     }
-    let left = samples.time_left(start + Duration::from_secs(300));
+    let left = rows(&samples, start, 300);
     let search = only(&left);
-    assert_eq!(search.pending, 1_000_000);
+    assert_eq!(search.total, Some(1_000_000));
     assert!(search.at_least);
     assert_eq!(search.per_second, None);
     assert_eq!(search.left_seconds, None);
-    assert_eq!(
-        search.words,
-        "no rate measured for search (more than 1,000,000 texts)"
-    );
 }
 
 #[test]
@@ -84,27 +81,14 @@ fn a_summary_queue_with_nothing_applied_is_stalled() {
     let mut samples = Samples::default();
     for s in (0..=300).step_by(10) {
         let pending = 10_000 + s;
-        let measured = measure(
-            None,
-            None,
-            0,
-            Some((pending, 50)),
-            None,
-            &[],
-            Some(&samples),
-        );
+        let measured = measure(None, None, 0, Some((pending, 50)), None, Some(&samples));
         samples.record(start + Duration::from_secs(s), measured);
     }
-    let left = samples.time_left(start + Duration::from_secs(300));
+    let left = rows(&samples, start, 300);
     let summaries = only(&left);
-    assert_eq!(summaries.per_second, None);
+    assert_eq!(summaries.per_second, Some(0.));
     assert_eq!(summaries.left_seconds, None);
-    assert!(
-        summaries
-            .words
-            .starts_with("no titles and counts computed for"),
-        "{summaries:?}"
-    );
+    assert_eq!(summaries.seconds_without_progress(300_000), Some(300.));
 }
 
 /// Live sessions mark themselves again as soon as they are summarized: the
@@ -114,45 +98,26 @@ fn a_refilled_summary_queue_shows_the_summaries_applied() {
     let start = Instant::now();
     let mut samples = Samples::default();
     for s in (0..=300).step_by(10) {
-        let measured = measure(
-            None,
-            None,
-            0,
-            Some((1_200, s * 4)),
-            None,
-            &[],
-            Some(&samples),
-        );
+        let measured = measure(None, None, 0, Some((1_200, s * 4)), None, Some(&samples));
         samples.record(start + Duration::from_secs(s), measured);
     }
-    let left = samples.time_left(start + Duration::from_secs(300));
+    let left = rows(&samples, start, 300);
     let summaries = only(&left);
     assert_eq!(summaries.per_second, Some(4.));
     assert_eq!(summaries.left_seconds, Some([300, 300]));
 }
 
-/// Under a minute of samples, or too few, gives words and no number.
+/// Under a minute of samples, or too few, gives no number.
 #[test]
 fn no_history_gives_no_number() {
     let start = Instant::now();
     let samples = sampled(start, 50, 10, |at| at as f64, |_| 100.);
-    let left = samples.time_left(start + Duration::from_secs(50));
-    assert_eq!(only(&left).left_seconds, None);
-    assert_eq!(
-        only(&left).words,
-        "not enough yet to say how long titles and counts will take (100 sessions)"
-    );
-    assert_eq!(left.left_seconds, None);
-    assert_eq!(left.words, "not enough yet to estimate the queued work");
+    assert_eq!(only(&rows(&samples, start, 50)).rate_seconds, None);
     let one = sampled(start, 0, 10, |_| 0., |_| 100.);
-    assert_eq!(
-        one.time_left(start + Duration::from_secs(400)).left_seconds,
-        None
-    );
+    assert_eq!(only(&rows(&one, start, 400)).left_seconds, None);
 }
 
-/// A kind with nothing pending is not shown, and nothing pending at all
-/// says so.
+/// A kind with nothing pending is not shown.
 #[test]
 fn a_finished_kind_shows_nothing() {
     let start = Instant::now();
@@ -163,10 +128,8 @@ fn a_finished_kind_shows_nothing() {
         |at| at as f64,
         |at| if at < 300 { 10. } else { 0. },
     );
-    let left = samples.time_left(start + Duration::from_secs(300));
-    assert!(left.kinds.is_empty(), "{left:?}");
-    assert_eq!(left.left_seconds, None);
-    assert_eq!(left.words, "nothing left to do");
+    let left = rows(&samples, start, 300);
+    assert!(left.is_empty(), "{left:?}");
 }
 
 /// No work over the last part of the window says how long nothing moved.
@@ -174,41 +137,10 @@ fn a_finished_kind_shows_nothing() {
 fn no_progress_says_so_instead_of_a_number() {
     let start = Instant::now();
     let samples = sampled(start, 120, 10, |at| at.min(20) as f64, |_| 50.);
-    let left = samples.time_left(start + Duration::from_secs(400));
+    let left = rows(&samples, start, 400);
     let kind = only(&left);
     assert_eq!(kind.left_seconds, None);
-    assert_eq!(
-        kind.words,
-        "no titles and counts computed for 5 min (50 sessions)"
-    );
-}
-
-/// The kinds run at once: the whole is the longest, bound by bound, and a
-/// kind without a number leaves the whole without one.
-#[test]
-fn the_whole_is_the_longest_kind() {
-    let kind = |kind, left: Option<[u64; 2]>| KindLeft {
-        kind,
-        pending: 1,
-        unit: "rows".into(),
-        estimated: false,
-        at_least: false,
-        per_second: None,
-        rate_seconds: None,
-        left_seconds: left,
-        words: String::new(),
-    };
-    let both = TimeLeft::of(vec![
-        kind(WorkKind::Parsing, Some([600, 900])),
-        kind(WorkKind::Search, Some([720, 800])),
-    ]);
-    assert_eq!(both.left_seconds, Some([720, 900]));
-    assert_eq!(both.words, "12 to 15 min left for queued work");
-    let unknown = TimeLeft::of(vec![
-        kind(WorkKind::Parsing, Some([600, 900])),
-        kind(WorkKind::Search, None),
-    ]);
-    assert_eq!(unknown.left_seconds, None);
+    assert_eq!(kind.seconds_without_progress(400_000), Some(300.));
 }
 
 /// Files not read yet are counted in messages from the run's own messages
@@ -231,7 +163,7 @@ fn unread_files_are_estimated_in_messages() {
                 bytes: pending_bytes,
             },
         ],
-        from_previous_run: false,
+        counting: false,
     };
     let start = Instant::now();
     let mut samples = Samples::default();
@@ -243,7 +175,6 @@ fn unread_files_are_estimated_in_messages() {
         0,
         None,
         None,
-        &[],
         Some(&samples),
     );
     assert_eq!(first[0].pending, 400.);
@@ -256,25 +187,20 @@ fn unread_files_are_estimated_in_messages() {
         300,
         None,
         None,
-        &[],
         Some(&samples),
     );
     assert!((next[0].pending - 900.).abs() < 1e-9, "{}", next[0].pending);
     // With nothing read anywhere, no count and no time.
-    let none = measure(Some(&counts(0, 3_000)), None, 0, None, None, &[], None);
+    let none = measure(Some(&counts(0, 3_000)), None, 0, None, None, None);
     assert!(none[0].pending.is_nan());
     let mut unknown = Samples::default();
     unknown.record(start, none);
-    let left = unknown.time_left(start);
-    assert!(
-        only(&left).words.contains("not enough parsed yet"),
-        "{left:?}"
-    );
+    let left = rows(&unknown, start, 0);
+    assert_eq!(only(&left).total, None);
 }
 
 #[test]
 fn hook_files_make_progress_without_messages() {
-    use polylogue_model::missing::{Missing, MissingKind};
     use polylogue_store::read::{FileCount, FileCounts, FileState};
 
     let mut samples = Samples::default();
@@ -304,62 +230,50 @@ fn hook_files_make_progress_without_messages() {
                 ),
                 count(hook_spool::ORIGIN, FileState::NewLines, 100, 1_000_000),
             ],
-            from_previous_run: false,
+            counting: false,
         };
-        let measured = measure(Some(&files), Some(100), 0, None, None, &[], Some(&samples));
+        let measured = measure(Some(&files), Some(100), 0, None, None, Some(&samples));
         samples.record(start + Duration::from_secs(at), measured);
     }
-    let left = samples.time_left(start + Duration::from_secs(300));
-    let [conversations, hooks] = left.kinds.as_slice() else {
+    let left = rows(&samples, start, 300);
+    let [conversations, hooks] = left.as_slice() else {
         panic!("{left:?}");
     };
-    assert_eq!(conversations.kind, WorkKind::Parsing);
-    assert_eq!(conversations.pending, 400);
+    assert_eq!(conversations.name, stages::PARSING);
+    assert_eq!((conversations.done, conversations.total), (0, Some(400)));
     assert_eq!(conversations.left_seconds, None);
-    assert!(conversations.words.starts_with("no messages written"));
-    assert_eq!(hooks.kind, WorkKind::ParsingHooks);
-    assert_eq!(hooks.pending, 9_000);
+    assert_eq!(conversations.seconds_without_progress(300_000), Some(300.));
+    assert_eq!(hooks.name, stages::PARSING_HOOKS);
+    assert_eq!((hooks.done, hooks.total), (3_000, Some(12_000)));
     assert_eq!(hooks.per_second, Some(10.));
     assert_eq!(hooks.left_seconds, Some([900, 900]));
-    assert_eq!(
-        hooks.words,
-        "about 15 min left for parsing hook event files (9,000 files, 10/s)"
-    );
-    assert_eq!(left.left_seconds, None);
-
-    let mut missing = [
-        Missing::files(MissingKind::FilesNotRead, hook_spool::ORIGIN, 8_900),
-        Missing::files(MissingKind::FilesNotRead, "codex", 5),
-        Missing::new(MissingKind::IndexBuilding),
-    ];
-    super::super::status::with_time_left(&mut missing, &[], &left);
-    assert_eq!(
-        missing.map(|item| item.left_seconds),
-        [Some([900, 900]), None, None]
-    );
 }
 
 /// Conversation files read at `messages(at)` written by each time, 300,000
 /// more estimated, while the file queue goes from `files` on.
-fn parsing(files: impl Fn(u64) -> u64, messages: impl Fn(u64) -> u64, through: u64) -> KindLeft {
+fn parsing(files: impl Fn(u64) -> u64, messages: impl Fn(u64) -> u64, through: u64) -> Stage {
     let start = Instant::now();
     let mut samples = Samples::default();
     for at in (0..=through).step_by(5) {
         let measured = Measured {
             estimated: true,
             pending_files: Some(files(at)),
-            ..Measured::counted(WorkKind::Parsing, messages(at) as f64, 300_000)
+            ..Measured::counted(
+                stages::PARSING,
+                Unit::Messages,
+                messages(at) as f64,
+                300_000,
+            )
         };
         samples.record(start + Duration::from_secs(at), vec![measured]);
     }
-    only(&samples.time_left(start + Duration::from_secs(through))).clone()
+    only(&rows(&samples, start, through)).clone()
 }
 
 #[test]
 fn messages_written_give_no_time_while_the_file_queue_grows() {
     let kind = parsing(|at| 1_000 + at, |at| at * 10, 600);
     assert_eq!((kind.per_second, kind.left_seconds), (Some(10.), None));
-    assert!(kind.words.contains("10/s observed"), "{}", kind.words);
 }
 
 /// Parsing gets slower as it reaches older files: once it has run longer

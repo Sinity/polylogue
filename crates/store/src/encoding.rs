@@ -935,62 +935,6 @@ pub(crate) fn restore_text(block: &mut Block, text: String) {
     }
 }
 
-/// A message's place in its session (docs/sessions.md, messages), as
-/// [`ORDER_LENGTH`] bytes that compare as (order time, input, sequence,
-/// record position): `00` and eight zero bytes for an unknown order time, or
-/// `01` and the time; then the first sixteen bytes of the BLAKE3 hash of the
-/// input's ID, which orders inputs by their content and never by arrival;
-/// then the sequence and the record position. Each number is eight
-/// big-endian bytes of its value with the sign bit flipped. Every order has
-/// the same length, so a key may follow it directly.
-pub(crate) fn message_order_key(
-    order_time: Option<i64>,
-    input: &str,
-    seq: i64,
-    position: i64,
-) -> Vec<u8> {
-    let sortable = |n: i64| ((n as u64) ^ (1 << 63)).to_be_bytes();
-    let mut bytes = Vec::with_capacity(ORDER_LENGTH);
-    match order_time {
-        None => bytes.extend_from_slice(&[0; 9]),
-        Some(ms) => {
-            bytes.push(1);
-            bytes.extend_from_slice(&sortable(ms));
-        }
-    }
-    bytes.extend_from_slice(&blake3::hash(input.as_bytes()).as_bytes()[..16]);
-    bytes.extend_from_slice(&sortable(seq));
-    bytes.extend_from_slice(&sortable(position));
-    bytes
-}
-
-/// The place of an event that states no time and follows no message: after
-/// every placed row of its session (`02`, then [`message_order_key`]'s
-/// fields), so a new or restated one reaches only the session's tail
-/// (docs/sessions.md, events). Unlike a message without a time, which comes
-/// at the start in its input's order, such an event has no place in the
-/// conversation to keep.
-pub(crate) fn unplaced_event_order_key(input: &str, seq: i64, position: i64) -> Vec<u8> {
-    let mut bytes = message_order_key(None, input, seq, position);
-    bytes[0] = 2;
-    bytes
-}
-
-/// Whether a session order is an unplaced event's
-/// ([`unplaced_event_order_key`]): after every placed row.
-pub(crate) fn is_unplaced(order: &[u8]) -> bool {
-    order.first() == Some(&2)
-}
-
-/// The order time a session order was made with ([`message_order_key`]).
-pub(crate) fn order_time_of(order: &[u8]) -> Option<i64> {
-    let time: [u8; 8] = order.get(1..9)?.try_into().ok()?;
-    (order.first() == Some(&1)).then(|| (u64::from_be_bytes(time) ^ (1 << 63)) as i64)
-}
-
-/// The length of every session order.
-pub(crate) const ORDER_LENGTH: usize = 1 + 8 + 16 + 8 + 8;
-
 #[cfg(test)]
 mod tests;
 

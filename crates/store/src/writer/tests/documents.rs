@@ -131,7 +131,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
         .store_group(
             [replacement, empty]
                 .into_iter()
-                .map(|batch| crate::staging::PreparedBatch::new(batch, Vec::new()))
+                .map(|batch| crate::fixture::changes::PreparedBatch::new(batch, Vec::new()))
                 .collect(),
         )
         .unwrap();
@@ -143,7 +143,7 @@ fn a_joined_reset_releases_text_from_the_parse_it_replaces() {
     let pool = ReadPool::open(&w.archive).unwrap();
     assert_eq!(pool.reader().unwrap().document(&original.id).unwrap(), None);
     assert_eq!(
-        super::reparse::text_storage(&w),
+        crate::fixture::arrivals::text_storage(&w),
         json!([{"texts":0,"wrong_owner_counts":0}])
     );
 }
@@ -469,7 +469,7 @@ fn shared_message_document_text_keeps_vectors_after_both_sources_disappear() {
         gone.parse.clear();
         w.writer
             .archive()
-            .commit_group(vec![PreparedBatch::new(gone, vec![])])
+            .commit_batches(vec![PreparedBatch::new(gone, vec![])])
             .unwrap()
             .outcome
             .pop()
@@ -611,8 +611,8 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     }
     let pool = ReadPool::open(&w.archive).unwrap();
     let reader = pool.reader().unwrap();
-    assert_eq!(reader.status(&[]).unwrap().sessions, 1);
-    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    assert_eq!(reader.status().unwrap().sessions, 1);
+    assert!(reader.status().unwrap().search_pending > 0);
     drop(reader);
 
     let (reply, finished) = sync_channel(1);
@@ -635,7 +635,7 @@ fn search_completion_leaves_later_rows_to_upkeep() {
     assert_eq!(search_matches(&reader, "walrus"), 1);
     assert_eq!(search_matches(&reader, "recent"), 1);
     assert_eq!(search_matches(&reader, "porpoise"), 0);
-    assert!(reader.status(&[]).unwrap().search_pending > 0);
+    assert!(reader.status().unwrap().search_pending > 0);
     assert!(commits.try_recv().is_ok_and(|change| change.content));
     drop(reader);
 
@@ -648,12 +648,12 @@ fn search_completion_leaves_later_rows_to_upkeep() {
         crate::search::files::FILES as u32 + 1,
     );
     assert!(w.writer.finish_search().is_err());
-    assert!(pool.reader().unwrap().status(&[]).unwrap().search_pending > 0);
+    assert!(pool.reader().unwrap().status().unwrap().search_pending > 0);
 
     assert!(w.writer.flush().unwrap().errors.is_empty());
     let reader = pool.reader().unwrap();
     assert_eq!(search_matches(&reader, "porpoise"), 1);
-    assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
+    assert_eq!(reader.status().unwrap().search_pending, 0);
     fault::clear();
 }
 
@@ -713,17 +713,11 @@ fn stopped_search_completion_replays_the_pending_entry_on_reopen() {
     fault::clear();
     let (archive, _lock) = Archive::open_or_create(&root).unwrap();
     let pool = ReadPool::open(&archive).unwrap();
-    assert_eq!(
-        pool.reader().unwrap().status(&[]).unwrap().search_pending,
-        1
-    );
+    assert_eq!(pool.reader().unwrap().status().unwrap().search_pending, 1);
 
     let writer = Writer::start(&archive).unwrap();
     writer.finish_search().unwrap();
-    assert_eq!(
-        pool.reader().unwrap().status(&[]).unwrap().search_pending,
-        0
-    );
+    assert_eq!(pool.reader().unwrap().status().unwrap().search_pending, 0);
 }
 
 /// A later commit may remove text after a completion request prepared it.
@@ -792,14 +786,14 @@ fn superseded_search_entry(pause: &str) {
     // A request that had not read the document yet writes it as it now is.
     let late = pause == "search.read_queue";
     assert_eq!(search_matches(&reader, "porpoise"), u64::from(late));
-    assert_eq!(reader.status(&[]).unwrap().search_pending > 0, !late);
+    assert_eq!(reader.status().unwrap().search_pending > 0, !late);
     drop(reader);
 
     w.writer.finish_search().unwrap();
     let reader = pool.reader().unwrap();
     assert_eq!(search_matches(&reader, "walrus"), 0);
     assert_eq!(search_matches(&reader, "porpoise"), 1);
-    assert_eq!(reader.status(&[]).unwrap().search_pending, 0);
+    assert_eq!(reader.status().unwrap().search_pending, 0);
     fault::clear();
 }
 

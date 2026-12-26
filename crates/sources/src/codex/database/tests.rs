@@ -95,13 +95,11 @@ fn unknown_database_table_has_explicit_schema_identity_without_row_values() {
         0,
     )
     .unwrap();
-    let key = serde_json::to_string(&("row", "future_facts", "")).unwrap();
-    let shape = &step.counts.wire_shapes[&key];
-    assert_eq!(shape.table.as_deref(), Some("future_facts"));
-    assert_eq!(shape.unknown_table_count, 1);
+    let row = ("row", Some("future_facts"), "");
+    assert!(crate::records::tests::unexpected(&step.counts, row)[0].unknown_table);
     assert_eq!(step.counts.unread_fields["future_facts.body"], 1);
     assert!(
-        !serde_json::to_string(&step.counts.wire_shapes)
+        !serde_json::to_string(&step.counts)
             .unwrap()
             .contains("distinctive-private-body")
     );

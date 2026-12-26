@@ -7,13 +7,16 @@
 //! of the files whole.
 
 use polylogue_testkit::activity::{ActivityPart, ToolResult};
-use polylogue_testkit::{Activity, ClaudeHome, Transcript, View, delete_index};
+use polylogue_testkit::{
+    Activity, ClaudeHome, Transcript, View, delete_index, index_differences, search_index,
+    set_index_aside,
+};
 
 use super::generate::{activity, delivered_activity, delivered_files};
-use super::schedule::{
+use super::{archive_inventory, check_rebuild_archive, settle};
+use polylogue_testkit::schedule::{
     Schedule, ScheduleStep, WHOLE_FILES, deliver, deliver_beside, path_of, store_pass,
 };
-use super::{archive_inventory, check_rebuild_archive, search_index};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 use std::fs;
@@ -174,7 +177,7 @@ proptest! {
 
     /// Claude Code files, Codex rollouts and an export give the view of a
     /// delivery of them whole on every schedule, beside a file whose parse
-    /// always fails.
+    /// always fails, and the index rows a build from the stored bytes gives.
     #[test]
     fn every_schedule_gives_the_view_of_a_whole_delivery(
         (files, schedule) in delivered_files(),
@@ -187,8 +190,20 @@ proptest! {
         prop_assert!(expected.sessions.iter().any(|session| session.id.starts_with("codex:")));
         prop_assert!(!expected.sessions.iter().any(|session| session.id.ends_with(":broken")));
         let home = ClaudeHome::new();
-        drop(deliver_beside(&home, &files, &schedule, broken));
+        let (engine, lock) = deliver_beside(&home, &files, &schedule, broken);
+        settle(&engine);
+        drop((engine, lock));
         prop_assert_eq!(&View::stored(&home), &expected);
+        // Built again, reading other parts, the index has the same rows. The
+        // broken file parses there, so it is left out.
+        if broken.is_none() {
+            let kept = set_index_aside(&home);
+            let (mut engine, lock) = home.engine(1000);
+            store_pass(&mut engine);
+            settle(&engine);
+            drop((engine, lock));
+            prop_assert_eq!(index_differences(&kept, &home.index_db()), "");
+        }
     }
 
     /// Deleting the index and storing again gives the expected view, even

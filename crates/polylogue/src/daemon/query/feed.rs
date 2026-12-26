@@ -128,7 +128,6 @@ pub(crate) fn prepare_with(
         let program = polylogue_store::query::compile(&text, &opts)?;
         reader.visit_query_values(
             &program,
-            None,
             |change| -> Result<std::ops::ControlFlow<()>, Failure> {
                 // The stored reference may contain private values. Report the
                 // failure class without quoting a malformed field.

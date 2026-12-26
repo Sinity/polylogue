@@ -5,7 +5,7 @@
 use super::session_rows::fill;
 use super::*;
 use crate::summary::parallel::{FoldWorkers, InOrder};
-use crate::summary::unread_fill::{self, Stage};
+use crate::summary::unread_fill;
 use crate::write_failure::{StepFailed, Steps};
 
 /// Statements whose rows one transaction writes. Workers resolve the next
@@ -44,7 +44,7 @@ impl IndexWriterThread {
                 });
             }
             Ok(false) => {}
-            // The next start goes on from the last committed step.
+            // The next start composes again; what is right stays unwritten.
             Err(_) if self.stop.is_cancelled() => {}
             Err(failed) => {
                 self.after_lost_unit("index start", &failed.error, &[]);
@@ -59,8 +59,8 @@ impl IndexWriterThread {
         }
     }
 
-    /// Composes every session of a fill that only stored statements, from
-    /// where an earlier end of it stopped.
+    /// Composes every session of a fill that only stored statements: all
+    /// messages, then the events, which are placed by them, then the rest.
     fn compose_fill(
         &mut self,
         workers: Option<&FoldWorkers>,
@@ -68,45 +68,36 @@ impl IndexWriterThread {
         held_back: &mut std::collections::VecDeque<IndexWriterMessage>,
     ) -> std::result::Result<(), StepFailed> {
         let started = std::time::Instant::now();
-        let stage = |writer: &Self| {
-            Steps::new(&writer.index, INDEX_WRITER, "index start")
-                .step("stage", unread_fill::stage(&writer.index))
-        };
-        let Some(begun) = stage(self)? else {
+        let steps = Steps::new(&self.index, INDEX_WRITER, "index start");
+        if !steps.step("fill", unread_fill::running(&self.index))? {
             return Ok(());
-        };
-        if begun == Stage::Storing {
-            self.fill_step(Stage::Messages(0), |context| {
+        }
+        if steps.step("fill", unread_fill::storing(&self.index))? {
+            self.fill_step(|context| {
                 fill::name_events(context)?;
-                Ok(Default::default())
+                unread_fill::begin_composing(context.tx)?;
+                Ok(0)
             })?;
         }
-        if let Some(Stage::Messages(after)) = stage(self)? {
-            self.compose_ranges(
-                ("message_parse", after),
-                workers,
-                (rx, held_back),
-                fill::resolve_messages,
-                |step, range| step.messages(range),
-                Stage::Messages,
-            )?;
-            self.fill_step(Stage::Events(0), |_| Ok(Default::default()))?;
-        }
-        if let Some(Stage::Events(after)) = stage(self)? {
-            self.compose_ranges(
-                ("event_parse", after),
-                workers,
-                (rx, held_back),
-                fill::resolve_events,
-                |step, range| step.events(range),
-                Stage::Events,
-            )?;
-            self.fill_step(Stage::Composed, |context| {
-                let mut step = fill::FillStep::new(context);
-                step.sessions()?;
-                step.finish()
-            })?;
-        }
+        self.compose_ranges(
+            "message_parse",
+            workers,
+            (rx, held_back),
+            fill::resolve_messages,
+            |step, range| step.messages(range),
+        )?;
+        self.compose_ranges(
+            "event_parse",
+            workers,
+            (rx, held_back),
+            fill::resolve_events,
+            |step, range| step.events(range),
+        )?;
+        self.fill_step(|context| {
+            let mut step = fill::FillStep::new(context);
+            step.sessions()?;
+            step.finish()
+        })?;
         crate::log!(
             info,
             "writer: composed the filled index in {:.3} s",
@@ -115,11 +106,10 @@ impl IndexWriterThread {
         Ok(())
     }
 
-    /// Composes the statements of a table after a key, resolved in ranges
-    /// on the workers and written here, a bounded number per transaction.
+    /// Composes the statements of a table, resolved in ranges on the workers and written here, a bounded number per transaction.
     fn compose_ranges<T: Send + 'static>(
         &mut self,
-        (table, mut after): (&str, i64),
+        table: &str,
         workers: Option<&FoldWorkers>,
         (rx, held_back): (
             &Receiver<IndexWriterMessage>,
@@ -127,73 +117,57 @@ impl IndexWriterThread {
         ),
         resolve: fn(&Connection, (i64, i64)) -> Result<fill::Resolved<T>>,
         write: fn(&mut fill::FillStep<'_, '_>, fill::Resolved<T>) -> Result<()>,
-        reached: fn(i64) -> Stage,
     ) -> std::result::Result<(), StepFailed> {
         let ranges = Steps::new(&self.index, INDEX_WRITER, "index start")
-            .step("ranges", fill::ranges(&self.index, table, after))?;
+            .step("ranges", fill::ranges(&self.index, table))?;
         let mut resolved = InOrder::new(workers, ranges, resolve);
         loop {
-            let from = after;
             let mut next = Steps::new(&self.index, INDEX_WRITER, "index start")
                 .step("resolve", resolved.next(&self.index))?;
             if next.is_none() {
                 return Ok(());
             }
-            self.fill_step_to(|context| {
+            self.fill_step(|context| {
                 let mut step = fill::FillStep::new(context);
+                let mut statements = 0;
                 while let Some(range) = next.take() {
-                    after = range.last;
+                    statements += range.statements;
                     write(&mut step, range)?;
-                    if after - from >= STATEMENTS_PER_STEP {
+                    if statements >= STATEMENTS_PER_STEP {
                         break;
                     }
                     next = resolved.next(context.tx)?;
                 }
-                Ok((reached(after), step.finish()?))
+                step.finish()
             })?;
             self.between_fill_steps(rx, held_back);
         }
     }
 
+    /// One transaction of the fill's composition.
     fn fill_step(
         &mut self,
-        stage: Stage,
-        write: impl FnOnce(&session_rows::Context<'_>) -> Result<record::MessageWork>,
-    ) -> std::result::Result<(), StepFailed> {
-        self.fill_step_to(|context| Ok((stage, write(context)?)))
-    }
-
-    /// One transaction of the fill's composition, with the stage it reaches.
-    fn fill_step_to(
-        &mut self,
-        write: impl FnOnce(&session_rows::Context<'_>) -> Result<(Stage, record::MessageWork)>,
+        write: impl FnOnce(&session_rows::Context<'_>) -> Result<u64>,
     ) -> std::result::Result<(), StepFailed> {
         let steps = Steps::new(&self.index, INDEX_WRITER, "index start");
         steps.step("stop", self.stop.check())?;
-        let mut meter = record::WorkMeter::compose(&self.index);
         let tx = steps.step("begin", crate::unit::Unit::begin(&self.index))?;
         let written = (|| {
             let changes = crate::change_summary::ChangeSummary::of(&tx)?;
             let counter = bump_counter(&tx)?;
-            let (stage, work) = write(&session_rows::Context {
+            let messages = write(&session_rows::Context {
                 tx: &tx,
                 counter,
                 changes: &changes,
             })?;
-            unread_fill::set_stage(&tx, stage)?;
             crate::fault::check("write.fill_step", "")?;
-            Ok(work)
+            Ok(messages)
         })();
-        meter.messages = steps.step("composition", written)?;
-        meter.composed();
-        let committing = std::time::Instant::now();
+        let messages = steps.step("composition", written)?;
         steps.step("commit", tx.commit())?;
-        let messages = meter.messages.written_messages;
-        drop(meter);
         self.after_commit(AfterCommit {
             units: 1,
             messages,
-            commit_time: committing.elapsed(),
             ..AfterCommit::default()
         });
         Ok(())
@@ -215,7 +189,7 @@ impl IndexWriterThread {
                 rx.try_recv().ok()
             };
             match message {
-                Some(IndexWriterMessage::LogCopied(done, _)) => {
+                Some(IndexWriterMessage::LogCopied(done)) => {
                     self.copying = None;
                     self.after_log_copy(done);
                 }
@@ -226,9 +200,8 @@ impl IndexWriterThread {
         }
     }
 
-    /// The transaction after which the index is an ordinary one: it starts
-    /// keeping each statement's `apart`, which the fill left unset, and
-    /// does what a fill nobody reads left to it. Whether a fill ran.
+    /// The transaction after which the index is an ordinary one. It does
+    /// what a fill nobody reads left to it. Whether a fill ran.
     fn finish_fill(
         &mut self,
         workers: Option<&FoldWorkers>,
@@ -237,32 +210,11 @@ impl IndexWriterThread {
         let steps = Steps::new(index, INDEX_WRITER, "index start");
         // Every batch has committed and only this thread writes, so what
         // the workers read holds below.
-        let started = std::time::Instant::now();
-        let apart = steps.step(
-            "apart read",
-            crate::index::file::IndexStart::recorded(index).and_then(|start| {
-                start
-                    .map(|_| session_rows::messages::statements_apart(index, workers))
-                    .transpose()
-            }),
-        )?;
         if let Some(workers) = workers {
             steps.step("read ahead", unread_fill::read_ahead(index, workers))?;
         }
         let tx = steps.step("begin", crate::unit::Unit::begin(index))?;
         let cleared = steps.step("clear start", crate::index::file::clear_start(&tx))?;
-        if let Some(apart) = apart {
-            steps.step(
-                "apart update",
-                session_rows::messages::mark_apart(&tx, &apart),
-            )?;
-            crate::log!(
-                info,
-                "writer: the filled index marks {} statements apart in {:.3} s",
-                apart.len(),
-                started.elapsed().as_secs_f64()
-            );
-        }
         steps.step("unread fill", unread_fill::finish(&tx))?;
         steps.step("commit", tx.commit())?;
         Ok(cleared)

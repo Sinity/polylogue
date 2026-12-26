@@ -1,4 +1,4 @@
-use super::super::run_line::{Delivery, request};
+use super::super::run_line::Delivery;
 use super::*;
 use polylogue_model::bundle::Record;
 use std::path::Path;
@@ -18,7 +18,7 @@ fn begin() -> serde_json::Value {
     })
 }
 
-fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, OutputError> {
+fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, Stop> {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(destination.parent().unwrap().to_owned()),
         "synthetic-machine".into(),
@@ -81,7 +81,7 @@ fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8,
     }
     write_read_stream(
         &startup.client,
-        &Delivery::words(&request(&parsed).unwrap(), &parsed),
+        &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
         output,
         |callback| crate::client::receive(&mut bytes.as_slice(), None, callback),
@@ -168,7 +168,7 @@ fn stream_line(
     root: &Path,
     words: &[&str],
     events: &[(&str, serde_json::Value)],
-) -> Result<u8, OutputError> {
+) -> Result<u8, Stop> {
     observe_stream_line(root, words, events, &mut Vec::new(), |_| {})
 }
 
@@ -178,7 +178,7 @@ fn observe_stream_line(
     events: &[(&str, serde_json::Value)],
     output: &mut Vec<u8>,
     mut after: impl FnMut(&str),
-) -> Result<u8, OutputError> {
+) -> Result<u8, Stop> {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(root.to_owned()),
         "synthetic-machine".into(),
@@ -196,7 +196,7 @@ fn observe_stream_line(
     }
     write_read_stream(
         &startup.client,
-        &Delivery::words(&request(&parsed).unwrap(), &parsed),
+        &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
         output,
         |callback| {
@@ -293,8 +293,8 @@ fn a_read_file_encodes_during_transfer_and_publishes_only_after_completion() {
         assert!(temporary().is_none());
         if let Some(failure) = failure {
             let error = match result {
-                Err(OutputError::Text(error)) => error,
-                Err(OutputError::Answer(answer)) => answer.failure().unwrap().message.clone(),
+                Err(Stop::Local(error)) => error,
+                Err(Stop::Refused(answer)) => answer.failure().unwrap().message.clone(),
                 Ok(6) => {
                     let event: serde_json::Value = serde_json::from_slice(
                         output
@@ -386,12 +386,8 @@ fn write_out_keeps_the_earlier_failure_status() {
 }
 
 #[test]
-fn write_out_installs_a_completed_read_while_file_counts_are_from_the_previous_run() {
+fn write_out_of_a_read_with_missing_work_is_degraded() {
     use polylogue_model::missing::{Missing, MissingKind};
-    let mut header = begin();
-    header["snapshot"]["missing"] =
-        serde_json::to_value([Missing::new(MissingKind::CountFromPreviousRun)]).unwrap();
-    assert_eq!(write_with_snapshot(header), 0);
     let mut header = begin();
     header["snapshot"]["missing"] =
         serde_json::to_value([Missing::counted(MissingKind::SearchText, 3, false)]).unwrap();
@@ -474,15 +470,15 @@ fn a_client_read_deadline_keeps_the_timeout_and_next_request() {
         ] {
             let (mut socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
             let until = std::time::Instant::now() + remaining;
-            let call = request(&parsed).unwrap();
+            let call = parsed.sent().unwrap();
             let result = write_read_stream(
                 &startup.client,
-                &Delivery::words(&call, &parsed),
+                &Delivery::words(&call, &parsed.request.arguments, &parsed),
                 &mut Default::default(),
                 &mut Vec::new(),
                 |callback| crate::client::receive(&mut socket, Some(until), callback),
             );
-            let Err(OutputError::Answer(answer)) = result else {
+            let Err(Stop::Refused(answer)) = result else {
                 panic!("a client deadline must return the read deadline reply");
             };
             let error = answer.failure().unwrap();

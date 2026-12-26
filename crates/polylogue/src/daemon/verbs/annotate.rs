@@ -728,14 +728,15 @@ fn written_step(
     {
         let reader = call.reader()?;
         for base in unrevised {
-            let root = RevisionReference {
-                root: base.root.clone(),
-                revision: None,
-            };
             let current = reader
-                .annotation_family_state(&root)?
-                .map(|family| family.heads.iter().map(ToString::to_string).collect())
-                .unwrap_or_default();
+                .annotation_family_heads(&base.root)?
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| {
+                    Reference::Annotation(RevisionReference::exact(base.root.clone(), id))
+                        .to_string()
+                })
+                .collect();
             stale.push(polylogue_model::user::StaleBase {
                 reference: Reference::Annotation(base.clone()).to_string(),
                 current,

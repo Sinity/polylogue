@@ -405,14 +405,15 @@ pub(crate) fn stream(
     let missing = call.daemon.missing(&reader)?;
     let footer = polylogue_reading::stream(&reader, call.daemon, &request, context, output)
         .map_err(|error| failure(error, &request, context.invocation().accepted_request()))?;
-    if footer.counts.is_empty()
-        && footer.coverage.is_empty()
-        && !polylogue_model::missing::degrades(&missing)
-    {
-        Ok(Answer::empty(footer))
-    } else {
-        Ok(crate::protocol::read(footer, &missing))
+    let empty = footer.counts.is_empty() && footer.coverage.is_empty();
+    let mut answer = crate::protocol::read(footer, &missing);
+    if empty {
+        answer.outcome = match answer.outcome {
+            command_surface::Outcome::Ok(footer) => command_surface::Outcome::Empty(footer),
+            outcome => outcome,
+        };
     }
+    Ok(answer)
 }
 
 fn reference_names(request: &ReadRequest) -> Vec<String> {

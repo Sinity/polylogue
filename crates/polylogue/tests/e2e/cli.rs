@@ -274,12 +274,21 @@ pub(super) fn wait_status(
 /// ([`polylogue_testkit::daemon::caught_up`]): the status once the daemon
 /// has caught up, after the change numbered `after` when one is given.
 fn caught_up_status(env: &crate::Fixture, after: Option<u64>) -> serde_json::Value {
-    let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, after)
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(
-        status["caught_up"], true,
-        "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
-    );
+    let until = Instant::now() + READY_DEADLINE;
+    let mut since = after;
+    let status = loop {
+        let status = polylogue_testkit::daemon::caught_up(command(env), READY_DEADLINE, since)
+            .unwrap_or_else(|error| panic!("{error}"));
+        // The wait also ends over lines written after it began.
+        if status["caught_up"] == true {
+            break status;
+        }
+        assert!(
+            Instant::now() < until,
+            "the daemon did not catch up within {READY_DEADLINE:?}: {status}"
+        );
+        since = status["changes"].as_u64();
+    };
     let changes = status["changes"].as_u64().unwrap();
     assert!(
         after.is_none_or(|after| changes > after),
@@ -504,7 +513,7 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
         s["last_report"]["inputs_seen"].as_u64() == Some(2)
     });
     assert_eq!(status["store"]["messages"], 2);
-    assert_eq!(status["store"]["parse_states"]["waiting"], 1);
+    assert_eq!(files_in(&status, "growing"), 1);
     assert_eq!(status["last_report"]["bytes_read"], 0, "{status}");
     for generation in 0..3 {
         // An irrelevant path under the watched tree wakes a real pass without
@@ -540,7 +549,18 @@ fn idle_passes_do_not_reread_complete_or_waiting_input_contents() {
                 .as_u64()
                 .is_some_and(|n| n > 0)
     });
-    assert_eq!(status["store"]["parse_states"]["done"], 2);
+    assert_eq!(files_in(&status, "read"), 2);
+}
+
+/// How many stored files `status` counts in `state`.
+fn files_in(status: &serde_json::Value, state: &str) -> u64 {
+    status["files"]["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|count| count["state"] == state)
+        .map(|count| count["count"].as_u64().unwrap())
+        .sum()
 }
 
 fn command(env: &crate::Fixture) -> Command {

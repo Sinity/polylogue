@@ -101,9 +101,6 @@ pub struct DatabaseReader {
 }
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReadReport {
-    /// Created only inside the consistent provider read. It records where the
-    /// bytes came from, never a resumable database revision or data_version.
-    pub snapshot: Option<crate::source_read::DatabaseSnapshotToken>,
     /// Rows written as changed since the last read.
     pub changed: u64,
     pub gone: u64,
@@ -592,9 +589,6 @@ fn read_rows(
         )?;
     }
     let mut done = ReadReport {
-        snapshot: Some(crate::source_read::DatabaseSnapshotToken {
-            nonce: uuid::Uuid::now_v7().to_string(),
-        }),
         replayed: catalog.replayed,
         ..Default::default()
     };

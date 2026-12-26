@@ -529,12 +529,14 @@ fn array_delivery_waits_for_the_previous_batchs_commit() {
         let path = path.clone();
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 1);
-            let captured =
-                StagedImport::stream(&e.archive, &mut fs::File::open(&path).unwrap()).unwrap();
+            let captured = e
+                .archive
+                .prepare_bytes(&mut fs::File::open(&path).unwrap())
+                .unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let mut report = ImportReport::default();
             let due = e
-                .import_pending(&path, origin, captured, None, &mut report)
+                .import_pending(&path, origin, captured, &mut report)
                 .unwrap()
                 .unwrap();
             ready_tx.send(()).unwrap();
@@ -680,10 +682,10 @@ fn pending_live_input_commits_before_bulk_array_delivery() {
     e.capture_line(&w, "live", "before", 1);
     let path = w.dir.path().join("conversations.json");
     let bytes = serde_json::to_vec(&[conversation("bulk", 1, &[("b", "bulk")])]).unwrap();
-    let captured = StagedImport::stream(&e.archive, bytes.as_slice()).unwrap();
+    let captured = e.archive.prepare_bytes(bytes.as_slice()).unwrap();
     let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
     let mut report = ImportReport::default();
-    e.import_pending(&path, origin, captured, None, &mut report)
+    e.import_pending(&path, origin, captured, &mut report)
         .unwrap()
         .unwrap();
     e.catch_up.walk_again();
@@ -746,11 +748,13 @@ fn a_live_append_during_bulk_array_processing_is_served_by_the_next_pass() {
         scope.spawn(move || {
             let (mut e, _lock) = engine(w, 8);
             e.run_until_idle().unwrap();
-            let captured =
-                StagedImport::stream(&e.archive, fs::File::open(&bulk).unwrap()).unwrap();
+            let captured = e
+                .archive
+                .prepare_bytes(fs::File::open(&bulk).unwrap())
+                .unwrap();
             let origin = polylogue_sources::origin::by_name("chatgpt").unwrap();
             let due = e
-                .import_pending(&bulk, origin, captured, None, &mut ImportReport::default())
+                .import_pending(&bulk, origin, captured, &mut ImportReport::default())
                 .unwrap()
                 .unwrap();
             let Some(polylogue_sources::Parse::Export(parser)) = (origin.open)(&bulk) else {
