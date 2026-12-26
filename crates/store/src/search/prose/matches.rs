@@ -245,15 +245,31 @@ pub(super) fn find(
     } else {
         None
     };
+    // A relaxed submission match must retain a word with letters when
+    // the question has one. Count those first, then let numbers add to
+    // those matches. Keep the written order for scoring.
+    let has_letters = |i: usize| {
+        phrases[i]
+            .words
+            .iter()
+            .any(|w| w.chars().any(char::is_alphabetic))
+    };
+    let (lettered, numeric): (Vec<_>, Vec<_>) = (0..phrases.len())
+        .filter(|_| minimum > 1)
+        .partition(|&i| has_letters(i));
     let mut matches = Vec::new();
     for (ordinal, (segment, held)) in segments.iter().zip(&mut held).enumerate() {
         let mut docs = match &expression {
             Some(_) if minimum > 1 => {
                 let mut counts = vec![0u32; segment.max_doc() as usize];
                 let mut found = Vec::new();
-                for list in held.iter() {
-                    for &(doc, _) in list {
+                for (at, &i) in lettered.iter().chain(&numeric).enumerate() {
+                    let requires_word = !lettered.is_empty() && at >= lettered.len();
+                    for &(doc, _) in &held[i] {
                         let count = &mut counts[doc as usize];
+                        if requires_word && *count == 0 {
+                            continue;
+                        }
                         *count += 1;
                         if *count as usize == minimum {
                             found.push(doc);

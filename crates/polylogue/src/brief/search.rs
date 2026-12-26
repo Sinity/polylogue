@@ -90,7 +90,16 @@ fn search_query(
                 ),
             ));
         }
+        let letters = words
+            .iter()
+            .filter(|w| w.chars().any(char::is_alphabetic))
+            .count();
         for left_out in 0..words.len() {
+            // Dropping the question's only word with letters can turn a
+            // date or decimal on its own into a reason to skip similarity.
+            if letters == 1 && words[left_out].chars().any(char::is_alphabetic) {
+                continue;
+            }
             let rest = || {
                 words
                     .iter()
