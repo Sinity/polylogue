@@ -162,8 +162,6 @@ pub(crate) struct Selection {
     /// The rows, resolved once before the first step; absent when the line
     /// does not resolve (a single read-only step streams as it reads).
     pub resolved: Option<Vec<Reference>>,
-    /// The query text when the selection is a query.
-    pub query: Option<String>,
     pub retained: Option<Box<polylogue_model::user::LineSelection>>,
 }
 
@@ -176,7 +174,32 @@ pub(crate) enum LineSubject {
     References(Vec<Reference>),
 }
 
+impl LineSubject {
+    pub fn query(&self) -> Option<&str> {
+        match self {
+            Self::Query(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn named_rows(&self) -> Option<&[Reference]> {
+        match self {
+            Self::Reference(reference) => Some(std::slice::from_ref(reference)),
+            Self::References(references) => Some(references),
+            Self::None | Self::Query(_) => None,
+        }
+    }
+}
+
 impl Selection {
+    /// Saving a query keeps the question even after its rows were resolved.
+    pub fn question(&self) -> Option<String> {
+        self.given
+            .query()
+            .map(str::to_owned)
+            .or_else(|| self.query_text())
+    }
+
     /// The query a delegated handler runs: the resolved rows, the named
     /// references, or the query, as one query (references joined with OR).
     pub fn query_text(&self) -> Option<String> {
@@ -193,15 +216,18 @@ impl Selection {
 
     /// The rows a step acts on one by one.
     pub fn references(&self) -> Result<&[Reference], Failure> {
-        match (&self.resolved, &self.given) {
-            (Some(resolved), _) => Ok(resolved),
-            (None, LineSubject::Reference(reference)) => Ok(std::slice::from_ref(reference)),
-            (None, LineSubject::References(references)) => Ok(references),
-            (None, LineSubject::None) => Err(Reason::StepNeedsRows {}.into()),
-            (None, LineSubject::Query(_)) => Err(Failure::internal(
-                "a step over a query's rows ran before the line resolved them",
-            )),
-        }
+        self.resolved
+            .as_deref()
+            .or_else(|| self.given.named_rows())
+            .ok_or_else(|| {
+                if self.given == LineSubject::None {
+                    Reason::StepNeedsRows {}.into()
+                } else {
+                    Failure::internal(
+                        "a step over a query's rows ran before the line resolved them",
+                    )
+                }
+            })
     }
 
     /// How many rows, when known.

@@ -397,18 +397,13 @@ struct Walk<'a, 'pool, 'read, 'emit> {
 
 impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
     fn group(&self, row: SelectionRow) -> Result<Group, Error> {
-        let scope = match &row.target {
-            Some(
-                target @ (ReadTarget::Session(_)
-                | ReadTarget::Message(_)
-                | ReadTarget::MessageRange { .. }
-                | ReadTarget::Block { .. }),
-            ) if self.rendering.request.delivery != ReadDelivery::Bundle
-                && self.rendering.options.view.takes_message_range() =>
-            {
-                session::scope(self.reader, &target.reference().to_string())?
-            }
-            _ => None,
+        let scope = if self.rendering.request.delivery != ReadDelivery::Bundle
+            && self.rendering.options.view.takes_message_range()
+            && let Some(target) = &row.target
+        {
+            session::reference_scope(self.reader, target.reference())?
+        } else {
+            None
         };
         Ok(Group {
             rows: vec![row],

@@ -32,10 +32,7 @@ fn prepare(
             .file_line_trace(path, commit, line)?
             .ok_or_else(|| Error::not_found(&request.target))?
     } else {
-        let item = Reference::parse(&request.target).map_err(|error| Reason::BadReference {
-            text: request.target.clone(),
-            problem: error.to_string(),
-        })?;
+        let item = request.reference()?;
         if !item.is_message_item() {
             return Err(Error::invalid_query(format!(
                 "trace reads a message, block, tool call, text span or file line, not {item}"

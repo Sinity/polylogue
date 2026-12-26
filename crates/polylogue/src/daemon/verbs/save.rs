@@ -45,10 +45,9 @@ impl Verb for Save {
             );
         }
         check(&step, selection)?;
-        let rows = selection
-            .query_text()
+        let mut query = selection
+            .question()
             .ok_or_else(|| Failure::bad_request("save needs rows"))?;
-        let mut query = selection.query.clone().unwrap_or_else(|| rows.clone());
         if let (Some(name), Some(retained), super::LineSubject::Query(selected)) =
             (&step.name, selection.retained.as_deref(), &selection.given)
             && (selected == name || selected.strip_prefix("query:") == Some(name.as_str()))
@@ -213,11 +212,7 @@ fn check(step: &SaveStep, selection: &Selection) -> Result<(), Failure> {
         )));
     }
     if step.watch && step.name.is_none() {
-        let query = selection
-            .query
-            .clone()
-            .or_else(|| selection.query_text())
-            .unwrap_or_else(|| "QUERY".into());
+        let query = selection.question().unwrap_or_else(|| "QUERY".into());
         let line =
             crate::print::shell_line(&[query, "save".into(), "NAME".into(), "--watch".into()]);
         return Err(Failure::bad_request(format!(

@@ -1,7 +1,6 @@
 //! Accepted object reads share the stored begin and outcome records and the output codecs.
 use super::ReadRequest;
 use super::*;
-use polylogue_model::Reason;
 use polylogue_model::{Reference, query_objects::*};
 
 pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> {
@@ -11,14 +10,7 @@ pub(super) fn target(request: &ReadRequest) -> Option<Result<Reference, Error>> 
         Reference::written_kind(target, |_| false),
         Some(Kind::Request | Kind::Run | Kind::Alternate)
     )
-    .then(|| {
-        Reference::parse(target).map_err(|error| {
-            Error::from(Reason::BadReference {
-                text: target.clone(),
-                problem: error.to_string(),
-            })
-        })
-    })
+    .then(|| request.reference())
 }
 
 pub(super) fn run_view(view: View, reference: &Reference) -> Result<(), ReadError> {

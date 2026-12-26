@@ -635,7 +635,7 @@ pub(super) fn runs(
     reader: &Reader<'_>,
     composed: &ComposedSession,
     options: &ReadOptions,
-    target: &str,
+    request: &crate::ReadRequest,
     selected: Option<&Source>,
 ) -> Result<Runs, Error> {
     if options.view != View::Context || composed.parts.iter().all(|part| part.start == part.end) {
@@ -672,7 +672,7 @@ pub(super) fn runs(
             }
         }
         let request = if let Some((part, message)) = &anchor {
-            let selected_part = match super::context_message(target) {
+            let selected_part = match super::context_message(request) {
                 Some(id) if &id != message && reader.canonical_message_id(&id)? == *message => {
                     Some(id)
                 }

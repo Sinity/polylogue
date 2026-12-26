@@ -89,7 +89,6 @@ impl Verb for Set {
         let selection = Selection {
             given: selection.given.clone(),
             resolved: Some(rows),
-            query: selection.query.clone(),
             retained: None,
         };
         each(set(&step)?, &selection, call)
@@ -371,7 +370,6 @@ impl Verb for Sheet {
             let handed_out = Selection {
                 given: LineSubject::References(chosen.clone()),
                 resolved: Some(chosen.clone()),
-                query: None,
                 retained: None,
             };
             let done = <read::Read as Verb>::run(material.clone(), &handed_out, call)?;

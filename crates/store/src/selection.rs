@@ -4,7 +4,7 @@ use crate::{ReadScopeToken, Reader, SqlValue, StoreError};
 use polylogue_model::query_objects::ResolvedDefinition;
 use polylogue_model::{DocumentId, MessageId, Reference, RevisionReference, SessionId};
 use polylogue_model::{query_objects::FixedReadPopulation, read::ReadTarget};
-use polylogue_query::catalog::{reference_unit, target_unit};
+use polylogue_query::catalog::reference_unit;
 pub use polylogue_query::plan::Plan;
 use polylogue_query::{
     Options, QueryError, Shape,
@@ -146,8 +146,11 @@ impl FixedSelection<'_> {
         }
     }
 
-    pub fn references(&self) -> Vec<Reference> {
-        self.targets.iter().map(ReadTarget::reference).collect()
+    pub fn population(&self) -> FixedReadPopulation {
+        FixedReadPopulation {
+            identity: self.query_id,
+            references: self.targets.iter().map(ReadTarget::reference).collect(),
+        }
     }
 
     pub fn query_id(&self) -> QueryId {
@@ -294,15 +297,23 @@ impl Reader<'_> {
     pub fn prepare_read<'read>(
         &'read self,
         text: &str,
+        named: Option<&Reference>,
         options: &Options,
     ) -> crate::Result<ReadInput<'read>> {
-        match Reference::parse(text) {
-            Ok(Reference::Run(_)) => {
+        // A named result already has a literal source and optional row
+        // offset. Leave a textual query's quoting and transforms intact.
+        if matches!(named, Some(Reference::Result { .. })) {
+            return self
+                .prepare_query_selection(text, options)
+                .map(|query| ReadInput::Query(Box::new(query)));
+        }
+        match named.cloned().or_else(|| Reference::parse(text).ok()) {
+            Some(Reference::Run(_)) => {
                 return self
                     .prepare_query_selection(text, options)
                     .map(|query| ReadInput::Query(Box::new(query)));
             }
-            Ok(reference) if reference_unit(&reference).is_some() => {
+            Some(reference) if reference_unit(&reference).is_some() => {
                 return self
                     .address(reference, &options.clock)
                     .map(ReadInput::Address);
@@ -331,15 +342,17 @@ impl Reader<'_> {
         let target = self.bind_direct_reference(reference)?;
         let reference = target.reference();
         let mut params = Vec::new();
-        let members = membership(target_unit(&target), &reference, &mut params)?;
+        let unit = reference_unit(&reference)
+            .ok_or_else(|| StoreError::internal("read target has no native unit"))?;
+        let members = membership(unit, &reference, &mut params)?;
         if let Some(members) = members
             && !self
                 .query(&format!("SELECT 1 FROM ({members}) LIMIT 1"), &params)?
                 .is_empty()
         {
             let single = std::slice::from_ref(&reference);
-            return self.fixed_selection(
-                single,
+            return self.bound_targets(
+                vec![target],
                 FixedReadPopulation::identity(single)?,
                 None,
                 clock,
@@ -360,9 +373,11 @@ impl Reader<'_> {
         options: &Options,
         accepted: Option<&polylogue_model::query_objects::RerunBinding>,
     ) -> Result<FixedSelection<'read>, StoreError> {
-        let (query_id, saved_definition) = match (references.is_empty(), accepted) {
-            (false, _) => (FixedReadPopulation::identity(references)?, None),
-            (true, Some(accepted)) => {
+        if !references.is_empty() {
+            return self.prepare_bound_population(references, &options.clock);
+        }
+        let (query_id, saved_definition) = match accepted {
+            Some(accepted) => {
                 let asked = polylogue_query::parse(&accepted.original_text).ok();
                 let definition = asked
                     .as_ref()
@@ -371,7 +386,7 @@ impl Reader<'_> {
                     .cloned();
                 (accepted.context.query, definition)
             }
-            (true, None) => {
+            None => {
                 let question = self.prepare_query_plan(text, options)?;
                 let definition = question.saved_source().and_then(|name| {
                     question
@@ -382,7 +397,7 @@ impl Reader<'_> {
                 (question.query_id(), definition.cloned())
             }
         };
-        self.fixed_selection(references, query_id, saved_definition, &options.clock)
+        self.bound_targets(Vec::new(), query_id, saved_definition, &options.clock)
     }
 
     /// The query the run `binding` ran, as it asked it, with the columns
@@ -406,25 +421,47 @@ impl Reader<'_> {
     pub fn prepare_bound_population<'read>(
         &'read self,
         references: &[Reference],
-        identity: QueryId,
         clock: &query_language::time::Clock,
     ) -> Result<FixedSelection<'read>, StoreError> {
-        self.fixed_selection(references, identity, None, clock)
+        let targets = references
+            .iter()
+            .cloned()
+            .map(|reference| self.bind_direct_reference(reference))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A continuation replays the concrete occurrences, even if a family
+        // has since advanced or the call ID has become ambiguous.
+        let canonical;
+        let occurrences = if references.iter().any(|reference| {
+            matches!(
+                reference,
+                Reference::ToolCall(..)
+                    | Reference::Annotation(RevisionReference { revision: None, .. })
+            )
+        }) {
+            canonical = targets
+                .iter()
+                .map(ReadTarget::reference)
+                .collect::<Vec<_>>();
+            &canonical[..]
+        } else {
+            references
+        };
+        self.bound_targets(
+            targets,
+            FixedReadPopulation::identity(occurrences)?,
+            None,
+            clock,
+        )
     }
 
-    fn fixed_selection<'read>(
+    fn bound_targets<'read>(
         &'read self,
-        references: &[Reference],
+        targets: Vec<ReadTarget>,
         query_id: QueryId,
         saved_definition: Option<ResolvedDefinition>,
         clock: &query_language::time::Clock,
     ) -> Result<FixedSelection<'read>, StoreError> {
         let scope = self.scope_token();
-        let targets = references
-            .iter()
-            .cloned()
-            .map(|reference| self.bind_direct_reference(reference))
-            .collect::<Result<_, _>>()?;
         scope.check()?;
         Ok(FixedSelection {
             reader: std::ptr::from_ref(self).cast::<()>() as usize,
@@ -437,10 +474,24 @@ impl Reader<'_> {
         })
     }
 
-    /// The one point where a selected reference becomes a read target: an
-    /// annotation family binds its current revision, other kinds are refused.
+    /// Bind an annotation family to its current revision and a tool call
+    /// to the same original block a tool_calls row selects.
     fn bind_direct_reference(&self, reference: Reference) -> Result<ReadTarget, StoreError> {
         let reference = match reference {
+            Reference::ToolCall(..) => {
+                let Some(polylogue_model::read::Source {
+                    message: Some(message),
+                    block: Some(n),
+                    ..
+                }) = self.reading_item(&reference)?
+                else {
+                    return Err(StoreError::selection(
+                        polylogue_model::Code::NotFound,
+                        "referenced tool call is unavailable",
+                    ));
+                };
+                return Ok(ReadTarget::Block { message, n });
+            }
             Reference::Annotation(revision) if revision.revision.is_none() => {
                 let row = self.annotation(&revision)?.ok_or_else(|| {
                     StoreError::selection(
@@ -556,7 +607,10 @@ impl Reader<'_> {
             conversation_session: None,
         };
         let prepared = match self.prepare_query_selection(
-            &reference_query(&ReadTarget::Session(session.clone())),
+            &format!(
+                "sessions where {}",
+                reference_atom(&ReadTarget::Session(session.clone()))
+            ),
             &options,
         ) {
             Ok(prepared) => prepared,
@@ -1382,14 +1436,6 @@ fn direct_reference(query: &polylogue_query::ast::Query) -> Result<Option<Refere
         Ok(None)
     }
 }
-fn reference_query(target: &ReadTarget) -> String {
-    format!(
-        "{} where {}",
-        target_unit(target).name(),
-        reference_atom(target)
-    )
-}
-
 fn identity_target(unit: Unit, values: &[Value]) -> Option<ReadTarget> {
     let text = |at: usize| values.get(at)?.as_str();
     match unit {
