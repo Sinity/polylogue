@@ -34,12 +34,10 @@ pub(crate) fn begin_composing(tx: &Connection) -> Result<()> {
     crate::meta_set(tx, UNREAD_FILL, COMPOSING)
 }
 
-/// Indexes no composing transaction reads.
-const READ_INDEXES: &[&str] = &[
+/// Build dense read indexes in key order after composition.
+const DEFERRED_INDEXES: &[&str] = &[
     "message_time",
-    "message_period",
     "event_time",
-    "event_period",
     "event_kind",
     "event_session_order",
     "tool_call_session",
@@ -52,6 +50,11 @@ const READ_INDEXES: &[&str] = &[
     "tool_call_script",
     "tool_call_time",
 ];
+
+/// Most times are instants. Keep the sparse period indexes during insertion
+/// to avoid scanning every message and event again for the few intervals.
+/// A fill resumed from an earlier build may still need either index.
+const PERIOD_INDEXES: &[&str] = &["message_period", "event_period"];
 
 /// The triggers that queue prose. A fill changes a message's facts several
 /// times, so its end queues each block once ([`crate::search::prose`]).
@@ -86,7 +89,7 @@ pub(crate) fn begin(index: &Connection) -> Result<()> {
     }
     let tx = crate::unit::Unit::begin(index)?;
     crate::meta_set(&tx, UNREAD_FILL, STORING)?;
-    for name in READ_INDEXES {
+    for name in DEFERRED_INDEXES {
         tx.execute_batch(&format!("DROP INDEX IF EXISTS main.{name}"))?;
     }
     for name in PROSE_TRIGGERS {
@@ -200,7 +203,7 @@ fn key_ranges(conn: &Connection, table: &str) -> Result<Vec<(i64, i64)>> {
 
 fn missing_indexes(index: &Connection) -> Result<Vec<&'static str>> {
     let mut missing = Vec::new();
-    for name in READ_INDEXES {
+    for name in DEFERRED_INDEXES.iter().chain(PERIOD_INDEXES) {
         if !index.exists(
             "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'index' AND name = ?1)",
             [name],
