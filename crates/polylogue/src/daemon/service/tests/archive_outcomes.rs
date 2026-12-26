@@ -372,3 +372,22 @@ fn an_import_says_whether_the_next_client_reads_its_rows() {
     );
     fault::clear();
 }
+
+#[test]
+fn listing_releases_the_reader_before_its_outcome_is_durable() {
+    let d = test_daemon::start("a recorded question");
+    d.wait_for(|_| true);
+    // Let the run start commit and hold the outcome at its sync.
+    fault::arm("write.archive_sync", "", Action::Hold, 1, 1);
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| listing(&d, "sessions"));
+        let release = fault::ReleaseOnDrop;
+        fault::wait_held();
+        d.assert_reads_released();
+        assert!(!request.is_finished());
+        drop(release);
+        let answer = test_answers::ok(request.join().unwrap());
+        assert_eq!(answer["reply"]["rows"].as_array().unwrap().len(), 1);
+    });
+    fault::clear();
+}

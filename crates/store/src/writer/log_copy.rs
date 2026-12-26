@@ -107,8 +107,15 @@ impl Drop for Done<'_> {
 }
 
 fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
+    let mut last_copy: Option<Instant> = None;
     while let Ok(wait_for_readers) = started.recv() {
         let wait = if wait_for_readers {
+            // A reader on the last frame allows a complete passive copy
+            // but prevents truncation. Pace retries here, off the writer,
+            // even when every passive copy completes immediately.
+            if let Some(at) = last_copy {
+                std::thread::sleep(RETRY.saturating_sub(at.elapsed()));
+            }
             crate::archive::LOG_RESTART_WAIT
         } else {
             Duration::ZERO
@@ -119,6 +126,7 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
             queue,
             copied: None,
         };
+        last_copy = Some(Instant::now());
         match copy(conn, wait) {
             Ok(copied) => done.copied = Some(copied),
             // A failed copy loses nothing: the log stays for the next one.
@@ -129,6 +137,8 @@ fn run(conn: &Connection, started: &Receiver<bool>, queue: &WriterQueue) {
         }
     }
 }
+
+const RETRY: Duration = Duration::from_millis(50);
 
 /// What one copy did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -178,19 +188,15 @@ pub(super) fn copy(conn: &Connection, wait: Duration) -> Result<Copied> {
         if !copied.busy || left.is_zero() {
             return Ok(copied);
         }
-        std::thread::sleep(left.min(Duration::from_millis(50)));
+        std::thread::sleep(left.min(RETRY));
     }
 }
 
-/// Truncates the wholly copied log of `conn`'s main database to nothing,
-/// waiting at most `wait` for readers still on it; whether it did. Nothing
-/// is left to copy. SQLite truncates once no reader reads frames of the
-/// log, and readers that begin meanwhile read the database file, which
-/// holds everything the log held, so only readers already reading when the
-/// copy ended are waited for. Called on the database's writing connection,
-/// which keeps its page cache across it.
-pub(super) fn truncate_copied(conn: &Connection, wait: Duration) -> Result<bool> {
-    crate::activity::statements::busy_timeout(conn, wait)?;
+/// Try once on the writing connection to preserve its page cache. A reader
+/// can still hold the last frame after a complete copy. Waiting inside
+/// TRUNCATE would stall live writes queued behind it.
+pub(super) fn truncate_copied(conn: &Connection) -> Result<bool> {
+    crate::activity::statements::busy_timeout(conn, Duration::ZERO)?;
     let busy = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
         row.get::<_, i64>(0)
     });

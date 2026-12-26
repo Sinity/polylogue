@@ -89,7 +89,9 @@ impl Snapshot {
         let store = reader.status().map_err(text);
         restart();
         let notices = crate::notices::recent(reader, now).map_err(text);
+        restart();
         let running = reader.running_candidates(now).map_err(text);
+        restart();
         let quota = polylogue_store::measure::quota::current_cached(
             reader,
             now,
@@ -123,8 +125,11 @@ impl Snapshot {
             .failed_chains(1)
             .map(|mut newest| newest.pop())
             .map_err(text);
+        restart();
         let side_files = reader.side_files().map_err(text);
+        restart();
         let origins = reader.origin_sessions().map_err(text);
+        restart();
         Self {
             scope,
             read_at: read_at.into(),

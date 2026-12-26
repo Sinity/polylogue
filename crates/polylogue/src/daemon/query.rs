@@ -369,7 +369,7 @@ fn prepare_internal<'read, 'pool>(
     ask: QueryRequest<'_>,
     preview_seed: Option<u64>,
 ) -> Result<PreparedQuery<'read, 'pool>, Failure> {
-    prepare_with(reader, ask, None, None, None, preview_seed, |page| {
+    prepare_with(reader, ask, None, None, &mut None, preview_seed, |page| {
         Ok(polylogue_reading::execution::InvocationResult {
             value: page,
             count: None,
@@ -386,7 +386,7 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
     ask: QueryRequest<'_>,
     call: &super::handler::Call<'daemon>,
     fixed: Option<&[polylogue_model::Reference]>,
-    waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
+    started: &mut Option<history::StartedQuery<'daemon>>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
     ) -> Result<polylogue_reading::execution::InvocationResult<T>, Failure>,
@@ -396,7 +396,7 @@ pub(super) fn listing<'read, 'pool, 'daemon, T>(
         ask,
         fixed.is_none().then_some(call),
         fixed,
-        waiting,
+        started,
         None,
         finish,
     )
@@ -407,7 +407,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     ask: QueryRequest<'_>,
     call: Option<&super::handler::Call<'daemon>>,
     fixed: Option<&[polylogue_model::Reference]>,
-    waiting: Option<&mut Option<history::StartedQuery<'daemon>>>,
+    started: &mut Option<history::StartedQuery<'daemon>>,
     preview_seed: Option<u64>,
     finish: impl FnOnce(
         PreparedQuery<'read, 'pool>,
@@ -422,23 +422,17 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
     // A waiting listing has shown nothing yet, so when the index was replaced
     // while it waited it starts again over the new index as a new run; only a
     // cursor holds a position that must not move (query.md, Refusals).
-    let mut waiting = waiting;
-    if let Some(started) = waiting.as_deref_mut()
-        && started.as_ref().is_some_and(|started| {
-            let binding = started
-                .run()
-                .binding
-                .original()
-                .expect("a listing begins an original run");
-            !page::read_positions_unchanged(&binding.replay.context, &position, index_file)
-        })
-    {
+    if started.as_ref().is_some_and(|started| {
+        let binding = started
+            .run()
+            .binding
+            .original()
+            .expect("a listing begins an original run");
+        !page::read_positions_unchanged(&binding.replay.context, &position, index_file)
+    }) {
         *started = None;
     }
-    let waiting_run = waiting
-        .as_deref()
-        .and_then(Option::as_ref)
-        .map(history::StartedQuery::run);
+    let waiting_run = started.as_ref().map(history::StartedQuery::run);
     let authenticated = ask
         .cursor
         .map(|cursor| {
@@ -677,12 +671,7 @@ fn prepare_with<'read, 'pool, 'daemon, T>(
         })
     };
     if let Some(history) = history {
-        let started = history.start()?;
-        if let Some(waiting) = waiting {
-            *waiting = Some(started);
-        } else {
-            return started.finish(execute());
-        }
+        *started = Some(history.start()?);
     }
     execute()
 }
