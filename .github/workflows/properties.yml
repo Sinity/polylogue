@@ -41,11 +41,32 @@ jobs:
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
           nix develop --no-update-lock-file --command cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
-          nix develop --no-update-lock-file --command cargo xtask test -p polylogue -E 'test(read_step_round_trips_every_option)'
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue --lib -E 'test(read_step_round_trips_every_option)'
+
+  # All ten runners need the same store library tests. Build them in the
+  # pinned shell once, independently of the packages and features in explore.
+  build-worlds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust
+      - name: Archive the store tests
+        run: >-
+          nix develop --no-update-lock-file --command cargo nextest archive
+          --locked -p polylogue-store --lib --archive-file worlds.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: worlds
+          path: worlds.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
   # Each of the ten parts takes every core of a hosted runner for about ten
   # minutes, so they run as parallel jobs rather than one after another.
   worlds:
+    needs: build-worlds
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -55,10 +76,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/rust
+      - uses: actions/download-artifact@v4
+        with:
+          name: worlds
       - name: Two thousand generated arrival-order worlds
         env:
           PART: ${{ matrix.part }}
         run: |
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
-          nix develop --no-update-lock-file --command cargo xtask test -p polylogue-store --lib --run-ignored only -E "test(twenty_thousand_generated_worlds::$PART)"
+          # Keep the executable off the test data tmpfs, which can be noexec.
+          nix develop --no-update-lock-file --command cargo nextest run \
+            --archive-file worlds.tar.zst --workspace-remap "$PWD" --extract-to "$RUNNER_TEMP/worlds" \
+            --no-tests=fail --run-ignored only -E "test(twenty_thousand_generated_worlds::$PART)"
