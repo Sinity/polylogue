@@ -316,8 +316,10 @@ pub(super) fn report(
                     (ActOutcome::Cancelled, None)
                 }
                 Some(why) => {
+                    let note = (why == NotSentReason::SessionUnsettled && act == Act::Message && prepared.channel.is_none())
+                        .then(|| "Live state is incomplete. No eligible inbox, hosted connection or current hook was confirmed. Nothing was resumed.".to_owned());
                     reason = Some(why);
-                    (ActOutcome::NotSent, None)
+                    (ActOutcome::NotSent, note)
                 }
                 // Recorded before reasons were typed, with text that names
                 // none exactly.

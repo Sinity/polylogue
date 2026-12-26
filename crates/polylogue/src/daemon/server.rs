@@ -343,24 +343,13 @@ fn request_caller(
             "the calling process could not be inspected ({error}), so its request cannot be attributed"
         ))
     })?;
-    let root_of = |session: &polylogue_model::SessionId| {
-        let now = daemon.clock.now_ms();
-        daemon
-            .reads
-            .reader()
-            .ok()?
-            .live_state(&session.to_string(), now)
-            .ok()??
-            .facts
-            .root
-    };
     let checks = crate::wake::Checks {
         calling_process: Some(pid),
         registry: &daemon.acts.claude_sessions(),
         host: &daemon.acts.inbox_host(),
-        root_of: &root_of,
+        calls: &daemon.callers,
     };
-    let mut caller = Caller::from_peer(&daemon.callers, &checks, &evidence, via, stop);
+    let mut caller = Caller::from_peer(&checks, &evidence, via, stop);
     caller.cwd = cwd;
     Ok(caller)
 }

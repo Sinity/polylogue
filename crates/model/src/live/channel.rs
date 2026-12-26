@@ -448,6 +448,8 @@ stored_names! {
         /// The harness itself says so now: a Claude Code process that names its
         /// messaging socket, or a Codex thread its app-server has loaded.
         LiveRecord => "live_record",
+        /// An identified harness process recorded this session on its hook spool.
+        Hook => "hook",
         /// Polylogue hosts it.
         Hosted => "hosted",
         /// Its settled live state says it runs.
@@ -467,7 +469,7 @@ stored_names! {
 impl Running {
     /// What settled live state alone says.
     pub fn by_settled(state: LiveState) -> Self {
-        if state.running() {
+        if state.may_be_running() {
             Self::Archive
         } else {
             Self::Stopped
@@ -640,6 +642,7 @@ pub fn channel(act: SessionAct, state: LiveState, probe: &Probe) -> Result<Chann
             let how = match probe.running {
                 Running::Stopped => return resume(),
                 Running::Unsettled => return unsettled(),
+                Running::Hook => "running by its current hook process",
                 Running::LiveRecord => "running by its harness's own record",
                 Running::Hosted => "hosted here",
                 Running::Archive | Running::Absent => state.as_str(),
