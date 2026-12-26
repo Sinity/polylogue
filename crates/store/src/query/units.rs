@@ -305,35 +305,31 @@ fn messages_hits(a: &Aliases, h: &Hits<'_>) -> Option<HitRelation> {
             ..
         } = h.blocks(false);
         let found = format!("{}_messages", h.cte);
-        let sources = format!("{found}_sources");
-        let best = crate::search::best_source(&found, "hit_message");
-        let rows = format!(
-            "{found} AS MATERIALIZED (\
-              SELECT {message} AS hit_message,{block} AS block,{at} AS at,{message} AS message,h.rank \
-              {eligible})"
-        );
-        ctes.extend([rows, format!("{sources} AS MATERIALIZED ({best})")]);
+        // All blocks of a message share its timestamp and stable ID.
+        // Only score and block can break a tie within this partition.
+        ctes.push(format!(
+            "{found} AS MATERIALIZED (SELECT hit_message,block,at,rank FROM (\
+             SELECT {message} AS hit_message,{block} AS block,{at} AS at,h.rank,\
+             row_number() OVER(PARTITION BY {message} ORDER BY h.rank,{block}) AS choice \
+             {eligible}) WHERE choice=1)"
+        ));
         return Some(HitRelation {
-            // Membership reads candidates directly. Only ranked answers read
-            // the chosen statement window; SQLite can omit it from counts and set stages.
+            // Counts and set stages need membership alone.
             ctes,
             matching: Some(format!(
                 "{found} AS (SELECT {message} AS hit_message {eligible})"
             )),
             condition: format!("{}.pk IN (SELECT hit_message FROM {found})", a.m),
             rank: Some(format!(
-                "(SELECT rank FROM {sources} h WHERE h.hit_message={}.pk)",
+                "(SELECT rank FROM {found} h WHERE h.hit_message={}.pk)",
                 a.m
             )),
             source: Some(HitSource {
                 block: format!(
-                    "(SELECT block FROM {sources} h WHERE h.hit_message={}.pk)",
+                    "(SELECT block FROM {found} h WHERE h.hit_message={}.pk)",
                     a.m
                 ),
-                at: format!(
-                    "(SELECT at FROM {sources} h WHERE h.hit_message={}.pk)",
-                    a.m
-                ),
+                at: format!("(SELECT at FROM {found} h WHERE h.hit_message={}.pk)", a.m),
             }),
         });
     }

@@ -36,6 +36,7 @@ pub(crate) struct ShownEntries<'r, 'c> {
     profile: ShowProfile,
     spans: Vec<Span>,
     total: u64,
+    physical: Vec<usize>,
 }
 
 /// Rows read per window at first; later windows of one page read more.
@@ -54,6 +55,7 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             profile,
             spans: Vec::new(),
             total: 0,
+            physical: Vec::new(),
         };
         for &(part, start, end) in &runs.spans {
             if start >= end {
@@ -77,6 +79,13 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
                 before: out.total,
             });
             out.total += shown;
+        }
+        // A summary precedes the messages it kept, even though it was
+        // recorded after them. Only cursor lookup uses transcript order.
+        if !out.spans.is_sorted_by_key(|s| (s.part, s.start)) {
+            out.physical = (0..out.spans.len()).collect();
+            out.physical
+                .sort_unstable_by_key(|&i| (out.spans[i].part, out.spans[i].start));
         }
         Ok(out)
     }
@@ -122,10 +131,32 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
 
     /// The first span that holds a place or comes after it.
     fn span_at(&self, part: usize, seq: usize) -> Option<usize> {
+        if !self.physical.is_empty() {
+            let at = self
+                .physical
+                .partition_point(|&i| (self.spans[i].part, self.spans[i].end) <= (part, seq));
+            return self.physical.get(at).copied();
+        }
         let at = self
             .spans
             .partition_point(|span| (span.part, span.end) <= (part, seq));
         (at < self.spans.len()).then_some(at)
+    }
+
+    /// A cursor just past a span follows presentation order. The next
+    /// physical line may already have appeared before a kept message.
+    pub(super) fn past(&self, place: (usize, usize)) -> (usize, usize) {
+        let (part, seq) = place;
+        if let Some(i) = self.span_at(part, seq)
+            && self.spans[i].part == part
+            && self.spans[i].end == seq + 1
+        {
+            return self
+                .spans
+                .get(i + 1)
+                .map_or((usize::MAX, usize::MAX), |s| (s.part, s.start));
+        }
+        (part, seq + 1)
     }
 
     /// Shown entries from a place on, in order, while `more` accepts them.
@@ -138,10 +169,10 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
             return Ok(());
         };
         let mut window = FIRST_WINDOW;
-        for span in &self.spans[first..] {
+        for (n, span) in self.spans[first..].iter().enumerate() {
             let index = &self.composed.indexes[span.part];
             let profile = self.part_profile(span.part);
-            let mut seq = if span.part == from.0 {
+            let mut seq = if n == 0 && span.part == from.0 {
                 from.1.max(span.start)
             } else {
                 span.start
@@ -174,18 +205,17 @@ impl<'r, 'c> ShownEntries<'r, 'c> {
         before: (usize, usize),
         mut more: impl FnMut(&PageEntry) -> Result<bool, Error>,
     ) -> Result<(), Error> {
-        let last = match self.span_at(before.0, before.1) {
-            Some(at) => at + 1,
-            None => self.spans.len(),
-        };
+        let at = self.span_at(before.0, before.1);
+        let last = at.map_or(self.spans.len(), |i| i + 1);
         let mut window = FIRST_WINDOW;
-        for span in self.spans[..last].iter().rev() {
+        for (i, span) in self.spans[..last].iter().enumerate().rev() {
             let index = &self.composed.indexes[span.part];
             let profile = self.part_profile(span.part);
-            let mut end = if span.part == before.0 {
+            let mut end = if at == Some(i) {
+                if span.part != before.0 {
+                    continue;
+                }
                 before.1.min(span.end)
-            } else if (span.part, span.start) >= before {
-                continue;
             } else {
                 span.end
             };

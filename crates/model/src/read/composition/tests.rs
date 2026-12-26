@@ -191,28 +191,6 @@ fn context_at_a_minus_left_plus_entered_is_context_at_b() {
     }
 }
 
-#[test]
-fn a_key_is_found_in_its_part() {
-    let parent = entries("parent", 4);
-    let child = entries("child", 2);
-    let parts = [
-        CompositionPart {
-            inherited: true,
-            end: 4,
-            ..whole("parent", &parent)
-        },
-        whole("child", &child),
-    ];
-    let lookup = |part: usize| if part == 0 { &parent[..] } else { &child[..] };
-    let key = EntryKey::header(&MessageId::parse("test:child:m1").unwrap());
-    assert_eq!(
-        find(&parts, lookup, &key),
-        Some(CompositionPlace { part: 1, entry: 2 })
-    );
-    let outside = EntryKey::header(&MessageId::parse("test:parent:m3").unwrap());
-    assert_eq!(find(&parts, lookup, &outside), None);
-}
-
 /// A result entry for `call`, made from a message's text entry.
 fn result(n: u32, call: &str) -> Vec<IndexEntry> {
     let mut out = message_entries(

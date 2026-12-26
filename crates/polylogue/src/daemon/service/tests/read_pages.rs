@@ -1277,3 +1277,76 @@ fn session_ranges_use_message_time_and_compaction_boundaries() {
     );
     assert_eq!(read_text(&latest.finish()), "alphabetagamma");
 }
+
+#[test]
+fn context_pages_visit_kept_messages_after_the_summary_without_decoding_evicted_history() {
+    let d = test_daemon::start("placeholder");
+    let path = d.home.join(".claude/projects/-p/compact.jsonl");
+    let user = |id: &str| polylogue_testkit::claude_user(id, "compact", id);
+    let mut source: String = (0..600).map(|i| user(&format!("old{i}"))).collect();
+    source.push_str(&user("kept"));
+    source.push_str(&format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type":"system","subtype":"compact_boundary","uuid":"boundary","sessionId":"compact",
+            "timestamp":"2026-03-01T10:00:00Z","logicalParentUuid":"kept",
+            "compactMetadata":{"trigger":"auto","preTokens":182000,
+                "preservedSegment":{"headUuid":"kept","tailUuid":"kept","anchorUuid":"summary"}}
+        }),
+        serde_json::json!({
+            "type":"user","uuid":"summary","parentUuid":"boundary","sessionId":"compact",
+            "timestamp":"2026-03-01T10:00:00Z","isCompactSummary":true,
+            "message":{"role":"user","content":"summary"}
+        })
+    ));
+    let mut expected = vec!["summary".to_owned(), "kept".to_owned()];
+    for i in 0..20 {
+        let id = format!("new{i}");
+        source.push_str(&user(&id));
+        expected.push(id);
+    }
+    std::fs::write(path, source).unwrap();
+    d.wait_for(|status| status["store"]["messages"] == 623);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let before = polylogue_store::items::entries_decoded();
+        let result = if cursor.is_none() {
+            let mut ask = polylogue_reading::ReadRequest::new(
+                "session:claude-code:compact",
+                ReadOptions {
+                    view: View::Context,
+                    show: vec!["harness:full".into()],
+                    ..Default::default()
+                },
+            );
+            ask.budget = polylogue_model::read::ReadBudget::Tokens(70);
+            crate::test_answers::read(crate::test_daemon::read_call(ask).answer(&d.daemon))
+        } else {
+            page(
+                &d.daemon,
+                "session:claude-code:compact",
+                false,
+                View::Context,
+                70,
+                cursor.as_ref(),
+            )
+        };
+        let visited = polylogue_store::items::entries_decoded() - before;
+        assert!(visited < 400, "decoded {visited} entries on page {pages}");
+        for item in &result.document.items {
+            if let ItemKind::Text { text } = &item.kind {
+                seen.push(text.clone())
+            }
+        }
+        pages += 1;
+        cursor = next(&result);
+        if cursor.is_none() {
+            break;
+        }
+        assert!(pages < 100);
+    }
+    assert!(pages > 1);
+    assert_eq!(seen, expected);
+}
