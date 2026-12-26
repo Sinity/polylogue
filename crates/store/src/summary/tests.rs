@@ -241,6 +241,31 @@ fn write_plain_checkpoints(conn: &rusqlite::Connection, edit: impl Fn(&mut Json)
 }
 
 #[test]
+fn reopening_replaces_work_spans_that_lacked_the_message_id() {
+    let mut w = WriterArchive::new();
+    w.write("a", bash("a", 1, 1_000, "cd /w/api && make", true, "ok"));
+    let spans = "SELECT hex(from_order) AS start, places, basis FROM work_span";
+    let fresh = w.rows(spans);
+    w.writer.stop();
+    let index =
+        crate::archive::open_write(&w.archive.index_db(), crate::archive::cache::SETUP).unwrap();
+    age_ordered_rule(&index, "work", 1);
+    assert_eq!(
+        index.execute(
+            "UPDATE work_span SET from_order = (SELECT session_order FROM message WHERE written_by='model')",
+            [],
+        ).unwrap(),
+        1
+    );
+    drop(index);
+
+    w.restart();
+    w.writer.summarize().unwrap();
+    assert_eq!(w.rows(spans), fresh);
+    assert_eq!(w.writer.summarize().unwrap(), 0);
+}
+
+#[test]
 fn an_old_settled_message_count_uses_the_rows_until_it_is_recomputed() {
     let mut w = WriterArchive::new();
     w.write("a", prose("a", 1, 1_000, "A prompt"));
