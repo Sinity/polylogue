@@ -1177,6 +1177,14 @@ fn context_removals_are_one_line_per_unit_and_the_budget_bounds_the_page() {
     assert!(bytes < 8_000, "a 300-token page holds {bytes} bytes");
 }
 
+fn measured_read() -> polylogue_store::read::limit::ReadLimit {
+    polylogue_store::read::limit::ReadLimit::new(
+        std::time::Duration::from_secs(60),
+        Default::default(),
+    )
+    .with_statement_costs()
+}
+
 /// A session `id` of one prompt and `calls` tool calls, each with its result.
 fn session_with_calls(dir: &std::path::Path, id: &str, calls: usize) {
     let mut lines = user(&format!("{id}-u"), id, "2026-03-01T10:00:00Z", "run them");
@@ -1218,10 +1226,7 @@ fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
         2,
     );
     let steps = |prefix: &str| {
-        let limit = polylogue_store::read::limit::ReadLimit::new(
-            std::time::Duration::from_secs(60),
-            Default::default(),
-        );
+        let limit = measured_read();
         let page = crate::test_answers::read(
             crate::test_daemon::Call::new(
                 "rows",
@@ -1236,7 +1241,7 @@ fn a_page_of_a_queried_session_costs_the_same_at_any_depth() {
             .iter()
             .filter(|item| matches!(item.kind, ItemKind::Call { .. }))
             .count();
-        (limit.sqlite_steps(), calls)
+        (limit.statement_steps(), calls)
     };
     let (short, short_calls) = steps(&SHORT[..8]);
     let (long, long_calls) = steps(&LONG[..8]);
@@ -1323,16 +1328,9 @@ fn a_session_page_header_costs_the_same_at_any_length() {
             .map(|figure| figure.name.clone())
             .collect()
     };
-    let with_deadline = || {
-        polylogue_store::read::limit::ReadLimit::new(
-            std::time::Duration::from_secs(60),
-            Default::default(),
-        )
-    };
-
-    let short_limit = with_deadline();
+    let short_limit = measured_read();
     let short = read(SHORT, &short_limit);
-    let long_limit = with_deadline();
+    let long_limit = measured_read();
     let long = read(LONG, &long_limit);
     assert_eq!(deferred(&short), Vec::<String>::new());
     assert_eq!(
@@ -1373,20 +1371,21 @@ fn a_session_page_header_costs_the_same_at_any_length() {
     );
     // The deferred figure spends its allowance, whatever the session's
     // length.
-    let (short_steps, long_steps) = (short_limit.sqlite_steps(), long_limit.sqlite_steps());
+    let (short_steps, long_steps) = (short_limit.statement_steps(), long_limit.statement_steps());
     assert!(
         long_steps < 2 * short_steps + polylogue_reading::FIGURE_STEPS,
         "the first page of 8,001 messages took {long_steps} SQLite steps, of 81 took {short_steps}"
     );
 
-    let lifted = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+    let lifted = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+        .with_statement_costs();
     let whole = read(LONG, &lifted);
     assert_eq!(figure(&long, "cost"), figure(&whole, "cost"));
     assert_eq!(deferred(&whole), Vec::<String>::new());
     assert!(
-        lifted.sqlite_steps() > long_steps,
+        lifted.statement_steps() > long_steps,
         "computing every figure took {} SQLite steps, the bounded page {long_steps}",
-        lifted.sqlite_steps()
+        lifted.statement_steps()
     );
     assert_eq!(
         figure(&whole, "cost_complete").value.value(),
@@ -1415,10 +1414,7 @@ fn a_card_view_costs_the_same_at_any_length() {
         // A query's reading has no session header, whose figures have their
         // own allowance.
         let steps = |id: &str| {
-            let limit = polylogue_store::read::limit::ReadLimit::new(
-                std::time::Duration::from_secs(60),
-                Default::default(),
-            );
+            let limit = measured_read();
             let page = crate::test_answers::read(
                 crate::test_daemon::Call::new(
                     "rows",
@@ -1434,13 +1430,17 @@ fn a_card_view_costs_the_same_at_any_length() {
                 .filter(|item| matches!(item.kind, ItemKind::Card { .. }))
                 .count();
             assert_eq!((page.document.items.len(), cards), (1, 1), "{view} of {id}");
-            limit.sqlite_steps()
+            limit.statement_steps()
         };
-        let (short, long) = (steps(SHORT), steps(LONG));
-        assert!(
-            long < short * 2,
-            "the {view} of 8,001 messages took {long} SQLite steps, of 81 took {short}"
-        );
+        // Also compare the reused statements in the opposite order.
+        for (first, second) in [(SHORT, LONG), (LONG, SHORT)] {
+            let (a, b) = (steps(first), steps(second));
+            let (short, long) = if first == SHORT { (a, b) } else { (b, a) };
+            assert!(
+                long < short * 2,
+                "the {view} of 8,001 messages took {long} SQLite steps, of 81 took {short}"
+            );
+        }
     }
 }
 
@@ -1461,14 +1461,11 @@ fn a_few_rows_cost_what_they_show() {
         2,
     );
     let steps = |arguments: serde_json::Value| {
-        let limit = polylogue_store::read::limit::ReadLimit::new(
-            std::time::Duration::from_secs(60),
-            Default::default(),
-        );
+        let limit = measured_read();
         let answer = crate::test_daemon::Call::new("rows", arguments)
             .within(&limit)
             .answer(&d.daemon);
-        (limit.sqlite_steps(), crate::test_answers::ok(answer))
+        (limit.statement_steps(), crate::test_answers::ok(answer))
     };
     let mut costs = Vec::new();
     for id in [SHORT, LONG] {
@@ -1677,10 +1674,7 @@ fn a_further_row_of_a_session_costs_the_same_in_any_session() {
         2,
     );
     let read = |id: &str, budget: u64| {
-        let limit = polylogue_store::read::limit::ReadLimit::new(
-            std::time::Duration::from_secs(60),
-            Default::default(),
-        );
+        let limit = measured_read();
         let page = crate::test_answers::read(
             crate::test_daemon::Call::new(
                 "rows",
@@ -1696,7 +1690,7 @@ fn a_further_row_of_a_session_costs_the_same_in_any_session() {
             .iter()
             .filter(|item| matches!(item.kind, ItemKind::MessageHeader { .. }))
             .count() as u64;
-        (rows, limit.sqlite_steps())
+        (rows, limit.statement_steps())
     };
     let further = sessions.map(|(id, ..)| {
         let ((few, before), (many, after)) = (read(id, 100), read(id, 6_000));
