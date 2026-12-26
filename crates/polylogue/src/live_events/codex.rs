@@ -305,6 +305,59 @@ impl CodexConnection {
         self.call_before(method, params, None)
     }
 
+    /// Never attribute a status to the requested thread on the strength
+    /// of the request alone.
+    fn thread_status(&mut self, thread: &str) -> std::io::Result<Value> {
+        let read = self.call(
+            "thread/read",
+            json!({"threadId": thread, "includeTurns": false}),
+        )?;
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Codex did not identify the requested thread and its status",
+            )
+        };
+        if read.pointer("/thread/id").and_then(Value::as_str) != Some(thread) {
+            return Err(invalid());
+        }
+        read.pointer("/thread/status")
+            .filter(|status| status.str("type").is_some())
+            .cloned()
+            .ok_or_else(invalid)
+    }
+
+    /// Subscribe to a thread the server still holds. A stored host record
+    /// or an earlier probe alone cannot authorize loading a stopped thread.
+    pub(crate) fn subscribe_loaded(&mut self, thread: &str) -> std::io::Result<Value> {
+        if self.loaded_thread(thread)?.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the Codex thread is no longer loaded",
+            ));
+        }
+        let resumed = self.call("thread/resume", json!({"threadId": thread}))?;
+        if resumed.pointer("/thread/id").and_then(Value::as_str) != Some(thread) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Codex subscribed to a different thread",
+            ));
+        }
+        Ok(resumed)
+    }
+
+    /// Whether a loaded thread is idle. Only an explicit notLoaded is absence.
+    pub(crate) fn loaded_thread(&mut self, thread: &str) -> std::io::Result<Option<bool>> {
+        match self.thread_status(thread)?.str("type") {
+            Some("active") => Ok(Some(false)),
+            Some("idle") => Ok(Some(true)),
+            Some("notLoaded") => Ok(None),
+            _ => Err(std::io::Error::other(
+                "Codex did not confirm a loaded thread",
+            )),
+        }
+    }
+
     pub(crate) fn call_before(
         &mut self,
         method: &str,
@@ -550,16 +603,24 @@ impl CodexStatus {
                 return Ok(None);
             }
             let page = connection.call("thread/loaded/list", json!({"cursor": cursor}))?;
-            threads.extend(
-                page.array("data")
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
+            let invalid = || {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "incomplete Codex loaded thread list",
+                )
+            };
+            for id in page.array("data").ok_or_else(invalid)? {
+                threads.push(
+                    id.as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                );
+            }
             match page.get("nextCursor") {
-                Some(next) if next.is_string() => cursor = next.clone(),
-                _ => break,
+                Some(next) if next.is_string() && next != &cursor => cursor = next.clone(),
+                Some(Value::Null) | None => break,
+                _ => return Err(invalid()),
             }
         }
         let mut out = BTreeMap::new();
@@ -567,13 +628,8 @@ impl CodexStatus {
             if stopped() {
                 return Ok(None);
             }
-            let read = connection.call(
-                "thread/read",
-                json!({"threadId": thread, "includeTurns": false}),
-            )?;
-            if let Some(status) = read.pointer("/thread/status") {
-                out.insert(thread, status.clone());
-            }
+            let status = connection.thread_status(&thread)?;
+            out.insert(thread, status);
         }
         // Status changes announced meanwhile are already in the reads.
         connection.take_pending();

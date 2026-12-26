@@ -9,6 +9,9 @@ fn codex_reattachment_identifies_only_the_threads_user_deliveries() {
         if request["method"] == "initialize" {
             return json!({});
         }
+        if request["method"] == "thread/read" {
+            return json!({"thread":{"id":"t1","status":{"type":"active"}}});
+        }
         assert_eq!(request["method"], "thread/resume");
         assert_eq!(request["params"]["threadId"], "t1");
         json!({"thread":{"id":"t1","turns":[
@@ -361,6 +364,7 @@ fn an_answer_after_a_reconnect_goes_only_to_the_request_it_names() {
         ],
         |message| match message["method"].as_str() {
             Some("thread/start") => json!({"thread": {"id": "t1"}}),
+            Some("thread/read") => json!({"thread":{"id":"t1","status":{"type":"active"}}}),
             Some("thread/resume") => json!({"thread": {"id": "t1", "turns": []}}),
             _ => json!({}),
         },
@@ -420,6 +424,7 @@ fn a_reconnect_between_showing_and_answering_answers_nothing_else() {
         ],
         |message| match message["method"].as_str() {
             Some("thread/start") => json!({"thread": {"id": "t1"}}),
+            Some("thread/read") => json!({"thread":{"id":"t1","status":{"type":"active"}}}),
             Some("thread/resume") => json!({"thread": {"id": "t1", "turns": []}}),
             _ => json!({}),
         },
@@ -498,4 +503,33 @@ fn a_persistent_failure_is_counted_each_time_and_warned_once() {
             ("delivery write".to_owned(), "the writer stopped".to_owned()),
         ]
     );
+}
+
+#[test]
+fn a_host_record_never_loads_a_stopped_or_unidentified_thread() {
+    use crate::live_events::fake_codex::FakeCodex;
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("app.sock");
+    let (sent, methods) = crossbeam_channel::unbounded();
+    let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
+        let method = request["method"].as_str().unwrap();
+        sent.send(method.to_owned()).unwrap();
+        match method {
+            "thread/read" => match request["params"]["threadId"].as_str().unwrap() {
+                "stopped" => json!({"thread":{"id":"stopped","status":{"type":"notLoaded"}}}),
+                "wrong" => json!({"thread":{"id":"different","status":{"type":"active"}}}),
+                _ => json!({"thread":{"id":"loaded","status":{"type":"idle"}}}),
+            },
+            "thread/resume" => json!({"thread":{"id":"different","turns":[]}}),
+            _ => json!({}),
+        }
+    });
+    for thread in ["stopped", "wrong", "loaded"] {
+        assert!(HostedCodex::reattach(&socket, thread).is_err());
+        let mut expected = vec!["initialize", "thread/read"];
+        if thread == "loaded" {
+            expected.push("thread/resume");
+        }
+        assert_eq!(methods.try_iter().collect::<Vec<_>>(), expected);
+    }
 }

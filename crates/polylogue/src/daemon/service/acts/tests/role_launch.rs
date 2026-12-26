@@ -21,6 +21,10 @@ fn a_send_during_a_role_launch_reaches_that_launch_instead_of_starting_another()
         let threads = Arc::clone(&threads);
         FakeCodex::start(&socket, Vec::new(), move |request| {
             match request["method"].as_str() {
+                Some("thread/loaded/list") => return json!({"data":[],"nextCursor":null}),
+                Some("thread/read") => {
+                    return json!({"thread":{"id":request["params"]["threadId"], "status":{"type":"notLoaded"}}});
+                }
                 Some("thread/start") => {
                     let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     return json!({"thread": {"id": format!("t{n}")}});

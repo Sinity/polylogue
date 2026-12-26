@@ -5,8 +5,8 @@ use super::spool::{self, ProcessKey};
 use command_surface::{
     AgentSession, Author, Authorship, CallerEvidence, Harness, HookIdentity, Via,
 };
-use polylogue_model::LockExt as _;
 use polylogue_model::live::channel::HookRole;
+use polylogue_model::{LockExt as _, SessionId};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -62,6 +62,22 @@ impl OpenCall {
 struct Cursor {
     facts: Option<polylogue_store::FileFacts>,
     offset: u64,
+    /// Only primary, lifetime-bound events can establish a mailbox.
+    current: Option<CurrentSession>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HookPresence {
+    Main,
+    Subagent,
+    Absent,
+}
+
+#[derive(Clone)]
+struct CurrentSession {
+    root: SessionId,
+    main: bool,
+    at: Option<i128>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +139,55 @@ impl OpenCalls {
             directory,
             processes: Mutex::default(),
         }
+    }
+
+    /// Reuse the hook reader even before the archive has parsed the hook.
+    /// A process that switched sessions must no longer vouch for the old one.
+    pub(crate) fn current_hook(&self, session: &SessionId) -> HookPresence {
+        let mut presence = HookPresence::Absent;
+        for key in spool::live_processes(&self.directory) {
+            if let Some(current) = self.current(&key)
+                && &current.root == session
+            {
+                if current.main {
+                    return HookPresence::Main;
+                }
+                // A child cannot receive mail for its parent, but the
+                // parent process is still alive. Do not start another.
+                presence = HookPresence::Subagent;
+            }
+        }
+        presence
+    }
+
+    /// The process session, including when a subagent made the call.
+    pub(crate) fn runs(
+        &self,
+        process: &polylogue_model::live::ProcessIdentity,
+        session: &SessionId,
+    ) -> bool {
+        let key = ProcessKey::from_identity(process.pid, Some(process));
+        self.current(&key)
+            .is_some_and(|current| &current.root == session)
+    }
+
+    fn current(&self, key: &ProcessKey) -> Option<CurrentSession> {
+        let mut processes = self.processes.locked();
+        let process = processes.entry(key.clone()).or_default();
+        if process.refresh(&self.directory, key).is_err() {
+            *process = Process::default();
+            return None;
+        }
+        let current = process.primary.current.as_ref()?;
+        // A later PID-only write could be a switch. It cannot establish
+        // a recipient, and we need another identified event to trust one.
+        if let Some(fallback) = process.fallback.facts
+            && fallback.mtime_ns >= current.at?
+        {
+            return None;
+        }
+        let id = crate::live_events::live_identity(key.pid())?;
+        (key == &ProcessKey::from_identity(id.pid, Some(&id))).then(|| current.clone())
     }
 
     /// The author of a call from `caller` arriving `via`, with the open
@@ -275,22 +340,23 @@ impl Process {
         let mut events = Vec::new();
         if !self
             .primary
-            .read(&spool::path(directory, key), pid, None, &mut events)?
+            .read(&spool::path(directory, key), key, None, &mut events)?
         {
             return Ok(false);
         }
         if let Some(start) = key.start() {
             let fallback = spool::path(directory, &ProcessKey::Fallback(pid));
-            let lifetime = Lifetime {
-                start,
-                started_ns: crate::live_events::started_ns(start),
-            };
-            if (self.fallback.facts.is_some() || fallback.exists())
-                && !self
+            if self.fallback.facts.is_some() || fallback.exists() {
+                let lifetime = Lifetime {
+                    start,
+                    started_ns: crate::live_events::started_ns(start),
+                };
+                if !self
                     .fallback
-                    .read(&fallback, pid, Some(lifetime), &mut events)?
-            {
-                return Ok(false);
+                    .read(&fallback, key, Some(lifetime), &mut events)?
+                {
+                    return Ok(false);
+                }
             }
         }
         // The process can write to either path if identity is temporarily
@@ -402,6 +468,29 @@ impl Lifetime {
 }
 
 impl Event {
+    fn current(&self, key: &ProcessKey) -> Option<CurrentSession> {
+        let session = self.session_id.as_ref()?;
+        let harness = super::Harness::parse(&self.provider)?;
+        if self.harness_pid != key.pid()
+            || self.harness_start? != key.start()?
+            || self.payload.session_id.as_ref()?
+                != match harness {
+                    super::Harness::Hermes => session.rsplit_once("@profile-")?.0,
+                    _ => session.as_str(),
+                }
+            || super::role(harness, &self.event)? == HookRole::SessionEnd
+        {
+            return None;
+        }
+        let root =
+            polylogue_model::SessionId::parse(&format!("{}:{session}", harness.origin())).ok()?;
+        Some(CurrentSession {
+            root,
+            at: self.at(),
+            main: self.agent_id.is_none() && self.payload.agent_id.is_none(),
+        })
+    }
+
     fn at(&self) -> Option<i128> {
         self.at_ns.as_ref().and_then(|at| {
             at.as_str()
@@ -415,18 +504,30 @@ impl Cursor {
     fn read(
         &mut self,
         path: &Path,
-        pid: u32,
+        key: &ProcessKey,
         lifetime: Option<Lifetime>,
         events: &mut Vec<Event>,
     ) -> io::Result<bool> {
-        let file = match File::open(path) {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(self.facts.is_none());
             }
             Err(error) => return Err(error),
         };
-        let facts = polylogue_store::FileFacts::of(&file.metadata()?);
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o022 != 0
+        {
+            return Err(io::Error::other("untrusted hook spool"));
+        }
+        let facts = polylogue_store::FileFacts::of(&meta);
         if let Some(old) = self.facts {
             if old == facts {
                 return Ok(true);
@@ -441,12 +542,30 @@ impl Cursor {
         loop {
             line.clear();
             let bytes = input.read_until(b'\n', &mut line)?;
-            if bytes == 0 || line.last() != Some(&b'\n') {
+            if bytes == 0 {
+                break;
+            }
+            if line.last() != Some(&b'\n') {
+                self.current = None;
                 break;
             }
             self.offset += bytes as u64;
-            if let Ok(event) = serde_json::from_slice::<Event>(&line)
-                && event.harness_pid == pid
+            let event = serde_json::from_slice::<Event>(&line);
+            if lifetime.is_none()
+                && !event.as_ref().is_ok_and(|event| {
+                    matches!(
+                        event.event.as_str(),
+                        "SessionContext" | polylogue_sources::hook_spool::CONTEXT_EMITTED
+                    )
+                })
+            {
+                self.current = event.as_ref().ok().and_then(|event| event.current(key));
+            }
+            if let Ok(event) = event
+                && event.harness_pid == key.pid()
+                && event
+                    .harness_start
+                    .is_none_or(|start| key.start().is_none_or(|expected| start == expected))
                 && lifetime.is_none_or(|lifetime| lifetime.admits(&event))
             {
                 events.push(event);

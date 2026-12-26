@@ -684,7 +684,8 @@ pub(crate) fn live(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String,
 }
 
 pub(crate) fn waiting(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    let waiting = live_flag(c, x, "('waiting')")?;
+    let state = fields::live_state(x.s(), c.opts.clock.now.as_millisecond());
+    let waiting = live_flag(x, format!("({state} = 'waiting')"))?;
     // A rule asks this after every commit: only sessions that can wait are
     // read, not every session's live facts.
     Ok(if x.value()?.eq_ignore_ascii_case("true") {
@@ -696,29 +697,16 @@ pub(crate) fn waiting(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<Stri
 }
 
 pub(crate) fn running(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {
-    live_flag(c, x, &fields::running_states_sql())
+    live_flag(x, fields::running(x.s(), c.opts.clock.now.as_millisecond()))
 }
 
-/// A true/false field: the live state is one of `states`.
-fn live_flag(
-    c: &mut Compiler<'_>,
-    x: &Call<'_, '_, '_>,
-    states: &str,
-) -> Result<String, QueryError> {
+fn live_flag(x: &Call<'_, '_, '_>, predicate: String) -> Result<String, QueryError> {
     let v = x.value()?;
-    let want = match v.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" => true,
-        "false" | "no" | "0" => false,
-        _ => {
-            let message = format!("{} is true or false", x.name);
-            return Err(x.bad(v, message));
-        }
-    };
-    let not = if want { "" } else { "NOT " };
-    Ok(format!(
-        "{} {not}IN {states}",
-        fields::live_state(x.s(), c.opts.clock.now.as_millisecond())
-    ))
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => Ok(predicate),
+        "false" | "no" | "0" => Ok(format!("NOT ({predicate})")),
+        _ => Err(x.bad(v, format!("{} is true or false", x.name))),
+    }
 }
 
 pub(crate) fn commit(c: &mut Compiler<'_>, x: &Call<'_, '_, '_>) -> Result<String, QueryError> {

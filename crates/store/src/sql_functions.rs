@@ -166,6 +166,7 @@ pub(crate) fn register_with_prices(
         let int = |n: Option<i64>| n.map_or(Value::Null, Value::Integer);
         Ok(match part.as_str() {
             "state" => text(Some(v.state.as_str())),
+            "running" => Value::Integer(i64::from(v.running())),
             "until" => int(v.until),
             "since" => int(v.since),
             "waiting_on" => text(v.waiting_on.map(|w| w.as_str())),

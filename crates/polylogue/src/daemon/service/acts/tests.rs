@@ -141,11 +141,17 @@ fn queued(
 }
 
 fn claim_ids(d: &test_daemon::TestDaemon) -> Vec<String> {
-    let answer =
-        crate::test_daemon::Call::new("internal mail-claim", serde_json::json!({"session": s1()}))
-            .authorship(invocation(d).authorship)
-            .channel(command_surface::Via::Hook)
-            .answer(&d.daemon);
+    claim_session(d, &s1())
+}
+
+fn claim_session(d: &test_daemon::TestDaemon, session: &SessionId) -> Vec<String> {
+    let answer = crate::test_daemon::Call::new(
+        "internal mail-claim",
+        serde_json::json!({"session": session}),
+    )
+    .authorship(invocation(d).authorship)
+    .channel(command_surface::Via::Hook)
+    .answer(&d.daemon);
     crate::test_answers::json(answer)["deliveries"]
         .as_array()
         .unwrap()
@@ -384,6 +390,25 @@ fn fake_codex(socket: &std::path::Path) -> CodexFixture {
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let server = FakeCodex::start(socket, Vec::new(), move |request| {
         match request["method"].as_str() {
+            Some("thread/loaded/list") => {
+                let loaded: Vec<_> = std::fs::read_to_string(files.join("loaded"))
+                    .into_iter()
+                    .collect();
+                return json!({"data":loaded,"nextCursor":null});
+            }
+            Some("thread/read") => {
+                let id = &request["params"]["threadId"];
+                let loaded = std::fs::read_to_string(files.join("loaded")).ok();
+                let status = if loaded.as_deref().is_some_and(|thread| id == thread) {
+                    "idle"
+                } else {
+                    "notLoaded"
+                };
+                return json!({"thread":{"id":id, "status":{"type":status}}});
+            }
+            Some("thread/resume") => {
+                return json!({"thread":{"id":request["params"]["threadId"],"turns":[]}});
+            }
             Some("thread/start") => {
                 let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 return json!({"thread": {"id": format!("t{n}")}});
@@ -1398,6 +1423,7 @@ fn a_start_request_id_names_one_start_and_unaccepted_sessions_end() {
             "never-accepted",
         )
         .unwrap();
+    std::fs::write(fixture.path().join("loaded"), orphan.thread()).unwrap();
     drop(orphan);
     super::recover_host_submissions(&d.daemon);
     assert!(
@@ -2329,6 +2355,31 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
     assert!(!d.daemon.status_snapshot.catching_up());
 
     assert_eq!((reach().state, reach().settled), (LiveState::Ended, false));
+    // A standalone Codex process is reachable before its first indexed row.
+    let target = SessionId::parse("codex:standalone").unwrap();
+    let id = crate::live_events::live_identity(std::process::id()).unwrap();
+    let spool = &d.daemon.acts.spool;
+    std::fs::create_dir_all(spool).unwrap();
+    let event = json!({"provider":"codex","event":"PreToolUse","session_id":"standalone",
+        "payload":{"session_id":"standalone"},"harness_pid":id.pid,"harness_start":id.start});
+    std::fs::write(
+        spool.join(format!("{}-{}-{}.ndjson", id.boot, id.pid, id.start)),
+        format!("{event}\n"),
+    )
+    .unwrap();
+    assert_eq!(queued(&d.daemon, &target, None, 0), QueuedRun::Hook);
+    assert!(
+        super::refuse_running_resume(&d.daemon, &target)
+            .unwrap_err()
+            .error
+            .message
+            .starts_with("session_running:")
+    );
+    let sent = send_as(&d, "standalone", "codex:standalone", "hello").unwrap();
+    assert_eq!(sent["deliveries"][0]["channel"], "hook", "{sent}");
+    assert_eq!(claim_session(&d, &target), ["standalone-0"]);
+    assert!(claim_session(&d, &target).is_empty());
+
     let s2 = SessionId::parse("claude-code:s2").unwrap();
     assert_eq!(
         super::session_state(&d.daemon, &s2, now)
@@ -2338,9 +2389,15 @@ fn acts_wait_while_the_index_is_behind_whatever_the_cached_status_says() {
         Running::Unsettled
     );
     // The archive does not hold it yet, which is not to say it is missing.
-    assert_eq!(
-        send_as(&d, "to-s2", "claude-code:s2", "hello").unwrap()["deliveries"][0]["reason"]["kind"],
-        "session_unsettled"
+    let missing = send_as(&d, "to-s2", "claude-code:s2", "hello").unwrap();
+    let report = &missing["deliveries"][0];
+    assert_eq!(report["reason"]["kind"], "session_unsettled");
+    assert!(
+        report["note"]
+            .as_str()
+            .unwrap()
+            .contains("No eligible inbox"),
+        "{report}"
     );
     assert_eq!(queued(&d.daemon, &s2, None, 0), QueuedRun::Wait);
     let refused = super::refuse_running_resume(&d.daemon, &s2).unwrap_err();
@@ -2676,7 +2733,7 @@ fn the_harnesss_live_record_chooses_the_inbox() {
     let d = test_daemon::start_with_clock("live word", at("2026-03-01T10:20:00Z"));
     let now = d.daemon.clock.now_ms();
     let reach = super::session_state(&d.daemon, &s1(), now).unwrap();
-    assert!(!reach.state.running(), "{:?}", reach.state);
+    assert!(!reach.state.may_be_running(), "{:?}", reach.state);
     let (fixture, received) = inbox_fixture(&d);
     let send = |request: &str| {
         sent_row(send_text(
@@ -3110,6 +3167,9 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
             close,
         };
         match method.as_str() {
+            "thread/loaded/list" => json!({"data":[],"nextCursor":null}).into(),
+            "thread/read" => json!({"thread":{"id":"t9","status":{"type":"active"}}}).into(),
+            "thread/resume" => json!({"thread":{"id":"t9"}}).into(),
             "thread/queue/add" if text.contains("refuse") => Reply {
                 answer: Err(json!({"code": -32600, "message": "thread not loaded"})),
                 then: Vec::new(),
@@ -3156,7 +3216,12 @@ fn a_codex_queue_is_delivered_only_by_its_own_user_message() {
     assert_eq!(events, ["unknown", "delivered"]);
     assert_eq!(
         methods.lock().unwrap()[..],
-        ["initialize", "thread/resume", "thread/queue/add"]
+        [
+            "initialize",
+            "thread/read",
+            "thread/resume",
+            "thread/queue/add"
+        ]
     );
     let (chatter, events) = send("chatter");
     assert_eq!(chatter.outcome, ActOutcome::Unknown);
@@ -4052,31 +4117,53 @@ fn codexs_app_server_says_whether_an_unsettled_thread_runs() {
     let socket = d.daemon.acts.codex();
     std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
     let _server: FakeCodex = FakeCodex::start(&socket, Vec::new(), move |request| {
+        if request["method"] == "thread/loaded/list" {
+            return json!({"data":[],"nextCursor":null});
+        }
         if request["method"] == "thread/read" {
-            json!({"thread": {"status": {"type": *says.lock().unwrap()}}})
+            let status = *says.lock().unwrap();
+            let id = if status == "wrong" { "t2" } else { "t1" };
+            json!({"thread": {"id":id, "status": {"type": if status=="wrong" {"idle"} else {status}}}})
         } else {
             json!({})
         }
     });
-    let asked = |running| {
-        let found = super::Found {
-            running,
-            inbox: None,
-        };
+    let state = |last_active_at| polylogue_store::LiveSession {
+        view: polylogue_model::live::view(None, Some(last_active_at), now(&d.daemon)),
+        facts: Default::default(),
+        cwd: None,
+        last_active_at: Some(last_active_at),
+        facts_recorded: false,
+        summary_pending: false,
+    };
+    let stopped = state(0);
+    let recent = state(now(&d.daemon));
+    let cases = [
+        (false, None, Running::Unsettled),
+        (true, None, Running::Absent),
+        (true, Some(&stopped), Running::Stopped),
+        (true, Some(&recent), Running::Archive),
+    ];
+    let asked = |current, state| {
+        let found =
+            super::running::running_apart_from_hosting(&d.daemon, &thread, state, || current);
         let facts = polylogue_model::live::LiveFacts::default();
         let probe = crate::live_acts::probe(&d.daemon.acts, &thread, &facts, false, &found);
         (probe.running, probe.idle)
     };
-    for running in [Running::Archive, Running::Unsettled, Running::Stopped] {
-        assert_eq!(asked(running), (running, None));
+    for (current, state, expected) in cases {
+        assert_eq!(asked(current, state), (expected, None));
     }
     for (status, idle) in [("idle", true), ("active", false)] {
         *loaded.lock().unwrap() = status;
-        for running in [Running::Archive, Running::Unsettled] {
-            assert_eq!(asked(running), (Running::LiveRecord, Some(idle)));
+        for (current, state, _) in cases {
+            assert_eq!(asked(current, state), (Running::LiveRecord, Some(idle)));
         }
-        // A settled end is not asked about.
-        assert_eq!(asked(Running::Stopped), (Running::Stopped, None));
+        assert!(super::refuse_running_resume(&d.daemon, &thread).is_err());
+    }
+    for status in ["wrong", "unexpected"] {
+        *loaded.lock().unwrap() = status;
+        assert_eq!(asked(true, Some(&stopped)), (Running::Unsettled, None));
     }
 }
 

@@ -731,9 +731,13 @@ done
 /// Runs the Claude Code hook for `event` with `payload` and returns what it
 /// printed for the harness.
 fn claude_code_hook(env: &crate::Fixture, event: &str, payload: &Value) -> std::process::Output {
+    run_hook(env, "claude-code", event, payload)
+}
+
+fn run_hook(env: &crate::Fixture, harness: &str, event: &str, payload: &Value) -> Output {
     use std::io::Write as _;
     let mut hook = env.command();
-    hook.args(["internal", "hook", event, "--harness", "claude-code"])
+    hook.args(["internal", "hook", event, "--harness", harness])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1315,4 +1319,39 @@ fn a_send_to_an_ended_session_alone_resumes_it_once() {
     let repeated = send();
     assert_eq!(repeated["delivery"], row["delivery"], "{repeated}");
     assert_eq!(runs().1, 1, "{}", runs().0);
+}
+
+#[test]
+fn cli_and_mcp_reach_a_standalone_codex_hook_once_each() {
+    let root = tempfile::tempdir().unwrap();
+    let (env, _daemon) = fixture(root.path(), "codex", "#!/bin/sh\nexit 99\n");
+    let hook = |event: &str| {
+        let payload = json!({"session_id":"standalone","cwd":root.path(),"hook_event_name":event,
+            "tool_name":"shell","tool_input":{"command":"true"},"tool_use_id":"tool"});
+        String::from_utf8(run_hook(&env, "codex", event, &payload).stdout).unwrap()
+    };
+    hook("PreToolUse");
+    let target = "session:codex:standalone";
+    let sent = cli(&env, &["--json", target, "send", "first handoff"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let row = step(&json(&sent))["reached"][0]["deliveries"][0].clone();
+    assert_eq!(row["channel"], "hook", "{row}");
+    assert_eq!(row["outcome"], "prepared", "{row}");
+    let first = hook("PostToolUse");
+    assert_eq!(first.matches("first handoff").count(), 1, "{first}");
+    let mut mcp = super::query_surfaces::Mcp::start(&env);
+    let reply = mcp.request(
+        "tools/call",
+        json!({"name":"polylogue_act","arguments":{"arguments":{
+        "selection":target,"steps":[{"verb":"send","text":"second handoff"}]},"format":"json"}}),
+    );
+    assert_ne!(reply["result"]["isError"], true, "{reply}");
+    let second = hook("PostToolUse");
+    assert_eq!(
+        second.matches("second handoff").count(),
+        1,
+        "{second} {reply}"
+    );
+    assert!(!second.contains("first handoff"));
+    assert!(!hook("PostToolUse").contains("handoff"));
 }

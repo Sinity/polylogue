@@ -1,6 +1,7 @@
 //! Whether a session runs, how it can be reached, and who may wake it.
 use super::record::now;
 use crate::daemon::service::{Daemon, Failure};
+use crate::hook::open_calls::HookPresence;
 use crate::live_acts::probe;
 use polylogue_model::SessionId;
 use polylogue_model::live::channel::Running;
@@ -25,6 +26,8 @@ pub(crate) struct Reach {
 pub(crate) struct Found {
     pub running: Running,
     pub inbox: Option<crate::inbox::Inbox>,
+    pub hook: bool,
+    pub codex_idle: Option<bool>,
 }
 
 /// Decide catch-up lazily once per reader snapshot, including when a role
@@ -41,11 +44,7 @@ pub(super) fn running(
     state: Option<&polylogue_store::LiveSession>,
     index_current: impl FnOnce() -> bool,
 ) -> Found {
-    let mut found = running_apart_from_hosting(d, session, state, index_current);
-    if found.inbox.is_none() && d.acts.is_hosted(session) {
-        found.running = Running::Hosted;
-    }
-    found
+    resolve(d, session, state, index_current, d.acts.is_hosted(session))
 }
 
 /// [`running`] leaving out Polylogue's own hosting: what letting go of a
@@ -57,15 +56,51 @@ pub(super) fn running_apart_from_hosting(
     state: Option<&polylogue_store::LiveSession>,
     index_current: impl FnOnce() -> bool,
 ) -> Found {
+    resolve(d, session, state, index_current, false)
+}
+
+fn resolve(
+    d: &Daemon,
+    session: &SessionId,
+    state: Option<&polylogue_store::LiveSession>,
+    index_current: impl FnOnce() -> bool,
+    hosted: bool,
+) -> Found {
     let inbox = crate::inbox::find(&d.acts.claude_sessions(), session, &d.acts.inbox_host());
+    let codex = session.origin().as_str() == crate::hook::Harness::Codex.origin();
+    let presence = if !hosted
+        && inbox.is_none()
+        && crate::hook::Harness::parse(session.origin().as_str()).is_some()
+    {
+        d.callers.current_hook(session)
+    } else {
+        HookPresence::Absent
+    };
+    let hook = presence == HookPresence::Main;
+    let thread = if !hosted && codex && d.acts.codex().try_exists().unwrap_or(true) {
+        d.acts
+            .codex_for_act()
+            .and_then(|socket| crate::live_events::CodexConnection::open(&socket))
+            .and_then(|mut connection| connection.loaded_thread(session.native().as_str()))
+    } else {
+        Ok(None)
+    };
     let running = match state {
-        _ if inbox.is_some() => Running::LiveRecord,
+        _ if inbox.is_some() || matches!(thread, Ok(Some(_))) => Running::LiveRecord,
+        _ if hosted => Running::Hosted,
+        _ if hook => Running::Hook,
+        _ if thread.is_err() || presence == HookPresence::Subagent => Running::Unsettled,
         Some(state) if state.summary_pending => Running::Unsettled,
         _ if !index_current() => Running::Unsettled,
         Some(state) => Running::by_settled(state.view.state),
         None => Running::Absent,
     };
-    Found { running, inbox }
+    Found {
+        running,
+        inbox,
+        hook,
+        codex_idle: thread.ok().flatten(),
+    }
 }
 
 impl Reach {
@@ -138,6 +173,7 @@ pub(crate) fn refuse_running_resume(d: &Daemon, session: &SessionId) -> Result<(
                 "session_unsettled: its live state is not settled yet and it may be running; resume it once it is",
             ));
         }
+        Running::Hook => "running by its current hook process",
         Running::LiveRecord => "running by its harness's own record",
         Running::Hosted => "hosted here",
         Running::Archive => state.as_ref().map_or("running", |s| s.view.state.as_str()),

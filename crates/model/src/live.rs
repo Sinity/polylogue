@@ -47,8 +47,8 @@ stored_names! {
 }
 
 impl LiveState {
-    /// Working, waiting, idle or unknown: listed as running.
-    pub fn running(self) -> bool {
+    /// May still be running. An unknown state never authorizes a resume.
+    pub fn may_be_running(self) -> bool {
         matches!(
             self,
             Self::Working | Self::Waiting | Self::Idle | Self::Unknown
@@ -733,6 +733,16 @@ pub struct LiveView {
     /// Whether the session's process is known alive (`Some(true)`), known
     /// gone (`Some(false)`), or unobserved (`None`).
     pub process_alive: Option<bool>,
+}
+
+impl LiveView {
+    /// A positive observation is required for a listing. With no time,
+    /// process or activity the state remains unknown even during replay.
+    pub fn running(&self) -> bool {
+        self.state.active()
+            || (self.state == LiveState::Unknown
+                && (self.process_alive == Some(true) || self.until.is_some()))
+    }
 }
 
 /// The view of `facts` at `now`. `grew_at` is when the session's

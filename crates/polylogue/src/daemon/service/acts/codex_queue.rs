@@ -62,7 +62,7 @@ pub(super) fn codex_queue_send(
         .codex_for_act()
         .and_then(|socket| CodexConnection::open_experimental(&socket))
         .and_then(|mut connection| {
-            let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
+            let resumed = connection.subscribe_loaded(thread)?;
             Ok((connection, resumed))
         });
     let (mut connection, resumed) = match subscribed {

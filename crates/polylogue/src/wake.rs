@@ -34,7 +34,6 @@
 use crate::hook::open_calls::HookCall;
 use command_surface::{CallerEvidence, HookIdentity};
 use polylogue_model::authorship::{Authorship, Channel as Via};
-use polylogue_model::live::ProcessIdentity;
 use polylogue_model::{Author, SessionId};
 use polylogue_reading::operation::Wake;
 use std::path::Path;
@@ -50,8 +49,8 @@ pub(crate) struct Checks<'a> {
     /// Claude Code's per-process registry.
     pub registry: &'a Path,
     pub host: &'a crate::inbox::Host<'a>,
-    /// The harness process a session's recorded hook events name.
-    pub root_of: &'a dyn Fn(&SessionId) -> Option<ProcessIdentity>,
+    /// Current hook and open-call evidence for this process lifetime.
+    pub calls: &'a crate::hook::open_calls::OpenCalls,
 }
 
 /// Whether the caller whose process showed `caller`, with the open tool
@@ -127,8 +126,7 @@ fn agent(
         crate::inbox::record(checks.registry, pid, checks.host)
             .is_some_and(|record| record.session == running.native().as_str())
     } else {
-        (checks.host.identity)(pid)
-            .is_some_and(|process| (checks.root_of)(&running).as_ref() == Some(&process))
+        (checks.host.identity)(pid).is_some_and(|process| checks.calls.runs(&process, &running))
     };
     if named {
         Wake::Agent(session.to_string())
