@@ -28,18 +28,6 @@ fn config(cases: u32) -> ProptestConfig {
     }
 }
 
-fn query_config() -> ProptestConfig {
-    ProptestConfig {
-        // A seed from the environment (the gate's pin, or the scheduled
-        // exploration's random one) decides; otherwise the usual one.
-        rng_seed: match ProptestConfig::default().rng_seed {
-            RngSeed::Random => RngSeed::Fixed(42),
-            seed => seed,
-        },
-        ..config(48)
-    }
-}
-
 /// A time on one of the three generated days, six hours apart, so equal
 /// times are common; sometimes unknown.
 fn time() -> impl Strategy<Value = Option<i64>> {
@@ -454,8 +442,11 @@ impl QueryCase {
 #[test]
 fn generated_cases_include_query_boundaries() {
     let mut runner = TestRunner::new(ProptestConfig {
+        // This checks the coverage of a known sample. A fresh draw need
+        // not hit every boundary. The evaluator below uses the run's seed.
+        rng_seed: RngSeed::Fixed(20_261_214),
         failure_persistence: None,
-        ..query_config()
+        ..config(48)
     });
     let seen = RefCell::new(BTreeSet::new());
     runner
@@ -905,7 +896,7 @@ fn harness_without_prompt_kind_is_false_for_prose_beside_unknown_fields() {
 }
 
 proptest! {
-    #![proptest_config(query_config())]
+    #![proptest_config(config(48))]
 
     /// Compare the complete sequence, including repeated calls, for
     /// the unit order, an explicit sort, and relevance order.
