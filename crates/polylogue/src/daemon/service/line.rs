@@ -420,23 +420,25 @@ pub(super) fn parse_selection_reference(
     })
 }
 
+/// Scope references filter listings and readings. A verb such as tag
+/// can still address the scope itself.
+fn named_selection(text: &str, steps: &[Step]) -> Option<Reference> {
+    named(text).filter(|reference| {
+        !matches!(reference, Reference::Repo(_) | Reference::Cwd(_))
+            || !matches!(steps, [] | [Step::Read(_)] | [Step::Brief(_)])
+    })
+}
+
 /// A reference that names rows one by one: a session, message, block,
 /// annotation, alternate, attachment, page, role, tool call or saved result,
 /// or a provider conversation URL, which names its web-chat session whether
 /// or not the archive holds it yet. Any other text, a saved query's name
 /// included, is a query.
-fn named(text: &str, steps: &[Step]) -> Option<Reference> {
+fn named(text: &str) -> Option<Reference> {
     if let Some(session) = polylogue_sources::origin::conversation_session(text) {
         return Some(Reference::Session(session));
     }
     parse_selection_reference(text).ok().filter(|reference| {
-        // Scope references are filters when listing or reading. A verb
-        // such as tag can still address the scope itself.
-        if matches!(reference, Reference::Repo(_) | Reference::Cwd(_))
-            && matches!(steps, [] | [Step::Read(_)] | [Step::Brief(_)])
-        {
-            return false;
-        }
         if let Reference::Result { row, .. } = reference {
             // A whole result can also be a query source. An exact row address
             // already parsed above may contain query punctuation in its ID.
@@ -529,11 +531,13 @@ fn given(rows: &Rows) -> Result<LineSubject, Failure> {
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(LineSubject::References),
-        (Some(text), []) => Ok(if let Some(reference) = named(text, &rows.steps) {
-            LineSubject::Reference(reference)
-        } else {
-            LineSubject::Query(text.clone())
-        }),
+        (Some(text), []) => Ok(
+            if let Some(reference) = named_selection(text, &rows.steps) {
+                LineSubject::Reference(reference)
+            } else {
+                LineSubject::Query(text.clone())
+            },
+        ),
     }
 }
 
@@ -1694,7 +1698,7 @@ fn latency(rows: &Rows) -> command_surface::LatencyClass {
     } else if rows
         .selection
         .as_deref()
-        .is_some_and(|text| named(text, &rows.steps).is_none())
+        .is_some_and(|text| named_selection(text, &rows.steps).is_none())
     {
         LatencyClass::Search
     } else {
