@@ -50,12 +50,14 @@
 //! - `pl_chat_turn(…)`, `pl_import_job(…)`: where a web-chat turn or an
 //!   import job stands at an instant, from its events (`extension_states`).
 //!
+//! `pl_outlier(session_pk)` compares a session to its repository peers in the pinned read.
 //! Calendar labels and similarities depend on the explicit operation scope.
 //! The functions over directories ([`crate::places::attribution`]) read the
 //! index's `checkout` rows once per revision of them.
 //! `pl_composed_keys(session_pk, id)` reads the current snapshot's ordered
 //! message keys, NULL for an incomplete history.
 
+use polylogue_model::LockExt as _;
 use query_language::time::{Clock, DaySetting};
 use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
@@ -408,14 +410,53 @@ fn decompress(ctx: &Context<'_>, i: usize) -> rusqlite::Result<Option<Vec<u8>>> 
         .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
 }
 
+/// The pool retains the functions with a physical connection. The clock
+/// follows the operation, while repository comparisons follow the snapshot.
+#[derive(Clone, Default)]
+pub(crate) struct ReadFunctions {
+    pub calendar: CalendarContext,
+    outliers: Arc<Mutex<Option<std::collections::HashSet<i64>>>>,
+}
+
+impl ReadFunctions {
+    pub(crate) fn end_snapshot(&self) {
+        self.outliers.locked().take();
+    }
+
+    pub(crate) fn register(&self, conn: &Connection) -> rusqlite::Result<()> {
+        register_calendar(conn, &self.calendar)?;
+        let held = Arc::clone(&self.outliers);
+        conn.create_scalar_function("pl_outlier", 1, FunctionFlags::SQLITE_UTF8, move |ctx| {
+            let pk = ctx.get::<Option<i64>>(0)?;
+            let mut slot = held.locked();
+            let set = match &mut *slot {
+                Some(set) => set,
+                empty @ None => empty.insert(outlier_sessions(ctx)?),
+            };
+            // Preserve SQL IN for a missing owner, including an empty set.
+            Ok(match pk {
+                Some(pk) => Some(set.contains(&pk)),
+                None if set.is_empty() => Some(false),
+                None => None,
+            })
+        })
+    }
+}
+
+#[allow(unsafe_code)]
+fn outlier_sessions(ctx: &Context<'_>) -> rusqlite::Result<std::collections::HashSet<i64>> {
+    // SAFETY: this synchronous SELECT stays on the calling thread, inside
+    // this callback, using the reader's transaction and price functions.
+    let conn = unsafe { ctx.get_connection()? };
+    let mut statement = conn.prepare(&crate::session_sql::outlier_sessions())?;
+    statement.query_map([], |row| row.get(0))?.collect()
+}
+
 /// One connection's calendar scope. Cached statements consult this scope at
 /// execution, and nested reads restore the preceding resolved setting.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct CalendarContext(Arc<Mutex<Vec<DaySetting>>>);
 impl CalendarContext {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(Vec::new())))
-    }
     pub(crate) fn with_clock<T>(&self, clock: &Clock, f: impl FnOnce() -> T) -> T {
         struct Restore(CalendarContext);
         impl Drop for Restore {
@@ -431,10 +472,7 @@ impl CalendarContext {
         f()
     }
 }
-pub(crate) fn register_calendar(
-    conn: &Connection,
-    context: &CalendarContext,
-) -> rusqlite::Result<()> {
+fn register_calendar(conn: &Connection, context: &CalendarContext) -> rusqlite::Result<()> {
     use crate::calendar::*;
     for (name, label) in [
         (

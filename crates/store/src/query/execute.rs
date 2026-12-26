@@ -463,7 +463,7 @@ impl Reader<'_> {
         Ok(counted)
     }
 
-    /// Keeps the count of a query whose first page held every row, as
+    /// Keeps the exact count already established by a page, as
     /// [`Self::query_count`] would have found it, for
     /// [`Self::counted_query`]. The program ranks nothing by similarity.
     pub fn page_counted(&self, program: &Program, count: u64) -> Result<(), StoreError> {
@@ -656,7 +656,14 @@ impl Reader<'_> {
                     // growing from one, so a visitor that stops early reads
                     // no row past the ones it saw.
                     let mut batch = if open_ended { 1 } else { HYDRATE_BATCH };
-                    self.query_each(&page, &params, |key| {
+                    let mut population = None;
+                    self.query_each(&page, &params, |mut key| {
+                        if let Some(count) = key
+                            .as_object_mut()
+                            .and_then(|row| row.remove("_population"))
+                        {
+                            population = count.as_u64();
+                        }
                         keys.push(key);
                         if keys.len() < batch {
                             return Ok(());
@@ -669,7 +676,17 @@ impl Reader<'_> {
                             &mut visit,
                         )
                     })
-                    .and_then(|()| self.visit_hydrated(program, &hydrate, keys, &mut visit))
+                    .and_then(|()| {
+                        // A cut changes which rows the count describes.
+                        if let Some(count) = population
+                            && program.window.is_none()
+                            && !program.counts_near
+                        {
+                            self.page_counted(program, count)
+                                .map_err(StreamError::Selection)?;
+                        }
+                        self.visit_hydrated(program, &hydrate, keys, &mut visit)
+                    })
                 }
             }
             None => match row_at {
