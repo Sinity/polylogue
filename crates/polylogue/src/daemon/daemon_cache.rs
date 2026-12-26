@@ -210,7 +210,7 @@ impl DaemonCache {
                 return Ok((self.older_vectors(reader, space, revision)?, through));
             }
         }
-        let _turn = Turn(Arc::clone(&self.vectors));
+        let _turn: Turn<Option<Arc<LoadedVectors>>> = Turn(Arc::clone(&self.vectors));
         if base.is_none() {
             self.counts.vector_loads.fetch_add(1, Ordering::Relaxed);
         }
