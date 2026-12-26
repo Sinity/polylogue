@@ -2859,8 +2859,9 @@ impl CompositionWork<'_, '_> {
     /// what the statement shown (`s`) states: content and block hashes,
     /// stated session, route, completion, ID kind, session kind and export
     /// time, with complete layouts. Then:
-    /// - placement: the message is placed by the least order key of its
-    ///   statements, and `a`'s is not less than the one shown;
+    /// - placement: a known order time outranks an unknown one, even though
+    ///   unknown times sort first on display. By that rule `a` cannot
+    ///   improve the placement shown;
     /// - grouping: no conversation holds a copy of the message, and `a` has
     ///   `s`'s blocks, so it joins `s`'s conversation;
     /// - integrity: no statement of the ID holds a sparse view, whose
@@ -2952,7 +2953,7 @@ impl CompositionWork<'_, '_> {
                 && added.completion == main.completion
                 && added.id_kind == main.id_kind
                 && added.layout.is_complete()
-                && added.display_order() >= order
+                && order_rank(&added.display_order()) >= order_rank(&order)
                 && added.input.as_str() > main.input.as_str()
                 && suppliers
                     .iter()

@@ -988,6 +988,72 @@ fn same_rows_in_any_order(
 mod saved_cases {
     use super::*;
 
+    /// The same untimed response follows a timed message in just one capture.
+    /// Its placement comes from that capture even when the other supplies its fields.
+    fn check_repeated_response(inputs: Vec<Input>, response: &str) {
+        let world = World {
+            inputs,
+            ..World::default()
+        };
+        let mut order = world.ops();
+        let forward = order.clone();
+        order.reverse();
+        let archive = assert_orders_agree(&world, &[forward, order]);
+        assert_eq!(
+            query(
+                &archive,
+                "SELECT id FROM message ORDER BY session_order, id"
+            ),
+            [json!({"id": "claude-code:s~t0"}), json!({"id": response})]
+        );
+    }
+
+    #[test]
+    fn repeated_response_follows_a_timed_text() {
+        let response = turn("t2", None, Body::Text(1));
+        let capture = |name, turns| {
+            input(
+                name,
+                Route::Capture,
+                vec![Part {
+                    turns,
+                    ..Part::default()
+                }],
+            )
+        };
+        check_repeated_response(
+            vec![
+                input("a", Route::Live, vec![Part::default()]),
+                capture("b", vec![response.clone()]),
+                capture("b3", vec![turn("t0", Some(1_000), Body::Text(0)), response]),
+            ],
+            "claude-code:s~t2",
+        );
+    }
+
+    #[test]
+    fn repeated_response_follows_a_timed_block() {
+        let response = Turn {
+            stop: true,
+            output_tokens: Some(1),
+            ..turn("t1", None, Body::Text(0))
+        };
+        check_repeated_response(
+            vec![
+                input("b", Route::Capture, vec![stating(vec![response.clone()])]),
+                input(
+                    "b3",
+                    Route::Capture,
+                    vec![stating(vec![
+                        turn("t0", None, Body::Blocks(vec![1])),
+                        response,
+                    ])],
+                ),
+            ],
+            "claude-code:s~t1",
+        );
+    }
+
     /// The live statement displaces the call but leaves a tied result in place.
     #[test]
     fn a_replaced_call_leaves_no_work_span_at_a_tied_result() {
