@@ -61,16 +61,41 @@ fn a_fill_stopped_halfway_ends_with_the_rows_of_a_served_index() {
 /// reads name, and still gets its transcripts when the fill ends.
 #[test]
 fn a_served_index_has_the_indexes_reads_name() {
-    let mut w = WriterArchive::preparing();
-    w.write("s", vec![said("s", "one", 1_000)]);
-    w.writer.flush().unwrap();
-    let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
-    assert_eq!(missing_indexes(&index).unwrap(), READ_INDEXES);
-    w.restart();
-    assert_eq!(missing_indexes(&index).unwrap(), [""; 0]);
-    w.writer.index_filled();
-    w.writer.summarize().unwrap();
-    assert!(count(&w, LINES) > 0);
+    use crate::fixture::writer::event;
+    use polylogue_model::{Precision, Timestamp};
+
+    for resume_without_periods in [false, true] {
+        let mut w = WriterArchive::preparing();
+        let mut interval = said("s", "one", 1_000);
+        interval.at_precision = Some(Precision::Bounded);
+        interval.at_until = Timestamp::from_unix_ms(1_500);
+        let mut marker = event("claude-code:s", "sample", 2_000, None);
+        marker.at_precision = Some(Precision::Bounded);
+        marker.at_until = Timestamp::from_unix_ms(2_500);
+        w.events = vec![marker];
+        w.write("s", vec![interval, said("s", "two", 3_000)]);
+        w.writer.flush().unwrap();
+        let index = crate::archive::open_read(&w.archive.index_db()).unwrap();
+        assert_eq!(missing_indexes(&index).unwrap(), DEFERRED_INDEXES);
+        if resume_without_periods {
+            Connection::open(w.archive.index_db())
+                .unwrap()
+                .execute_batch("DROP INDEX message_period; DROP INDEX event_period;")
+                .unwrap();
+        }
+        w.restart();
+        assert_eq!(missing_indexes(&index).unwrap(), [""; 0]);
+        w.writer.index_filled();
+        w.writer.summarize().unwrap();
+        assert!(count(&w, LINES) > 0);
+        for table in ["message", "event"] {
+            let sql = format!(
+                "SELECT count(*) FROM {table} INDEXED BY {table}_period
+                 WHERE at_until IS NOT NULL AND at_until - at = 500"
+            );
+            assert_eq!(count(&w, &sql), 1);
+        }
+    }
 }
 
 /// The end of a fill composes in several transactions. Stopped after any of
