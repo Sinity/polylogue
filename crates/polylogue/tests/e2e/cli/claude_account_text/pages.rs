@@ -9,6 +9,7 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
         DocumentId::parse("claude-ai:manual").unwrap(),
         DocumentPurpose::Context,
     );
+    doc.title = Some("Training manual".into());
     doc.set_time(
         Timestamp::from_unix_ms(1).map(|at| {
             polylogue_model::SourceTime::intrinsic(at, polylogue_model::Precision::Instant)
@@ -81,6 +82,9 @@ fn document_pages_preserve_prefix_and_refuse_cross_content_stale_and_tampered_co
     );
     assert_eq!(html.status.code(), Some(0), "{html:?}");
     let html = std::fs::read_to_string(html_path).unwrap();
+    for label in ["Training manual", "context", "1970-01-01T00:00:00.001Z"] {
+        assert!(html.contains(label), "missing {label}");
+    }
     assert!(!html.contains("<script>alert('synthetic')</script>"));
     assert!(html.contains("&lt;script&gt;") && html.contains("synthetic-secret-tail"));
     eprintln!("document pages: refuse invalid continuation tokens");

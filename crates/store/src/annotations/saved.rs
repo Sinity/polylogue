@@ -468,7 +468,10 @@ impl crate::Reader<'_> {
             let definition = saved_definition(&row.fact, &[])?;
             let hash = format!("query:{}", definition.value.hash);
             hashes.insert(hash.clone());
+            let standing = current_revisions::annotation_standing(conn, &row.fact.id)?
+                .ok_or_else(|| StoreError::stored_data("a saved query revision has no standing"))?;
             revisions.push(SavedRevision {
+                standing,
                 revision: number,
                 reference: Reference::Annotation(definition.reference).to_string(),
                 text: definition.value.text,

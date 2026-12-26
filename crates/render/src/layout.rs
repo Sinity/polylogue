@@ -530,6 +530,26 @@ fn block_items(
     facts: &LayoutFacts,
     visit: &mut impl FnMut(ReadItem) -> bool,
 ) -> Result<bool, ReadError> {
+    if matches!(
+        options.view,
+        View::Dialogue | View::Transcript | View::Context
+    ) {
+        let mut links = provider_citations(block).peekable();
+        if links.peek().is_some() {
+            for (title, url) in links {
+                if !visit(ReadItem {
+                    source: source.clone(),
+                    kind: ItemKind::ProviderCitation {
+                        title: title.map(str::to_owned),
+                        url: url.into(),
+                    },
+                }) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+    }
     if !options.view.block_kinds().contains(&block.kind()) {
         return Ok(true);
     }
@@ -1092,6 +1112,9 @@ pub(crate) fn event_indicator(event: &polylogue_model::Event) -> Option<(Indicat
 }
 
 fn annotation_data(mut data: serde_json::Value, facts: &LayoutFacts) -> serde_json::Value {
+    if !facts.concurrent_roots.is_empty() {
+        data["concurrent_roots"] = json!(facts.concurrent_roots);
+    }
     if !facts.methods.is_empty() {
         data["methods"] = json!(facts.methods);
     }

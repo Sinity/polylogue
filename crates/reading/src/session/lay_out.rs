@@ -36,19 +36,13 @@ pub(super) fn lead_items(
             card: Box::new(Card::Session {
                 annotations,
                 session: Box::new(session.clone()),
-                // Whether the parents composed, when the reading shows them,
-                // as the stream's session record says.
-                lineage_complete: if options.inherited() {
-                    ValueState::known(composed.issues.is_empty())
-                } else {
-                    ValueState::NotApplicable
-                },
+                lineage_complete: ValueState::known(composed.issues.is_empty()),
                 open: None,
             }),
         },
     }];
     let source = Source::record(target);
-    for issue in composed.issues.iter().filter(|_| options.inherited()) {
+    for issue in &composed.issues {
         out.push(ReadItem {
             source: source.clone(),
             kind: ItemKind::LinkIssue {
@@ -84,7 +78,7 @@ pub(super) fn lead_items(
     }
     if let Some((complete, reason)) = &runs.context {
         // A difference shows only what left and entered.
-        if !runs.left {
+        if runs.left.is_none() {
             match &runs.request {
                 Some((source, RequestAttribution::Missing { request_ref })) => {
                     let reason = format!(
@@ -151,32 +145,17 @@ pub(super) fn lead_items(
                 )),
             }
         }
-        // One line per unit for everything that left: a message counts
-        // once, whatever header and blocks of it left.
-        let why = if runs.left {
-            "left the context between the two places"
-        } else {
-            "removed from context"
-        };
-        for (count, unit) in [
-            (runs.removed_messages, "message"),
-            (runs.removed_events, "event"),
-        ] {
-            if count > 0 {
-                out.push(ReadItem {
-                    source: source.clone(),
-                    kind: ItemKind::Omission {
-                        count: ValueState::known(count),
-                        unit: if count == 1 {
-                            unit.to_owned()
-                        } else {
-                            format!("{unit}s")
-                        },
-                        why: why.into(),
-                        continue_call: None,
-                    },
-                });
-            }
+        let count = runs.removed_messages;
+        if count > 0 {
+            out.push(ReadItem {
+                source: source.clone(),
+                kind: ItemKind::Omission {
+                    count: ValueState::known(count),
+                    unit: if count == 1 { "message" } else { "messages" }.into(),
+                    why: "removed from context".into(),
+                    continue_call: None,
+                },
+            });
         }
         if !complete {
             out.push(ReadItem {
@@ -195,6 +174,65 @@ pub(super) fn lead_items(
         }
     }
     out
+}
+
+/// A difference identifies a removed message once. If only a block was
+/// cleared, an excerpt from the retained prose would describe the wrong thing.
+pub(super) fn removed(reader: &Reader<'_>, source: &Source) -> Result<ReadItem, Error> {
+    let (unit, detail) = if let Some(id) = &source.message {
+        let (message, selection) = reader
+            .message_with_block_selection(id)?
+            .ok_or_else(|| Error::not_found(format!("no message {id}")))?;
+        let time = message
+            .at
+            .map_or_else(|| "time unknown".into(), |at| at.to_string());
+        let speaker = polylogue_model::WrittenBy::of(&message).as_str();
+        let text = selection
+            .block_ordinals
+            .iter()
+            .zip(&message.blocks)
+            .find_map(|(n, block)| match block {
+                polylogue_model::Block::Text { text }
+                    if source.block.is_none_or(|which| which == *n) =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            });
+        let excerpt = text.map_or_else(
+            || "no prose".into(),
+            |text| {
+                let mut chars = text.chars();
+                let mut preview: String = chars.by_ref().take(96).collect();
+                if chars.next().is_some() {
+                    preview.push('…');
+                }
+                preview.split_whitespace().collect::<Vec<_>>().join(" ")
+            },
+        );
+        (
+            if source.block.is_some() {
+                "message with removed content"
+            } else {
+                "message"
+            },
+            format!("{speaker} · {time} · {excerpt}"),
+        )
+    } else {
+        ("event", "recorded event".into())
+    };
+    Ok(ReadItem {
+        source: source.clone(),
+        kind: ItemKind::Omission {
+            count: ValueState::known(1),
+            unit: unit.into(),
+            why: format!(
+                "left the context between the two places · {detail} · {}",
+                source.reference
+            ),
+            continue_call: None,
+        },
+    })
 }
 
 fn request_omission(source: Source, count: ValueState<u64>, why: String) -> ReadItem {
@@ -628,13 +666,14 @@ pub(super) fn lay_out(
         // The next projection can itself be a wide message. Release the
         // previous record and any unshown items before loading it.
         *cache = None;
-        let record = match &key {
+        let (record, mut facts) = match &key {
             EntryKey::Message { message, .. } => crate::records::message(reader, message, None)?,
-            EntryKey::Event { event } => {
+            EntryKey::Event { event } => (
                 Record::Event(reader.event_record(event)?.ok_or_else(|| {
                     Error::stale_cursor(format!("event {event} is no longer in this session"))
-                })?)
-            }
+                })?),
+                LayoutFacts::default(),
+            ),
         };
         let mut items: std::collections::HashMap<EntryKey, Vec<ReadItem>> = Default::default();
         let mut attachments = None;
@@ -646,10 +685,13 @@ pub(super) fn lay_out(
             attachments = output::attachments(reader, &mut raw)?;
             Some(raw)
         } else {
-            let mut facts = LayoutFacts {
-                inherited: inherited && matches!(&key, EntryKey::Message { .. }),
-                ..Default::default()
-            };
+            facts.inherited = inherited && matches!(&key, EntryKey::Message { .. });
+            // A copied message can have a different standing in its child.
+            if let Some(branch) = &composed.parts[entry.part].inherited_branch {
+                facts.branch = branch.clone();
+            } else if let Some(active) = entry.entry.active_path {
+                facts.branch = Some(active).into();
+            }
             layout_facts::present(reader, &record, &mut facts, options, alternates)?;
             let membership = match &key {
                 EntryKey::Message { message, .. } if options.view == View::Context || bounded => {

@@ -89,7 +89,7 @@ impl SessionReading {
         } else {
             shown.start()
         };
-        let mut lead = 0..self.lead.len();
+        let mut lead = 0..self.opening_len();
         match within {
             None => (),
             Some(PagePosition::Opening { place }) => {
@@ -151,7 +151,9 @@ impl SessionReading {
                         place: ItemPlace::start(at),
                     },
                 });
-                if pager.push_entry(at, None, vec![self.lead[i].clone()])? == PagerPush::Full {
+                if pager.push_entry(at, None, vec![self.opening_item(reader, i)?])?
+                    == PagerPush::Full
+                {
                     return Ok::<_, Error>(false);
                 }
             }
@@ -267,6 +269,12 @@ pub(super) fn page(
             .within(&place)
             .expect("a packed item came from the indexed walk")
     };
+    let referenced_by = crate::layout_facts::backlinks(
+        reader,
+        Some(&reading.addressed),
+        &request.options,
+        operation,
+    )?;
     // Several fragment candidates can share a single indexed lower bound.
     let mut ranked = None;
     let (page, interval) = pager.finish_with(|interval| {
@@ -320,6 +328,7 @@ pub(super) fn page(
             None
         };
         Ok::<_, Error>(ReadFooter {
+            referenced_by: referenced_by.clone(),
             previous,
             next,
             follow,

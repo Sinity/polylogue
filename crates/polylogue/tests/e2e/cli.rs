@@ -986,6 +986,7 @@ mod hermes_state;
 
 mod claude_account_text;
 mod hermes_events;
+mod reader_fidelity;
 
 mod assistant;
 #[cfg(target_os = "linux")]
