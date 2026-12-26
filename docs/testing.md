@@ -49,6 +49,8 @@ A test sits in the module of the area that owns its behaviour. The query languag
 
 Generated cases use a fixed seed in the gate (`PROPTEST_RNG_SEED` in `.cargo/config.toml`), so a check passes or fails the same way on every run; a seed already in the environment overrides it. The scheduled `properties` workflow explores new cases with a random seed it prints, so a failure there can be rerun exactly. A counterexample worth keeping becomes a named example test beside the property (as in `arrival_orders.rs`'s `saved_cases`), not only a regressions-file seed.
 
+The fresh seed also exercises the application library’s generated query and composition tests and the read-option round trip.
+
 The scheduled arrival-order jobs draw independent cases on each thread and print the failing case. They share one nextest archive of the store library tests. Each runner checks out the same revision for the nextest timeouts and runs one ignored test in the pinned shell. To rerun one part locally, use the twenty-thousand-world command below with the part name appended inside the filter, for example `test(twenty_thousand_generated_worlds::seventh)`. This draws fresh cases.
 
 These properties are required for every input; named tests identify existing coverage. A verification result states which cases ran:
