@@ -145,7 +145,11 @@ pub struct PartControl {
     pub parse_version: String,
     /// The parser's carried state after the step's last complete record,
     /// for a chain that can go on from there.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_checkpoint"
+    )]
     pub resume: Option<polylogue_model::chain::ParserState>,
     /// Replaces accounting from an earlier parse of this chain.
     pub reset: bool,
@@ -169,6 +173,14 @@ pub struct PartControl {
 
 mod prepared;
 pub(crate) use prepared::{EventFacts, InputEvents, MessageFacts, PreparedPart};
+
+// The replacement spool omits a missing checkpoint. A present null means
+// the parser can resume at the byte offset without carrying any data.
+fn present_checkpoint<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<polylogue_model::chain::ParserState>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
 
 impl ParsePart {
     /// An unprepared parse over this byte range. A range beginning at zero

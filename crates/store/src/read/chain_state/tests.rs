@@ -243,3 +243,24 @@ fn an_imported_last_record_is_due_in_both_the_chain_counts_and_the_planner() {
     assert_eq!(pending[0].parse_from, 4);
     assert!(pending[0].imported);
 }
+
+#[test]
+fn replacing_a_parse_preserves_a_byte_checkpoint_without_carried_data() {
+    let (_dir, _lock, archive, writer, chain, mut batch) = stored(b"one\n");
+    batch.parse[0].resume = Some(ParserState(None));
+    let mut replacement = crate::writer::Replacement::new().unwrap();
+    replacement.push(batch.parse.remove(0)).unwrap();
+    writer
+        .replace_chain(batch.input, chain, batch.length, replacement)
+        .unwrap();
+    let facts = polylogue_model::chain::ChainFacts {
+        not_expanded: None,
+        stored: 8,
+        parser: Some("synthetic=1".into()),
+        finished: false,
+    };
+    assert_eq!(
+        polylogue_model::chain::parse_need(&state(&archive, chain), &facts),
+        polylogue_model::chain::ParseNeed::Extend { from: 4 }
+    );
+}

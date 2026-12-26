@@ -427,6 +427,13 @@ fn identical_side_files_keep_their_own_calls_as_the_transcript_grows() {
     ];
     check_in_parts(&files, 128, &|home| {
         assert_eq!(home.texts("shared"), ["Read both.", "Done."]);
+        assert_eq!(
+            home.count(
+                "SELECT count(*) AS n FROM parser_checkpoint c
+                 JOIN input_key i ON i.pk=c.input_pk WHERE i.origin='claude-code-side'"
+            ),
+            0
+        );
         let carrier = SessionId::parse("claude-code:shared").unwrap();
         let child = SessionId::parse("claude-code:agent-x").unwrap();
         let calls = home.read(|reader| reader.messages(&child, false));
