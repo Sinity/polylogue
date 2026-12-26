@@ -757,7 +757,7 @@ fn direct_authored_reference_uses_family_revision_membership() {
         .iter()
         .map(ToString::to_string)
         .collect();
-    assert_eq!(selected, [reference]);
+    assert_eq!(selected, [reference.as_str()]);
     let family = Reference::parse(&format!("annotation:{first}")).unwrap();
     let exact = Reference::parse(&reference).unwrap();
     let occurrences = [family.clone(), exact.clone(), family];
