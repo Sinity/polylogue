@@ -5,7 +5,7 @@
 //! transaction computes the marks transcripts and folds read, builds the
 //! indexes only reads use, which the fill leaves out, queues all prose for
 //! search, and marks every session, whose fold then publishes its transcript once
-//! ([`super::lines::unpublished`]). The result is the one the same
+//! ([`super::lines::First`]). The result is the one the same
 //! statements give transaction by transaction.
 
 use crate::{ConnExt as _, Result};

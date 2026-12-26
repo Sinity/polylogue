@@ -119,6 +119,7 @@ impl Results {
 #[derive(Debug, Clone)]
 pub struct BenchResults {
     pub final_status: Value,
+    pub reads: Value,
     pub path: PathBuf,
     pub workload: String,
     pub sample: Value,
@@ -147,13 +148,35 @@ pub fn read(path: &Path) -> Result<BenchResults, String> {
                 .push((name.clone(), kind, figure["value"].as_f64()));
         }
     }
+    let detail = &value["detail"];
+    let mut outcome = value["outcome"].as_str().unwrap_or_default().to_owned();
+    // Older reader runs recorded mismatches only in the shared comparison.
+    if value["workload"] == "readers"
+        && detail["differences"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    {
+        outcome = "failed".into();
+    }
+    let reads = &detail["reads"];
+    // A class with no answers has failures but no percentile figures.
+    if let Some(failed) = reads["failed"].as_object() {
+        for class in failed.keys() {
+            if reads["answered"][class].as_u64().unwrap_or(0) == 0 {
+                for stat in ["p50", "p95", "max"] {
+                    figures.time(format!("read.{class}.{stat}_seconds"), None);
+                }
+            }
+        }
+    }
     Ok(BenchResults {
+        reads: json!({"answered": reads["answered"], "failed": reads["failed"]}),
         final_status: value["detail"]["final_status"].clone(),
         path: path.to_owned(),
         workload: value["workload"].as_str().unwrap_or_default().to_owned(),
         sample: value["sample"].clone(),
         conditions: value["conditions"].clone(),
-        outcome: value["outcome"].as_str().unwrap_or_default().to_owned(),
+        outcome,
         quiet: value["quiet"].as_bool(),
         figures,
     })
