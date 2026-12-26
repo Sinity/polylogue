@@ -37,6 +37,23 @@ pub(super) fn register(conn: &Connection) -> Result<()> {
         create(api, NAME_C, bm25)?;
         create(api, c"pl_search_stats", stats)?;
     }
+    conn.create_scalar_function(
+        "pl_output_matches",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY,
+        |ctx| {
+            let words = ctx.get_or_create_aux(0, |value| {
+                super::prose::FullWords::new(value.as_str().map_err(StoreError::stored_data)?)
+            })?;
+            let id: i64 = ctx.get(1)?;
+            // SAFETY: nested reads only, on the calling thread and within
+            // this callback, to see the same transaction as the FTS cursor.
+            let conn = unsafe { ctx.get_connection()? };
+            let text =
+                crate::text_rows::read(&conn, id).map_err(crate::cancellation::function_error)?;
+            Ok(words.matches(&text))
+        },
+    )?;
     conn.create_aggregate_function(
         "pl_search_total",
         1,

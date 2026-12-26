@@ -63,9 +63,10 @@ fn entries(conn: &Connection) -> i64 {
 /// when `None`), over every full-text file, in key order.
 fn matching(conn: &Connection, expression: Option<&str>) -> Vec<i64> {
     let sql = match expression {
-        Some(expression) => {
-            crate::search::matching_texts(&format!("'{}'", expression.replace('\'', "''")))
-        }
+        Some(expression) => crate::search::matching_texts(
+            &format!("'{}'", expression.replace('\'', "''")),
+            expression,
+        ),
         None => (0..crate::search::files::FILES)
             .map(|n| format!("SELECT rowid AS text_id FROM search_{n}.output_fts WHERE rowid > 0"))
             .collect::<Vec<_>>()

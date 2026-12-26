@@ -180,7 +180,7 @@ fn shared_text_reference_fanout_and_rare_text_choose_different_plans() {
             conn.query_row(
                 &format!(
                     "SELECT count(*) FROM ({})",
-                    crate::search::matching_texts("'needle'")
+                    crate::search::matching_texts("'needle'", "needle")
                 ),
                 [],
                 |r| r.get::<_, u64>(0)

@@ -175,12 +175,34 @@ fn statistics(expression: &str) -> String {
     format!("search_stats AS MATERIALIZED (SELECT pl_search_total(s) AS s FROM ({files}))")
 }
 
+/// FTS5 caps a token at 32 KiB. Bound the folded size conservatively:
+/// ASCII never grows and a unicode61 simple fold emits at most four
+/// bytes for a non-ASCII character of at least two bytes.
+fn output_check(parameter: &str, fts: &str) -> String {
+    let limit = prose::LONGEST_WORD;
+    if fts.len() >= limit / 2
+        && fts
+            .split_whitespace()
+            .any(|word| word.len() >= limit || (word.len() >= limit / 2 && !word.is_ascii()))
+    {
+        format!(" AND pl_output_matches({parameter}, f.rowid)")
+    } else {
+        String::new()
+    }
+}
+
 /// A statement of `(text_id, rank)` for the tool output matching the
 /// expression bound at `expression`, ranked over every file as over one;
 /// lower ranks first. `texts` names a relation of `text_id`s that bounds
 /// the texts looked up; `limit` keeps the best that many, ties by key.
-pub(crate) fn ranked_texts(expression: &str, texts: Option<&str>, limit: Option<&str>) -> String {
+pub(crate) fn ranked_texts(
+    expression: &str,
+    fts: &str,
+    texts: Option<&str>,
+    limit: Option<&str>,
+) -> String {
     let table = OUTPUT_TABLE;
+    let check = output_check(expression, fts);
     let arms = (0..files::FILES)
         .map(|n| {
             let file = files::schema(n);
@@ -188,11 +210,11 @@ pub(crate) fn ranked_texts(expression: &str, texts: Option<&str>, limit: Option<
             match texts {
                 Some(texts) => format!(
                     "SELECT t.text_id,{rank} AS rank FROM {texts} t \
-                     CROSS JOIN {file}.{table} f ON f.rowid=t.text_id WHERE f.{table} MATCH {expression}"
+                     CROSS JOIN {file}.{table} f ON f.rowid=t.text_id WHERE f.{table} MATCH {expression}{check}"
                 ),
                 None => format!(
                     "SELECT f.rowid AS text_id,{rank} AS rank FROM {file}.{table} f \
-                     WHERE f.{table} MATCH {expression} AND f.rowid>0"
+                     WHERE f.{table} MATCH {expression} AND f.rowid>0{check}"
                 ),
             }
         })
@@ -209,12 +231,13 @@ pub(crate) fn ranked_texts(expression: &str, texts: Option<&str>, limit: Option<
 
 /// A statement of the `text_id`s of the tool output matching the expression
 /// bound at `expression`, unranked, in no order.
-pub(crate) fn matching_texts(expression: &str) -> String {
+pub(crate) fn matching_texts(expression: &str, fts: &str) -> String {
     let table = OUTPUT_TABLE;
+    let check = output_check(expression, fts);
     (0..files::FILES)
         .map(|n| {
             format!(
-                "SELECT f.rowid AS text_id FROM {}.{table} f WHERE f.{table} MATCH {expression} AND f.rowid>0",
+                "SELECT f.rowid AS text_id FROM {}.{table} f WHERE f.{table} MATCH {expression} AND f.rowid>0{check}",
                 files::schema(n)
             )
         })
@@ -230,7 +253,7 @@ pub(crate) fn matching_rows(index: SnippetIndex, word: &str) -> String {
         SnippetIndex::Prose => [prose::Kind::Text, prose::Kind::Document]
             .map(|kind| prose_hits(kind, &format!("'\"' || {word} || '\"'"), "", false, None))
             .join(" UNION ALL "),
-        SnippetIndex::Output => matching_texts(word),
+        SnippetIndex::Output => matching_texts(word, word),
     }
 }
 
@@ -361,6 +384,27 @@ impl Reader<'_> {
     }
 }
 
+/// Compare full token keys for both snippet marks and ambiguous index hits.
+fn phrase_at(
+    text: &str,
+    words: &[(usize, usize)],
+    at: usize,
+    phrase: &[String],
+    prefix: bool,
+) -> bool {
+    let n = phrase.len();
+    at + n <= words.len()
+        && phrase.iter().enumerate().all(|(i, wanted)| {
+            let (s, e) = words[at + i];
+            let found = key(&text[s..e]);
+            if prefix && i + 1 == n {
+                found.starts_with(wanted.as_str())
+            } else {
+                found == *wanted
+            }
+        })
+}
+
 /// `text` cut to [`WINDOW`] words around the first match of one of `terms`,
 /// and the character ranges of the matched words in the cut. A term of
 /// several words is a phrase, matched where its words follow one another,
@@ -390,16 +434,7 @@ pub fn cut(text: &str, terms: &[impl AsRef<str>]) -> (String, Vec<(usize, usize)
     let match_at = |at: usize| {
         phrases.iter().find_map(|(phrase, prefix)| {
             let n = phrase.len();
-            let hit = at + n <= words.len()
-                && phrase.iter().enumerate().all(|(i, wanted)| {
-                    let (s, e) = words[at + i];
-                    let found = key(&text[s..e]);
-                    if *prefix && i + 1 == n {
-                        found.starts_with(wanted.as_str())
-                    } else {
-                        found == *wanted
-                    }
-                });
+            let hit = phrase_at(text, &words, at, phrase, *prefix);
             hit.then_some(n)
         })
     };
