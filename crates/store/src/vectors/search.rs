@@ -174,7 +174,13 @@ impl LoadedVectors {
                 return Err(unreadable());
             }
             let key = map_key(record.hash);
-            let number = u32::try_from(number).map_err(|_overflow| unreadable())?;
+            // The largest index marks the end of a collision chain.
+            let Ok(number) = u32::try_from(number) else {
+                return Err(unreadable());
+            };
+            if number == u32::MAX {
+                return Err(unreadable());
+            }
             set.earlier
                 .push(set.newest.insert(key, number).unwrap_or(u32::MAX));
         }
