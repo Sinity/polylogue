@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 from .models import Answer, _copy
@@ -36,6 +37,19 @@ def _checked(answer, code, *, continuation=False):
         raise RuntimeError("Polylogue returned an invalid shared answer")
     if code != _EXIT_STATUS[outcome]:
         raise RuntimeError(f"Polylogue's {outcome} answer disagrees with exit {code}")
+
+
+@contextmanager
+def _streaming(arguments):
+    """Popen closes stdout and reaps on exit. Stop a producer left mid-stream."""
+    with subprocess.Popen(arguments, stdout=subprocess.PIPE) as process:
+        try:
+            yield process
+        except BaseException:
+            # Includes GeneratorExit when the caller closes the iterator.
+            if process.poll() is None:
+                process.terminate()
+            raise
 
 
 def _absolute(path):
@@ -91,31 +105,26 @@ class Client:
         failures retain their earlier step reports and undo lines.
         Closing the iterator terminates and reaps the child process.
         """
-        with subprocess.Popen(self._arguments("--json", *arguments), stdout=subprocess.PIPE) as process:
-            final = None
-            started = False
-            try:
-                for line in process.stdout:
-                    if final is not None:
-                        raise RuntimeError("Polylogue emitted an event after its final answer")
-                    event = json.loads(line)
-                    if "event" not in event:
-                        if started or event.get("outcome") != "error":
-                            raise RuntimeError("Polylogue returned no line event")
-                        final = event  # A refusal before streaming began.
-                        continue
-                    started = True
-                    if event["event"] == "answer":
-                        final = event["data"]
-                    yield _copy(event)
-                code = process.wait()
-                if final is None:
-                    raise RuntimeError("Polylogue's line stopped before its final answer")
-                _checked(final, code)
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                process.wait()
+        final = None
+        started = False
+        with _streaming(self._arguments("--json", *arguments)) as process:
+            for line in process.stdout:
+                if final is not None:
+                    raise RuntimeError("Polylogue emitted an event after its final answer")
+                event = json.loads(line)
+                if "event" not in event:
+                    if started or event.get("outcome") != "error":
+                        raise RuntimeError("Polylogue returned no line event")
+                    final = event  # A refusal before streaming began.
+                    continue
+                started = True
+                if event["event"] == "answer":
+                    # Callers may edit the yielded event before resuming.
+                    final = _copy(event["data"])
+                yield event
+        if final is None:
+            raise RuntimeError("Polylogue's line stopped before its final answer")
+        _checked(final, process.returncode)
 
     def status(self):
         return self.call("status")
@@ -153,16 +162,17 @@ class Client:
         arguments = self._arguments("dev", "feed")
         if after is not None:
             arguments.extend(["--after", after])
-        with subprocess.Popen(arguments, stdout=subprocess.PIPE) as process:
-            try:
-                for line in process.stdout:
-                    answer = json.loads(line)
-                    if answer.get("outcome") == "error":
-                        _checked(answer, process.wait())
+        refusal = None
+        with _streaming(arguments) as process:
+            for line in process.stdout:
+                if refusal is not None:
+                    raise RuntimeError("Polylogue emitted a feed record after its refusal")
+                answer = json.loads(line)
+                if answer.get("outcome") == "error":
+                    refusal = answer
+                else:
                     yield Answer(answer)
-                if process.wait():
-                    raise RuntimeError(f"Polylogue's change feed failed (exit {process.returncode})")
-            finally:
-                if process.poll() is None:
-                    process.terminate()
-                process.wait()
+        if refusal is not None:
+            _checked(refusal, process.returncode)
+        if process.returncode:
+            raise RuntimeError(f"Polylogue's change feed failed (exit {process.returncode})")

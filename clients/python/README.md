@@ -78,6 +78,6 @@ and CLI over a temporary archive are compared with the Python client.
 ends the whole line. Only an outer error raises `Refused`, after delivery of
 the events. Its `answer` retains any partial reports and undo information.
 Preview advice does not turn a successful answer into a failure.
-Closing the iterator terminates and reaps the CLI process.
+Editing a yielded event cannot change the final outcome or refusal. Closing either iterator terminates and reaps the CLI process.
 
 `status` returns source coverage under `sources`. When `sources.walks.state` is `observed`, `sources.walks.machines` holds the per-machine walks and their root summaries. Call `client.call("status", "--details")` for pattern entries and unread field details. `client.call("status", "--log")` also includes grouped `slow_statements`; `--wait D --after-changes N` waits beyond an earlier reply's `changes` count.

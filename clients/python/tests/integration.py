@@ -212,7 +212,9 @@ class ClientTests(unittest.TestCase):
                 reply(prefix, terminal, code=code)
                 events = client.stream()
                 self.assertEqual(next(events), prefix)
-                self.assertEqual(next(events), terminal)
+                delivered = next(events)
+                self.assertEqual(delivered, terminal)
+                delivered["data"].clear()
                 if code:
                     with self.assertRaises(Refused) as caught:
                         next(events)
@@ -220,6 +222,38 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual(caught.exception.returncode, 2)
                 else:
                     self.assertEqual(list(events), [])
+
+    def test_closing_either_iterator_reaps_a_producer_still_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "polylogue"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "print(json.dumps(dict(event='record', data=os.getpid())), flush=True)\n"
+                "time.sleep(10)\n"
+            )
+            fake.chmod(0o700)
+            client = Client(directory, executable=fake)
+            for events in [client.stream(), client.feed()]:
+                event = next(events)
+                pid = (event.json() if isinstance(event, Answer) else event)["data"]
+                events.close()
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(pid, os.WNOHANG)
+
+    def test_a_feed_refusal_ends_the_stream(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory) / "polylogue"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps(dict(outcome='error', error=dict(kind='bad_request'))))\n"
+                "print(json.dumps(dict(type='complete')))\n"
+                "raise SystemExit(2)\n"
+            )
+            fake.chmod(0o700)
+            with self.assertRaisesRegex(RuntimeError, "after its refusal"):
+                list(Client(directory, executable=fake).feed())
 
     def test_declared_archive_alias_is_preserved_for_calls_and_feeds(self):
         with tempfile.TemporaryDirectory() as directory:

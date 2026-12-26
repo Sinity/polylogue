@@ -173,7 +173,7 @@ Writing out a selection is reading it to a directory:
 polylogue 'repo:sinex since:30d' read --to ~/out/sinex/ --format json
 ```
 
-This writes a bundle; `read --to FILE` writes one document. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`.
+A trailing slash or an existing directory selects a bundle. Other paths select a single document. The CLI makes this choice before sending the line and keeps it through retries. A conflicting change to the path can prevent publication. Annotations are written out the same way: `polylogue annotations read --to ~/out/notes`.
 
 **The bundle** is a typed record stream, `polylogue-bundle` version 3:
 

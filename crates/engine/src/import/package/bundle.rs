@@ -19,9 +19,7 @@ fn verify(
     // Deferred members have already been hashed in full. Their receiving
     // read must agree again before the archive can take them.
     let identity = if matches!(member.body, Received::Prepared(_)) {
-        let mut hash = blake3::Hasher::new();
-        let size = std::io::copy(&mut reader(member)?, &mut hash)?;
-        (polylogue_model::BlobHash(*hash.finalize().as_bytes()), size)
+        polylogue_model::BlobHash::of_reader(reader(member)?)?
     } else {
         member.identity()
     };

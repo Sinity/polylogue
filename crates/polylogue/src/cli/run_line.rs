@@ -261,6 +261,23 @@ pub(super) fn reading(answer: Answer<Value>) -> Result<ReadPage, super::Stop> {
         _ => None,
     })
 }
+/// Bind the kind of local read before sending any part of the line. Publication
+/// still checks the destination, but later changes must not switch protocols.
+pub(super) fn resolve_read_paths(parsed: &mut Line) {
+    let rows = &parsed.request.arguments;
+    if rows.explain || rows.dry_run {
+        return;
+    }
+    for (step, written) in rows.steps.iter().zip(&mut parsed.written) {
+        if matches!(step, Step::Read(_))
+            && let Some(Destination::File(path)) = &mut written.to
+            && path.is_dir()
+        {
+            written.to = Some(Destination::Dir(std::mem::take(path)));
+        }
+    }
+}
+
 pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode {
     let json = parsed.json();
     if parsed.first == FirstWord::Nothing {
@@ -279,6 +296,7 @@ pub(crate) fn run(mut parsed: Line, client: &crate::config::Client) -> ExitCode 
     {
         return super::fail(client.output, json, Code::Io, &error.to_string());
     }
+    resolve_read_paths(&mut parsed);
     let mut request = match parsed.sent() {
         Ok(request) => request,
         Err(error) => return refusal(error, client, json),

@@ -18,7 +18,12 @@ fn begin() -> serde_json::Value {
     })
 }
 
-fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8, Stop> {
+fn deliver(
+    destination: &Path,
+    format: &str,
+    failed: bool,
+    output: &mut Vec<u8>,
+) -> Result<u8, Stop> {
     let engine = polylogue_engine::Config::new(
         polylogue_engine::Roots::new(destination.parent().unwrap().to_owned()),
         "synthetic-machine".into(),
@@ -28,19 +33,20 @@ fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8,
     )
     .unwrap();
     let startup = crate::config::Startup::for_test(engine, destination);
-    let parsed = super::super::line::parse(
+    let mut parsed = super::super::line::parse(
         &[
             "sessions".into(),
             "read".into(),
             "--json".into(),
             "--format".into(),
-            "jsonl".into(),
+            format.into(),
             "--to".into(),
             destination.to_str().unwrap().into(),
         ],
         true,
     )
     .unwrap();
+    super::super::run_line::resolve_read_paths(&mut parsed);
     let mut bytes = Vec::new();
     crate::protocol::stream::event(&mut bytes, "begin", &begin()).unwrap();
     crate::protocol::stream::event(
@@ -84,7 +90,13 @@ fn deliver(destination: &Path, failed: bool, output: &mut Vec<u8>) -> Result<u8,
         &Delivery::words(&parsed.sent().unwrap(), &parsed.request.arguments, &parsed),
         &mut Default::default(),
         output,
-        |callback| crate::client::receive(&mut bytes.as_slice(), None, callback),
+        |callback| {
+            if format != "jsonl" {
+                // The grouped bundle's destination disappears after admission.
+                std::fs::remove_dir(destination).unwrap();
+            }
+            crate::client::receive(&mut bytes.as_slice(), None, callback)
+        },
     )
 }
 
@@ -93,7 +105,10 @@ fn a_streamed_bundle_over_current_data_carries_no_missing_work() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
-    assert_eq!(deliver(&destination, false, &mut Vec::new()).unwrap(), 0);
+    assert_eq!(
+        deliver(&destination, "jsonl", false, &mut Vec::new()).unwrap(),
+        0
+    );
     let records: Vec<Record> = serde_json::Deserializer::from_reader(
         std::fs::File::open(destination.join("records.jsonl")).unwrap(),
     )
@@ -115,12 +130,63 @@ fn a_streamed_bundle_over_current_data_carries_no_missing_work() {
 }
 
 #[test]
+fn grouped_bundles_keep_the_requested_members_when_the_directory_disappears() {
+    use polylogue_model::bundle::{InventoryRecord, MemberKind};
+    let root = tempfile::tempdir().unwrap();
+    for (format, extension) in [("json", "json"), ("html", "html"), ("markdown", "md")] {
+        let destination = root.path().join(format);
+        std::fs::create_dir(&destination).unwrap();
+        assert_eq!(
+            deliver(&destination, format, false, &mut Vec::new()).unwrap(),
+            0
+        );
+        let inventory: Vec<InventoryRecord> = serde_json::Deserializer::from_reader(
+            std::fs::File::open(destination.join("members.jsonl")).unwrap(),
+        )
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+        let path = format!("codex/synthetic.{extension}");
+        let member = std::fs::read(destination.join(&path)).unwrap();
+        if format == "json" {
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(inventory[0].kind, MemberKind::Records);
+            assert_eq!(inventory[0].file.path, path);
+            let records: Vec<Record> = serde_json::from_slice(&member).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].reference(), Some("session:codex:synthetic"));
+        } else {
+            assert_eq!(inventory.len(), 3);
+            assert_eq!(inventory[0].file.path, "records.jsonl");
+            assert_eq!(inventory[1].kind, MemberKind::Rendered);
+            assert_eq!(
+                inventory[1].reference.as_deref(),
+                Some("session:codex:synthetic")
+            );
+            assert_eq!(inventory[1].file.path, path);
+            let index = format!("index.{extension}");
+            assert_eq!(inventory[2].file.path, index);
+            assert!(
+                std::fs::read_to_string(destination.join(index))
+                    .unwrap()
+                    .contains(&path)
+            );
+        }
+        for entry in inventory {
+            let bytes = std::fs::read(destination.join(entry.file.path)).unwrap();
+            assert_eq!(entry.file.size, bytes.len() as u64);
+            assert_eq!(entry.file.hash, polylogue_model::BlobHash::of(&bytes));
+        }
+    }
+}
+
+#[test]
 fn streamed_primary_bundle_preserves_terminal_error_without_publication() {
     let root = tempfile::tempdir().unwrap();
     let destination = root.path().join("bundle");
     std::fs::create_dir(&destination).unwrap();
     let mut output = Vec::new();
-    let code = deliver(&destination, true, &mut output).unwrap();
+    let code = deliver(&destination, "jsonl", true, &mut output).unwrap();
     let events = serde_json::Deserializer::from_slice(&output)
         .into_iter::<serde_json::Value>()
         .collect::<Result<Vec<_>, _>>()

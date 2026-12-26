@@ -43,6 +43,30 @@ fn bad_ids_are_refused() {
 }
 
 #[test]
+fn streamed_blob_identity_counts_all_bytes_and_propagates_read_failure() {
+    use std::io::{self, Read};
+
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    let bytes = b"abc".repeat(100_000);
+    let stream = bytes[..1].chain(&bytes[1..]);
+    assert_eq!(
+        BlobHash::of_reader(stream).unwrap(),
+        (BlobHash::of(&bytes), 300_000)
+    );
+    let interrupted = bytes.as_slice().chain(Broken);
+    assert_eq!(
+        BlobHash::of_reader(interrupted).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
 fn blob_hash_round_trips_hex() {
     let h = BlobHash::of(b"abc");
     assert_eq!(BlobHash::parse(&h.to_string()).unwrap(), h);

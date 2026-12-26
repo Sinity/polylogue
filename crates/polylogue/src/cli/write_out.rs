@@ -64,6 +64,15 @@ pub(crate) fn line_page(
             .unwrap_or_else(|| crate::protocol::protocol_mismatch("rows", "missing reading"))
     })
 }
+fn default_format(to: Option<&super::line::Destination>) -> Format {
+    use super::line::Destination;
+    match to {
+        Some(Destination::File(path)) => Format::for_file(path),
+        Some(Destination::Dir(_)) => Format::Markdown,
+        _ => Format::Terminal,
+    }
+}
+
 pub(crate) fn line_stream(
     client: &crate::config::Client,
     delivery: &super::run_line::Delivery<'_>,
@@ -75,13 +84,9 @@ pub(crate) fn line_stream(
         let (Some(read), Some(to)) = (delivery.read(index), delivery.destination(index)) else {
             continue;
         };
-        let (directory, format) = match to {
-            Destination::File(path) if !path.is_dir() => {
-                (false, polylogue_render::Format::for_file(path))
-            }
-            Destination::File(_) | Destination::Dir(_) => {
-                (true, polylogue_render::Format::Markdown)
-            }
+        let directory = match to {
+            Destination::File(_) => false,
+            Destination::Dir(_) => true,
             Destination::Stdout | Destination::Pager => continue,
         };
         let wire = &mut call.arguments["steps"][index];
@@ -99,7 +104,7 @@ pub(crate) fn line_stream(
             wire["show"] = serde_json::json!(show);
         }
         if read.format.is_none() {
-            wire["format"] = serde_json::json!(format.name());
+            wire["format"] = serde_json::json!(default_format(Some(to)).name());
         }
     }
     let daemon = crate::client::Address::of(&client.paths, &client.archive);
@@ -448,27 +453,10 @@ fn write_read_stream(
                     .read(state.offset)
                     .ok_or_else(|| io::Error::other("read stream has no declared step"))?;
                 let to = delivery.destination(state.offset);
-                let destination = match to {
-                    Some(Destination::File(path) | Destination::Dir(path)) => Some(path.as_path()),
-                    _ => None,
-                };
-                let directory = matches!(to, Some(Destination::Dir(_)))
-                    || destination.is_some_and(|path| path.is_dir());
-                let format = match (read.format.as_deref(), destination) {
-                    (Some(name), _) => polylogue_render::Format::parse(name)
+                let format = match read.format.as_deref() {
+                    Some(name) => Format::parse(name)
                         .ok_or_else(|| io::Error::other("unknown read format"))?,
-                    (None, Some(path)) if !directory => polylogue_render::Format::for_file(path),
-                    (None, Some(_)) => polylogue_render::Format::Markdown,
-                    (None, None) => polylogue_render::Format::Terminal,
-                };
-                let package_format = match format {
-                    polylogue_render::Format::Json => Some(polylogue_model::bundle::Format::Json),
-                    polylogue_render::Format::Jsonl => Some(polylogue_model::bundle::Format::Jsonl),
-                    polylogue_render::Format::Markdown => {
-                        Some(polylogue_model::bundle::Format::Markdown)
-                    }
-                    polylogue_render::Format::Html => Some(polylogue_model::bundle::Format::Html),
-                    polylogue_render::Format::Terminal => None,
+                    None => default_format(to),
                 };
 
                 if sink.is_some() {
@@ -486,17 +474,20 @@ fn write_read_stream(
                 {
                     code = 5;
                 }
-                sink = Some(if directory {
+                sink = Some(if let Some(Destination::Dir(path)) = to {
+                    use polylogue_model::bundle::Format as BundleFormat;
+                    let package_format = match format {
+                        Format::Json => BundleFormat::Json,
+                        Format::Jsonl => BundleFormat::Jsonl,
+                        Format::Markdown => BundleFormat::Markdown,
+                        Format::Html => BundleFormat::Html,
+                        Format::Terminal => return Err(invalid("directory format missing")),
+                    };
                     Sink::Directory(Box::new(
-                        bundle::Bundle::new(
-                            destination.ok_or_else(|| invalid("directory destination missing"))?,
-                            header,
-                            package_format.ok_or_else(|| invalid("directory format missing"))?,
-                        )
-                        .map_err(invalid)?,
+                        bundle::Bundle::new(path, header, package_format).map_err(invalid)?,
                     ))
                 } else {
-                    let output = if let Some(path) = destination {
+                    let output = if let Some(Destination::File(path)) = to {
                         Some(DocumentOutput::File(super::staged_file::StagedFile::new(
                             path,
                         )?))
