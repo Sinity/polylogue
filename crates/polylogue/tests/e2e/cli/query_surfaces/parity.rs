@@ -265,7 +265,7 @@ fn scope_filters_and_call_addresses_agree_across_transports() {
         &morrow.home,
         &morrow.dir.path().join("config"),
     );
-    let _daemon = start_daemon(&env);
+    let _daemon: crate::cli::Daemon = start_daemon(&env);
     let mut mcp = Mcp::start(&env);
     for (name, selection) in [("repo", "repo:morrow"), ("cwd", "cwd:/home/op/morrow")] {
         let explain = request(
