@@ -1735,7 +1735,7 @@ fn rows_stream(
                         services,
                         operation,
                         &mut stream,
-                        &mut emitted,
+                        Some(&mut emitted),
                         None,
                     )?;
                 }

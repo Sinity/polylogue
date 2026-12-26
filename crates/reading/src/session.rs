@@ -902,7 +902,7 @@ pub(super) fn stream(
         services,
         operation,
         &mut stream,
-        &mut HashSet::new(),
+        None,
         blobs.as_mut(),
     )?;
     check()?;
@@ -912,25 +912,36 @@ pub(super) fn stream(
 impl SessionReading {
     /// The reading's source records and items. Only a small entry window and
     /// its current source body are held; each source record goes out once,
-    /// before the first item it holds. `emitted` names those already sent.
+    /// before the first item it holds. A joint reading shares the set of
+    /// physical sources across session rows, but each message row is its
+    /// own occurrence, even when it names an earlier message again.
     pub(super) fn stream_into(
         &self,
         reader: &Reader<'_>,
         services: &impl ReadServices,
         operation: &crate::operation::Context,
         stream: &mut output::Stream<'_>,
-        emitted: &mut HashSet<String>,
+        shared: Option<&mut HashSet<String>>,
         mut blobs: Option<&mut super::blobs::Blobs<'_, '_>>,
     ) -> Result<(), Error> {
         let shown = self.shown(reader)?;
         let check = || still_wanted(reader);
+        let message_row = shared.is_some()
+            && self.scope.range.is_some()
+            && !matches!(self.layout_options().view, View::Raw | View::Context);
+        let mut local = HashSet::new();
+        let emitted = if message_row {
+            &mut local
+        } else {
+            shared.unwrap_or(&mut local)
+        };
         // A composed header does not replace its physical sources' metadata. The
         // main session may occur again in the parts; send its original only once.
         let session = &self.scope.session;
         for id in
             std::iter::once(session).chain(self.composed.parts.iter().map(|part| &part.session))
         {
-            if emitted.insert(format!("session:{id}")) {
+            if !message_row && emitted.insert(format!("session:{id}")) {
                 stream.record(&ReadRecord::Original {
                     record: Box::new(super::records::session_record(reader, id)?),
                     parts: vec![],
@@ -991,7 +1002,8 @@ impl SessionReading {
                         Some(Record::Event(row)) => row.event.session.as_ref(),
                         _ => None,
                     };
-                    if let Some(id) = source_session
+                    if !message_row
+                        && let Some(id) = source_session
                         && emitted.insert(format!("session:{id}"))
                     {
                         stream.record(&ReadRecord::Original {
