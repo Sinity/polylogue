@@ -551,21 +551,29 @@ fn source(rows: &Rows, unit: Unit, cond: Option<&Cond>) -> Vec<Row> {
         }
         Unit::Messages => {
             let mut out = vec![];
+            // The fixture writes one input per session. Equal message times
+            // use transcript order: the latest time seen through this row,
+            // then the input digest and the position within that input.
             for (i, s) in sessions {
+                let input = blake3::hash(format!("input-g{i:02}").as_bytes());
+                let digest: [u8; 16] = input.as_bytes()[..16].try_into().unwrap();
+                let mut latest = None;
                 for (j, m) in s.messages.iter().enumerate() {
+                    latest = latest.max(m.at);
                     if names_active || m.path != Some(false) {
-                        out.push((m.at, Row::Message(i, j)));
+                        let key = (
+                            m.at.is_none(),
+                            m.at,
+                            latest,
+                            digest,
+                            j,
+                            message_id(rows, i, j),
+                        );
+                        out.push((key, Row::Message(i, j)));
                     }
                 }
             }
-            // Oldest first, unknown last, then session order (the order
-            // they were written in).
-            out.sort_by_key(|(at, row)| {
-                let Row::Message(i, j) = row else {
-                    unreachable!()
-                };
-                (at.is_none(), *at, *i, *j)
-            });
+            out.sort_by_key(|(key, _)| *key);
             out.into_iter().map(|(_, row)| row).collect()
         }
         Unit::ToolCalls => {
