@@ -1110,7 +1110,7 @@ fn status_rules_remain_live_during_an_index_fill() {
             .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
             .unwrap();
     });
-    let _release = fault::ReleaseOnDrop;
+    let _release: fault::ReleaseOnDrop = fault::ReleaseOnDrop;
     assert!(fault::wait_held_within(Duration::from_secs(30)));
     fixture.pause_notices();
     let d = &fixture.daemon;
