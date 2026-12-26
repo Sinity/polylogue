@@ -199,3 +199,48 @@ fn unfinished_and_triage_read_stored_facts() {
         );
     }
 }
+
+/// Ranking, projection and a separate count use one comparison. Neither a
+/// restart nor a later checkout may inherit a previous snapshot's winners.
+#[test]
+fn repository_outliers_belong_to_one_read_snapshot() {
+    let mut f = WriterArchive::new();
+    let mut add = |name: &str, day: i64, price: i64| {
+        session_in(&mut f, name, "r", Some("root"), day * DAY, price * DOLLAR);
+    };
+    add("early", 100, 1);
+    add("later", 102, 3);
+    let pool = f.reads().unwrap();
+    let mut opts = all_columns_options();
+    opts.fields = vec!["id".into(), "outlier".into()];
+    let program = crate::query::compile("sessions where outlier:true | sort by id", &opts).unwrap();
+    let winners = |reader: &crate::Reader<'_>| {
+        let (rows, steps) = crate::fixture::steps(reader.conn().unwrap(), |_| {
+            let rows = reader.query_rows(&program).unwrap();
+            assert_eq!(
+                reader.query_count(&program).unwrap().unwrap().0,
+                rows.len() as u64
+            );
+            rows
+        });
+        (
+            rows.into_iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            steps,
+        )
+    };
+    let reader = pool.reader().unwrap();
+    let (first, initial) = winners(&reader);
+    assert_eq!(first, ["test:later"]);
+    let (same, repeated) = winners(&reader);
+    assert_eq!(same, first);
+    assert!(repeated < initial / 2, "{initial} then {repeated} steps");
+    session_in(&mut f, "middle", "r", Some("root"), 101 * DAY, 2 * DOLLAR);
+    assert_eq!(winners(&reader).0, first);
+    reader.restart().unwrap();
+    assert!(winners(&reader).0.is_empty());
+    drop(reader);
+    session_in(&mut f, "last", "r", Some("root"), 103 * DAY, 6 * DOLLAR);
+    assert_eq!(winners(&pool.reader().unwrap()).0, ["test:last"]);
+}

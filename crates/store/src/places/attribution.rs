@@ -163,6 +163,9 @@ impl StatedProjects {
     /// directories above. A linked worktree holds the main checkout's
     /// files, so a place stated in one is that place in the other.
     fn of(&self, directory: &str, repository: Option<&InRepository<'_>>) -> BTreeSet<String> {
+        if self.directories.is_empty() && self.repositories.is_empty() {
+            return BTreeSet::new();
+        }
         let nearest = |from: &str, within: Option<&str>| {
             directories_above(from)
                 .into_iter()
@@ -412,10 +415,14 @@ impl Population {
             Self::Named => ("p.at", ""),
             _ => ("coalesce(p.at, s.started_at)", " AND p.calls > 0"),
         };
+        // The work fold carries the last stated directory across turns.
+        // Only the first span can therefore fall back to the start, even
+        // when later calls name thousands of other places.
         let fallback = if matches!(self, Self::Worked) {
             format!(" AND {first} = d.cwd
                    AND (NOT EXISTS (SELECT 1 FROM session_place p WHERE p.session_pk = s.pk AND p.calls > 0)
-                     OR EXISTS (SELECT 1 FROM work_span w WHERE w.session_pk = s.pk AND w.basis = 'start'))")
+                     OR (SELECT w.basis FROM work_span w WHERE w.session_pk = s.pk
+                         ORDER BY w.from_order LIMIT 1) = 'start')")
         } else {
             String::new()
         };
@@ -428,6 +435,15 @@ impl Population {
     }
 }
 
+/// A condition consumes only distinct session keys. Only a listing or
+/// grouping needs each place shown for each session.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum SessionPlaces {
+    Named(BTreeSet<i64>),
+    All(BTreeSet<(i64, String)>),
+}
+
 /// Repository membership can only come from a recorded checkout at or
 /// above the directory. Seek these ranges first, then check the actual
 /// attribution at the time of each row. Projects can also name other paths.
@@ -437,39 +453,48 @@ fn sessions(
     of: Of,
     population: Population,
     value: Option<&str>,
-) -> Result<BTreeSet<(i64, String)>> {
+) -> Result<SessionPlaces> {
     let project = of == Of::Project;
     let roots = if project {
         vec![Vec::new()]
     } else {
         places.checkouts.ranges(of, value)
     };
-    let mut found = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut pairs = BTreeSet::new();
     for sql in population.sources(project) {
         let mut statement = conn.prepare_cached(&sql)?;
         for bounds in &roots {
             let mut rows = statement.query(rusqlite::params_from_iter(bounds))?;
             while let Some(row) = rows.next()? {
+                let pk: i64 = row.get(1)?;
+                if keys.contains(&pk) {
+                    continue;
+                }
                 let directory: String = row.get(0)?;
                 if !states_place(directory_key(&directory)) {
                     continue;
                 }
-                let pk: i64 = row.get(1)?;
                 let at: Option<i64> = row.get(2)?;
                 let start: Option<String> = row.get(3)?;
                 let start = start.as_deref();
-                if value.is_some_and(|value| {
-                    of.named(places, &directory, start, at, value) != Some(true)
-                }) {
-                    continue;
-                }
-                for shown in of.shown(places, &directory, start, at) {
-                    found.insert((pk, shown));
+                if let Some(value) = value {
+                    if of.named(places, &directory, start, at, value) == Some(true) {
+                        keys.insert(pk);
+                    }
+                } else {
+                    for shown in of.shown(places, &directory, start, at) {
+                        pairs.insert((pk, shown));
+                    }
                 }
             }
         }
     }
-    Ok(found)
+    Ok(if value.is_some() {
+        SessionPlaces::Named(keys)
+    } else {
+        SessionPlaces::All(pairs)
+    })
 }
 
 impl Checkouts {
@@ -812,7 +837,7 @@ pub(crate) fn sessions_and(of: &str, population: &str) -> String {
 /// The sessions a value names, as a set the statement computes once.
 pub(crate) fn sessions_named(of: &str, population: &str, value: &str) -> String {
     format!(
-        "SELECT found.value ->> 0 FROM json_each(pl_session_places('{of}', '{population}', {value}, {})) found",
+        "SELECT found.value FROM json_each(pl_session_places('{of}', '{population}', {value}, {})) found",
         read_from(of)
     )
 }

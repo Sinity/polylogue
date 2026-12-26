@@ -344,9 +344,9 @@ pub enum ConnectionClass {
 
 #[derive(Default)]
 struct PoolState {
-    // Calendar functions are installed once on a physical connection.
+    // Reader functions are installed once on a physical connection.
     // Keep their scope with it so a checkout can reuse compiled statements.
-    idle: Vec<(IndexConnection, crate::sql_functions::CalendarContext)>,
+    idle: Vec<(IndexConnection, crate::sql_functions::ReadFunctions)>,
     closed: bool,
     /// Includes idle, checked-out and still-opening connections.
     live: usize,
@@ -383,7 +383,7 @@ pub struct Reader<'a> {
     // on their checkout thread. The marker makes that invariant enforceable.
     thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
     vectors: std::cell::RefCell<Option<crate::vectors::Vectors>>,
-    calendar: crate::sql_functions::CalendarContext,
+    functions: crate::sql_functions::ReadFunctions,
     annotation_history_ready: std::cell::RefCell<std::collections::BTreeSet<i64>>,
     pub(crate) alternate_session: std::cell::RefCell<
         Option<(
@@ -915,9 +915,9 @@ impl ReadPool {
                 }
             }
         };
-        let (idle, calendar) = match idle {
-            Some((connection, calendar)) => (Some(connection), calendar),
-            None => (None, crate::sql_functions::CalendarContext::new()),
+        let (idle, functions) = match idle {
+            Some((connection, functions)) => (Some(connection), functions),
+            None => (None, crate::sql_functions::ReadFunctions::default()),
         };
         // Hold the slot before the open and BEGIN, which can fail. Every
         // failure releases the slot and wakes a waiter, including a racing close.
@@ -933,7 +933,7 @@ impl ReadPool {
             scope,
             thread_bound: std::marker::PhantomData,
             vectors: std::cell::RefCell::new(None),
-            calendar,
+            functions,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             alternate_session: Default::default(),
             resident_seen: Default::default(),
@@ -1000,6 +1000,7 @@ fn pool_poisoned<T>(error: std::sync::PoisonError<T>) -> StoreError {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
+        self.functions.end_snapshot();
         self.vectors.get_mut().take();
         let mut started = self.started.take();
         let mut latest = None;
@@ -1044,7 +1045,7 @@ impl Drop for Reader<'_> {
                         .index_identity()
                         .is_ok_and(|now| now == files.identity) =>
             {
-                state.idle.push(((conn, files), self.calendar.clone()));
+                state.idle.push(((conn, files), self.functions.clone()));
             }
             _ => state.live -= 1,
         }
@@ -1240,7 +1241,7 @@ impl Reader<'_> {
         };
         if self.pool.index_identity()? == files.identity {
             let conn = conn?;
-            crate::sql_functions::register_calendar(&conn, &self.calendar)?;
+            self.functions.register(&conn)?;
             Ok(Some((conn, files)))
         } else {
             Ok(None)
@@ -1384,6 +1385,7 @@ impl Reader<'_> {
             && !self.ended.get()
         {
             started.latest().conn.execute_batch("ROLLBACK; BEGIN")?;
+            self.functions.end_snapshot();
             self.ended.set(true);
             self.open_read.replace(None);
             self.search_position.borrow_mut().take();
@@ -2256,6 +2258,6 @@ impl Reader<'_> {
     /// Execute against one caller-supplied calendar, restoring any enclosing
     /// query's calendar even when the callback unwinds.
     pub fn with_clock<T>(&self, clock: &query_language::time::Clock, f: impl FnOnce() -> T) -> T {
-        self.calendar.with_clock(clock, f)
+        self.functions.calendar.with_clock(clock, f)
     }
 }

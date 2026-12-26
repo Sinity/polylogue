@@ -129,6 +129,7 @@ Built-in saved queries are data in the code (`crates/model/src/saved_queries.rs`
 `recent` and `unfinished` are the default selection of `read` and `resume` with no selection ([interfaces.md](interfaces.md#a-verb-with-no-selection)).
 
 **`triage_score`** orders sessions across all repositories by a visible sum of named facts, each shown with its contribution: a failed command never followed by a success of the same command; three or more consecutive failures of one normalized command; cost or duration at least three times the repository's 30-day median; three or more operator corrections; open questions and problems. Tagging a session `triaged` removes it; later activity brings it back. The session's own part of each fact is stored ([measures.md](measures.md#session-structure)).
+The repository comparison is shared by filtering, ranking, displaying and counting rows within one read snapshot. A new snapshot compares the sessions again under the reader’s prices.
 
 ## Saved definitions
 
