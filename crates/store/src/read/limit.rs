@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 thread_local! {
     static CURRENT: RefCell<Option<ReadLimit>> = const { RefCell::new(None) };
     /// Counters of this thread's running statements when each began, by
-    /// statement, while the performance log is on.
+    /// statement, while tracing is enabled.
     static STARTED: RefCell<Vec<(usize, StatementCounters)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -137,7 +137,7 @@ pub struct ReadLimit {
     stages: Arc<Mutex<ReadStages>>,
     /// Notified on every stage change, so a test can wait for a stage.
     stage_changed: Arc<Condvar>,
-    statements: Arc<Mutex<Vec<StatementCost>>>,
+    statements: Option<Arc<Mutex<Vec<StatementCost>>>>,
     scopes: Arc<Mutex<Vec<super::scope::ReadScopeToken>>>,
     /// The programs the request ran: none yet, none that ranks its rows,
     /// or one that does.
@@ -170,7 +170,7 @@ impl ReadLimit {
             step_stop: Arc::new(AtomicU64::new(u64::MAX)),
             stages: Default::default(),
             stage_changed: Default::default(),
-            statements: Default::default(),
+            statements: crate::log::performance_enabled().then(Default::default),
             scopes: Default::default(),
             programs: Default::default(),
         }
@@ -299,20 +299,48 @@ impl ReadLimit {
         stages.totals
     }
 
+    /// Progress callbacks in thousand-step units, for interrupting running
+    /// work. Each prepared statement carries its own remainder between runs,
+    /// so this is not a measure of a short request's execution cost.
     pub fn sqlite_steps(&self) -> u64 {
         self.steps.load(Ordering::Relaxed)
     }
 
-    /// The statements this request ran while the performance log was on,
+    /// Trace just this request without changing process-wide logging.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn with_statement_costs(mut self) -> Self {
+        self.statements.get_or_insert_with(Default::default);
+        self
+    }
+
+    /// VM steps of completed statements, including short and cached runs.
+    #[cfg(any(test, feature = "fixture"))]
+    pub fn statement_steps(&self) -> u64 {
+        self.statements
+            .as_ref()
+            .expect("enable statement costs before reading")
+            .locked()
+            .iter()
+            .map(|cost| cost.counters.steps)
+            .sum()
+    }
+
+    /// The statements this request ran while tracing was enabled,
     /// most steps first, each statement text once.
     pub fn statement_costs(&self) -> Vec<StatementCost> {
-        let mut costs = self.statements.locked().clone();
+        let Some(statements) = &self.statements else {
+            return Vec::new();
+        };
+        let mut costs = statements.locked().clone();
         costs.sort_by_key(|cost| std::cmp::Reverse(cost.counters.steps));
         costs
     }
 
     fn add_statement(&self, sql: &str, counters: StatementCounters, elapsed: Duration) {
-        let mut statements = self.statements.locked();
+        let Some(statements) = &self.statements else {
+            return;
+        };
+        let mut statements = statements.locked();
         match statements.iter_mut().find(|cost| cost.sql == sql) {
             Some(cost) => {
                 cost.runs += 1;
@@ -455,7 +483,7 @@ impl ReadLimit {
             Some(stop) => {
                 if let Some(limit) = &limit {
                     limit.wait_while_within(conn)?;
-                    trace_statements(conn);
+                    limit.trace_statements(conn);
                 }
                 stop.check()?;
                 crate::cancellation::interrupt_on(conn, move || {
@@ -469,7 +497,7 @@ impl ReadLimit {
 
     pub(crate) fn install(&self, conn: &Connection) -> Result<()> {
         self.wait_while_within(conn)?;
-        trace_statements(conn);
+        self.trace_statements(conn);
         let limit = self.clone();
         crate::cancellation::interrupt_on(conn, move || limit.count_and_check())
     }
@@ -484,21 +512,18 @@ impl ReadLimit {
         }))?;
         Ok(())
     }
-}
 
-/// While the performance log is on, a request's connection records what
-/// each statement cost it; otherwise statements are not traced.
-fn trace_statements(conn: &Connection) {
-    use rusqlite::trace::TraceEventCodes;
-    if crate::log::performance_enabled() {
-        conn.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
-            Some(trace_statement),
-        );
-    } else {
-        conn.trace_v2(TraceEventCodes::empty(), None);
+    fn trace_statements(&self, conn: &Connection) {
+        use rusqlite::trace::TraceEventCodes;
+        if self.statements.is_some() {
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT | TraceEventCodes::SQLITE_TRACE_PROFILE,
+                Some(trace_statement),
+            );
+        } else {
+            conn.trace_v2(TraceEventCodes::empty(), None);
+        }
     }
 }
-
 #[cfg(test)]
 mod tests;

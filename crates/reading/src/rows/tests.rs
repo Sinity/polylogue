@@ -119,7 +119,7 @@ fn a_sessions_records_follow_their_stored_order() {
                 kind: LinkKind::Fork,
                 copies_prefix: false,
                 reason: None,
-                parent: target,
+                parent: target.clone(),
                 child,
                 branch_point: None,
                 call_id: None,
@@ -132,6 +132,18 @@ fn a_sessions_records_follow_their_stored_order() {
     fixture.writer.summarize().unwrap();
     let pool = ReadPool::open(&fixture.archive).unwrap();
     let reader = pool.reader().unwrap();
+    // With no timestamps the last notice in display order wins.
+    let notice = reader
+        .latest_session_event(&target, "notice")
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.data["notice"], 2);
+    assert!(
+        reader
+            .latest_session_event(&target, "registry_hosted_ended")
+            .unwrap()
+            .is_none()
+    );
     // Messages in stored offset order (not id order), events in offset order.
     let mut seen = records(&reader, "session:test:target", &ReadOptions::default());
     let link = seen.pop().unwrap();

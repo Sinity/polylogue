@@ -335,7 +335,8 @@ fn recall_ranks_toward_the_directory_from_its_hits_alone() {
     );
     let pool = f.reads().unwrap();
     let recall = |cwd: Option<&str>| {
-        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+            .with_statement_costs();
         let brief = limit.scope(|| {
             let reader = pool.reader().unwrap();
             brief_of(
@@ -352,7 +353,7 @@ fn recall_ranks_toward_the_directory_from_its_hits_alone() {
             )
             .unwrap()
         });
-        (entries_of(&brief.text), limit.sqlite_steps())
+        (entries_of(&brief.text), limit.statement_steps())
     };
     let (anywhere, anywhere_steps) = recall(None);
     assert_eq!(anywhere, ["test:elsewhere-hit", "test:here-hit"]);

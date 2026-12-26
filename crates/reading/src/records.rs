@@ -183,11 +183,19 @@ pub(super) fn link_records(reader: &Reader<'_>, id: &SessionId) -> Result<Vec<Re
 /// A physical session's original metadata, using its own stored identity and
 /// commit even when a composed reading reaches it through another session.
 pub(super) fn session_record(reader: &Reader<'_>, id: &SessionId) -> Result<Record, Error> {
+    session_at_commit(reader, id, reader.session_commit(id)?)
+}
+
+pub(super) fn session_at_commit(
+    reader: &Reader<'_>,
+    id: &SessionId,
+    commit: Option<u64>,
+) -> Result<Record, Error> {
     let reference = format!("session:{id}");
     let session = reader
         .session(id)?
         .ok_or_else(|| Error::not_found(format!("no session {id}")))?;
-    let commit = required_commit(reader.session_commit(id)?, &reference)?;
+    let commit = required_commit(commit, &reference)?;
     Ok(Record::Session(SessionRecord {
         copy_sources: reader.copy_sources(id)?,
         reference,
@@ -196,28 +204,16 @@ pub(super) fn session_record(reader: &Reader<'_>, id: &SessionId) -> Result<Reco
     }))
 }
 
-/// The families of a session's records `view` has a use for. An overview, a
-/// tree and a live reading show cards, so they cost the same for a session
-/// of any length; an exported overview still carries the session's links.
-fn uses(view: View, family: ReadRecordKind) -> bool {
-    match view {
-        View::Overview | View::Tree => {
-            !matches!(family, ReadRecordKind::Message | ReadRecordKind::Event)
-        }
-        View::Live => family == ReadRecordKind::Session,
-        _ => true,
-    }
-}
-
 fn session(
     reader: &Reader<'_>,
     id: &SessionId,
     options: &ReadOptions,
     visit: &mut Visit<'_>,
 ) -> Result<bool, Error> {
-    use ReadRecordKind::{Event, Link, LinkIssue, Message};
     let inherited = options.inherited();
-    let used = |family| uses(options.view, family);
+    // Live cards are prepared directly from the observation in rows.
+    // Overview and tree exports carry links but never the transcript.
+    let transcript = !matches!(options.view, View::Overview | View::Tree);
     let selected = reader.select_messages(id, inherited).map_err(Error::from)?;
     if !visit(
         session_record(reader, id)?.into(),
@@ -232,7 +228,7 @@ fn session(
     )? {
         return Ok(false);
     }
-    if inherited && used(LinkIssue) {
+    if inherited {
         for issue in &selected.parents().issues {
             let issue = SelectedRecord::LinkIssue {
                 session: id.clone(),
@@ -244,7 +240,7 @@ fn session(
         }
     }
     let mut result = Ok(true);
-    if used(Message) {
+    if transcript {
         ReadLimit::set_stage("read records: messages");
         selected
             .visit_with_sources(
@@ -284,7 +280,7 @@ fn session(
             )
             .map_err(Error::from)?;
     }
-    if used(Event) && matches!(result, Ok(true)) {
+    if transcript && matches!(result, Ok(true)) {
         ReadLimit::set_stage("read records: events");
         reader
             .visit_event_records(id, 0, |event| {
@@ -294,7 +290,7 @@ fn session(
             })
             .map_err(Error::from)?;
     }
-    if used(Link) && matches!(result, Ok(true)) {
+    if matches!(result, Ok(true)) {
         ReadLimit::set_stage("read records: links");
         reader
             .visit_links(id, 0, |(link, recorded_copy)| {

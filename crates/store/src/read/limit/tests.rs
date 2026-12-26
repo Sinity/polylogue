@@ -367,3 +367,26 @@ fn work_within_steps_is_deferred_past_its_allowance_and_whole_without_a_deadline
     });
     assert_eq!(whole.unwrap()[0]["n"], 200000);
 }
+
+#[test]
+fn short_cached_statements_charge_only_their_own_request() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let run = |times| {
+        let limit = ReadLimit::without_deadline(Default::default()).with_statement_costs();
+        limit.scope(|| {
+            limit.install(&conn).unwrap();
+            for _ in 0..times {
+                let mut statement = conn.prepare_cached("SELECT 42").unwrap();
+                assert_eq!(
+                    statement.query_row([], |row| row.get::<_, i64>(0)).unwrap(),
+                    42
+                );
+            }
+        });
+        limit.statement_steps()
+    };
+    let one = run(1);
+    assert!(one > 0);
+    assert_eq!(run(500), 500 * one);
+    assert_eq!(run(1), one);
+}

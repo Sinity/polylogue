@@ -181,6 +181,11 @@ impl Compiler<'_> {
         relation.columns = projected;
         relation.occurrence = Some("_pk".into());
         if !matched {
+            // The saved count covers the primary rows only. Matches have
+            // their own population and must still be counted separately.
+            relation.count = Some(format!(
+                "SELECT row_count, 0 FROM authored.saved_result WHERE id={id_param}"
+            ));
             relation.kept = Some(relations::KeptRows {
                 result: id.to_owned(),
                 keys: saved_result.output_metadata.keys.clone(),

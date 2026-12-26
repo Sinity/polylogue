@@ -553,31 +553,54 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             ));
         };
         let mixed = self.selection.direct_target().is_none();
-        let clock = self.selection.clock();
+        let messages = std::cell::OnceCell::new();
         if options.view == View::Live
             && let ReadTarget::Session(id) = target
-            && self.reader.session_commit(id)?.is_none()
         {
-            if place.is_some_and(|place| place.selection != at || place.item != 0) {
-                return Err(missing_row(self.rendering.target));
-            }
-            let session = id.to_string();
+            let commit = self.reader.session_commit(id)?;
+            let clock = self.selection.clock();
             let card = live::card(
                 self.reader,
-                &session,
+                id,
                 clock.now.as_millisecond(),
                 clock.day.zone(),
             )?;
-            return (self.emit)(Emission::Item(
-                at,
-                0,
-                ReadItem {
-                    source: Source::record(target.to_string()),
-                    kind: ItemKind::Card {
-                        card: Box::new(card),
+            // Before the first stored input there is only an observation.
+            // A committed session also exports its original metadata.
+            let Some(commit) = commit else {
+                if place.is_some_and(|place| place.selection != at || place.item != 0) {
+                    return Err(missing_row(self.rendering.target));
+                }
+                return (self.emit)(Emission::Item(
+                    at,
+                    0,
+                    ReadItem {
+                        source: Source::record(target.to_string()),
+                        kind: ItemKind::Card {
+                            card: Box::new(card),
+                        },
                     },
+                ));
+            };
+            let mut at = at;
+            if self.rendering.page {
+                at.record.kind = ReadRecordKind::Session;
+            }
+            if place.is_some_and(|place| place.selection != at) {
+                return Err(Error::stale_cursor("the live session on this page changed"));
+            }
+            let record = records::session_at_commit(self.reader, id, Some(commit))?;
+            return self.emit_record(
+                target,
+                at,
+                place,
+                &messages,
+                record.into(),
+                LayoutFacts {
+                    cards: vec![card],
+                    ..Default::default()
                 },
-            ));
+            );
         }
         if self.rendering.page
             && let ReadTarget::Document(id) = target
@@ -625,8 +648,6 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             ));
         }
         if !self.rendering.page {
-            // The row's session, read once whichever of its items asks first.
-            let messages = std::cell::OnceCell::new();
             return records::reference(self.reader, target, options, &mut |record, facts| {
                 self.emit_record(target, at, None, &messages, record, facts)
             });
@@ -638,13 +659,13 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
             records.push((record, facts));
             Ok(true)
         })?;
-        let messages = std::cell::OnceCell::new();
         let mut from = place;
-        let mut records: Vec<_> = records.into_iter().enumerate().collect();
-        if self.backwards {
-            records.reverse();
-        }
-        for (ordinal, (record, facts)) in records {
+        let mut records = records.into_iter().enumerate();
+        while let Some((ordinal, (record, facts))) = if self.backwards {
+            records.next_back()
+        } else {
+            records.next()
+        } {
             let at = SelectionLocator {
                 record: ReadRecordLocator {
                     kind: record.kind(),
@@ -679,18 +700,6 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
     ) -> Result<bool, Error> {
         let (reader, rendering) = (self.reader, self.rendering);
         let options = rendering.options;
-        if options.view == View::Live
-            && let records::SelectedRecord::Original(original) = &record
-            && let polylogue_model::bundle::Record::Session(row) = original.as_ref()
-        {
-            let clock = self.selection.clock();
-            facts.cards.push(live::card(
-                reader,
-                &row.session.id.to_string(),
-                clock.now.as_millisecond(),
-                clock.day.zone(),
-            )?);
-        }
         if options.view == View::Raw
             && let records::SelectedRecord::Original(original) = &record
             && let polylogue_model::bundle::Record::Document(row) = original.as_ref()

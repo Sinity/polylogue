@@ -192,30 +192,27 @@ fn accepted_derived_rows_do_not_require_a_rerunnable_query() {
 fn unrelated_query_steps_flat_with_500_kept() {
     let w = morrow();
     let steps = |w: &WriterArchive, text: &str| {
-        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default());
+        let limit = polylogue_store::read::limit::ReadLimit::without_deadline(Default::default())
+            .with_statement_costs();
         limit.scope(|| {
             let pool = w.reads().unwrap();
             let r = pool.reader().unwrap();
             run(&r, ask(text)).unwrap_or_else(|f| panic!("{text}: {}", f.message));
         });
-        limit.sqlite_steps()
+        limit.statement_steps()
     };
     let saved_result = {
         let pool = w.reads().unwrap();
         let r = pool.reader().unwrap();
-        save_rows(&r, ask("messages")).unwrap()
+        save_rows(&r, ask("messages")).unwrap().to_string()
     };
-    w.keep_result("0199-named", "messages", &saved_result.to_string());
+    w.keep_result("0199-named", "messages", &saved_result);
     let unrelated = "sessions where repo:morrow | count";
     let named = "result:0199-named | count";
     let (unrelated_before, named_before) = (steps(&w, unrelated), steps(&w, named));
     assert!(unrelated_before > 0);
     for index in 0..500 {
-        w.keep_result(
-            &format!("0199-other-{index:03}"),
-            "messages",
-            &saved_result.to_string(),
-        );
+        w.keep_result(&format!("0199-other-{index:03}"), "messages", &saved_result);
     }
     assert_eq!(steps(&w, unrelated), unrelated_before);
     // A query naming one saved result reads that one alone.
@@ -363,6 +360,8 @@ fn kept_results_read_back_as_they_were_kept() {
     assert_eq!(ids(&v), ["#2"]);
     let v = q(&w, "result:0199-kept | count");
     assert_eq!(v["rows"][0]["count"], 1);
+    let empty = q(&w, "result:0199-kept | offset 1 | count");
+    assert_eq!(empty["rows"][0]["count"], 0);
     let v = q(&w, "result:0199-kept.matches | agg count");
     assert_eq!(
         v["rows"][0]["count"].as_u64(),

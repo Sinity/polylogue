@@ -35,7 +35,7 @@ row! {
         const OF_SESSION = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
             ?2 AS session_id,e.after_message_id,i.id AS input,p.chain AS source_chain
             FROM event e JOIN event_parse p ON p.pk=e.statement_pk JOIN input_key i ON i.pk=p.input_pk
-            WHERE e.session_pk=?1 ORDER BY e.position,e.id";
+            WHERE e.session_pk=?1 AND (?3 IS NULL OR e.kind=?3) ORDER BY e.position,e.id";
         const RELOCATED = "SELECT p.content_group,p.content_start,p.content_length,p.data_length,
             ?2 AS session_id,e.after_message_id,'' AS input,0 AS source_chain
             FROM event e JOIN event_parse p ON p.pk=e.statement_pk
@@ -96,25 +96,39 @@ impl Reader<'_> {
     /// left in stored bytes that are not at hand keeps its place
     /// (docs/archive.md, content): reading an event does not need the bytes.
     pub fn events(&self, id: &SessionId) -> Result<Vec<Event>> {
+        let mut events = Vec::new();
+        self.session_events(id, None, |event| events.push(event))?;
+        Ok(events)
+    }
+
+    /// Latest event of this kind, with ties going to the last in display
+    /// order. Compare the original timestamps at their full precision.
+    pub fn latest_session_event(&self, id: &SessionId, kind: &str) -> Result<Option<Event>> {
+        let mut latest: Option<Event> = None;
+        self.session_events(id, Some(kind), |event| {
+            if latest.as_ref().is_none_or(|last| event.at >= last.at) {
+                latest = Some(event);
+            }
+        })?;
+        Ok(latest)
+    }
+
+    fn session_events(
+        &self,
+        id: &SessionId,
+        kind: Option<&str>,
+        mut visit: impl FnMut(Event),
+    ) -> Result<()> {
         let Some(pk) = self.session_pk(id)? else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let mut reader = crate::content::Reader::default();
         let conn = self.conn()?;
-        let mut events = Vec::new();
         let _flow = conn.each(
             &BundleEvent::OF_SESSION,
-            rusqlite::params![pk, id.to_string()],
+            rusqlite::params![pk, id.to_string(), kind],
             |row| {
-                let (event, input, chain) = row.event(conn, &mut reader)?;
-                events.push((event, input, chain));
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-        // What a parse left in the stored bytes is shown from them.
-        Ok(events
-            .into_iter()
-            .map(|(mut event, input, chain)| {
+                let (mut event, input, chain) = row.event(conn, &mut reader)?;
                 if let Err(error) = self.resolve_stored_value(&input, chain, &mut event.data) {
                     crate::log!(
                         warning,
@@ -122,9 +136,11 @@ impl Reader<'_> {
                         event.kind
                     );
                 }
-                event
-            })
-            .collect())
+                visit(event);
+                Ok(ControlFlow::Continue(()))
+            },
+        )?;
+        Ok(())
     }
 
     /// The directory a session resumes in: where it was launched, or where
