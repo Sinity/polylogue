@@ -79,7 +79,12 @@ impl Attached {
         *self.0.1.locked() = Pinned::default();
     }
 
-    fn find(&self, snapshot: &Snapshot, search: Search) -> Result<Arc<Vec<Match>>> {
+    fn find(
+        &self,
+        snapshot: &Snapshot,
+        search: Search,
+        read: impl Fn(i64, i64, i64) -> Result<Option<String>>,
+    ) -> Result<Arc<Vec<Match>>> {
         if let Some((last, found)) = &self.0.1.locked().last
             && last.expression == search.expression
             && last.conditions == search.conditions
@@ -92,6 +97,7 @@ impl Attached {
             search.expression.as_deref(),
             &search.conditions,
             search.ranked,
+            read,
         )?);
         let mut pinned = self.0.1.locked();
         if pinned.snapshot.is_some() {
@@ -136,6 +142,7 @@ struct Table {
     /// SQLite reads the table through this base, which must come first.
     base: ffi::sqlite3_vtab,
     attached: Attached,
+    db: *mut ffi::sqlite3,
 }
 
 // SAFETY: `Table` is `repr(C)` and starts with its base.
@@ -160,6 +167,8 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
             Self {
                 base: ffi::sqlite3_vtab::default(),
                 attached,
+                // SAFETY: used only during filter callbacks on this table.
+                db: unsafe { db.handle() },
             },
         ))
     }
@@ -241,6 +250,7 @@ unsafe impl<'vtab> VTab<'vtab> for Table {
         Ok(Cursor {
             base: ffi::sqlite3_vtab_cursor::default(),
             attached: self.attached.clone(),
+            db: self.db,
             snapshot: None,
             columns: Vec::new(),
             rows: Rows::Listed(Arc::default(), 0),
@@ -299,6 +309,7 @@ struct Cursor<'vtab> {
     /// SQLite reads the cursor through this base, which must come first.
     base: ffi::sqlite3_vtab_cursor,
     attached: Attached,
+    db: *mut ffi::sqlite3,
     /// Holds the segments the columns read.
     snapshot: Option<Snapshot>,
     /// Each segment's columns, opened when a row of it is first read.
@@ -359,7 +370,29 @@ unsafe impl VTabCursor for Cursor<'_> {
             conditions,
             ranked: reads & 1 != 0,
         };
-        let mut found = self.attached.find(&snapshot, search).map_err(sql_error)?;
+        let read = |kind, message, block| {
+            use rusqlite::OptionalExtension as _;
+            // SAFETY: SQLite owns the connection throughout this callback.
+            // Borrow it solely for nested reads in the same snapshot. No
+            // statement or non-owning wrapper escapes the callback.
+            let conn = unsafe { Connection::from_handle(self.db)? };
+            let sql = if kind == super::Kind::Document as i64 {
+                "SELECT text_id FROM main.document_block
+                 WHERE document_pk=?1 AND position=?2 AND text_id IS NOT NULL"
+            } else {
+                "SELECT text_id FROM main.block
+                 WHERE message_pk=?1 AND pk=?2 AND text_id IS NOT NULL"
+            };
+            // A queued removal may already have lost its block.
+            let text: Option<i64> = conn
+                .query_row(sql, [message, block], |r| r.get(0))
+                .optional()?;
+            text.map(|id| crate::text_rows::read(&conn, id)).transpose()
+        };
+        let mut found = self
+            .attached
+            .find(&snapshot, search, read)
+            .map_err(sql_error)?;
         let segments = snapshot.searcher.segment_readers();
         let of_each = |name| -> rusqlite::Result<Vec<Column>> {
             segments

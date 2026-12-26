@@ -62,11 +62,11 @@ impl Reader<'_> {
                         texts AS MATERIALIZED (SELECT DISTINCT text_id FROM eligible), \
                         matches AS MATERIALIZED ({}), \
                         candidates AS (SELECT e.*,h.rank FROM matches h JOIN eligible e USING(text_id)), {}",
-                        ranked_texts("?1", Some("texts"), None),
+                        ranked_texts("?1", &fts, Some("texts"), None),
                         selected()
                     )
                 } else {
-                    output_sql()
+                    output_sql(&fts)
                 }
             };
             let conn = self.conn()?;
@@ -109,7 +109,7 @@ impl Reader<'_> {
             SnippetIndex::Prose => format!("SELECT 1 FROM {}(?1)", super::prose::table::NAME),
             SnippetIndex::Output => format!(
                 "SELECT 1 FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id",
-                matching_texts("?1")
+                matching_texts("?1", fts)
             ),
         })?;
         let mut index_rows = indexed.query([fts])?;
@@ -221,13 +221,13 @@ fn prose_sql() -> String {
     )
 }
 
-fn output_sql() -> String {
+fn output_sql(fts: &str) -> String {
     let shown = crate::session_sql::own_messages("m", None);
     let matched = format!(
         "SELECT b.pk AS block,m.pk AS message,m.session_pk,m.at,h.rank,{shown} AS shown \
          FROM ({}) h CROSS JOIN block b INDEXED BY block_text ON b.text_id=h.text_id \
          CROSS JOIN message m ON m.pk=b.message_pk WHERE b.kind IN ('tool_result','tool_call')",
-        ranked_texts("?1", None, None)
+        ranked_texts("?1", fts, None, None)
     );
     format!(
         "WITH RECURSIVE {WANTED}, matched AS MATERIALIZED ({matched}), \

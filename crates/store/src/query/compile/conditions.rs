@@ -445,7 +445,7 @@ impl<'a> Compiler<'a> {
         // with no matching output.
         let leg = ranking::FullTextPart {
             index: text_index,
-            expression: String::new(),
+            expression: match_text,
             parameter: param.clone(),
             name: cte.clone(),
             prose: units::Hits::prose(index, scope.unit)
@@ -519,7 +519,6 @@ impl<'a> Compiler<'a> {
                 },
                 source: hits_relation.source,
                 leg: ranking::FullTextPart {
-                    expression: match_text,
                     ctes: start..self.ctes.len(),
                     matching,
                     ..leg

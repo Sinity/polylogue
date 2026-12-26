@@ -3,8 +3,8 @@
 //! text or thinking block, and each document block, is one entry holding its
 //! folded words with their positions, and beside them the facts a search
 //! filters and orders by: message, session, time, whether the message is
-//! shown in its session, and whether its writer makes it searchable. So a
-//! search reads neither blocks nor messages to choose its rows.
+//! shown in its session, and whether its writer makes it searchable. Only ambiguous
+//! long words require reading the stored text to choose matches.
 //!
 //! The entries follow the index through the queue `prose_pending`
 //! ([`queue`]). Searches read them in SQL through the table function
@@ -26,6 +26,7 @@ use tantivy::tokenizer::{TextAnalyzer, Token, TokenStream, Tokenizer};
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, Searcher, TantivyDocument, Term};
 
 mod matches;
+pub(super) use matches::FullWords;
 pub(crate) mod queue;
 pub(crate) mod table;
 
@@ -34,7 +35,7 @@ pub(crate) const DIRECTORY: &str = "prose";
 const TOKENIZER: &str = "polylogue";
 /// The longest word kept, in bytes: a longer run of letters and digits, as
 /// encoded data has, is found by its start.
-const LONGEST_WORD: usize = 32 * 1024;
+pub(super) const LONGEST_WORD: usize = 32 * 1024;
 /// What the indexing thread buffers before it writes a segment.
 const WRITER_MEMORY: usize = 64 * 1024 * 1024;
 
@@ -174,17 +175,9 @@ impl Fields {
     }
 }
 
-/// A word as the index holds it.
-pub(super) fn word(token: &str) -> String {
-    let mut word = polylogue_model::text::key(token);
-    if word.len() > LONGEST_WORD {
-        let end = (0..=LONGEST_WORD)
-            .rev()
-            .find(|&end| word.is_char_boundary(end))
-            .unwrap_or(0);
-        word.truncate(end);
-    }
-    word
+/// A long token's dictionary key ends on a character boundary.
+fn indexed(key: &str) -> &str {
+    &key[..key.floor_char_boundary(LONGEST_WORD)]
 }
 
 /// Splits text into the words snippets mark ([`polylogue_model::text`]).
@@ -222,7 +215,8 @@ impl TokenStream for WordStream<'_> {
             self.token.text.push_str(written);
             self.token.text.make_ascii_lowercase();
         } else {
-            self.token.text = word(written);
+            self.token.text = polylogue_model::text::key(written);
+            self.token.text.truncate(indexed(&self.token.text).len());
         }
         true
     }

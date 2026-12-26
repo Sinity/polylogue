@@ -111,21 +111,16 @@ pub fn every_session(home: &ClaudeHome) -> Vec<Vec<Record>> {
 }
 
 /// What the search indexes hold, by content rather than row id: their
-/// entries, and each term's entry and occurrence counts. A first build
+/// entries with their terms and positions. A first build
 /// writes them after it composes and a live pass through the search queue;
 /// both must give the same index.
 pub fn search_index(home: &ClaudeHome) -> Vec<(String, Vec<String>)> {
-    [
-        "search prose",
-        "search prose terms",
-        "search output_fts",
-        "search output_fts terms",
-    ]
-    .map(|name| {
-        let rows = polylogue_store::index_rows::rows(&home.index_db(), name).unwrap();
-        (name.to_owned(), rows)
-    })
-    .into()
+    ["search prose", "search output_fts"]
+        .map(|name| {
+            let rows = polylogue_store::index_rows::rows(&home.index_db(), name).unwrap();
+            (name.to_owned(), rows)
+        })
+        .into()
 }
 
 /// The rows only one of two indexes holds, as text; empty when both hold

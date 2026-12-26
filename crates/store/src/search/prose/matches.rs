@@ -7,7 +7,7 @@
 //! statistics count the entries present and nothing else, so a search does
 //! not depend on what was removed or on how the entries lie in segments.
 
-use super::{Snapshot, failed, word};
+use super::{Snapshot, failed, indexed};
 use crate::search::rank::{B, K1, idf};
 use crate::{Result, StoreError};
 use polylogue_model::LockExt as _;
@@ -31,6 +31,48 @@ pub(super) enum Expression {
 pub(super) struct Phrase {
     pub words: Vec<String>,
     pub prefix: bool,
+}
+
+impl Phrase {
+    // The first character omitted from the dictionary can take four
+    // bytes. Even an exact key three bytes short of the limit can alias
+    // a longer word. A prefix that fits is already conclusive.
+    fn needs_text(&self) -> bool {
+        self.words.iter().enumerate().any(|(i, word)| {
+            if self.prefix && i + 1 == self.words.len() {
+                word.len() > super::LONGEST_WORD
+            } else {
+                word.len() > super::LONGEST_WORD - 4
+            }
+        })
+    }
+
+    fn frequency(&self, text: &str) -> u32 {
+        let words = polylogue_model::text::tokens(text);
+        (0..words.len())
+            .filter(|&at| crate::search::phrase_at(text, &words, at, &self.words, self.prefix))
+            .count() as u32
+    }
+}
+
+/// Full-text expressions also describe output hits. FTS5, like the prose
+/// dictionary, can only establish candidacy for a truncated word.
+pub(in crate::search) struct FullWords(Expression, Vec<Phrase>);
+
+impl FullWords {
+    pub(in crate::search) fn new(expression: &str) -> Result<Self> {
+        let (tree, phrases) = parse(expression)?;
+        Ok(Self(tree, phrases))
+    }
+
+    pub(in crate::search) fn matches(&self, text: &str) -> bool {
+        let words = polylogue_model::text::tokens(text);
+        self.0.test(&|i| {
+            let phrase = &self.1[i];
+            (0..words.len())
+                .any(|at| crate::search::phrase_at(text, &words, at, &phrase.words, phrase.prefix))
+        })
+    }
 }
 
 /// Reads an expression and lists its phrases in the order written.
@@ -101,7 +143,7 @@ impl Parser<'_> {
         self.rest = after;
         let words: Vec<_> = polylogue_model::text::tokens(phrase)
             .into_iter()
-            .map(|(start, end)| word(&phrase[start..end]))
+            .map(|(start, end)| polylogue_model::text::key(&phrase[start..end]))
             .collect();
         if words.is_empty() {
             return Err(self.refused());
@@ -200,6 +242,7 @@ pub(super) fn find(
     expression: Option<&str>,
     conditions: &[Condition],
     ranked: bool,
+    read: impl Fn(i64, i64, i64) -> Result<Option<String>>,
 ) -> Result<Vec<Match>> {
     // Search briefs specify how many distinct phrases of a flat OR
     // must match. Read each posting list once, even for long questions.
@@ -227,6 +270,20 @@ pub(super) fn find(
             let mut found = occurrences(&index, body, phrase)?;
             if let Some(alive) = segment.alive_bitset() {
                 found.retain(|(doc, _)| alive.is_alive(*doc));
+            }
+            if !found.is_empty() && phrase.needs_text() {
+                let kind = column(segment, "kind")?;
+                let message = column(segment, "message")?;
+                let block = column(segment, "block")?;
+                for (doc, count) in &mut found {
+                    let field = |c: &Column<i64>| {
+                        c.first(*doc)
+                            .ok_or_else(|| StoreError::stored_data("missing prose owner"))
+                    };
+                    let text = read(field(&kind)?, field(&message)?, field(&block)?)?;
+                    *count = text.as_deref().map_or(0, |text| phrase.frequency(text));
+                }
+                found.retain(|(_, count)| *count != 0);
             }
             *holding += found.len() as u64;
             of_segment.push(found);
@@ -331,40 +388,57 @@ pub(super) fn find(
 }
 
 impl Snapshot {
-    /// Each word of the index in order, with how many entries hold it and
-    /// how often it occurs in them.
-    pub(crate) fn terms(&self, mut each: impl FnMut(&str, u64, u64)) -> Result<()> {
+    /// The actual fields and positional postings of each live entry,
+    /// for index comparisons only.
+    pub(crate) fn entries(
+        &self,
+        mut each: impl FnMut([Option<i64>; 9], crate::index_rows::Postings) -> Result<()>,
+    ) -> Result<()> {
+        use crate::index_rows::{Postings, term_key};
         let body = self.searcher.schema().get_field("body").map_err(failed)?;
-        let mut terms = std::collections::BTreeMap::<Vec<u8>, (u64, u64)>::new();
+        let mut positions = Vec::new();
         for segment in self.searcher.segment_readers() {
             let index = segment.inverted_index(body).map_err(failed)?;
             let mut stream = index.terms().stream()?;
+            let mut words = vec![Postings::default(); segment.max_doc() as usize];
             while let Some((term, info)) = stream.next() {
-                let mut list =
-                    index.read_postings_from_terminfo(info, IndexRecordOption::WithFreqs)?;
-                let (mut rows, mut occurrences) = (0, 0);
+                let key = term_key(term);
+                let mut list = index
+                    .read_postings_from_terminfo(info, IndexRecordOption::WithFreqsAndPositions)?;
                 while list.doc() != TERMINATED {
                     if !segment.is_deleted(list.doc()) {
-                        rows += 1;
-                        occurrences += u64::from(list.term_freq());
+                        list.positions(&mut positions);
+                        for &position in &positions {
+                            words[list.doc() as usize].push(key, position);
+                        }
                     }
                     list.advance();
                 }
-                if rows > 0 {
-                    let total = terms.entry(term.to_vec()).or_default();
-                    total.0 += rows;
-                    total.1 += occurrences;
-                }
             }
-        }
-        for (term, (rows, occurrences)) in terms {
-            each(&String::from_utf8_lossy(&term), rows, occurrences);
+            let columns = super::COLUMNS
+                .into_iter()
+                .map(|name| column(segment, name))
+                .collect::<Result<Vec<_>>>()?;
+            for doc in segment.doc_ids_alive() {
+                each(
+                    std::array::from_fn(|i| columns[i].first(doc)),
+                    words[doc as usize],
+                )?;
+            }
         }
         Ok(())
     }
 }
 
 impl Expression {
+    fn test(&self, present: &impl Fn(usize) -> bool) -> bool {
+        query_language::depth::deeper(|| match self {
+            Self::Phrase(i) => present(*i),
+            Self::All(parts) => parts.iter().all(|p| p.test(present)),
+            Self::Any(parts) => parts.iter().any(|p| p.test(present)),
+        })
+    }
+
     fn phrases(&self, into: &mut Vec<usize>) {
         query_language::depth::deeper(|| match self {
             Self::Phrase(at) => into.push(*at),
@@ -431,8 +505,10 @@ fn occurrences(
     } else {
         IndexRecordOption::WithFreqsAndPositions
     };
-    let postings = |word: &str| index.read_postings(&Term::from_field_text(body, word), option);
+    let postings =
+        |word: &str| index.read_postings(&Term::from_field_text(body, indexed(word)), option);
     let (last, before) = phrase.words.split_last().expect("a phrase has a word");
+    let last = indexed(last);
     let mut lasts = Vec::new();
     if phrase.prefix {
         let mut terms = index.terms().range().ge(last.as_bytes()).into_stream()?;

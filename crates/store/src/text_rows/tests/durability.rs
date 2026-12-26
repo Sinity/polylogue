@@ -15,7 +15,7 @@ fn a_crash_between_a_file_commit_and_the_queue_is_completed_by_a_flush() {
     let ranked = |conn: &Connection| -> Vec<(i64, f64)> {
         conn.prepare(&format!(
             "SELECT text_id, rank FROM ({}) ORDER BY rank, text_id",
-            crate::search::ranked_texts("'tusk'", None, None)
+            crate::search::ranked_texts("'tusk'", "tusk", None, None)
         ))
         .unwrap()
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))

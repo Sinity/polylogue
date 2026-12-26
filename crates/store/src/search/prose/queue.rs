@@ -112,7 +112,7 @@ pub(crate) fn eligible(m: &str) -> String {
     )
 }
 
-fn block(conn: &Connection, pk: i64) -> Result<Option<Entry>> {
+pub(super) fn block(conn: &Connection, pk: i64) -> Result<Option<Entry>> {
     static SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let sql = SQL.get_or_init(|| {
         format!(

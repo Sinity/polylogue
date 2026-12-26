@@ -403,6 +403,65 @@ fn calls_found_by_output_or_command_cost_nothing_for_unrelated_calls() {
 }
 
 #[test]
+fn long_word_queries_count_only_the_matching_messages() {
+    for stem in [
+        "short".to_owned(),
+        "a".repeat(32766),
+        "a".repeat(32767),
+        "a".repeat(32768),
+        "界".repeat(10923),
+    ] {
+        let x = format!("{stem}x");
+        let y = format!("{stem}y");
+        let messages = [
+            ("test:a", 3000, x.clone()),
+            ("test:b", 2000, y),
+            ("test:c", 1000, format!("{x}tra")),
+        ]
+        .into_iter()
+        .map(|(id, at, body)| {
+            let mut m = said("test:long", id, Role::User, Some(at), &body);
+            m.blocks.push(result_block(id, ToolOutcome::Ok, &body));
+            m
+        })
+        .collect();
+        let fixture = archive_of(vec![("test:long", messages)]);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut options = options_for_search();
+        options.page_size = Some(1);
+        for field in ["output:", ""] {
+            for (term, expected) in [
+                (x.clone(), vec!["test:a"]),
+                (format!("{x}*"), vec!["test:a", "test:c"]),
+                (format!("{stem}*"), vec!["test:a", "test:b", "test:c"]),
+                (format!("{stem}z"), vec![]),
+            ] {
+                let query = format!("messages where {field}\"{term}\"");
+                // Each body is one token, so equal scores break by time.
+                for (suffix, wanted) in [
+                    ("", expected.as_slice()),
+                    (" | offset 1", expected.get(1..).unwrap_or_default()),
+                ] {
+                    let program =
+                        crate::query::compile(&format!("{query}{suffix}"), &options).unwrap();
+                    assert_eq!(
+                        ids(&pages(&reader, &program)),
+                        wanted,
+                        "{field} {} bytes{suffix}",
+                        term.len()
+                    );
+                    assert_eq!(
+                        reader.query_count(&program).unwrap(),
+                        Some((wanted.len() as u64, 0))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ranked_message_count_keeps_visible_messages_once_across_pages() {
     let mut repeated = said(
         "test:visible",

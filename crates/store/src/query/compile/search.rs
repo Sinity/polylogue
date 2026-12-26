@@ -365,7 +365,12 @@ impl Compiler<'_> {
             "{name} AS MATERIALIZED (WITH scoped_texts AS MATERIALIZED (\
                SELECT DISTINCT text_id FROM {candidates}) \
              SELECT text_id,rank FROM ({}))",
-            crate::search::ranked_texts(&leg.parameter, Some("scoped_texts"), None)
+            crate::search::ranked_texts(
+                &leg.parameter,
+                &leg.expression,
+                Some("scoped_texts"),
+                None
+            )
         ));
         ctes.extend(leg.scoped.iter().flatten().cloned());
         ctes.extend(self.ctes[leg.ctes.end..].iter().cloned());

@@ -67,7 +67,7 @@ fn ranked(conn: &Connection, expression: &str, limit: Option<i64>) -> Vec<(i64, 
     let limit = limit.map(|limit| limit.to_string());
     conn.prepare(&format!(
         "SELECT text_id, rank FROM ({}) ORDER BY rank, text_id",
-        ranked_texts("?1", None, limit.as_deref())
+        ranked_texts("?1", expression, None, limit.as_deref())
     ))
     .unwrap()
     .query_map([expression], |row| Ok((row.get(0)?, row.get(1)?)))
