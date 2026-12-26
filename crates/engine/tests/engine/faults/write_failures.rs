@@ -271,6 +271,10 @@ fn kill_scenario(w: &ClaudeHome) -> std::path::PathBuf {
 /// an import answers after a while whether or not it was read.
 fn run_kill_scenario(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
     engine.run_until_idle().unwrap();
+    import_and_settle(engine, export);
+}
+
+fn import_and_settle(engine: &mut polylogue_engine::Engine, export: &std::path::Path) {
     engine.import(&[export.to_path_buf()]).unwrap();
     engine.run_until_idle().unwrap();
 }
@@ -374,9 +378,18 @@ fn killed_child() {
     w.home = base.join("home");
     w.root = base.join("archive");
     let export = base.join("conversations.json");
-    let (mut engine, _lock) = w.engine(512);
-    fault::arm(&point, "", Action::StopProcess, 0, 1);
-    run_kill_scenario(&mut engine, &export);
+    // Stop with every imported message committed but no import summary
+    // published. The watched file has its own, earlier summary.
+    let before_summary = point == "summary.before_apply";
+    let (mut engine, _lock) = w.engine(if before_summary { 1 << 20 } else { 512 });
+    if before_summary {
+        engine.run_until_idle().unwrap();
+        fault::arm(&point, "", Action::StopProcess, 0, 1);
+        import_and_settle(&mut engine, &export);
+    } else {
+        fault::arm(&point, "", Action::StopProcess, 0, 1);
+        run_kill_scenario(&mut engine, &export);
+    }
     // The scenario does not reach this point.
     std::process::exit(87);
 }
@@ -494,6 +507,14 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     fault::clear();
     let view = kill_scenario_view(&clean);
     assert!(view.iter().all(|records| !records.is_empty()));
+    let polylogue_model::bundle::Record::Session(row) = &clean.export("chatgpt:c2")[0] else {
+        panic!("missing session");
+    };
+    assert_eq!(row.session.title.as_ref().unwrap().text, "T");
+    assert_eq!(
+        row.session.started,
+        polylogue_model::Timestamp::from_unix_seconds(1_700_000_002)
+    );
     let record = scenario_record(&clean);
     let mut reached = Vec::new();
     for point in reachable {
@@ -529,8 +550,27 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
         child.kill().unwrap();
         assert!(!child.wait().expect("reap killed child").success());
         reached.push(point);
+        if point == "summary.before_apply" {
+            let records = w.export("chatgpt:c2");
+            let polylogue_model::bundle::Record::Session(row) = &records[0] else {
+                panic!("missing session");
+            };
+            assert_eq!(row.session.title, None);
+            assert_eq!(row.session.started, None);
+            assert!(matches!(
+                records[1],
+                polylogue_model::bundle::Record::Message(_)
+            ));
+            assert_eq!(w.count("SELECT count(*) AS n FROM summary_pending"), 6);
+            // Recovery must use only stored bytes, even without another import.
+            fs::remove_file(&export).unwrap();
+        }
         let (mut engine, _lock) = w.engine(512);
-        run_kill_scenario(&mut engine, &export);
+        if point == "summary.before_apply" {
+            assert_eq!(engine.run_until_idle().unwrap().errors, []);
+        } else {
+            run_kill_scenario(&mut engine, &export);
+        }
         assert_eq!(kill_scenario_view(&w), view, "{point}: after restart");
         assert_eq!(
             scenario_record(&w),
@@ -542,4 +582,78 @@ fn check_restarts(include: fn(&str) -> bool, expected: &[&str]) {
     // stops being reached, or a new one, changes what this test covers.
     reached.sort_unstable();
     assert_eq!(reached, expected, "the points a kill stops the scenario at");
+}
+
+/// Two requests reach the writer before the loop can start either walk.
+/// The old rows remain readable, but neither origin can count as current.
+#[test]
+fn overlapping_rereads_survive_reopen_in_either_order() {
+    use polylogue_engine::{Lifetime, LoopMsg, SharedLoopStatus};
+    use polylogue_store::writer::Again;
+
+    for origins in [["chatgpt", "claude-code"], ["claude-code", "chatgpt"]] {
+        let w = ClaudeHome::new();
+        let export = kill_scenario(&w);
+        let (mut engine, mut lock) = w.engine(512);
+        run_kill_scenario(&mut engine, &export);
+        fs::remove_file(export).unwrap();
+        let view = kill_scenario_view(&w);
+        let record = scenario_record(&w);
+        let waiting = || {
+            w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts()))
+                .counts
+                .into_iter()
+                .filter(|file| file.state == FileState::ReadAgain)
+                .map(|file| (file.origin, file.count))
+                .collect::<BTreeSet<_>>()
+        };
+        let expected = BTreeSet::from([("chatgpt".into(), 1), ("claude-code".into(), 1)]);
+        for reopen in [false, true] {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            for origin in origins {
+                assert_eq!(
+                    engine.writer().again(Again::Origin(origin.into())).unwrap(),
+                    1
+                );
+                tx.send(LoopMsg::WalkAgain).unwrap();
+            }
+            assert_eq!(waiting(), expected);
+            assert_eq!(kill_scenario_view(&w), view);
+            // A restart loses both notifications. The ordinary opening walk
+            // must find the same work as the two requests on the live loop.
+            fault::arm("reparse.commit", "", Action::Record, 0, u32::MAX);
+            let pass = if reopen {
+                drop(engine);
+                drop(lock);
+                (engine, lock) = w.engine(512);
+                assert_eq!(waiting(), expected);
+                engine.run_until_idle().unwrap()
+            } else {
+                let status = Arc::new(SharedLoopStatus::default());
+                engine
+                    .run(tx, rx, &status, Lifetime::UntilIdle, || {})
+                    .unwrap()
+                    .work
+            };
+            assert_eq!(pass.errors, []);
+            assert_eq!(pass.bytes_stored, 0);
+            let replaced: BTreeSet<_> = fault::recorded("reparse.commit")
+                .into_iter()
+                .map(|(input, _)| input)
+                .collect();
+            fault::clear();
+            assert_eq!(replaced.len(), 2);
+            for origin in origins {
+                assert_eq!(
+                    engine
+                        .writer()
+                        .again(Again::OriginWaiting(origin.into()))
+                        .unwrap(),
+                    0
+                );
+            }
+            assert_eq!(kill_scenario_view(&w), view);
+            assert_eq!(scenario_record(&w), record);
+        }
+    }
 }
