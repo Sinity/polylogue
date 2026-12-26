@@ -11,7 +11,7 @@ const source = (path) => readFileSync(join(SRC, path), "utf8");
 const state = (changes = {}) => ({
   status: { host: "ok", daemon: "running", chat_actions: true },
   page: { provider: "chatgpt", conversation: "c1", host: "ok", state: "archived", messages: 1, daemon: "running" },
-  waiting: 0, approvals: [], importJob: [], problems: [],
+  waiting: 0, recent: [], providers: [], actions: [], approvals: [], importJob: [], problems: [],
   settings: { automatic: true, panel: true }, version: "1.2.3",
   ...changes,
 });
@@ -103,6 +103,7 @@ describe("the popup", () => {
     const row = window.document.querySelector("#approvals li");
     const prompt = row.querySelector("p.prompt");
     expect(prompt.textContent).toBe(text);
+    expect(window.getComputedStyle(prompt).whiteSpace).toBe("pre-wrap");
     expect([...row.querySelectorAll("ul.attachments li")].map((li) => li.textContent)).toEqual([
       "report.pdf · application/pdf · 12.5 KB",
       "notes.txt · text/plain · 900 bytes",
@@ -161,4 +162,36 @@ it("shows the daemon's reader refusal sentence", async () => {
   window.document.getElementById("reader").click();
   await until(() => text("page-error") === message, "the reader refusal");
   expect(text("page-error")).toBe(message);
+});
+
+it("links captured conversations, explains the next action and keeps a temporary chat local", async () => {
+  const at = new Date().toISOString();
+  const recent = [
+    { ...state().page, at, title: "Rain garden", session: "chatgpt:c1", temporary: false },
+    { ...state().page, at, provider: "gemini", title: "Schedule", session: "gemini-app:c1", temporary: false },
+    { ...state().page, at, title: "Private", session: "chatgpt:other", temporary: true },
+  ];
+  const providers = [
+    { provider: "chatgpt", last: { outcome: "stored", text: "stored" } },
+    { provider: "claude-ai", job: { state: "paused", detail: "Check your workspace." } },
+    { provider: "gemini", deferred: true }, { provider: "grok" },
+  ];
+  const actions = ["drafted", "claimed", "outcome_unknown"].map((kind) => ({ provider: "chatgpt", state: kind }));
+  const { window, sent, text } = await open(() => state({ recent, providers, actions }));
+  const doc = window.document;
+  expect([...doc.querySelectorAll("#recent a")].map((a) => a.href)).toEqual([
+    "https://chatgpt.com/c/c1", "https://gemini.google.com/app/c1",
+  ]);
+  expect(text("recent")).toContain("Private (temporary)");
+  expect(text("recent")).toContain(text("page-state"));
+  expect(text("providers")).toContain("Check your workspace. Run polylogue import claude-ai to try again.");
+  expect(text("providers")).toContain("Provider requests paused");
+  expect(text("actions")).toContain("Drafted");
+  expect(text("actions")).toContain("Preparing");
+  expect(text("actions")).toContain("Submission uncertain");
+  expect(doc.querySelectorAll("#actions button")).toHaveLength(0);
+  for (const button of doc.querySelectorAll("#recent button")) button.click();
+  doc.getElementById("home").click();
+  expect(sent.filter((m) => m.type === "polylogue.reader").map((m) => m.session))
+    .toEqual(["chatgpt:c1", "gemini-app:c1", "chatgpt:other", undefined]);
 });

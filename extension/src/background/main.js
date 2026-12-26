@@ -11,10 +11,10 @@ import { Host } from "./host.js";
 import "../providers.js";
 import "../capture_state.js";
 import "../wording.js";
-import { notePayload } from "./notes.js";
+import { notePayload, noteSource } from "./notes.js";
 import { ProviderScheduler } from "./provider.js";
 import { Outbox } from "./outbox.js";
-import { addScripts, askPage, chatTabs, providerOf } from "./tabs.js";
+import { addScripts, askPage, chatTabs, providerOf, PROVIDERS } from "./tabs.js";
 
 const captureState = globalThis.polylogueCaptureState;
 
@@ -69,12 +69,28 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
 
   // How the last capture of each conversation went, with how many in a row
   // have not been stored.
-  async function remember(provider, conversation, outcome, text) {
+  // Different tabs can finish together. Serialize the session read and write
+  // so that a later completion cannot erase another conversation's result.
+  let recording = Promise.resolve();
+  function remember(provider, conversation, outcome, text, capture) {
     if (!conversation) return;
-    const { results } = await session.get({ results: {} });
-    const key = `${provider}:${conversation}`;
-    const attempts = ["failed", "refused"].includes(outcome) ? (results[key]?.attempts || 0) + 1 : 0;
-    await session.set({ results: { ...results, [key]: { at: new Date().toISOString(), outcome, text, attempts } } });
+    const write = recording.then(async () => {
+      const { results } = await session.get({ results: {} });
+      const key = `${provider}:${conversation}`;
+      const previous = results[key];
+      const attempts = ["failed", "refused"].includes(outcome) ? (previous?.attempts || 0) + 1 : 0;
+      const at = new Date().toISOString();
+      // A late answer from an older tab must never restore a provider
+      // link to a conversation already identified as temporary.
+      const temporary = capture?.temporary === true || previous?.temporary === true;
+      const stored = outcome === "stored"
+        ? { provider, conversation, at, title: capture.title }
+        : previous?.stored;
+      results[key] = { at, outcome, text, attempts, stored, temporary };
+      await session.set({ results });
+    });
+    recording = write.catch(() => {});
+    return write;
   }
 
   const running = new Map();
@@ -98,13 +114,13 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
         waiting: "waiting for Polylogue to store it",
         unchanged: "no change since the last capture",
       }[done.outcome];
-      await remember(provider, done.conversation, done.outcome, text);
+      await remember(provider, done.conversation, done.outcome, text, done);
       return done;
     } catch (error) {
       if (error.code === "no_conversation_on_page") return null;
       const page = await askPage(chrome, tabId, { type: "page" }).catch(() => null);
       const text = error.status === 429 ? "the provider asked to wait" : String(error.code || error.message);
-      await remember(provider, page?.info?.id, "failed", text);
+      await remember(provider, page?.info?.id, "failed", text, page?.info);
       await log(`Capture on ${provider} failed: ${text}`);
       return null;
     } finally { capturing.delete(tabId); }
@@ -180,7 +196,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     // Read after the answers above, so a capture that ended meanwhile counts.
     const { results } = await session.get({ results: {} });
     return {
-      provider, conversation, panel, hidden_site: hidden ? site : null, host: hostState,
+      provider, conversation, title: tab.title, panel, hidden_site: hidden ? site : null, host: hostState,
       temporary: page?.info?.temporary === true, capturing: capturing.has(tab.id),
       last: conversation ? results[`${provider}:${conversation}`] || null : null,
       session: held?.session || null,
@@ -194,10 +210,46 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
   // Rows for the popup. A refused listing says so; it is not an empty one.
   async function listed(selection) {
     try {
-      return { rows: (await host.call("rows", { selection })).reply?.rows || [], error: null };
+      const { reply } = await host.call("rows", { selection });
+      if (!Array.isArray(reply?.rows)) throw new Error("Polylogue returned no list.");
+      return { rows: reply.rows, error: null };
     } catch (error) {
       return { rows: [], error: error.message };
     }
+  }
+
+  // The session supplies the order of captures in this browser. Ask the
+  // archive and spool what they hold now, just as for the active page.
+  async function activity(status, jobs, page) {
+    const { results } = await session.get({ results: {} });
+    const recent = Object.values(results).filter((last) => last.stored)
+      .sort((a, b) => b.stored.at.localeCompare(a.stored.at)).slice(0, 5)
+      .map((last) => ({ ...last.stored, temporary: last.temporary, last, host: status.host }));
+    const current = recent.find((row) => row.provider === page?.provider && row.conversation === page.conversation);
+    if (current) Object.assign(current, page, {
+      title: current.title || page.title, temporary: current.temporary || page.temporary,
+    });
+    const deferred = await capturer.scheduler.deferredProviders();
+    const latest = new Map();
+    for (const [key, result] of Object.entries(results)) {
+      const provider = key.split(":", 1)[0];
+      if (!latest.has(provider) || latest.get(provider).at < result.at) latest.set(provider, result);
+    }
+    const providers = [];
+    for (const provider of Object.keys(PROVIDERS)) {
+      const last = latest.get(provider);
+      providers.push({ provider, last, deferred: deferred.includes(provider), job: jobs.find((job) => job.provider === provider) });
+      const rows = recent.filter((row) => row !== current && row.provider === provider);
+      if (rows.length && status.host === "ok") {
+        try {
+          const answer = await captureState.conversations(host, provider, rows.map((row) => row.conversation));
+          rows.forEach((row, i) => Object.assign(row, answer.conversations[i], { daemon: answer.daemon }));
+        } catch (error) {
+          for (const row of rows) row.error = error.message;
+        }
+      }
+    }
+    return { recent, providers };
   }
 
   async function popup(tabId) {
@@ -208,16 +260,21 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     } catch (error) {
       status = { host: error.code === "host_missing" ? "missing" : "failed", daemon: "unknown" };
     }
-    // Without the daemon nothing can be listed, which the status already says.
-    const list = status.daemon === "running" ? listed : async () => ({ rows: [], error: null });
+    // The footer explains a lost connection even if there are no rows.
+    const list = status.daemon === "running" ? listed : async () => ({ rows: [], error: status.daemon_reason || "Check the Polylogue connection below." });
     const { rows: jobs, error: importError } = await list("import_jobs");
     // Held turns, and turns a provider refused before submission: neither is
     // sent until the operator answers.
     const { rows: waiting, error: approvalsError } = await list("deliveries where chat_state:(awaiting_approval|blocked)");
+    const { rows: actions, error: actionsError } = await list("deliveries where chat_state:(queued|claimed|drafted|outcome_unknown)");
     const { problems } = await local.get({ problems: [] });
+    const page = tab ? await pageState(tab) : null;
     return {
+      ...await activity(status, jobs, page),
+      actions: actions.map((delivery) => ({ id: delivery.id, ...delivery.chat })),
+      actionsError,
       status,
-      page: tab ? await pageState(tab) : null,
+      page,
       waiting: await outbox.count(),
       refused: await outbox.refused(),
       importJob: [
@@ -312,6 +369,25 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
       const { request_id, body, quote, source } = notePayload(message.note, sender);
       return { note: await host.call("internal selection-note", { body, quote, ...source }, request_id) };
     },
+    // A provider page never receives a reader address or its sign-in token.
+    "polylogue.open-note": async ({ source, id, target }, sender) => {
+      noteSource(source, sender);
+      let path;
+      if (target === "note" && /^[a-f0-9-]{36}$/i.test(id)) {
+        path = "/a/" + encodeURIComponent(`annotation:${id}@${id}`);
+      } else if (target === "message") {
+        const { conversations } = await host.call("internal conversations", {
+          provider: source.provider, ids: [source.conversation_id],
+        });
+        // The archive origin can differ from the extension provider name.
+        const origin = conversations[0]?.session?.split(":")[0];
+        if (!origin) throw new Error("The conversation is unavailable.");
+        path = "/m/" + encodeURIComponent(`${origin}:${source.message_id}`);
+      } else throw new Error("Unknown note target.");
+      const { url } = await host.call("internal reader-url", {});
+      await chrome.tabs.create({ url: new URL(path, url).href });
+      return { ok: true };
+    },
     "polylogue.hide-panel": async (_message, { tab }) => {
       const now = await settings();
       await local.set({ settings: { ...now, hidden_sites: [...new Set([...now.hidden_sites, new URL(tab.url).hostname])] } });
@@ -368,7 +444,7 @@ export function start(chrome, { indexedDB = globalThis.indexedDB } = {}) {
     }
     Promise.resolve()
       .then(() => handler(message, sender))
-      .then(sendResponse, (error) => sendResponse({ error: String(error.code || error.message || error) }));
+      .then(sendResponse, (error) => sendResponse({ error: String(error.code || error.message || error), message: error.message }));
     return true;
   });
   chrome.alarms.onAlarm.addListener((alarm) => {

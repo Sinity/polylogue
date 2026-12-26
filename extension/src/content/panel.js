@@ -118,7 +118,10 @@
     const noteButtons = element(doc, "div", "buttons");
     const saveButton = element(doc, "button", "primary", "Save note");
     saveButton.disabled = true;
-    noteButtons.append(saveButton);
+    const openNote = element(doc, "button", "", "Open saved note");
+    const openMessage = element(doc, "button", "", "Message and notes");
+    openNote.hidden = openMessage.hidden = true;
+    noteButtons.append(saveButton, openNote, openMessage);
     const noteStatus = element(doc, "p", "meta");
     noteStatus.setAttribute("role", "status");
     noteSection.append(quote, body, noteButtons, noteStatus);
@@ -225,6 +228,9 @@
         }
         return;
       }
+      if (note && next.quote === note.quote && next.source.message_id === note.source.message_id
+          && next.source.page_url === note.source.page_url) return;
+      openNote.hidden = openMessage.hidden = true;
       note = next;
       draft = null;
       quote.textContent = next.quote;
@@ -247,6 +253,7 @@
       }
       saving = true;
       saveButton.disabled = true;
+      openNote.hidden = openMessage.hidden = true;
       noteStatus.textContent = "Saving…";
       try {
         const answer = await runtime.sendMessage({
@@ -256,6 +263,7 @@
         if (answer?.note?.id !== draft.request_id) throw new Error(answer?.error || "no answer");
         saved = content;
         noteStatus.textContent = "Note saved.";
+        openNote.hidden = openMessage.hidden = false;
       } catch (error) {
         noteStatus.textContent = `Not saved (${String(error?.message || error)}). Save again to retry.`;
       } finally {
@@ -300,6 +308,20 @@
     hideButton.addEventListener("click", onClick(() => runtime.sendMessage({ type: "polylogue.hide-panel" })
       .then(refresh, (error) => render({ error: String(error?.message || error) }))));
     saveButton.addEventListener("click", onClick(save));
+    for (const [button, target] of [[openNote, "note"], [openMessage, "message"]]) {
+      button.addEventListener("click", onClick(async () => {
+        const selected = draft;
+        try {
+          const answer = await runtime.sendMessage({
+            type: "polylogue.open-note", source: note.source, id: selected.request_id, target,
+          });
+          if (!answer?.ok) throw new Error(answer?.message || answer?.error || "no answer");
+          if (selected === draft) noteStatus.textContent = "Note saved.";
+        } catch (error) {
+          if (selected === draft) noteStatus.textContent = `Note saved. Could not open the reader: ${error.message}`;
+        }
+      }));
+    }
     shadow.addEventListener("keydown", (event) => {
       if (event.isTrusted && event.key === "Escape") close();
     });

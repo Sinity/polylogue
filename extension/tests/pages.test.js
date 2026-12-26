@@ -97,6 +97,17 @@ describe("the ChatGPT page script", () => {
     expect(fetched[1].init.headers).toEqual({ Authorization: "Bearer token", "ChatGPT-Account-Id": "acct" });
   });
 
+  it("waits for the temporary page’s own request after a saved conversation", async () => {
+    const { window, requested } = page("https://chatgpt.com/c/old");
+    requested("https://chatgpt.com/backend-api/conversation/old");
+    window.history.pushState(null, "", "/?temporary-chat=true");
+    expect(await window.polylogueProvider.currentConversation()).toEqual({ id: null, temporary: true });
+    requested("https://chatgpt.com/backend-api/conversation/fresh");
+    expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "fresh", temporary: true });
+    window.history.replaceState(null, "", "/c/fresh?temporary-chat=true");
+    expect(await window.polylogueProvider.currentConversation()).toEqual({ id: "fresh", temporary: true });
+  });
+
   it("finds a temporary chat's ID in the requests the page made", async () => {
     const { window } = page("https://chatgpt.com/?temporary-chat=true", {
       resources: ["https://chatgpt.com/backend-api/conversation/tmp-1", "https://chatgpt.com/backend-api/me"],
