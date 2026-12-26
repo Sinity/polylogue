@@ -281,13 +281,30 @@ pub(crate) fn register_with_prices(
         let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
             return Ok(None);
         };
-        Ok(SIMILARITY.with(|s| s.borrow().as_ref().map(|s| s.has_vector(&hash))))
+        Ok(SIMILARITY.with(|s| s.borrow().as_ref().map(|s| s.similarity.has_vector(&hash))))
     })?;
     conn.create_scalar_function("pl_similarity", 1, FunctionFlags::SQLITE_UTF8, |ctx| {
         let Some(hash) = ctx.get::<Option<Vec<u8>>>(0)? else {
             return Ok(None);
         };
-        Ok(SIMILARITY.with(|s| s.borrow().as_ref().and_then(|s| s.of(&hash)).map(f64::from)))
+        SIMILARITY.with(|slot| {
+            let active = slot.borrow();
+            let Some(active) = active.as_ref() else {
+                return Ok(None);
+            };
+            let vectors = active
+                .vectors
+                .try_borrow()
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+            let Some(store) = vectors.as_ref() else {
+                return Ok(None);
+            };
+            active
+                .similarity
+                .of(store, &hash)
+                .map(|score| score.map(f64::from))
+                .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))
+        })
     })?;
     Ok(())
 }
@@ -295,20 +312,25 @@ pub(crate) fn register_with_prices(
 thread_local! {
     /// The similarities `pl_similarity` answers from while a `near:` query
     /// runs on this thread.
-    static SIMILARITY: RefCell<Option<std::sync::Arc<crate::vectors::Similarity>>> =
+    static SIMILARITY: RefCell<Option<ActiveRanking>> =
         const { RefCell::new(None) };
+}
+
+struct ActiveRanking {
+    similarity: std::sync::Arc<crate::vectors::Similarity>,
+    vectors: crate::read::VectorSlot,
 }
 
 /// The similarities `pl_similarity` answers from on this thread, if any.
 pub(crate) fn current_similarity() -> Option<std::sync::Arc<crate::vectors::Similarity>> {
-    SIMILARITY.with(|similarity| similarity.borrow().clone())
+    SIMILARITY.with(|similarity| similarity.borrow().as_ref().map(|s| s.similarity.clone()))
 }
 
 /// Count caches bind the active vector snapshot and query vector.
 pub(crate) fn similarity_count_inputs() -> Option<(String, i64, usize, [u8; 32])> {
     SIMILARITY.with(|similarity| {
         similarity.borrow().as_ref().map(|similarity| {
-            let (key, revision, dims, query) = similarity.count_inputs();
+            let (key, revision, dims, query) = similarity.similarity.count_inputs();
             (key.to_owned(), revision, dims, *query.as_bytes())
         })
     })
@@ -318,16 +340,22 @@ pub(crate) fn similarity_count_inputs() -> Option<(String, i64, usize, [u8; 32])
 /// answer source comes back afterwards, also when `f` panics.
 pub(crate) fn with_similarity<T>(
     similarity: std::sync::Arc<crate::vectors::Similarity>,
+    vectors: crate::read::VectorSlot,
     f: impl FnOnce() -> T,
 ) -> T {
-    struct Restore(Option<std::sync::Arc<crate::vectors::Similarity>>);
+    struct Restore(Option<ActiveRanking>);
     impl Drop for Restore {
         fn drop(&mut self) {
             let previous = self.0.take();
             SIMILARITY.with(|s| *s.borrow_mut() = previous);
         }
     }
-    let _restore: Restore = Restore(SIMILARITY.with(|s| s.borrow_mut().replace(similarity)));
+    let _restore: Restore = Restore(SIMILARITY.with(|s| {
+        s.borrow_mut().replace(ActiveRanking {
+            similarity,
+            vectors,
+        })
+    }));
     f()
 }
 

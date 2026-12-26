@@ -1,7 +1,6 @@
-//! The compact search form of one embedding space as a file beside the
-//! index (`index/vectors/<space>.search`), so a daemon start reads half a
-//! kilobyte a vector instead of every stored f32 value. It is derived from
-//! `vectors.db` and only ever follows it: a missing, torn or foreign file is
+//! One mapped search file per space beside the index. Its compact
+//! records bound similarity without reading the full values. It follows
+//! `vectors.db`. A missing, torn or foreign file is
 //! read as absent and written again from the store.
 //!
 //! The file is a header and fixed-size records in `vector` row order. The
@@ -18,16 +17,17 @@
 //! has the next load read every stored vector of the space again and write
 //! the whole file, although no vector changed.
 
-use super::search::{LoadedVectors, Records, SEARCH_DIMS, record_bytes};
+use super::records;
+use super::search::{LoadedVectors, Records};
 use super::{Space, Vectors};
 use crate::archive::Archive;
 use crate::{Result, StoreError};
 use std::fs::{self, File};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"PLGVEC01";
+const MAGIC: &[u8; 8] = b"PLGVEC02";
 const HEADER_BYTES: usize = 8 + 32 + 4 + 4 + 8 + 8 + 8 + 32;
 
 /// One space's search file. The daemon is its only writer.
@@ -62,7 +62,7 @@ impl SearchFile {
             &MAGIC[..],
             &self.identity,
             &(set.dims as u32).to_le_bytes(),
-            &(set.dims.min(SEARCH_DIMS) as u32).to_le_bytes(),
+            &(super::bounds::MAX_DIMS as u32).to_le_bytes(),
             &(set.vectors() as u64).to_le_bytes(),
             &set.through().to_le_bytes(),
             &set.revision.to_le_bytes(),
@@ -78,6 +78,9 @@ impl SearchFile {
     fn read(&self) -> Option<LoadedVectors> {
         let map = map(&File::open(&self.path).ok()?).ok()?;
         let header = *map.first_chunk::<HEADER_BYTES>()?;
+        if !header.starts_with(MAGIC) {
+            return None;
+        }
         let number =
             |at: usize| i64::from_le_bytes(header[at..at + 8].try_into().expect("8 bytes"));
         let dims = u32::from_le_bytes(header[40..44].try_into().expect("4 bytes")) as usize;
@@ -92,8 +95,8 @@ impl SearchFile {
     /// file holds, with the rows stored since, which are appended to the
     /// file. Each changed row raises the revision by one, so rows as many as
     /// the revision moved are the only change; after any other the snapshot
-    /// is read whole into a new file. A file that cannot be written costs
-    /// this process the memory and the next start a longer read.
+    /// is read whole into a new file. If the file cannot be written,
+    /// use a private mapping until the next revision.
     pub fn bring(
         &self,
         store: &Vectors,
@@ -129,7 +132,7 @@ impl SearchFile {
             (base.through(), base.dims, base.vectors())
         });
         let held = base.map_or(&[][..], |base| {
-            &base.records.bytes()[..vectors * record_bytes(dims)]
+            &base.records.bytes()[..records::length(vectors, dims).expect("loaded records")]
         });
         let appends = base.is_some_and(|base| matches!(base.records, Records::File(..)));
         let all = |later: usize| {
@@ -151,13 +154,11 @@ impl SearchFile {
                 file.write_all(&[0; HEADER_BYTES])?;
                 file.write_all(held)?;
             }
-            file.seek(SeekFrom::Start((HEADER_BYTES + held.len()) as u64))?;
-            let mut out = BufWriter::with_capacity(1 << 20, file);
-            let (dims, later) = store.write_records(&self.space, through, dims, &mut out)?;
+            file.seek(std::io::SeekFrom::Start((HEADER_BYTES + held.len()) as u64))?;
+            let (dims, later) = store.write_records(&self.space, through, dims, &mut file)?;
             if !all(later) {
                 return Ok(None);
             }
-            let mut file = out.into_inner().map_err(|error| error.into_error())?;
             // The header counts only records that reached the disk.
             file.sync_data()?;
             let set = set(dims, later, Records::File(HEADER_BYTES, map(&file)?))?;
@@ -177,16 +178,11 @@ impl SearchFile {
             return built;
         };
         crate::log!(warning, "saving the vector search file: {error}");
-        let mut records = held.to_vec();
-        let (dims, later) = store.write_records(&self.space, through, dims, &mut records)?;
-        if !all(later) {
-            return Ok(None);
-        }
-        set(dims, later, Records::Memory(records)).map(Some)
+        store.temporary(&self.space, revision).map(Some)
     }
 }
 
-fn map(file: &File) -> std::io::Result<memmap2::Mmap> {
+pub(super) fn map(file: &File) -> std::io::Result<memmap2::Mmap> {
     // SAFETY: the daemon is the file's only writer, and it never cuts the
     // file short nor changes the records mapped here.
     #[allow(unsafe_code)]

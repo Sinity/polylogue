@@ -1,83 +1,26 @@
-//! The compact search form of one embedding space: every stored vector cut
-//! to its first [`SEARCH_DIMS`] values and kept as signed bytes, in stored
-//! order, with the text each belongs to. A query scores the texts it selects
-//! against these, then re-scores its best [`RESCORED`] from the stored f32
-//! values ([`Similarity`]).
+//! Both plans rank by the same full dot product. The best-text plan
+//! visits texts in descending order of an upper bound on that score.
 //!
 //! The records are the bytes of the space's search file, mapped, so the
 //! kernel can drop and read them again; this process's own memory holds the
 //! map from text to records. A set may hold rows stored after a reader's
 //! snapshot: every ranking names the last row it sees.
 
-use super::{Space, Vectors};
+use super::{Space, bounds, records};
 use crate::read::Reader;
 use crate::{Result, StoreError};
 use polylogue_model::LockExt;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-
-/// Values kept of each vector for the scan. The providers' vectors order
-/// their values by importance, so the first 512 of 1024 rank as the whole
-/// vector does; the f32 re-score reads all of them.
-pub const SEARCH_DIMS: usize = 512;
-
-/// A text hash as records hold it: at most this many bytes.
-const HASH_BYTES: usize = 32;
-
-/// The largest value of a quantized query. A record's dot product with it
-/// stays far inside an i32 at any [`SEARCH_DIMS`].
-const QUERY_SCALE: f32 = 2047.0;
-
-/// The bytes of one record of a space whose vectors have `dims` values: the
-/// `vector` row, the text hash's length, the hash zero-padded, the factor
-/// the values are scaled by, and the values as signed bytes.
-pub(super) fn record_bytes(dims: usize) -> usize {
-    8 + 1 + HASH_BYTES + 4 + dims.min(SEARCH_DIMS)
-}
-
-/// The record of the stored vector of `vector` row `id`.
-pub(super) fn record_of(id: i64, hash: &[u8], values: &[f32]) -> Result<Vec<u8>> {
-    if hash.len() > HASH_BYTES {
-        return Err(StoreError::stored_data(format!(
-            "a stored vector names its text by {} bytes, more than a hash has",
-            hash.len()
-        )));
-    }
-    let leading: Vec<f32> = leading(values).collect();
-    let largest = leading
-        .iter()
-        .fold(0f32, |most, value| most.max(value.abs()));
-    let scale = if largest > 0.0 { largest / 127.0 } else { 1.0 };
-    let mut out = Vec::with_capacity(record_bytes(values.len()));
-    let mut padded = [0u8; HASH_BYTES];
-    padded[..hash.len()].copy_from_slice(hash);
-    out.extend(id.to_le_bytes());
-    out.push(hash.len() as u8);
-    out.extend(padded);
-    out.extend(scale.to_le_bytes());
-    out.extend(
-        leading
-            .iter()
-            .map(|value| ((value / scale).round().clamp(-127.0, 127.0) as i8).cast_unsigned()),
-    );
-    Ok(out)
-}
-
-struct Record<'a> {
-    id: i64,
-    hash: &'a [u8],
-    scale: f32,
-    /// Signed bytes.
-    values: &'a [u8],
-}
 
 /// Where a set's records are.
 pub(super) enum Records {
     /// In the space's search file, after `0` bytes of header.
     File(usize, memmap2::Mmap),
-    /// In this process: the file could not be written, or the set is of a
-    /// snapshot the file does not describe.
+    /// An unnamed scratch file, never appended to by a later snapshot.
+    Temporary(memmap2::Mmap),
+    /// An empty set or a synthetic test.
     Memory(Vec<u8>),
 }
 
@@ -85,6 +28,7 @@ impl Records {
     pub(super) fn bytes(&self) -> &[u8] {
         match self {
             Self::File(header, map) => &map[*header..],
+            Self::Temporary(map) => map,
             Self::Memory(bytes) => bytes,
         }
     }
@@ -115,30 +59,6 @@ fn map_key(hash: &[u8]) -> u64 {
     u64::from_le_bytes(first) ^ ((hash.len() as u64) << 56)
 }
 
-/// The first [`SEARCH_DIMS`] values of `values` at the length of the whole
-/// vector, so a unit vector stays one.
-fn leading(values: &[f32]) -> impl Iterator<Item = f32> + '_ {
-    let kept = &values[..values.len().min(SEARCH_DIMS)];
-    let length = |values: &[f32]| {
-        values
-            .iter()
-            .map(|value| f64::from(*value) * f64::from(*value))
-            .sum::<f64>()
-            .sqrt()
-    };
-    let factor = if kept.len() == values.len() {
-        1.0
-    } else {
-        let part = length(kept);
-        if part > 0.0 {
-            (length(values) / part) as f32
-        } else {
-            0.0
-        }
-    };
-    kept.iter().map(move |value| value * factor)
-}
-
 impl LoadedVectors {
     /// The set of the first `count` of `records`, which begin with those of
     /// `base`. Refused when records are missing or not in row order.
@@ -163,8 +83,7 @@ impl LoadedVectors {
             earlier,
             on_free: None,
         };
-        count
-            .checked_mul(record_bytes(dims))
+        records::length(count, dims)
             .filter(|bytes| *bytes <= set.records.bytes().len())
             .ok_or_else(unreadable)?;
         for number in set.vectors()..count {
@@ -195,7 +114,7 @@ impl LoadedVectors {
     /// search file not counted.
     pub fn memory_bytes(&self) -> usize {
         let records = match &self.records {
-            Records::File(..) => 0,
+            Records::File(..) | Records::Temporary(_) => 0,
             Records::Memory(bytes) => bytes.capacity(),
         };
         // One control byte beside each entry.
@@ -235,18 +154,8 @@ impl LoadedVectors {
         self.record(record).id
     }
 
-    fn record(&self, number: usize) -> Record<'_> {
-        const HASH: usize = 9;
-        const SCALE: usize = HASH + HASH_BYTES;
-        let size = record_bytes(self.dims);
-        let bytes = &self.records.bytes()[number * size..][..size];
-        let hash_len = usize::from(bytes[8]).min(HASH_BYTES);
-        Record {
-            id: i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")),
-            hash: &bytes[HASH..HASH + hash_len],
-            scale: f32::from_le_bytes(bytes[SCALE..SCALE + 4].try_into().expect("4 bytes")),
-            values: &bytes[SCALE + 4..],
-        }
+    fn record(&self, number: usize) -> records::Record<'_> {
+        records::read(self.records.bytes(), number, self.dims)
     }
 
     /// The records of `hash`'s text, newest first.
@@ -275,29 +184,14 @@ impl LoadedVectors {
                 self.dims
             )));
         }
-        let leading: Vec<f32> = leading(query).collect();
-        let largest = leading
-            .iter()
-            .fold(0f32, |most, value| most.max(value.abs()));
-        let scale = if largest > 0.0 {
-            largest / QUERY_SCALE
-        } else {
-            1.0
-        };
         let seen = self.seen(through);
         Ok(Similarity {
             loaded: Arc::clone(self),
             query: query.to_vec(),
-            leading: leading
-                .iter()
-                .map(|value| (value / scale).round() as i16)
-                .collect(),
-            leading_scale: scale,
+            compact: bounds::query(query),
             scores: (0..seen).map(|_| AtomicU32::new(UNSCORED)).collect(),
-            asked: (0..seen).map(|_| AtomicBool::new(false)).collect(),
-            exact: Mutex::default(),
+            upper: (0..seen).map(|_| AtomicU32::new(UNSCORED)).collect(),
             vectors_scored: AtomicUsize::new(0),
-            rescored: AtomicBool::new(false),
             ranked: Mutex::default(),
             driven_from: AtomicUsize::new(0),
             through: seen.checked_sub(1).map_or(0, |at| self.id(at)),
@@ -305,40 +199,26 @@ impl LoadedVectors {
     }
 }
 
-/// Texts re-scored from their stored f32 vectors after the scan: the best
-/// this many of the selected texts.
-pub const RESCORED: usize = 200;
+/// Initial batch of distinct texts for a page. This only controls SQL work.
+const BATCH: usize = 200;
 
 /// A record no query has scored: a NaN no dot product gives.
 const UNSCORED: u32 = u32::MAX;
 
 /// Texts' similarities to one query, looked up by text hash while a query
-/// runs (`pl_similarity`, [`Reader::with_similarity`]). A text is scored
-/// from the compact records when a query first asks for it, so the work is
-/// the selected rows' texts, not every loaded vector; [`Reader::rank_selection`]
-/// then re-scores the best [`RESCORED`] of them from their stored f32
-/// vectors, which fixes the order where the compact form tied or misordered.
+/// runs (`pl_similarity`, [`Reader::with_similarity`]). Only exact scores
+/// reach SQL. Upper bounds decide which texts to visit first.
 pub struct Similarity {
     loaded: Arc<LoadedVectors>,
     query: Vec<f32>,
-    /// The query's leading values as integers, and the factor they are
-    /// scaled by.
-    leading: Vec<i16>,
-    leading_scale: f32,
-    /// The score of each record it sees as f32 bits, [`UNSCORED`] until
-    /// computed.
+    compact: bounds::Quantized<i16>,
     scores: Vec<AtomicU32>,
-    /// Whether a query asked for each record's text's similarity.
-    asked: Vec<AtomicBool>,
-    /// Texts re-scored from their stored vectors.
-    exact: Mutex<HashMap<Box<[u8]>, f32>>,
+    upper: Vec<AtomicU32>,
     vectors_scored: AtomicUsize,
-    rescored: AtomicBool,
-    /// Texts best first by their compact score, as far as a page has
+    /// Texts best first by their upper bound, as far as a page has
     /// needed them.
     ranked: Mutex<Ranked>,
-    /// The number of best texts a page driven by them starts from: enough
-    /// to hold every re-scored text; 0 until such a page is prepared.
+    /// Initial number of candidate texts, zero until the page is prepared.
     driven_from: AtomicUsize,
     /// The newest stored vector row this ranks by; rows stored after it
     /// are not read, so every page of one query ranks the same vectors.
@@ -351,9 +231,9 @@ impl std::fmt::Debug for Similarity {
     }
 }
 
-/// Every record's compact score and number, ordered best first up to
+/// Every record's upper bound and number, ordered best first up to
 /// `sorted`, and the distinct texts of that ordered part with their best
-/// chunk's score.
+/// chunk's upper bound.
 #[derive(Default)]
 struct Ranked {
     scored: bool,
@@ -363,8 +243,8 @@ struct Ranked {
     seen: std::collections::HashSet<Box<[u8]>>,
 }
 
-/// The best texts by compact score: each text's hash and score, best
-/// first, and the score of the next best text, `None` when every text is
+/// The best texts by upper bound: each text's hash and bound, best
+/// first, and the bound of the next best text, `None` when every text is
 /// among them.
 pub struct BestTexts {
     pub texts: Vec<(Box<[u8]>, f32)>,
@@ -395,7 +275,7 @@ impl TextIds {
 }
 
 /// Records scored between two deadline checks: a few milliseconds' work.
-const SCORED_BETWEEN_CHECKS: usize = 65_536;
+const SCORED_BETWEEN_CHECKS: usize = 16_384;
 
 /// Threads that score every record. The search file is seldom in memory
 /// when a query comes, and one thread takes its pages one read after the
@@ -427,13 +307,15 @@ impl Similarity {
     /// vector row it ranks by. Row numbers are never reused, so the pin
     /// names the same vectors after a restart.
     pub fn pin(&self) -> String {
-        self.through.to_string()
+        // A numeric-only pin used mixed prefix and full scores. Its page
+        // boundary cannot continue in full-score order after an upgrade.
+        format!("f32:{}", self.through)
     }
 
     /// This ranking over the vectors `pin` names, as the page that recorded
     /// it ranked; `None` when `pin` is not one.
     pub fn pinned(&self, pin: &str) -> Option<Self> {
-        let through: i64 = pin.parse().ok()?;
+        let through: i64 = pin.strip_prefix("f32:")?.parse().ok()?;
         // Row IDs are never reused, so a pin above every loaded row names
         // vectors this store never held (a store restored from an older
         // copy, which reuses them).
@@ -460,13 +342,10 @@ impl Similarity {
                 on_free: None,
             }),
             query: Vec::new(),
-            leading: Vec::new(),
-            leading_scale: 1.0,
+            compact: bounds::query(&[]),
             scores: Vec::new(),
-            asked: Vec::new(),
-            exact: Mutex::default(),
+            upper: Vec::new(),
             vectors_scored: AtomicUsize::new(0),
-            rescored: AtomicBool::new(false),
             ranked: Mutex::default(),
             driven_from: AtomicUsize::new(0),
             through: 0,
@@ -478,31 +357,41 @@ impl Similarity {
         self.scores.len()
     }
 
-    pub(super) fn is_rescored(&self) -> bool {
-        self.rescored.load(Ordering::Acquire)
-    }
-
-    fn score(&self, record: usize) -> f32 {
+    fn score(&self, store: &super::Vectors, record: usize) -> Result<f32> {
         let known = self.scores[record].load(Ordering::Relaxed);
         if known != UNSCORED {
-            return f32::from_bits(known);
+            return Ok(f32::from_bits(known));
         }
-        self.vectors_scored.fetch_add(1, Ordering::Relaxed);
-        self.score_first(record)
+        if self.upper[record].load(Ordering::Relaxed) == UNSCORED {
+            self.vectors_scored.fetch_add(1, Ordering::Relaxed);
+        }
+        let stored = self.loaded.record(record);
+        let bytes: Vec<u8> = store
+            .conn
+            .prepare_cached("SELECT vector FROM vectors.vector WHERE id = ?1 AND text_hash = ?2")?
+            .query_row(rusqlite::params![stored.id, stored.hash], |row| row.get(0))?;
+        if bytes.len() != self.query.len() * 4 {
+            return Err(StoreError::stored_data(
+                "stored vector has the wrong length",
+            ));
+        }
+        let score: f32 = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&self.query)
+            .map(|(bytes, q)| f32::from_le_bytes(*bytes) * q)
+            .sum();
+        self.scores[record].store(score.to_bits(), Ordering::Relaxed);
+        Ok(score)
     }
 
-    /// Scores a record not scored yet, leaving the count to the caller.
-    fn score_first(&self, record: usize) -> f32 {
-        let stored = self.loaded.record(record);
-        let dot: i32 = stored
-            .values
-            .iter()
-            .zip(&self.leading)
-            .map(|(value, query)| i32::from(value.cast_signed()) * i32::from(*query))
-            .sum();
-        let score = dot as f32 * stored.scale * self.leading_scale;
-        self.scores[record].store(score.to_bits(), Ordering::Relaxed);
-        score
+    fn bound(&self, record: usize) -> f32 {
+        if self.loaded.dims > bounds::MAX_DIMS {
+            f32::INFINITY
+        } else {
+            self.compact.upper(self.loaded.record(record).bound)
+        }
     }
 
     /// Scores every record this ranking reads, on [`SCORING_THREADS`]
@@ -515,9 +404,11 @@ impl Similarity {
             let start = next.fetch_add(SCORED_BETWEEN_CHECKS, Ordering::Relaxed);
             let mut first = 0;
             for record in start..(start + SCORED_BETWEEN_CHECKS).min(records) {
-                if self.scores[record].load(Ordering::Relaxed) == UNSCORED {
-                    self.score_first(record);
-                    first += 1;
+                if self.upper[record].load(Ordering::Relaxed) == UNSCORED {
+                    self.upper[record].store(self.bound(record).to_bits(), Ordering::Relaxed);
+                    if self.scores[record].load(Ordering::Relaxed) == UNSCORED {
+                        first += 1;
+                    }
                 }
             }
             self.vectors_scored.fetch_add(first, Ordering::Relaxed);
@@ -548,20 +439,17 @@ impl Similarity {
     }
 
     /// The best similarity of a text's chunks.
-    pub fn of(&self, hash: &[u8]) -> Option<f32> {
-        if self.is_rescored()
-            && let Some(score) = self.exact.locked().get(hash)
-        {
-            return Some(*score);
-        }
-        self.loaded
+    pub fn of(&self, store: &super::Vectors, hash: &[u8]) -> Result<Option<f32>> {
+        let mut best: Option<f32> = None;
+        for record in self
+            .loaded
             .records_of(hash)
             .filter(|record| *record < self.records())
-            .map(|record| {
-                self.asked[record].store(true, Ordering::Relaxed);
-                self.score(record)
-            })
-            .reduce(f32::max)
+        {
+            let score = self.score(store, record)?;
+            best = Some(best.map_or(score, |prior| prior.max(score)));
+        }
+        Ok(best)
     }
 
     /// Whether the text has a vector this ranking reads, without scoring.
@@ -571,72 +459,13 @@ impl Similarity {
             .any(|record| record < self.records())
     }
 
-    /// Compact records scored so far.
+    /// Records evaluated so far, by bound or full score.
     pub fn vectors_scored(&self) -> usize {
         self.vectors_scored.load(Ordering::Relaxed)
     }
 
-    /// Re-scores the best [`RESCORED`] texts scored so far from their
-    /// stored f32 vectors in `store`, once.
-    pub fn rescore(&self, store: &Vectors) -> Result<()> {
-        if self.is_rescored() || self.records() == 0 {
-            return Ok(());
-        }
-        // The texts the query asked for, not every text a page driven by
-        // the best texts scored.
-        let mut scored: Vec<(f32, usize)> = self
-            .asked
-            .iter()
-            .enumerate()
-            .filter(|(_, asked)| asked.load(Ordering::Relaxed))
-            .map(|(record, _)| (self.score(record), record))
-            .collect();
-        // A text's chunks are records of their own: its best one places it.
-        // The best records are taken a few times RESCORED at a time, until
-        // they name that many texts, so the whole selection is never sorted.
-        let mut best: Vec<&[u8]> = Vec::with_capacity(RESCORED);
-        let mut seen = std::collections::HashSet::new();
-        let mut taken = 0;
-        while best.len() < RESCORED && taken < scored.len() {
-            let more = (taken + RESCORED * 4).min(scored.len());
-            if more < scored.len() {
-                scored[taken..].select_nth_unstable_by(more - taken, best_first);
-            }
-            scored[taken..more].sort_unstable_by(best_first);
-            for (_, record) in &scored[taken..more] {
-                let hash = self.loaded.record(*record).hash;
-                if seen.insert(hash) {
-                    best.push(hash);
-                    if best.len() == RESCORED {
-                        break;
-                    }
-                }
-            }
-            taken = more;
-        }
-        self.rescore_texts(store, &best)
-    }
-
-    /// Re-scores `texts` from their stored f32 vectors in `store`: the
-    /// best [`RESCORED`] texts of a selection, however they were found.
-    pub fn rescore_texts(&self, store: &Vectors, texts: &[&[u8]]) -> Result<()> {
-        let stored = store.stored(&self.loaded.space.keys, texts, self.through)?;
-        let mut exact = self.exact.locked();
-        for (hash, chunks) in stored {
-            let score = chunks
-                .iter()
-                .map(|values| values.iter().zip(&self.query).map(|(a, q)| a * q).sum())
-                .reduce(f32::max);
-            if let Some(score) = score {
-                exact.insert(hash.into_boxed_slice(), score);
-            }
-        }
-        self.rescored.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    /// The `n` best texts of every loaded vector by compact score, best
-    /// first, and the compact score of the next best text. Every record is
+    /// The `n` best texts of every loaded vector by upper bound, best
+    /// first, and the upper bound of the next best text. Every record is
     /// scored once, the first time ([`Self::score_all`]), calling `check`
     /// so that a read past its deadline stops; only as much of the order
     /// as asked for is sorted.
@@ -645,7 +474,12 @@ impl Similarity {
         if !ranked.scored {
             self.score_all(check)?;
             ranked.order = (0..self.records())
-                .map(|record| (self.score(record), record))
+                .map(|record| {
+                    (
+                        f32::from_bits(self.upper[record].load(Ordering::Relaxed)),
+                        record,
+                    )
+                })
                 .collect();
             ranked.scored = true;
         }
@@ -677,14 +511,14 @@ impl Similarity {
         })
     }
 
-    /// How many texts have a compact score of at least `score`: where a
+    /// How many texts have an upper bound of at least `score`: where a
     /// continuation's rows begin among the best texts.
     pub fn texts_scoring_at_least(
         &self,
         score: f32,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<usize> {
-        let mut n = RESCORED;
+        let mut n = BATCH;
         loop {
             let best = self.best_texts(n, check)?;
             match best.next {
@@ -709,30 +543,6 @@ impl Similarity {
 }
 
 impl Reader<'_> {
-    /// Scores the texts of the rows `members` selects (a statement whose
-    /// `_near` column asks `pl_similarity` for each selected row's texts)
-    /// from the compact records, then re-scores the best [`RESCORED`] from
-    /// their stored f32 vectors. Rows the query reads afterwards rank by
-    /// these scores.
-    pub(crate) fn rank_selection(
-        &self,
-        similarity: &Arc<Similarity>,
-        members: &str,
-        params: &[crate::SqlValue],
-    ) -> Result<()> {
-        if similarity.records() == 0 || similarity.is_rescored() {
-            return Ok(());
-        }
-        crate::sql_functions::with_similarity(Arc::clone(similarity), || {
-            self.query_counts(
-                &format!("SELECT count(*), count(_near) FROM ({members})"),
-                params,
-            )
-        })?;
-        self.check()?;
-        similarity.rescore(&*self.vectors()?)
-    }
-
     /// Extends `ids` with the text IDs of `texts` it has not mapped yet, in
     /// their order; a text the index no longer holds has none.
     pub(crate) fn extend_text_ids(
@@ -752,29 +562,20 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Prepares a page driven by the best texts: finds, best first, the
-    /// best [`RESCORED`] texts that selected rows hold (`selected_texts`
-    /// names them among given text IDs) and re-scores them, as
-    /// [`Self::rank_selection`] re-scores the best of the selection's
-    /// texts, so either plan ranks every row by the same scores. A page
-    /// then starts from as many best texts as held those. `false` when the
-    /// selection holds fewer than one in [`SPARSE`] of the best texts: it
-    /// then scores its own texts, which costs less.
+    /// Start a page from a batch of selected texts by upper bound. When
+    /// selected texts are sparse, scoring the selection directly is cheaper.
     pub(crate) fn prepare_best_texts(
         &self,
         similarity: &Arc<Similarity>,
         selected_texts: &str,
         params: &[crate::SqlValue],
-    ) -> Result<bool> {
-        if similarity.records() == 0 {
-            return Ok(false);
-        }
-        if similarity.driven_from().is_some() {
-            return Ok(true);
+    ) -> Result<()> {
+        if similarity.records() == 0 || similarity.driven_from().is_some() {
+            return Ok(());
         }
         let check = || self.check();
         let mut ids = TextIds::default();
-        let mut n = RESCORED * 4;
+        let mut n = BATCH * 4;
         loop {
             self.check()?;
             let best = similarity.best_texts(n, &check)?;
@@ -796,19 +597,13 @@ impl Reader<'_> {
                 .collect();
             places.sort_unstable();
             places.dedup();
-            if places.len() >= RESCORED || best.next.is_none() {
-                let rescored: Vec<&[u8]> = places
-                    .iter()
-                    .take(RESCORED)
-                    .map(|place| &*best.texts[*place].0)
-                    .collect();
-                similarity.rescore_texts(&*self.vectors()?, &rescored)?;
-                let from = places.get(RESCORED - 1).map_or(n, |place| place + 1);
+            if places.len() >= BATCH || best.next.is_none() {
+                let from = places.get(BATCH - 1).map_or(n, |place| place + 1);
                 similarity.driven_from.store(from.max(1), Ordering::Release);
-                return Ok(true);
+                return Ok(());
             }
             if places.len().saturating_mul(SPARSE) < n {
-                return Ok(false);
+                return Ok(());
             }
             n = n.saturating_mul(2);
         }
@@ -817,13 +612,18 @@ impl Reader<'_> {
     /// Runs `f` with `pl_similarity(text_hash)` answering from
     /// `similarity`, on this thread, where the reader's queries run; a
     /// query that ranks by none has none.
-    pub fn with_similarity<T>(
+    pub fn with_similarity<T, E: From<StoreError>>(
         &self,
         similarity: Option<Arc<Similarity>>,
-        f: impl FnOnce() -> T,
-    ) -> T {
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
         match similarity {
-            Some(similarity) => crate::sql_functions::with_similarity(similarity, f),
+            Some(similarity) => {
+                if similarity.records() != 0 {
+                    drop(self.vectors()?);
+                }
+                crate::sql_functions::with_similarity(similarity, self.vectors.clone(), f)
+            }
             None => f(),
         }
     }

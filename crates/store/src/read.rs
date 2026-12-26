@@ -385,7 +385,7 @@ pub struct Reader<'a> {
     // Counting holders by ThreadId detects self-exhaustion only if live readers stay
     // on their checkout thread. The marker makes that invariant enforceable.
     thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
-    vectors: std::cell::RefCell<Option<crate::vectors::Vectors>>,
+    pub(crate) vectors: VectorSlot,
     functions: crate::sql_functions::ReadFunctions,
     annotation_history_ready: std::cell::RefCell<std::collections::BTreeSet<i64>>,
     pub(crate) alternate_session: std::cell::RefCell<
@@ -937,7 +937,7 @@ impl ReadPool {
             search_position: Default::default(),
             scope,
             thread_bound: std::marker::PhantomData,
-            vectors: std::cell::RefCell::new(None),
+            vectors: VectorSlot::default(),
             functions,
             annotation_history_ready: std::cell::RefCell::new(Default::default()),
             alternate_session: Default::default(),
@@ -1006,7 +1006,7 @@ fn pool_poisoned<T>(error: std::sync::PoisonError<T>) -> StoreError {
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
         self.functions.end_snapshot();
-        self.vectors.get_mut().take();
+        self.vectors.borrow_mut().take();
         let mut started = self.started.take();
         let mut latest = None;
         while let Some(link) = started {
@@ -2275,3 +2275,6 @@ impl Reader<'_> {
         self.functions.calendar.with_clock(clock, f)
     }
 }
+
+/// The SQL similarity function borrows this reader's existing snapshot.
+pub(crate) type VectorSlot = std::rc::Rc<std::cell::RefCell<Option<crate::vectors::Vectors>>>;
