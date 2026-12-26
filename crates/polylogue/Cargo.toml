@@ -68,6 +68,7 @@ fuzzy-matcher = "0.3"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
+polylogue-engine = { workspace = true, features = ["fixture"] }
 hex.workspace = true
 polylogue-model = { workspace = true, features = ["fixture"] }
 polylogue-query = { workspace = true, features = ["fixture"] }

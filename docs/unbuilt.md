@@ -334,12 +334,11 @@ An origin that records no tool calls shows "no tool data", never 0.
 
 ### Built-in notice rules
 
-Rules beside those in [operations.md](operations.md#notices). A rule about a stalled daemon must not be evaluated by the work that stalls.
+Delivery of “brief lost” to a session at its next hook is unbuilt. The following rules are also proposals beside those in [operations.md](operations.md#notices). A rule about a stalled daemon must not be evaluated by the work that stalls.
 
 | Rule | Condition | Fires | Default channel |
 |---|---|---|---|
 | daemon stalled | a unit has work pending and no committed step | `on_new`, `for: 10m` | interrupting |
-| source unreadable | a declared location cannot be read | `on_new`, `for: 1h` | interrupting |
 | Sinex blocked | primary mode: Sinex unreachable or refusing this producer | `on_new`, `for: 10m` | interrupting |
 | unit halted | a unit entered its halt state | `on_new` | passive |
 | stored bytes mismatch | a read or `status --verify` found a hash mismatch | `on_new` | passive |

@@ -254,6 +254,9 @@ pub struct Config {
     /// for its parse before it answers, and how long a source that moved
     /// while it was read waits to be read again (two seconds).
     pub live_every: Duration,
+    /// Monotonic deadline for watched bytes. Fixtures shorten it to exercise the real watcher.
+    #[cfg(any(test, feature = "fixture"))]
+    pub capture_stall_after: Duration,
     /// Whether the daemon captures: provider locations, spools, tool
     /// databases and collectors (`daemon --no-sources` turns it off).
     /// Without capture the loop parses what the archive already stores and
@@ -367,6 +370,8 @@ impl Config {
             host,
             chunk: 16 << 20,
             live_every: Duration::from_secs(2),
+            #[cfg(any(test, feature = "fixture"))]
+            capture_stall_after: STALLED_AFTER,
             captures: true,
         })
     }
@@ -566,6 +571,7 @@ pub struct LoopStatus {
 pub struct SharedLoopStatus {
     state: Mutex<(LoopStatus, u64)>,
     signal: std::sync::Condvar,
+    notice_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
 }
 
 impl SharedLoopStatus {
@@ -573,6 +579,7 @@ impl SharedLoopStatus {
         Self {
             state: Mutex::new((status, 0)),
             signal: std::sync::Condvar::new(),
+            notice_wake: Mutex::default(),
         }
     }
 
@@ -580,10 +587,24 @@ impl SharedLoopStatus {
         self.state.locked().0.clone()
     }
 
+    /// The notice worker subscribes before its first read. A full inbox
+    /// already has a wake, and a stopped worker needs none.
+    pub fn wake_notices(&self, wake: std::sync::mpsc::SyncSender<()>) {
+        *self.notice_wake.locked() = Some(wake);
+    }
+
     /// Changes the loop's status and counts the change.
     pub fn update(&self, change: impl FnOnce(&mut LoopStatus)) {
         let mut state = self.state.locked();
+        let before = state.0.capture_stalled.as_ref().map(|s| s.since);
+        let readable = state.0.last_report.unreadable_roots.is_empty();
         change(&mut state.0);
+        if (before != state.0.capture_stalled.as_ref().map(|s| s.since)
+            || readable != state.0.last_report.unreadable_roots.is_empty())
+            && let Some(wake) = self.notice_wake.locked().as_ref()
+        {
+            wake.try_send(()).ok();
+        }
         state.1 += 1;
         self.signal.notify_all();
     }

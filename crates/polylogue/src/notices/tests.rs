@@ -684,56 +684,47 @@ fn authored_rule_replaces_shipped_and_withdrawal_restores_it() {
 
 #[test]
 fn waiting_session_notifies_after_five_minutes_once() {
-    let mut fixture = crate::test_daemon::start("synthetic");
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let at = Arc::new(AtomicI64::new(1_792_332_000_000));
+    let sampled = Arc::clone(&at);
+    let clock = polylogue_model::WallClock::new(move || {
+        jiff::Timestamp::from_millisecond(sampled.load(Ordering::SeqCst)).unwrap()
+    });
+    let mut fixture = crate::test_daemon::start_with_clock("synthetic", clock);
     fixture.pause_notices();
-    let context = operation(&fixture.daemon).unwrap();
-    let reader = fixture.daemon.reads.reader().unwrap();
-    let attention = local_attention(&reader, &context).unwrap();
-    let mut checkpoint = initial(&fixture.daemon, &context, &attention).unwrap();
-    let at = context.clock.now.as_millisecond();
-    let calendar = DayCalendar::new(context.clock.day.clone());
-    let rule = evaluate::defaults()
-        .into_iter()
-        .find(|r| r.rule.name == "agent waiting on you")
-        .unwrap();
-    let observation = |at, rows| shared_signals::Evaluation {
-        at,
-        rule: rule.version.clone(),
-        complete: true,
-        value: None,
-        rows,
+    let d = &fixture.daemon;
+    let mut worker = evaluate::Worker::default();
+    let mut step = |elapsed| {
+        at.fetch_add(elapsed, Ordering::SeqCst);
+        worker.refresh(d, operation(d).unwrap()).unwrap().1
     };
-    let row = shared_signals::Row {
-        occurrence: shared_signals::Occurrence {
-            id: "session:one".into(),
-            period: "waiting".into(),
-        },
-        reference: "session:one".into(),
-        observed: at + 1,
-        start: None,
-        end: None,
-        origin: shared_signals::Origin::Source,
-        evidence: json!({"waiting":true}),
-    };
-    let mut step = |at, rows| {
-        evaluate::advance(
-            &mut checkpoint,
-            vec![rule.clone()],
-            vec![observation(at, rows)],
-            at,
-            &calendar,
-            false,
-        )
-        .unwrap()
-        .deliveries
-    };
-    assert!(step(at, vec![]).is_empty());
-    assert!(step(at + 1, vec![row.clone()]).is_empty());
-    assert!(step(at + 300_000, vec![row.clone()]).is_empty());
-    let fired = step(at + 300_001, vec![row.clone()]);
+    assert!(step(0).is_empty());
+    let spool = fixture
+        .config
+        .spool_dir(polylogue_sources::hook_spool::ORIGIN);
+    std::fs::create_dir_all(&spool).unwrap();
+    let line = json!({"at_ns": "1792332000000000000", "event":"Notification",
+        "provider":"claude-code","session_id":"s1",
+        "payload":{"session_id":"s1","notification_type":"permission_prompt"}});
+    std::fs::write(spool.join("session-events.ndjson"), format!("{line}\n")).unwrap();
+    fixture.wait_for(|_| {
+        d.reads
+            .reader()
+            .unwrap()
+            .live_state("claude-code:s1", at.load(Ordering::SeqCst))
+            .unwrap()
+            .is_some_and(|s| s.view.state == polylogue_model::live::LiveState::Waiting)
+    });
+    assert!(step(1).is_empty());
+    assert!(step(299_999).is_empty());
+    let fired = step(1);
     assert_eq!(fired.len(), 1);
-    assert!(!fired[0].decision.interrupts());
-    assert!(step(at + 600_001, vec![row]).is_empty());
+    assert_eq!(
+        fired[0].record.text,
+        "agent waiting on you · session:claude-code:s1"
+    );
+    assert!(!fired[0].metadata.delivery.decision.interrupts());
+    assert!(step(300_000).is_empty());
 }
 
 #[test]
@@ -936,4 +927,211 @@ fn stalled_capture_is_told_once_and_its_end_once() {
         "{ended:?}"
     );
     assert!(told(0).is_empty());
+}
+
+/// No further capture or index commit is needed to raise the alarm.
+#[test]
+fn watched_append_interrupts_while_ingestion_is_held() {
+    use polylogue_store::fault;
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    let mut fixture = crate::test_daemon::start("first");
+    fixture.config.capture_stall_after = Duration::from_millis(300);
+    fixture.restart();
+    fixture.wait_for(|s| s["notice_rules"]["rules"].is_array());
+    let source = fixture.home.join(".claude/projects/-p");
+    let hold = fault::pause("loop.summaries_pending", "");
+    std::fs::write(
+        source.join("held.jsonl"),
+        polylogue_testkit::claude_user("h", "held", "held"),
+    )
+    .unwrap();
+    hold.wait().unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(source.join("s1.jsonl"))
+        .unwrap();
+    let start = Instant::now();
+    file.write_all(polylogue_testkit::claude_user("u2", "s1", "private text").as_bytes())
+        .unwrap();
+    drop(file);
+    let daemon = &fixture.daemon;
+    let until = start + Duration::from_secs(15);
+    loop {
+        let seen = daemon.status.changes();
+        let status =
+            crate::protocol::into_value(crate::test_daemon::call(daemon, "status", json!({})))
+                .unwrap();
+        if let Some(notice) = status["notices"]["latest"]
+            .as_array()
+            .and_then(|list| list.first())
+            && notice["outlets"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|e| e["event"] == "desktop"))
+        {
+            assert!(start.elapsed() >= fixture.config.capture_stall_after);
+            assert!(
+                status["headline"]["words"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("capture stalled")
+            );
+            assert!(
+                notice["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("capture stalled · since ")
+            );
+            assert!(!notice.to_string().contains("s1.jsonl"));
+            assert!(!notice.to_string().contains("private text"));
+            assert_eq!(status["notices"]["last_day"], 1);
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "no desktop attempt while held: {status}"
+        );
+        daemon.status.wait_past(seen, until, None);
+    }
+    hold.release();
+    fixture.wait_for(|s| {
+        s["store"]["messages"] == 3
+            && s["notices"]["last_day"] == 2
+            && s["notices"]["latest"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("capture stalled · ended"))
+    });
+}
+
+#[test]
+fn unreadable_sources_interrupt_once_after_an_hour_and_clear_on_recovery() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    let at = Arc::new(AtomicI64::new(1_792_332_000_000));
+    let sampled = Arc::clone(&at);
+    let clock = polylogue_model::WallClock::new(move || {
+        jiff::Timestamp::from_millisecond(sampled.load(Ordering::SeqCst)).unwrap()
+    });
+    let mut fixture = crate::test_daemon::start_with_clock("synthetic", clock);
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let mut worker = evaluate::Worker::default();
+    let mut step = |elapsed, paths: &[&str]| {
+        at.fetch_add(elapsed, Ordering::SeqCst);
+        d.status.update(|s| {
+            s.last_report.unreadable_roots = paths.iter().map(std::path::PathBuf::from).collect()
+        });
+        worker.refresh(d, operation(d).unwrap()).unwrap()
+    };
+    let (due, pending) = step(1, &["/private/a"]);
+    assert!(pending.is_empty());
+    assert_eq!(due, Some(at.load(Ordering::SeqCst) + 3_600_000));
+    assert!(step(3_599_999, &[]).1.is_empty());
+    assert!(step(2, &["/private/b"]).1.is_empty());
+    assert!(step(3_599_999, &["/private/b"]).1.is_empty());
+    let (_, pending) = step(1, &["/private/b"]);
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].metadata.delivery.decision.interrupts());
+    assert!(
+        pending[0]
+            .record
+            .text
+            .starts_with("source unreadable · since ")
+    );
+    assert!(
+        !serde_json::to_string(&pending)
+            .unwrap()
+            .contains("/private")
+    );
+    assert!(step(1, &["/private/b", "/private/c"]).1.is_empty());
+    assert!(step(1, &[]).1.is_empty());
+}
+
+#[test]
+fn recorded_brief_failure_is_passive_and_does_not_repeat() {
+    use polylogue_model::{DeliveryEvent, DeliveryOutcome, DeliverySender, user::Delivery};
+    let mut fixture = crate::test_daemon::start("synthetic");
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    let mut worker = evaluate::Worker::default();
+    let mut step = || worker.refresh(d, operation(d).unwrap()).unwrap().1;
+    assert!(step().is_empty());
+    let write = |id: &str, write| {
+        d.writer()
+            .archive()
+            .user(operation(d).unwrap().invocation().request(id.into(), write))
+            .unwrap();
+    };
+    write(
+        "lost",
+        UserWrite::Deliver(Delivery {
+            recipient_kind: "session".into(),
+            recipient_id: Some("claude-code:s1".into()),
+            sender: DeliverySender::Hook,
+            event: DeliveryEvent::SessionBrief,
+            cwd: None,
+            text: "private brief".into(),
+            refs: vec![],
+            left_out: vec![],
+            read_position: None,
+            channel: None,
+            control: None,
+            chat: None,
+        }),
+    );
+    write(
+        "failed",
+        UserWrite::DeliveryEvent {
+            delivery: "lost".into(),
+            outcome: DeliveryOutcome::NotSent,
+            channel: None,
+            reason: None,
+            detail: None,
+        },
+    );
+    let pending = step();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].record.text, "brief lost · delivery:lost");
+    assert!(!pending[0].metadata.delivery.decision.interrupts());
+    assert!(step().is_empty());
+}
+
+/// A query cannot use a partial index. An observed stall must still reach
+/// the operator without waiting for the parser to publish another row.
+#[test]
+fn status_rules_remain_live_during_an_index_fill() {
+    use polylogue_store::fault::{self, Action};
+    use std::time::Duration;
+    let mut fixture = crate::test_daemon::start_with_workers("synthetic", 1);
+    let index = fixture.daemon.archive.paths.index_db();
+    fault::arm("parse", "", Action::Hold, 0, 1);
+    fixture.restart_after_stop(|| {
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1; CREATE TABLE synthetic_older(value)")
+            .unwrap();
+    });
+    let _release = fault::ReleaseOnDrop;
+    assert!(fault::wait_held_within(Duration::from_secs(30)));
+    fixture.pause_notices();
+    let d = &fixture.daemon;
+    assert!(d.reads.reader().unwrap().index_filling().unwrap());
+    let mut worker = evaluate::Worker::default();
+    assert!(
+        worker
+            .refresh(d, operation(d).unwrap())
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    d.status.update(|status| {
+        status.capture_stalled = Some(polylogue_engine::CaptureStall {
+            since: polylogue_model::Timestamp::from_unix_ms(1_792_332_000_000).unwrap(),
+            files: 1,
+            path: "/private/held.jsonl".into(),
+        })
+    });
+    let (_, pending) = worker.refresh(d, operation(d).unwrap()).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].metadata.delivery.decision.interrupts());
+    assert_eq!(pending[0].metadata.notice.command_hint, "polylogue status");
 }
