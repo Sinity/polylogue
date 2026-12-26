@@ -270,3 +270,38 @@ fn a_response_keeps_its_token_counts_and_an_sdk_message_is_an_event() {
     assert_eq!(output.events[0].event.kind, "antigravity_system");
     assert_eq!(output.sessions[0].started, None);
 }
+
+#[test]
+fn a_retried_step_keeps_its_identity_and_never_parents_itself() {
+    let input = bytes(&[
+        record(
+            0,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            json!({"content":"Review"}),
+        ),
+        record(1, "MODEL", "PLANNER_RESPONSE", json!({"content":"Draft"})),
+        record(1, "MODEL", "PLANNER_RESPONSE", json!({"content":"Final"})),
+        record(
+            2,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            json!({"content":"Thanks"}),
+        ),
+    ]);
+    let step = run(
+        &Transcript { session: session() },
+        &mut State::default(),
+        &input,
+        0,
+    )
+    .unwrap();
+    let rows = &step.output.messages;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1].message.id, rows[2].message.id);
+    assert_eq!(rows[2].message.text(), "Final");
+    for row in &rows[1..3] {
+        assert_eq!(row.message.parent.as_ref(), Some(&rows[0].message.id));
+    }
+    assert_eq!(rows[3].message.parent.as_ref(), Some(&rows[2].message.id));
+}

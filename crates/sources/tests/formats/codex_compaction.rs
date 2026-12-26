@@ -214,3 +214,48 @@ fn compaction_does_not_reintroduce_a_skipped_self_parent() {
         assert_eq!(events(&parsed, "compaction").len(), 1);
     }
 }
+
+#[test]
+fn turn_policy_and_replacement_only_reply_stay_in_their_events() {
+    let context = json!({"turn_id":"t","personality":"pragmatic","truncation_policy":{"mode":"tokens","limit":4096},
+        "collaboration_mode":{"mode":"plan","settings":{"model":"sample"}}});
+    let history = json!([
+        {"type":"ghost_snapshot","ghost_commit":{"id":"abc","parent":"def"}},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Earlier answer."}]}
+    ]);
+    let p = run(&[
+        meta(json!({})),
+        record("turn_context", context.clone()),
+        record(
+            "compacted",
+            json!({"message":"Summary","replacement_history":history}),
+        ),
+    ]);
+    assert_eq!(events(&p, "turn_context")[0]["data"], context);
+    let boundaries = events(&p, "compaction");
+    assert_eq!(boundaries.len(), 1);
+    assert_eq!(boundaries[0]["data"]["replacement_history"], history);
+    let turns = messages(&p);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["blocks"][0]["text"], "Summary");
+}
+
+#[test]
+fn an_unpaired_surrogate_in_replacement_history_is_local_to_that_record() {
+    let mut bytes = jsonl(&[meta(json!({})), message("first", "user", "before")]);
+    bytes.extend_from_slice(br#"{"type":"compacted","payload":{"replacement_history":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\ud800"}]}]}}
+"#);
+    bytes.extend(jsonl(&[message("last", "assistant", "after")]));
+    let parsed = parse("codex", PATH, &bytes);
+    assert_eq!(messages(&parsed).len(), 2);
+    assert_eq!(messages(&parsed)[1]["blocks"][0]["text"], "after");
+    assert_eq!(
+        parsed["counts"]["unreadable"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|n| n.as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
+}

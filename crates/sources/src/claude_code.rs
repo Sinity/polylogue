@@ -17,7 +17,7 @@
 use polylogue_model::JsonExt;
 /// The part of the parsers this module versions: raise its number when a
 /// change here changes the rows a parser yields.
-pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 10);
+pub const PART: crate::origin::ParserPart = crate::origin::ParserPart::new("claude-code", 11);
 pub const ORIGIN: &str = "claude-code";
 
 pub mod blocks;
@@ -660,6 +660,7 @@ impl ClaudeCode {
         parser_state: &mut ParserState,
         decoded: Decoded<'_>,
         out: &mut Output,
+        records: &mut Records,
     ) -> RecordOutcome {
         let Decoded {
             record,
@@ -670,6 +671,7 @@ impl ClaudeCode {
         if outcome != RecordOutcome::Used {
             return outcome;
         }
+        records.fields("attachment", v, &fields::ATTACHMENT_FIELDS);
         let Some(session) = self.session(parser_state, v, record_session, out) else {
             return RecordOutcome::unreadable("session ID is empty");
         };
@@ -1625,6 +1627,11 @@ impl Parser for ClaudeCode {
         if let File::Journal { .. } = self.file {
             return self.journal(parser_state, decoded, ty, out);
         }
+        // A top-level user type also occurs in other tools' logs. Only
+        // Claude's message envelope is evidence for a transcript turn.
+        if matches!(ty, "user" | "assistant") && !v.get("message").is_some_and(Json::is_object) {
+            return RecordOutcome::unreadable("missing message object");
+        }
         if record_session.kind == SessionKind::Sidechain {
             self.sidechain(parser_state, v, ty, &record_session, out);
         }
@@ -1688,7 +1695,7 @@ impl Parser for ClaudeCode {
                 Some(sub) => self.event(parser_state, decoded, &sub.replace('-', "_"), out),
                 None => RecordOutcome::skipped("system record without a subtype"),
             },
-            "attachment" => self.attachment(parser_state, decoded, out),
+            "attachment" => self.attachment(parser_state, decoded, out, records),
             "pr-link"
             | "permission-mode"
             | "last-prompt"
@@ -1816,7 +1823,10 @@ impl Parser for ClaudeCode {
             "atis-latch" => RecordOutcome::skipped("always empty in observed data"),
             "agent-color" => RecordOutcome::skipped("terminal colour only; names no agent"),
             "init" => RecordOutcome::skipped("empty start marker"),
-            _ => RecordOutcome::skipped("unrecognized record type"),
+            _ => {
+                records.fields(ty, v, &fields::UNKNOWN_RECORD);
+                RecordOutcome::skipped("unrecognized record type")
+            }
         }
     }
 }

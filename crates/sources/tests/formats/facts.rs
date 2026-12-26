@@ -71,6 +71,15 @@ fn parser_outputs_match_the_hand_written_facts() {
         if facts.get("attachments").is_some() {
             parsed["attachments"] = attachments(&step.output);
         }
+        if facts.get("unknown_kinds").is_some() {
+            parsed["unknown_kinds"] = json!(
+                step.counts
+                    .unexpected_fields
+                    .iter()
+                    .map(|field| field.unknown_kinds)
+                    .sum::<u64>()
+            );
+        }
         if facts.get("counts").is_some() {
             parsed["counts"] = json!({
                 "records": step.counts.records,

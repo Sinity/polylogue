@@ -736,3 +736,33 @@ fn derived_history_keeps_membership_without_copying_the_transcript() {
     assert_eq!(gone[0]["t"], "thread_items");
     assert_eq!(gone[0]["k"], json!(["a"]));
 }
+
+#[test]
+fn codex_capture_reads_committed_rows_while_the_tool_is_writing() {
+    let mut db = Test::new(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE threads(id TEXT PRIMARY KEY, rowid TEXT, title TEXT);
+         INSERT INTO threads VALUES('a','stated','original');",
+    );
+    let tool = Connection::open(&db.db).unwrap();
+    tool.execute_batch("BEGIN IMMEDIATE; UPDATE threads SET title='later';")
+        .unwrap();
+    let mut reader = DatabaseReader::default();
+    assert_eq!(db.capture(&mut reader).unwrap().unwrap().changed, 1);
+    let rows = db.lines();
+    let row = rows.iter().find(|r| r["t"] == "threads").unwrap();
+    assert_eq!(row["r"]["rowid"], "stated");
+    assert_eq!(row["r"]["title"], "original");
+    tool.execute_batch("COMMIT").unwrap();
+    // Two observations settle a change to an already watched database.
+    for _ in 0..2 {
+        db.capture(&mut reader).unwrap();
+    }
+    let titles: Vec<_> = db
+        .lines()
+        .into_iter()
+        .filter(|r| r["t"] == "threads")
+        .map(|r| r["r"]["title"].clone())
+        .collect();
+    assert_eq!(titles, [json!("original"), json!("later")]);
+}
