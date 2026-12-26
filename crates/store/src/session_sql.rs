@@ -287,17 +287,24 @@ pub fn display_title(s: &str) -> String {
     )
 }
 
-/// Whether the session summary `name` of the session `s` is current: the
-/// session has no pending mark and the summary was computed under its
-/// current rule version (docs/measures.md, Reads of pending sessions). An
-/// ordered summary is current under the stamp the ordered summaries share
-/// ([`crate::summary::publication`]). The one place this rule is written;
-/// lineage alone differs, since its value waits only for marks with a
-/// lineage cause (`lineage::lineage_column_sql`).
+/// A mark from [`crate::summary::mark_moved_versions`] alone. The first
+/// row change also starts at marked=0 and can be past the last ordered row,
+/// but leaves a summary_mark. Further marks advance the counter. Publishing
+/// changed command normalization moves the restart key to the beginning.
+pub(crate) const VERSION_ONLY: &str = "(dd.from_order=X'FF' AND dd.marked=0 AND dd.lineage=0
+      AND NOT EXISTS(SELECT 1 FROM summary_mark dm WHERE dm.session_pk=dd.session_pk))";
+
+/// The stamp must match even when no work is pending. Token and triage
+/// facts depend only on rows, so a replay of another rule leaves them
+/// usable. Ordered values still wait for publication of the whole fold.
 pub fn current(s: &str, name: &str) -> String {
     let name = crate::summary::publication(name);
+    let cause = match name {
+        "tokens" | "triage" => format!(" AND NOT {VERSION_ONLY}"),
+        _ => String::new(),
+    };
     format!(
-        "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
+        "(NOT EXISTS(SELECT 1 FROM summary_pending dd WHERE dd.session_pk={s}.pk{cause}) AND EXISTS(SELECT 1 FROM summary_state ds WHERE ds.session_pk={s}.pk AND ds.name='{name}' AND pl_summary_current(ds.name,ds.version)))"
     )
 }
 
