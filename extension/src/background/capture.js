@@ -260,7 +260,7 @@ export class Capturer {
     for (const row of pending) if (!prior || row.key > prior.key) prior = row;
     // A capture still waiting for the host is the latest observation; the
     // next one is compared with it, not with an older acknowledged one.
-    const queued = (await this.outbox.queued(provider, conversation)).at(-1);
+    const queued = await this.outbox.latestQueued(provider, conversation);
     let item = null;
     if (queued && (!prior || queued.key > prior.key)) {
       if (!force && queued.scope === account && queued.fingerprint === fingerprint) {
@@ -338,7 +338,7 @@ export class Capturer {
    * account. A capture just `delivered` whose page has closed is retired
    * without a tab when it has no files. */
   async resumeFiles(delivered = new Map()) {
-    const unfinished = await this.outbox.unfinished();
+    const unfinished = await this.outbox.pending();
     if (!unfinished.length) return;
     const tabs = await chatTabs(this.chrome);
     const deferred = await this.scheduler.deferredProviders();
@@ -435,14 +435,13 @@ export class Capturer {
           while (this.again) {
             this.again = false;
             for (let item; (item = await this.outbox.oldest());) {
-              const { bytes, key, confirmation, ...metadata } = item;
+              const { bytes, key, confirmation } = item;
               try {
                 const { receipt } = await this.host.storeCapture(new Blob([bytes]));
                 if (receipt?.observation_id !== item.id || receipt.provider !== item.provider
                   || receipt.conversation !== item.conversation || receipt.end - receipt.start !== bytes.byteLength
                   || !receipt.input || !receipt.digest) throw new CaptureError("invalid_capture_receipt");
-                await this.outbox.accept(item, receipt);
-                const accepted = { ...metadata, key, receipt };
+                const accepted = await this.outbox.accept(item, receipt);
                 results.set(item.id, accepted);
                 await this.seen.set({ [`capture receipt ${item.provider}:${item.conversation}`]: accepted });
                 if (confirmation) accepted.reported = await this.reportCapture({ id: item.id, receipt, confirmation });
