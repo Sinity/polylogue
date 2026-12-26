@@ -3748,6 +3748,9 @@ fn a_duration_changes_unit_at_each_boundary_and_is_floored() {
 /// character two; the ellipsis fits inside the width when asked for.
 #[test]
 fn a_cut_counts_display_cells_and_keeps_colours() {
+    assert_eq!(cut("a\u{301}\x1b[0m", 1, true), "a\u{301}\x1b[0m");
+    assert_eq!(cut("ab\x1b[1mc", 2, true), "a…");
+    assert_eq!(cut("\x1b[1m界", 0, true), "\x1b[1m\x1b[0m");
     assert_eq!(cut("0123456789", 10, true), "0123456789");
     // Wrapped and empty lines take their rows; colours take none.
     assert_eq!(

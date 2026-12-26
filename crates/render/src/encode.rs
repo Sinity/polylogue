@@ -1140,7 +1140,10 @@ pub(crate) fn cut_target(target: &str) -> String {
 
 /// The call's target as the text encoders show it.
 pub(crate) fn call_target(call: &CallItem) -> String {
-    cut_target(&value_text(&call.target))
+    match &call.target {
+        ValueState::Value { value } => cut_target(value),
+        other => cut_target(&value_text(other)),
+    }
 }
 
 /// `exit N`, shown when the code is not 0 and always for a failed shell call.
