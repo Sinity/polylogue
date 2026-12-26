@@ -37,7 +37,7 @@ impl<T> Suffix<T> {
         conn: &Connection,
         query: &str,
         alias: &str,
-        read: fn(&Row<'_>) -> rusqlite::Result<T>,
+        read: impl Fn(&Row<'_>) -> rusqlite::Result<T> + Copy,
         key: fn(&T) -> &Key,
     ) -> Result<()> {
         if !self.needs_page() {

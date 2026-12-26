@@ -41,7 +41,7 @@ jobs:
           TMPDIR=$(mktemp -d /dev/shm/polylogue-tests.XXXXXXXX)
           export TMPDIR
           nix develop --no-update-lock-file --command cargo xtask test -p polylogue-model -p polylogue-sources -p polylogue-store -p polylogue-engine --no-fail-fast
-          nix develop --no-update-lock-file --command cargo xtask test -p polylogue --lib -E 'test(read_step_round_trips_every_option)'
+          nix develop --no-update-lock-file --command cargo xtask test -p polylogue --lib -E 'test(read_step_round_trips_every_option) | test(daemon::query::tests::language::generated::) | test(daemon::query::tests::language::composition::)'
 
   # All ten runners need the same store library tests. Build them in the
   # pinned shell once, independently of the packages and features in explore.

@@ -4,7 +4,7 @@
 //! content ([`crate::content`]); its text is in `text`.
 use crate::content::{ContentPiece, ContentRange, Reader};
 use crate::encoding::restore_text;
-use crate::row::{Rows as _, row};
+use crate::row::{Row as _, Rows as _, row};
 use crate::{Result, StoreError};
 use polylogue_model::Block;
 use rusqlite::Connection;
@@ -154,6 +154,33 @@ pub(crate) fn message(
         Ok(ControlFlow::Continue(()))
     })?;
     Ok(blocks)
+}
+
+/// Decode the blocks of a message while collecting the fields its first
+/// transcript and summary need. Both consumers see the same block order.
+pub(crate) fn for_transcript(
+    conn: &Connection,
+    message: i64,
+    reader: &mut Reader,
+    mut visit: impl FnMut(i64, String, u64, Block),
+) -> Result<()> {
+    let mut statement = conn.prepare_cached(
+        "SELECT b.content_group,b.content_start,b.content_length,b.data_length,
+                t.group_id,t.start,t.length,b.pk,b.kind,b.position,b.source_position
+         FROM block b LEFT JOIN text t ON t.id=b.text_id
+         WHERE b.message_pk=?1 ORDER BY b.position",
+    )?;
+    let mut rows = statement.query([message])?;
+    while let Some(row) = rows.next()? {
+        let ordinal = match row.get::<_, Option<String>>(10)? {
+            Some(source) => crate::encoding::source_ordinal(&source)?,
+            None => row.get(9)?,
+        };
+        let block = decode(conn, reader, BlockRow::from_row(row)?, false)?;
+        visit(row.get(7)?, row.get(8)?, ordinal, block);
+    }
+    reader.release_large_group();
+    Ok(())
 }
 
 fn decode(

@@ -299,7 +299,7 @@ impl SpanCalculation {
 impl OrderedSummary for SessionSpan {
     type State = State;
     const NAME: &'static str = "session_span";
-    const VERSION: i64 = 4;
+    const VERSION: i64 = 5;
 
     fn step(
         state: &mut State,

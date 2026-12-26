@@ -3,6 +3,8 @@
 //! every input states about it (`session_parse`), by rules that depend on
 //! the records and their times, never on which input arrived first:
 //!
+//! - within one input, merge chains in revision order so returning to
+//!   earlier bytes restores their facts and keeps earlier-only evidence;
 //! - an input's time is the displayed time span of the session's messages
 //!   with a statement associated to them from that input; an input with
 //!   none has no time and sorts after every timed one;
@@ -32,7 +34,7 @@ use std::collections::BTreeMap;
 
 pub(super) const SUMMARY: Summary = Summary {
     name: "session",
-    version: super::Version::Rules(7),
+    version: super::Version::Rules(8),
     kind: Kind::AfterOrdered(|conn, pk, out| {
         out.session = Some(Box::new(facts(
             conn,
@@ -203,7 +205,9 @@ pub(super) fn facts(
                   EXISTS(SELECT 1 FROM input_key WHERE pk=r.input_pk AND origin='hermes-snapshot')
                 ELSE 0 END
          FROM session_name x JOIN session_parse r ON r.session_id = x.stated_id
-         WHERE x.session_pk = ?1 ORDER BY r.input_pk, r.chain, r.session_id",
+         LEFT JOIN parse_state p ON p.input_pk = r.input_pk AND p.chain = r.chain
+         WHERE x.session_pk = ?1
+         ORDER BY r.input_pk, coalesce(p.latest_revision, r.chain), r.chain, r.session_id",
     )?;
     let mut rows = statement.query([session_pk])?;
     let mut inputs: Vec<Input> = Vec::new();

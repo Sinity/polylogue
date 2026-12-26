@@ -267,3 +267,54 @@ fn an_event_shared_across_ranges_keeps_both_sources_after_renaming() {
         );
     }
 }
+
+/// A first transcript crosses both cursor and staging boundaries, including
+/// mixed blocks and calls. Its events come from the fold, while a serving
+/// writer lays out the same units independently at composition.
+#[test]
+fn the_first_transcript_shares_the_fold_across_pages() {
+    use crate::fixture::writer::{bash, event, prose};
+    let write = |w: &mut WriterArchive| {
+        let mut messages = Vec::new();
+        for n in 0..300 {
+            let at = 1_000 + i64::from(n) * 100;
+            let mut prompt = prose("s", n, at, "a question");
+            prompt[0].blocks.push(Block::Text {
+                text: format!("part {n}"),
+            });
+            messages.extend(prompt);
+            messages.extend(bash("s", n, at + 10, "cargo test", n % 3 != 0, "details"));
+            w.events
+                .push(event("claude-code:s", "sample", at + 20, None));
+            let mut boundary = event("claude-code:s", "microcompaction", at + 21, None);
+            boundary.data = serde_json::to_value(polylogue_model::MicrocompactionBoundary {
+                removed_calls: vec![format!("t{n}")],
+                ..Default::default()
+            })
+            .unwrap();
+            w.events.push(boundary);
+        }
+        w.write_underived("s", messages);
+        assert!(w.writer.flush().unwrap().errors.is_empty());
+    };
+    let mut filled = WriterArchive::preparing();
+    write(&mut filled);
+    let before = super::super::lines::counted::now();
+    filled.writer.index_filled();
+    filled.writer.summarize().unwrap();
+    let after = super::super::lines::counted::now();
+    assert_eq!(after[0] - before[0], 0, "separate transcript event reads");
+    assert_eq!(after[1] - before[1], 1_500, "each visible unit once");
+    assert_eq!(count(&filled, LINES), 2_700);
+    let mut served = WriterArchive::new();
+    write(&mut served);
+    served.writer.summarize().unwrap();
+    let compared =
+        crate::index_rows::compare(&served.archive.index_db(), &filled.archive.index_db(), 5)
+            .unwrap();
+    assert!(
+        compared.differences.is_empty(),
+        "{:?}",
+        compared.differences
+    );
+}
