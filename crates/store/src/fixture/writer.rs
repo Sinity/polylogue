@@ -554,6 +554,7 @@ impl WriterArchive {
     }
 
     /// Stops the writer and goes on filling an index nobody reads.
+    #[cfg(test)]
     pub(crate) fn restart_preparing(&mut self) {
         self.writer.stop();
         self.writer = Writer::start_preparing(&self.archive).expect("start the writer");
