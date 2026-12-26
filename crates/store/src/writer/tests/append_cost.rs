@@ -170,6 +170,8 @@ enum Shape {
     Tools,
     /// A prose turn followed by an event naming its last message.
     Events,
+    /// Tool calls interleaved with prose, leaf events and a spawned session.
+    Mixed,
     /// A resumed session: it starts with copies of its predecessor's
     /// messages, and the append goes to the resumed session.
     Resumed,
@@ -198,7 +200,7 @@ fn turn(
         )
     };
     let mut messages = vec![text(&format!("p{n}"), Role::User, at, "a question")];
-    if matches!(shape, Shape::Tools) {
+    if matches!(shape, Shape::Tools) || (matches!(shape, Shape::Mixed) && n % 3 != 1) {
         messages.extend(call(
             session,
             n,
@@ -244,7 +246,27 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
             w.write("r", resumed);
             "r"
         }
-        Shape::Spawned => {
+        Shape::Spawned | Shape::Mixed => {
+            if matches!(shape, Shape::Mixed) {
+                // Both histories end two messages beyond the last
+                // active leaf. Advancing it makes those two visible.
+                for answer in history
+                    .iter()
+                    .rev()
+                    .skip(2)
+                    .step_by(7)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    w.events.push(event(
+                        SESSION,
+                        "active_leaf",
+                        answer.at.unwrap().unix_ms(),
+                        Some(&answer.id.to_string()),
+                    ));
+                }
+            }
             w.write("s", history);
             w.links = vec![link(LinkKind::Spawn, SESSION, "claude-code:k")];
             let mut child_previous = None;
@@ -275,7 +297,7 @@ fn append_work(shape: Shape, length: u32) -> (u64, u64, i64) {
     let rows_before = index_writes(&w);
     let before = work();
     let messages = turn(shape, appended, length + 1, 900_000, &mut previous);
-    if matches!(shape, Shape::Events) {
+    if matches!(shape, Shape::Events | Shape::Mixed) {
         let last = messages.last().unwrap().id.to_string();
         w.events
             .push(event(SESSION, "active_leaf", 900_002, Some(&last)));
@@ -306,6 +328,7 @@ fn an_append_costs_the_same_at_5_and_400_turns_in_every_session_shape() {
         Shape::Events,
         Shape::Resumed,
         Shape::Spawned,
+        Shape::Mixed,
     ] {
         let short = append_work(shape, 5);
         let long = append_work(shape, 400);
@@ -388,4 +411,106 @@ fn a_file_saved_back_costs_the_same_at_5_and_400_prompts() {
         short.0 > 0 && long.0 <= short.0 * 5 / 4 && long.1 <= short.1 && long.2 <= short.2,
         "(steps, folded, written): {short:?} at 5 prompts, {long:?} at 400"
     );
+}
+
+/// Exercise the store with readers active during fill and append. Each
+/// reader snapshot must agree about the parent and its published lines.
+#[test]
+#[ignore = "large writer measurement"]
+fn linked_session_under_readers() {
+    use crate::fixture::writer::{batch, row, sid};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    crate::activity::enable_writer_profile();
+    for length in [10_000_u32, 100_000] {
+        let mut w = WriterArchive::new();
+        w.write("parent", prose("parent", 0, 100, "walrus"));
+        w.writer.finish_search().unwrap();
+        let pool = w.reads().unwrap();
+        let (stop, done) = mpsc::channel();
+        let readers = std::thread::spawn(move || {
+            let mut reads = 0;
+            loop {
+                {
+                    let reader = pool.reader().unwrap();
+                    reader.status().unwrap();
+                    let conn = reader.conn().unwrap();
+                    let hits: i64 = conn
+                        .query_row("SELECT count(*) FROM prose('\"walrus\"')", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(hits, 1);
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT count(*) FROM message m JOIN session s ON s.pk=m.session_pk
+                         WHERE s.id='claude-code:parent'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    let entries = reader.item_index(&sid("parent")).unwrap().unwrap().entries;
+                    assert_eq!(entries.len(), 2 * count as usize);
+                    reads += 1;
+                }
+                if !matches!(
+                    done.recv_timeout(Duration::from_millis(10)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return reads;
+                }
+            }
+        });
+        let started = Instant::now();
+        let mut previous = MessageId::parse("claude-code:parent-p0").unwrap();
+        for start in (0..length).step_by(5000) {
+            let mut messages = Vec::new();
+            for n in start..start + 5000 {
+                let mut m = prose("s", n, 1000 + i64::from(n), "question")
+                    .pop()
+                    .unwrap();
+                m.parent = Some(previous);
+                previous = m.id.clone();
+                messages.push(m);
+            }
+            if start == 0 {
+                w.links = vec![link(LinkKind::Spawn, "claude-code:parent", SESSION)];
+            }
+            w.write_underived("s", messages);
+            if start + 5000 == length / 2 {
+                w.write_underived("parent", prose("parent", 1, 200, "later"));
+            }
+        }
+        w.writer.summarize().unwrap();
+        w.writer.finish_search().unwrap();
+        let fill = started.elapsed();
+        let mut times = Vec::new();
+        for n in 0..7 {
+            let mut m = prose("s", length + n, 200_000 + i64::from(n), "question")
+                .pop()
+                .unwrap();
+            m.parent = Some(previous);
+            previous = m.id.clone();
+            let from = u64::from(n) * 100;
+            let append = batch("append", Route::Live, from, vec![row(from, m)], &["s"]);
+            let before = work();
+            let start = Instant::now();
+            w.store_reading(append, Some(&[b'x'; 100])).unwrap();
+            w.writer.summarize().unwrap();
+            w.writer.finish_search().unwrap();
+            let elapsed = start.elapsed();
+            let after = work();
+            times.push((elapsed, after.0 - before.0, after.1 - before.1));
+        }
+        stop.send(()).unwrap();
+        let reads = readers.join().unwrap();
+        let pool = w.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let status = reader.status().unwrap();
+        assert_eq!((status.search_pending, status.summaries_pending), (0, 0));
+        assert_eq!(status.messages, u64::from(length) + 9);
+        assert!(reads > 0);
+        eprintln!(
+            "linked {length}: fill {fill:?}, {reads} reads, appends (time, VM steps, rows) {times:?}"
+        );
+    }
 }

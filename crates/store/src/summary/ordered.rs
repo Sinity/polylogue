@@ -10,6 +10,7 @@
 //! after a state gives what folding every row from the start gives, which
 //! `summaries_after_any_appends_equal_those_from_the_final_rows` checks.
 
+use super::suffix::Suffix;
 use crate::{Result, StoreError};
 pub(crate) use polylogue_model::session_order::Key;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -58,7 +59,7 @@ const END_STATES_BYTES: usize = 256 << 20;
 /// Each session's latest fold states, in memory, for the index whose
 /// instance they were folded on: the state after the last row a run read,
 /// the state before the first row of that run holding a call no result
-/// names yet, and the state before its first unplaced event. A state stands for the rows up to its row as a run read
+/// names yet, and states before the trailing inactive messages and unplaced events. A state stands for the rows up to its row as a run read
 /// them; a change at or before that row marks the session pending from no
 /// later than it, so a run resumes from a state only when it is before
 /// where the session is pending from, as with a stored state. An append
@@ -202,6 +203,7 @@ pub(crate) struct CallRow {
 }
 
 pub(crate) struct ResultRow {
+    pub inactive: bool,
     pub order: Vec<u8>,
     pub id: String,
     /// When the call ended, when its result message is in its session's own
@@ -560,7 +562,34 @@ impl OrderedSummaryDriver<'_> {
         // row a later append adds comes before those events, so that run
         // resumes from here and reads again only them.
         let mut placed: Option<ResumeState> = None;
+        // Advancing an active leaf can admit messages already stored
+        // beyond it. Resume just before that tail, including any event
+        // following the old leaf, instead of replaying a checkpoint span.
+        let mut inactive = None;
         while let Some(row) = reader.next(self.conn)? {
+            if self.end_states.is_some()
+                && let SessionRow::Message(message) = &row
+                && !message.duplicate
+            {
+                // A call reads its result's visibility, so a leaf on
+                // the call itself can reach back before the marker.
+                if message.own
+                    && !message
+                        .calls
+                        .iter()
+                        .any(|call| call.result.as_ref().is_some_and(|result| result.inactive))
+                {
+                    inactive = None;
+                } else if inactive.is_none()
+                    && let Some(before) = &last
+                {
+                    inactive = Some(ResumeState {
+                        after: Key::clone(before),
+                        rows,
+                        state: settled_copy(&states)?,
+                    });
+                }
+            }
             if self.end_states.is_some()
                 && placed.is_none()
                 && let Some(before) = &last
@@ -647,12 +676,29 @@ impl OrderedSummaryDriver<'_> {
                     state: crate::encoding::pack_bytes(&state)?,
                 });
             }
+            // A lineage-only publication can supersede the in-memory
+            // state without reading any more rows. Keep a small tail
+            // checkpoint under the same retention rule as the last row.
+            if let Some(tail) = &inactive
+                && tail.state.len() <= END_STATE_LIMIT
+                && let Err(at) = kept.binary_search_by(|k| k.after.cmp(&tail.after))
+            {
+                kept.insert(
+                    at,
+                    ResumeState {
+                        after: tail.after.clone(),
+                        rows: tail.rows,
+                        state: crate::encoding::pack_bytes(&tail.state)?,
+                    },
+                );
+            }
             if let Some(end_states) = self.end_states {
                 end = Some(
                     polylogue_model::LockExt::locked(end_states).put(
                         session_pk,
                         open.into_iter()
                             .chain(placed)
+                            .chain(inactive)
                             .chain([ResumeState {
                                 after: last,
                                 rows,
@@ -725,175 +771,115 @@ pub(crate) fn keep(
     Ok(())
 }
 
-/// Rows a run reads from the index at a time, of messages and of events:
-/// a run holds at most this many of each, whatever the session's length.
-const PAGE: i64 = 256;
-
-/// A session's rows after a key, messages and events merged in key order,
-/// read a page at a time. The narrow columns of a page are read at once; a
-/// message's blocks, calls and parses when it is reached.
+/// A session's messages and events merged in key order. Read a
+/// message's blocks, calls and parses only when it is reached.
 pub(super) struct Rows {
     session_pk: i64,
-    after: Key,
-    messages: Page<MessageRow>,
-    events: Page<EventRow>,
-}
-
-/// The rows of one table read so far and not yet folded, and where the
-/// next page starts: the last row's `(session_order, id)`.
-struct Page<R> {
-    rows: std::collections::VecDeque<R>,
-    from: (Vec<u8>, String),
-    done: bool,
-}
-
-impl<R> Page<R> {
-    fn new(order: &[u8]) -> Self {
-        Self {
-            rows: Default::default(),
-            from: (order.to_vec(), String::new()),
-            done: false,
-        }
-    }
+    messages: Suffix<MessageRow>,
+    events: Suffix<EventRow>,
 }
 
 impl Rows {
     pub(super) fn after(session_pk: i64, after: &Key) -> Self {
         Self {
             session_pk,
-            after: after.clone(),
-            messages: Page::new(after.order()),
-            events: Page::new(after.order()),
+            messages: Suffix::new(session_pk, after, false),
+            events: Suffix::new(session_pk, after, false),
         }
     }
 
-    /// Reads the next page of messages when none is left unread.
     fn fill_messages(&mut self, conn: &Connection) -> Result<()> {
-        while self.messages.rows.is_empty() && !self.messages.done {
-            let page: Vec<MessageRow> = conn
-                .prepare_cached(&format!(
-                    "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
+        if !self.messages.needs_page() {
+            return Ok(());
+        }
+        self.messages.fill(
+            conn,
+            &format!(
+                "SELECT m.pk, m.id, m.session_order, m.written_by, m.prompt_kind, m.model,
                             m.at, m.words, m.stop_reason, m.duplicate_of IS NOT NULL,
                             {},
                             m.at_until, m.at_precision
                      FROM message m INDEXED BY message_session
-                     WHERE m.session_pk = ?1 AND (m.session_order, m.id) > (?2, ?3)
-                     ORDER BY m.session_order, m.id LIMIT ?4",
-                    crate::session_sql::own_messages("m", None),
-                ))?
-                .query_map(
-                    params![
-                        self.session_pk,
-                        self.messages.from.0,
-                        self.messages.from.1,
-                        PAGE
-                    ],
-                    |r| {
-                        let id: String = r.get(1)?;
-                        let order: Vec<u8> = r.get(2)?;
-                        let key = Key::message(&order, &id);
-                        Ok(MessageRow {
-                            key,
-                            pk: r.get(0)?,
-                            id,
-                            order,
-                            written_by: r.get(3)?,
-                            prompt_kind: r.get(4)?,
-                            model: r.get(5)?,
-                            at: r.get(6)?,
-                            words: r.get(7)?,
-                            stop_reason: r.get(8)?,
-                            duplicate: r.get(9)?,
-                            own: r.get(10)?,
-                            at_until: r.get(11)?,
-                            at_precision: r.get(12)?,
-                            blocks: Vec::new(),
-                            calls: Vec::new(),
-                            inputs: Vec::new(),
-                        })
-                    },
-                )?
-                .collect::<rusqlite::Result<_>>()?;
-            self.messages.done = (page.len() as i64) < PAGE;
-            if let Some(last) = page.last() {
-                self.messages.from = (last.order.clone(), last.id.clone());
-            }
-            let after = &self.after;
-            self.messages
-                .rows
-                .extend(page.into_iter().filter(|m| m.key > *after));
-        }
-        Ok(())
+                     WHERE m.session_pk = ?1",
+                crate::session_sql::own_messages("m", None)
+            ),
+            "m",
+            |r| {
+                let id: String = r.get(1)?;
+                let order: Vec<u8> = r.get(2)?;
+                let key = Key::message(&order, &id);
+                Ok(MessageRow {
+                    key,
+                    pk: r.get(0)?,
+                    id,
+                    order,
+                    written_by: r.get(3)?,
+                    prompt_kind: r.get(4)?,
+                    model: r.get(5)?,
+                    at: r.get(6)?,
+                    words: r.get(7)?,
+                    stop_reason: r.get(8)?,
+                    duplicate: r.get(9)?,
+                    own: r.get(10)?,
+                    at_until: r.get(11)?,
+                    at_precision: r.get(12)?,
+                    blocks: Vec::new(),
+                    calls: Vec::new(),
+                    inputs: Vec::new(),
+                })
+            },
+            |m| &m.key,
+        )
     }
 
-    /// Reads the next page of events when none is left unread.
     fn fill_events(&mut self, conn: &Connection) -> Result<()> {
-        while self.events.rows.is_empty() && !self.events.done {
-            let page: Vec<(String, EventRow)> = conn
-                .prepare_cached(
-                    "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
+        self.events.fill(
+            conn,
+            "SELECT e.id, e.session_order, e.kind, e.at, s.content_group,
                             s.content_start + s.content_length, s.data_length
                      FROM event e INDEXED BY event_session_order
                      JOIN event_parse s ON s.pk = e.statement_pk
-                     WHERE e.session_pk = ?1 AND (e.session_order, e.id) > (?2, ?3)
-                     ORDER BY e.session_order, e.id LIMIT ?4",
-                )?
-                .query_map(
-                    params![
-                        self.session_pk,
-                        self.events.from.0,
-                        self.events.from.1,
-                        PAGE
-                    ],
-                    |r| {
-                        let id: String = r.get(0)?;
-                        let order: Vec<u8> = r.get(1)?;
-                        Ok((
-                            id.clone(),
-                            EventRow {
-                                key: Key::event(&order, &id),
-                                kind: r.get(2)?,
-                                at: r.get(3)?,
-                                data: crate::content::ContentRange {
-                                    group: r.get(4)?,
-                                    start: r.get(5)?,
-                                    length: r.get(6)?,
-                                },
-                            },
-                        ))
+                     WHERE e.session_pk = ?1",
+            "e",
+            |r| {
+                let id: String = r.get(0)?;
+                let order: Vec<u8> = r.get(1)?;
+                Ok(EventRow {
+                    key: Key::event(&order, &id),
+                    kind: r.get(2)?,
+                    at: r.get(3)?,
+                    data: crate::content::ContentRange {
+                        group: r.get(4)?,
+                        start: r.get(5)?,
+                        length: r.get(6)?,
                     },
-                )?
-                .collect::<rusqlite::Result<_>>()?;
-            self.events.done = (page.len() as i64) < PAGE;
-            if let Some((id, last)) = page.last() {
-                self.events.from = (last.key.order().to_owned(), id.clone());
-            }
-            let after = &self.after;
-            self.events
-                .rows
-                .extend(page.into_iter().map(|(_, e)| e).filter(|e| e.key > *after));
-        }
-        Ok(())
+                })
+            },
+            |e| &e.key,
+        )
     }
 
     // A full page might end exactly at the last message. Looking ahead
     // fills the same buffer that the next step consumes.
     fn last_message(&mut self, conn: &Connection) -> Result<bool> {
         self.fill_messages(conn)?;
-        Ok(self.messages.rows.is_empty())
+        Ok(self.messages.rows.len() == 0)
     }
 
     fn next(&mut self, conn: &Connection) -> Result<Option<SessionRow>> {
         self.fill_messages(conn)?;
         self.fill_events(conn)?;
-        let message_first = match (self.messages.rows.front(), self.events.rows.front()) {
+        let message_first = match (
+            self.messages.rows.as_slice().first(),
+            self.events.rows.as_slice().first(),
+        ) {
             (None, None) => return Ok(None),
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (Some(m), Some(e)) => m.key < e.key,
         };
         if !message_first {
-            return Ok(self.events.rows.pop_front().map(SessionRow::Event));
+            return Ok(self.events.rows.next().map(SessionRow::Event));
         }
         Ok(self.next_message(conn)?.map(SessionRow::Message))
     }
@@ -901,7 +887,7 @@ impl Rows {
     /// The next message, whatever events come before it.
     pub(super) fn next_message(&mut self, conn: &Connection) -> Result<Option<Box<MessageRow>>> {
         self.fill_messages(conn)?;
-        let Some(mut message) = self.messages.rows.pop_front() else {
+        let Some(mut message) = self.messages.rows.next() else {
             return Ok(None);
         };
         message.blocks = conn
@@ -927,7 +913,7 @@ impl Rows {
                             t.run_by_script, coalesce(t.at, ?2), t.outcome,
                             rm.session_order, rm.id,
                             CASE WHEN {} THEN coalesce(t.result_at, rm.at) END,
-                            t.result_message_id IS NOT NULL, t.directory, t.path, {}
+                            t.result_message_id IS NOT NULL, t.directory, t.path, {}, rm.on_active_path IS 0
                      FROM block b CROSS JOIN tool_call t ON t.call_block_pk = b.pk
                      LEFT JOIN message rm ON rm.id = t.result_message_id
                      WHERE b.message_pk = ?1 AND t.session_pk = ?3
@@ -953,6 +939,7 @@ impl Rows {
                         counted: r.get(15)?,
                         result: match order {
                             Some(order) => Some(ResultRow {
+                                inactive: r.get(16)?,
                                 order,
                                 id: r.get(10)?,
                                 own_at: r.get(11)?,

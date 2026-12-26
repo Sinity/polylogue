@@ -119,6 +119,7 @@ fn rows(generated: &[Generated]) -> Vec<MessageRow> {
                         paired: result.is_some(),
                         counted: true,
                         result: result.map(|r| ResultRow {
+                            inactive: false,
                             order: order(r),
                             id: format!("m{r}"),
                             own_at: at(r),
