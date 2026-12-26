@@ -163,14 +163,22 @@ pub(crate) const ROW_FACTS: [RowFact; 4] = [
 /// A `session_triage` column of the session `s`: the stored value while its
 /// summary is current, else computed from the rows.
 fn row_fact(s: &str, column: &str) -> String {
+    stored_fact(s, &format!("f.{column}"), &compute_fact(s, column))
+}
+
+fn compute_fact(s: &str, column: &str) -> String {
     let (_, compute) = ROW_FACTS
         .iter()
         .find(|(name, _)| *name == column)
         .unwrap_or_else(|| panic!("{column} is not a stored row fact"));
+    compute(&format!("{s}.pk"))
+}
+
+fn stored_fact(s: &str, column: &str, fallback: &str) -> String {
     format!(
-        "(CASE WHEN {} THEN (SELECT f.{column} FROM session_triage f WHERE f.session_pk={s}.pk) ELSE {} END)",
+        "(CASE WHEN {} THEN (SELECT {column} FROM session_triage f WHERE f.session_pk={s}.pk) ELSE {} END)",
         current(s, "triage"),
-        compute(&format!("{s}.pk"))
+        fallback
     )
 }
 
@@ -525,50 +533,31 @@ pub fn open_items(s: &str) -> String {
         ),
     )
 }
-/// The cost the outlier comparison reads, under the reader's prices: the one
-/// place it is taken from, once for each session of the compared set.
-fn own_cost(s: &str) -> String {
-    crate::measure::cost_of(&format!("{s}.pk"))
-}
-
-/// How far back the outlier comparison reads a repository's sessions.
-const OUTLIER_WINDOW_MS: i64 = 30 * 86_400_000;
-
-/// Whether the session cost, or lasted, at least three times the median of
-/// its repository's sessions of the preceding thirty days, never of later
-/// ones; of a session that worked in several, in any of them. The set of
-/// outliers is computed once a read, in one pass over the sessions in
-/// time order: stored, one session's change would rewrite those of the next
-/// thirty days.
-pub(crate) fn outlier_sessions() -> String {
-    format!(
-        "WITH repositories AS MATERIALIZED ({repositories}),
-             figures AS MATERIALIZED (
-               SELECT o.pk, o.last_active_at AS at, {cost} AS cost, {wall} AS wall
-               FROM (SELECT DISTINCT pk FROM repositories) members
-               CROSS JOIN session o ON o.pk=members.pk WHERE o.last_active_at IS NOT NULL)
-             SELECT pk FROM (
-               SELECT f.pk, f.cost, f.wall, pl_median(f.cost) OVER preceding AS usual_cost,
-                      pl_median(f.wall) OVER preceding AS usual_wall
-               FROM repositories r JOIN figures f ON f.pk = r.pk
-               WINDOW preceding AS (PARTITION BY r.value ORDER BY f.at
-                                    RANGE BETWEEN {OUTLIER_WINDOW_MS} PRECEDING AND 1 PRECEDING))
-             WHERE (cost>=3*usual_cost AND usual_cost>0) OR (wall>=3*usual_wall AND usual_wall>0)",
-        cost = own_cost("o"),
-        wall = span("o", "wall_ms"),
-        repositories = crate::places::attribution::sessions_and("key", "worked"),
-    )
-}
-
 pub fn outlier(s: &str) -> String {
     format!("pl_outlier({s}.pk)")
 }
 
 pub fn triage_score(s: &str) -> String {
+    // The two command facts share a stamp and one row. The tags that
+    // suppress a score are sparse, so find their targets once.
+    let commands = stored_fact(
+        s,
+        "f.unrecovered_failures + (f.failure_streak >= 3)",
+        &format!(
+            "{} + ({} >= 3)",
+            compute_fact(s, "unrecovered_failures"),
+            compute_fact(s, "failure_streak")
+        ),
+    );
     format!(
-        "CASE WHEN EXISTS(SELECT 1 FROM authored.annotation_link l CROSS JOIN authored.annotation a ON a.id=l.annotation JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current' WHERE l.role='about' AND l.ref='session:'||{s}.id AND a.kind='tag' AND a.key='triaged' AND a.created_at>{s}.last_active_at) THEN 0 ELSE {}+({}>=3)+{}+({}>=3)+{} END",
-        unrecovered_failures(s),
-        failure_streak(s),
+        "CASE WHEN {s}.pk IN (
+           SELECT tagged.pk FROM authored.annotation a
+           CROSS JOIN authored.annotation_link l ON l.annotation=a.id AND l.role='about'
+           CROSS JOIN authored.revision_standing ar ON ar.kind='annotation' AND ar.id=a.id AND ar.state='current'
+           CROSS JOIN session tagged ON tagged.id=substr(l.ref,9)
+           WHERE a.kind='tag' AND a.key='triaged' AND l.ref='session:'||tagged.id
+             AND a.created_at>tagged.last_active_at
+         ) THEN 0 ELSE {commands}+{}+({}>=3)+{} END",
         outlier(s),
         corrections(s),
         open_items(s)

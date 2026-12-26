@@ -177,3 +177,62 @@ fn family_lists_a_subagents_parent_and_siblings() {
     // A main session with no parent has no family.
     assert!(ids("sessions where family:test:main", None).is_empty());
 }
+
+#[test]
+fn origin_page_finds_descendants_but_excludes_conflicting_and_hidden_matches() {
+    let mut f = WriterArchive::new();
+    for (parent, child) in [
+        ("other:root", "other:middle"),
+        ("other:middle", "test:child"),
+        ("other:a", "test:conflict"),
+        ("other:b", "test:conflict"),
+        ("other:c", "test:hidden"),
+        ("other:hidden", "test:visible"),
+    ] {
+        f.links.push(link(LinkKind::Fork, parent, child));
+    }
+    for id in [
+        "other:root",
+        "other:middle",
+        "test:child",
+        "other:a",
+        "other:b",
+        "test:conflict",
+        "other:c",
+        "test:hidden",
+        "other:hidden",
+        "test:visible",
+        "test:own",
+    ] {
+        write(&mut f, id, SessionKind::Main, false);
+    }
+    f.note("hidden", None, None, "session:test:hidden");
+    f.note("hidden", None, None, "session:other:hidden");
+    for derived in [false, true] {
+        if derived {
+            f.writer.summarize().unwrap();
+        }
+        let pool = f.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut opts = options();
+        opts.origins.push("other".into());
+        opts.fields = vec!["id".into()];
+        opts.page_size = Some(20);
+        let mut program = crate::query::compile("origin:test", &opts).unwrap();
+        // Exercise both the sparse origin and recent-root plans against
+        // the same independently known rows.
+        assert!(!program.statements.candidates.is_empty());
+        for _ in 0..2 {
+            let page = reader.query_page(&program, None).unwrap();
+            let mut ids = page
+                .rows
+                .iter()
+                .map(|row| row["id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, ["other:root", "test:conflict", "test:own"]);
+            assert_eq!(reader.query_count(&program).unwrap().unwrap().0, 3);
+            program.statements.candidates.clear();
+        }
+    }
+}
