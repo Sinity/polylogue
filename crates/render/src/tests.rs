@@ -3755,6 +3755,22 @@ fn a_duration_changes_unit_at_each_boundary_and_is_floored() {
     }
 }
 
+#[test]
+fn screen_rows_survive_split_colours_unicode_and_line_endings() {
+    let text = "\x1b[1mλ界\x1b[0m\r\n\n🙂e\u{301}x";
+    for at in 0..=text.len() {
+        let mut screen = crate::ScreenRows::new(3);
+        screen.push(&text.as_bytes()[..at]);
+        assert_eq!(screen.push(&text.as_bytes()[at..]), 4, "split at {at}");
+    }
+    let mut screen = crate::ScreenRows::new(2);
+    assert_eq!(screen.push(b""), 0);
+    assert_eq!(screen.push(b"ab\xf0"), 2);
+    assert_eq!(screen.push(b"\x9f\x99\x82\n"), 2);
+    assert_eq!(screen.push(b"\xffx"), 3);
+    assert_eq!(screen.push(b"\n"), 3);
+}
+
 /// A cut counts display cells: colour sequences take none and a wide
 /// character two; the ellipsis fits inside the width when asked for.
 #[test]
@@ -3765,7 +3781,7 @@ fn a_cut_counts_display_cells_and_keeps_colours() {
     assert_eq!(cut("0123456789", 10, true), "0123456789");
     // Wrapped and empty lines take their rows; colours take none.
     assert_eq!(
-        crate::screen_rows("0123456789a\n\n\x1b[1m0123456789\x1b[0m\n", 10),
+        crate::ScreenRows::new(10).push(b"0123456789a\n\n\x1b[1m0123456789\x1b[0m\n"),
         4
     );
     assert_eq!(cut("0123456789abc", 10, true), "012345678…");

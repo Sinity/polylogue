@@ -261,7 +261,6 @@ fn paged(
     always: bool,
 ) -> Result<(), Stop> {
     let out = super::paged::Paged::new(client, always)?;
-    let streaming = out.streaming();
     // Pages written but still held back from the screen.
     let mut held = Vec::new();
     let mut input = BoldFirstLine {
@@ -308,7 +307,7 @@ fn paged(
             held.push((Arc::clone(&connection), index));
             // The encoder writes directly to the unbuffered pager pipe. The
             // page is complete even if a later continuation hits EPIPE.
-            if streaming.get() {
+            if encoder.get_ref().out.streaming() {
                 acknowledge(&mut held);
             }
             index = 0;

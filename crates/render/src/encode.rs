@@ -187,6 +187,11 @@ impl<'a, W: Write> Encoder<'a, W> {
         }
         Ok(encoder)
     }
+    /// Inspect the destination between items without interrupting the document.
+    pub fn get_ref(&self) -> &W {
+        &self.out
+    }
+
     pub fn push(&mut self, item: &ReadItem) -> io::Result<()> {
         match self.format {
             Format::Json => {
