@@ -322,13 +322,6 @@ const BATCH_AGE: std::time::Duration = std::time::Duration::from_secs(20);
 const COPIES_SHORT_LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
 const COPIES_SHORT_LOGGED_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How long the writer waits for readers still on a wholly copied index log
-/// before it truncates it. A reader that outlasts this leaves the log in
-/// place, and SQLite then starts it over in place at the next commit once
-/// that reader has gone, the rewrite the truncation is there to avoid; the
-/// readers it waits for began before the copy ended and are mostly short.
-const TRUNCATE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
-
 /// The log a batch is expected to write before it commits, from its rows
 /// and the pages per row the batch before it wrote. A commit writes every
 /// page the batch changed that is still in the writer's cache, so without
@@ -1543,15 +1536,20 @@ impl IndexWriterThread {
         }
         let mut truncated = false;
         if done.whole() && self.index.is_autocommit() && crate::archive::log_bytes(1) == done.log {
-            match log_copy::truncate_copied(&self.index, TRUNCATE_WAIT) {
+            match log_copy::truncate_copied(&self.index) {
                 Ok(true) => truncated = true,
                 Ok(false) => facts::truncation_refused(),
                 Err(error) => crate::log!(warning, "writer: truncating the index log: {error}"),
             }
         }
-        let log = crate::archive::log_bytes(self.page_bytes);
+        // The WAL hook runs on commit, not on truncation.
+        let log = if truncated {
+            0
+        } else {
+            crate::archive::log_bytes(self.page_bytes)
+        };
         crate::timing::set_index_log_bytes(log);
-        self.copied_bytes = if truncated { 0 } else { log };
+        self.copied_bytes = log;
         if truncated {
             self.log_hold_spent = false;
         }

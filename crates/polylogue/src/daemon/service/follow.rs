@@ -14,7 +14,7 @@ use super::Failure;
 use crate::daemon::handler::Call;
 use crate::protocol::follow::{Line, Marks, step};
 use polylogue_model::JsonExt as _;
-use polylogue_model::SessionId;
+use polylogue_model::Reference;
 use std::sync::Arc;
 
 pub(crate) fn run(
@@ -144,7 +144,7 @@ fn select(
     now: i64,
     history: Option<&Call<'_>>,
 ) -> Result<Vec<String>, Failure> {
-    if let Ok(session) = SessionId::parse(query.trim()) {
+    if let Ok(Reference::Session(session)) = super::line::parse_selection_reference(query) {
         return Ok(vec![session.to_string()]);
     }
     let fields = ["id".to_owned()];

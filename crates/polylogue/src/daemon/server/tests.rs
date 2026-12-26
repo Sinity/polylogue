@@ -1051,8 +1051,15 @@ fn a_follow_whose_client_hangs_up_ends_at_once_and_waits_without_a_reader() {
         )
         .unwrap();
     let mut records = follow_records(stream.try_clone().unwrap());
-    let first = records.next().expect("the follow answers with its marks");
-    assert_eq!(first["kind"], "marks", "{first}");
+    let first = records.next().expect("the first look shows the session");
+    assert_eq!(first["kind"], "state", "{first}");
+    assert_eq!(first["session"], "claude-code:s1", "{first}");
+    let marks = records.next().expect("the first look ends with its marks");
+    assert_eq!(marks["kind"], "marks", "{marks}");
+    assert!(
+        marks["marks"]["sessions"]["claude-code:s1"].is_object(),
+        "{marks}"
+    );
     assert_eq!(d.requests.running(), 1, "the follow is running");
     // Background workers take readers now and then; the waiting follow
     // holds none.

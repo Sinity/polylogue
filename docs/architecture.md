@@ -624,7 +624,10 @@ inside one transaction.
   positions it keeps.
 - **The log stays bounded.** After a large commit the write-ahead log is
   copied into the index file and emptied while the writer holds back work
-  nobody waits for. A reader that lasts very long (a query with no deadline)
+  nobody waits for. The writer tries to truncate a fully copied log without
+  waiting for readers on its last frame. At the log limit the copy thread
+  spaces retries at least 50 ms apart so live writes can continue.
+  A reader that lasts very long (a query with no deadline)
   can keep the log growing until it ends; Polylogue does not end such a
   reader. The thresholds are in `crates/store/src/writer/log_copy.rs`.
   During a fill nobody reads, batches go on beside the copy, up to a larger

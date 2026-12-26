@@ -627,6 +627,12 @@ fn a_brief_in_a_directory_called_repo_reads_the_notes_of_the_one_above() {
         f.note(
             "lesson",
             None,
+            Some("check the lexer"),
+            "session:claude-code:s",
+        );
+        f.note(
+            "lesson",
+            None,
             Some("another project's note"),
             "repo:kestrel",
         );
@@ -641,6 +647,7 @@ fn a_brief_in_a_directory_called_repo_reads_the_notes_of_the_one_above() {
         let budget = command_surface::TokenBudget::Unlimited;
         let brief = brief_of(&reader, &ask, "d1", &fixture_context(now), budget).unwrap();
         assert!(brief.text.contains("keep the parser small"), "{recorded}");
+        assert!(brief.text.contains("check the lexer"), "{}", brief.text);
         assert!(!brief.text.contains("another project's note"));
     }
 }

@@ -425,7 +425,9 @@ fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str
     }
 }
 
-fn parse_selection_reference(text: &str) -> Result<Reference, polylogue_model::ReferenceError> {
+pub(super) fn parse_selection_reference(
+    text: &str,
+) -> Result<Reference, polylogue_model::ReferenceError> {
     Reference::parse_with_origins(text.trim(), |kind| {
         polylogue_sources::origin::by_name(kind).is_some()
     })
@@ -1425,7 +1427,7 @@ fn rows_page<'daemon>(
     rows: &Rows,
     query: &str,
     fixed: Option<&[Reference]>,
-    waiting: Option<&mut Option<crate::daemon::query::history::StartedQuery<'daemon>>>,
+    started: &mut Option<crate::daemon::query::history::StartedQuery<'daemon>>,
 ) -> Result<polylogue_reading::execution::InvocationResult<(Answer<LineAnswer>, bool)>, Failure> {
     let reader = call.reader()?;
     let context = call.context()?;
@@ -1447,9 +1449,8 @@ fn rows_page<'daemon>(
                 ..crate::daemon::query::QueryRequest::new(query, std::sync::Arc::clone(&context))
                     .ranked(ranking_identity, near)
             };
-            let may_wait = waiting.is_some();
-            crate::daemon::query::listing(&reader, ask, call, fixed, waiting, |prepared| {
-                let wait_again = may_wait && prepared.is_empty();
+            crate::daemon::query::listing(&reader, ask, call, fixed, started, |prepared| {
+                let wait_again = rows.wait.is_some() && prepared.is_empty();
                 let mut answer = if wait_again {
                     prepared.without_exact_count()?
                 } else {
@@ -1586,28 +1587,32 @@ fn listing(rows: Rows, given: LineSubject, call: &Call<'_>) -> Result<Answer<Lin
         call.runs_query(&query);
         crate::daemon::query::prefetch_ranking(call, &query);
     }
-    let Some(duration) = wait else {
-        return rows_page(call, &rows, &query, fixed, None).map(|completed| completed.value.0);
-    };
-    // Subscribe before starting the run. A recheck only reads, so even waits
-    // over the run history cannot generate further commits by waking each other.
-    let commits = super::wait::Commits::every(call.daemon);
-    let until = super::wait::until(duration, commits.limit());
+    // Finish history only after rows_page has released its snapshot. The
+    // archive writer can take time to commit the outcome even for one row.
     let mut started = None;
-    let observed = (|| loop {
-        commits.check(call.daemon)?;
-        let mut completed = rows_page(call, &rows, &query, fixed, Some(&mut started))?;
-        if !completed.value.1 {
-            return Ok(completed);
+    let observed = (|| {
+        let Some(duration) = wait else {
+            return rows_page(call, &rows, &query, fixed, &mut started);
+        };
+        // Subscribe before starting the run. Rechecks only read, so two
+        // waits on the history cannot wake each other indefinitely.
+        let commits = super::wait::Commits::every(call.daemon);
+        let until = super::wait::until(duration, commits.limit());
+        loop {
+            commits.check(call.daemon)?;
+            let mut completed = rows_page(call, &rows, &query, fixed, &mut started)?;
+            if !completed.value.1 {
+                return Ok(completed);
+            }
+            if Instant::now() >= until {
+                completed.value.0 = completed
+                    .value
+                    .0
+                    .with_next("wait again", repeated(&rows, call)?);
+                return Ok(completed);
+            }
+            commits.next(Some(until), "listing wait");
         }
-        if Instant::now() >= until {
-            completed.value.0 = completed
-                .value
-                .0
-                .with_next("wait again", repeated(&rows, call)?);
-            return Ok(completed);
-        }
-        commits.next(Some(until), "listing wait");
     })();
     let completed = match started {
         Some(started) => started.finish(observed)?,

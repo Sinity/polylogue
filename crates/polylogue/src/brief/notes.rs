@@ -17,6 +17,19 @@ pub(super) fn operator_note_ids(
     after_seq: Option<i64>,
     context: &Context,
 ) -> Result<Vec<polylogue_model::RevisionReference>, StoreError> {
+    // Directory briefs expand many individual sessions. Rule out empty
+    // selections on the same snapshot before compiling the eligibility query.
+    if let [target @ Reference::Session(_)] = targets.as_slice()
+        && reader
+            .visit_annotation_references_linked(
+                target,
+                &[polylogue_model::annotation::LinkRole::About],
+                |_| Ok(std::ops::ControlFlow::Break(())),
+            )?
+            .is_continue()
+    {
+        return Ok(Vec::new());
+    }
     let now: Timestamp = context.clock.now.into();
     let kinds = [
         AnnotationKind::Correction,

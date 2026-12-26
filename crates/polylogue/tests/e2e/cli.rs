@@ -2347,6 +2347,9 @@ fn streamed_read_deadline_prints_its_hint_and_next_command() {
         ],
     );
     assert_eq!(output.status.code(), Some(7));
+    let state = String::from_utf8(output.stdout).unwrap();
+    assert!(state.contains("claude-code:s1 →"), "{state}");
+    assert!(!state.contains("claude-code:s2"));
     let text = String::from_utf8(output.stderr).unwrap();
     assert_eq!(
         text.lines()
