@@ -2311,3 +2311,43 @@ fn logical_activity_survives_projection_compound_order_and_cuts() {
         [serde_json::json!({"id":"test:root", "last_active":"1970-01-01T00:00:09Z"})]
     );
 }
+
+#[test]
+fn prose_conjunction_requires_one_block_even_in_one_message() {
+    let mut f = WriterArchive::new();
+    let session = "test:room";
+    let block = |s: &str| Block::Text { text: s.into() };
+    f.write_session(
+        session_of(session, SessionKind::Main),
+        vec![
+            message_in(
+                session,
+                "test:split",
+                Role::User,
+                1000,
+                vec![block("orchard"), block("plum")],
+            ),
+            message_in(
+                session,
+                "test:whole",
+                Role::User,
+                2000,
+                vec![block("plum in orchard")],
+            ),
+        ],
+    );
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    for query in [
+        "messages where orchard plum",
+        "messages where plum | where orchard",
+    ] {
+        let program = crate::query::compile(query, &options_for_search()).unwrap();
+        let rows = reader.query_rows(&program).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| &row["id"]).collect::<Vec<_>>(),
+            ["test:whole"]
+        );
+        assert_eq!(reader.query_count(&program).unwrap(), Some((1, 0)));
+    }
+}

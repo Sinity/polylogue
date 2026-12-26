@@ -102,6 +102,8 @@ fn a_cut_of_the_selection_is_one_plan_however_written() {
     ]);
     one_plan(&[
         "sessions where origin:codex | limit 2",
+        "sessions where origin:codex origin:codex | limit 2",
+        "origin:codex | where origin:codex | sort by id | sort by last_active desc | first 2",
         "sessions where origin:codex | sort by last_active desc | limit 2",
         "origin:codex | first 2",
     ]);

@@ -218,21 +218,28 @@ fn origin_page_finds_descendants_but_excludes_conflicting_and_hidden_matches() {
         opts.origins.push("other".into());
         opts.fields = vec!["id".into()];
         opts.page_size = Some(20);
-        let mut program = crate::query::compile("origin:test", &opts).unwrap();
-        // Exercise both the sparse origin and recent-root plans against
-        // the same independently known rows.
-        assert!(!program.statements.candidates.is_empty());
-        for _ in 0..2 {
-            let page = reader.query_page(&program, None).unwrap();
-            let mut ids = page
-                .rows
-                .iter()
-                .map(|row| row["id"].as_str().unwrap())
-                .collect::<Vec<_>>();
-            ids.sort_unstable();
-            assert_eq!(ids, ["other:root", "test:conflict", "test:own"]);
-            assert_eq!(reader.query_count(&program).unwrap().unwrap().0, 3);
-            program.statements.candidates.clear();
+        for text in [
+            "origin:test",
+            "origin:test | sort by last_active desc",
+            "origin:test (origin:test origin:test)",
+            "origin:test | where origin:test | sort by last_active desc | sort by last_active desc",
+        ] {
+            let mut program = crate::query::compile(text, &opts).unwrap();
+            // Exercise both the sparse origin and recent-root plans against
+            // the same independently known rows.
+            assert!(!program.statements.candidates.is_empty());
+            for _ in 0..2 {
+                let page = reader.query_page(&program, None).unwrap();
+                let mut ids = page
+                    .rows
+                    .iter()
+                    .map(|row| row["id"].as_str().unwrap())
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, ["other:root", "test:conflict", "test:own"]);
+                assert_eq!(reader.query_count(&program).unwrap().unwrap().0, 3);
+                program.statements.candidates.clear();
+            }
         }
     }
 }

@@ -396,7 +396,7 @@ fn recall_uses_similarity_only_after_a_word_miss() {
             "test:recipe",
             Role::User,
             None,
-            vec![text("Recipe 3 14")],
+            vec![text("Recipe 3 14 8 75 2027 04 19 v8 75 garden path")],
         )],
     );
     let pool = f.reads().unwrap();
@@ -417,7 +417,7 @@ fn recall_uses_similarity_only_after_a_word_miss() {
         .unwrap();
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let near = |q: &str| {
-        assert!(matches!(q, "shelter" | "explain budget change 3.14"));
+        assert!(q == "shelter" || q.starts_with("shelter ") || q == "explain budget change 3.14");
         Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
     };
     let ask = |words: &str, cursor| {
@@ -457,6 +457,39 @@ fn recall_uses_similarity_only_after_a_word_miss() {
     assert_eq!(decimal.search_summary.unwrap().indexes, ["semantic"]);
     assert!(decimal.text.contains(body));
     assert!(!decimal.text.contains("Recipe 3 14"));
+    for cue in [
+        "shelter 8.75",
+        "shelter 8 75",
+        "shelter proposal 2027-04-19",
+        "shelter proposal 2027 04 19",
+        "shelter proposal 8.75",
+        "shelter proposal 8 75",
+    ] {
+        let answer = ask(cue, None);
+        assert_eq!(
+            answer.search_summary.unwrap().indexes,
+            ["semantic"],
+            "{cue}"
+        );
+        assert!(answer.text.contains(body), "{cue}");
+        assert!(!answer.text.contains("Recipe"), "{cue}");
+    }
+    for cue in ["2027 04 19 88 99", "recipe 2027 04 88 99"] {
+        let answer = ask(cue, None);
+        assert!(answer.text.contains("Recipe"), "{cue}");
+    }
+    for cue in ["v8.75", "garden_path"] {
+        let answer = ask(&format!("shelter original source {cue}"), None);
+        assert!(answer.text.contains("Recipe"), "{cue}");
+    }
+    for cue in ["v8 75", "garden path"] {
+        let answer = ask(&format!("shelter original source {cue}"), None);
+        assert_eq!(
+            answer.search_summary.unwrap().indexes,
+            ["semantic"],
+            "{cue}"
+        );
+    }
     let first = ask("shelter", None);
     assert_eq!(first.search_summary.unwrap().indexes, ["semantic"]);
     let second = ask("shelter", Some(first.next.unwrap()));
