@@ -10,6 +10,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use super::invalid;
 use crate::daemon::Failure;
 use command_surface::Answer;
 use polylogue_model::Reason;
@@ -325,12 +326,6 @@ pub(super) fn store(
         observation_id: id.into(),
     };
     Ok(Answer::ok(json!({"receipt": receipt, "new":frame.new})))
-}
-
-fn invalid(problem: impl ToString) -> Failure {
-    Failure::refusal(Reason::NativeMessageInvalid {
-        problem: problem.to_string(),
-    })
 }
 
 /// The files a stored capture names, each with the result the spool holds

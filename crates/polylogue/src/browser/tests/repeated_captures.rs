@@ -17,16 +17,15 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
     std::fs::create_dir_all(&config.roots.home).unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     // Captures are stored in the spool; no daemon answers on this socket.
-    let host = Arc::new(BrowserHost::at(&config, dir.path().join("daemon.sock")).unwrap());
+    let host = BrowserHost::at(&config, dir.path().join("daemon.sock")).unwrap();
     let first = capture("rapid", "first earlier version");
     let second = capture("rapid", "second current version");
-    let ack = store_capture(&host, &first);
-    assert_eq!(ack.status, 200);
-    assert_eq!(store_capture(&host, &second).status, 200);
-    assert_eq!(ack.json()["new"], true);
+    let ack = store_capture(&host, &first).unwrap();
+    store_capture(&host, &second).unwrap();
+    assert_eq!(ack["new"], true);
     let path = host.capture_log("chatgpt", "rapid");
     let before = std::fs::read(&path).unwrap();
-    assert_eq!(store_capture(&host, &first).json()["new"], false);
+    assert_eq!(store_capture(&host, &first).unwrap()["new"], false);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let sid = SessionId::parse("chatgpt:rapid").unwrap();
     let mut engine = Engine::new(config.clone(), archive.clone()).unwrap();
@@ -56,7 +55,7 @@ fn rapid_captures_show_the_latest_and_keep_retry_identity() {
         serde_json::from_slice(&capture("rapid", "first earlier version")).unwrap();
     reversion["provenance"]["captured_at"] = json!("2026-03-01T11:00:00Z");
     let reversion = serde_json::to_vec(&reversion).unwrap();
-    assert_eq!(store_capture(&host, &reversion).status, 200);
+    store_capture(&host, &reversion).unwrap();
     let pass = engine.run_until_idle().unwrap();
     assert!(pass.errors.is_empty(), "{:?}", pass.errors);
     let new_frame = (reversion.len() + polylogue_model::capture_log::HEADER_LEN) as u64;
@@ -78,9 +77,9 @@ fn lost_ack_after_an_intervening_read_and_identical_reversion_returns_first_inte
     let a1 = capture("revert", "same");
     let b = capture("revert", "changed");
     let a2 = capture("revert", "same");
-    let first = store_capture(&host, &a1).json();
-    assert_eq!(store_capture(&host, &b).status, 200);
-    let third = store_capture(&host, &a2).json();
+    let first = store_capture(&host, &a1).unwrap();
+    store_capture(&host, &b).unwrap();
+    let third = store_capture(&host, &a2).unwrap();
     assert_eq!(third["new"], true);
     assert!(
         third["receipt"]["start"].as_u64().unwrap() > first["receipt"]["end"].as_u64().unwrap()
@@ -88,10 +87,13 @@ fn lost_ack_after_an_intervening_read_and_identical_reversion_returns_first_inte
     let path = host.capture_log("chatgpt", "revert");
     let before = std::fs::read(&path).unwrap();
     let after_restart = host_without_daemon(dir.path());
-    let retry = store_capture(&after_restart, &a1).json();
+    let retry = store_capture(&after_restart, &a1).unwrap();
     assert_eq!(retry["new"], false);
     assert_eq!(retry["receipt"], first["receipt"]);
     let conflict = String::from_utf8(a1).unwrap().replace("same", "changed");
-    assert_eq!(store_capture(&host, conflict.as_bytes()).status, 400);
+    assert_eq!(
+        store_capture(&host, conflict.as_bytes()).unwrap_err().kind,
+        FailureKind::BadRequest
+    );
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
