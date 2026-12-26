@@ -1,6 +1,6 @@
 //! Predicates over scalar expressions, independent of how rows are read.
+use crate::QueryError;
 use crate::{ast::*, bound::TypingAt};
-use query_language::scope::NodePath;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarPredicate {
@@ -24,12 +24,16 @@ pub enum ScalarComparison {
 }
 
 impl ScalarPredicate {
-    pub(crate) fn bind(condition: &ConditionKind, typing: Option<&TypingAt<'_>>) -> Option<Self> {
-        Some(match condition {
+    pub(crate) fn bind(
+        condition: &ConditionKind,
+        typing: Option<&TypingAt<'_>>,
+    ) -> Result<Option<Self>, QueryError> {
+        Ok(Some(match condition {
             ConditionKind::Compare { left, op, right } => {
-                let op = if typing.is_some_and(|typing| {
-                    typing.subtree_prefix(*op, &NodePath::default().field("kind").field("left"))
-                }) {
+                let op = if *op == Op::Prefix
+                    && let Some(typing) = typing
+                    && typing.subtree_prefix(left)?
+                {
                     ScalarComparison::Under
                 } else {
                     ScalarComparison::Value(*op)
@@ -45,8 +49,8 @@ impl ScalarPredicate {
                 from: from.clone(),
                 to: to.clone(),
             },
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
 
     /// Whether an operand reads a field matched by `field`.
