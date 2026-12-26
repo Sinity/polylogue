@@ -701,6 +701,46 @@ impl Reader<'_> {
         ))
     }
 
+    /// Direct submissions matching at least the requested number of
+    /// distinct words in one text block. Use the same pinned entries and
+    /// visibility as a message search.
+    pub fn matching_prompts(
+        &self,
+        words: &[String],
+        minimum: usize,
+        excluded: &[polylogue_model::SessionId],
+        limit: u64,
+    ) -> Result<Vec<(String, String)>> {
+        let terms = words
+            .iter()
+            .filter_map(|word| polylogue_model::text::fts_phrase(word))
+            .collect::<Vec<_>>();
+        let expression = format!("{minimum} OF {}", terms.join(" OR "));
+        let hits = crate::search::prose_hits(
+            crate::search::prose::Kind::Text,
+            "?1",
+            " AND prose_hit.own=1 AND prose_hit.eligible=1",
+            true,
+            None,
+        );
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT s.id,m.id FROM ({hits}) h CROSS JOIN message m ON m.pk=h.message
+             JOIN session s ON s.pk=m.session_pk
+             WHERE m.written_by='human' AND NOT ({}) AND s.id NOT IN (SELECT value FROM json_each(?2))
+             GROUP BY m.pk ORDER BY min(h.rank), m.at DESC, m.id LIMIT ?3",
+            crate::query::fields::hidden("s")
+        ))?;
+        let ids = stmt
+            .query_map(
+                rusqlite::params![expression, serde_json::to_string(excluded)?, limit],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.check()?;
+        Ok(ids)
+    }
+
     /// The message with its prose; `None` for an unknown message.
     pub fn passage(&self, message: &str) -> Result<Option<Passage>> {
         self.passage_where("m.id = ?1", "", message)

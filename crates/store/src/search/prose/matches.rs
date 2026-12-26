@@ -201,6 +201,12 @@ pub(super) fn find(
     conditions: &[Condition],
     ranked: bool,
 ) -> Result<Vec<Match>> {
+    // Search briefs specify how many distinct phrases of a flat OR
+    // must match. Read each posting list once, even for long questions.
+    let (minimum, expression) = match expression.and_then(|s| s.split_once(" OF ")) {
+        Some((n, rest)) if let Ok(minimum) = n.parse::<usize>() => (minimum, Some(rest)),
+        _ => (1, expression),
+    };
     let (expression, phrases) = match expression.map(parse).transpose()? {
         Some((expression, phrases)) => (Some(expression), phrases),
         None => (None, vec![]),
@@ -242,6 +248,21 @@ pub(super) fn find(
     let mut matches = Vec::new();
     for (ordinal, (segment, held)) in segments.iter().zip(&mut held).enumerate() {
         let mut docs = match &expression {
+            Some(_) if minimum > 1 => {
+                let mut counts = vec![0u32; segment.max_doc() as usize];
+                let mut found = Vec::new();
+                for list in held.iter() {
+                    for &(doc, _) in list {
+                        let count = &mut counts[doc as usize];
+                        *count += 1;
+                        if *count as usize == minimum {
+                            found.push(doc);
+                        }
+                    }
+                }
+                found.sort_unstable();
+                found
+            }
             Some(expression) => matching(expression, held, true),
             None => segment.doc_ids_alive().collect(),
         };
