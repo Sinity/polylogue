@@ -75,6 +75,12 @@ pub const GROUPS: &[Group] = &[
         depends_on: &["parse"],
     },
     Group {
+        name: "work_indexes",
+        sql: include_str!("index/work_indexes.sql"),
+        rule: 1,
+        depends_on: &["summary"],
+    },
+    Group {
         name: "places",
         sql: include_str!("index/places.sql"),
         rule: PLACES_VERSION,
@@ -165,8 +171,8 @@ pub(crate) fn create_groups(conn: &Connection) -> Result<()> {
 pub enum GroupCheck {
     /// Every group current.
     Current,
-    /// These groups were dropped, recreated empty and their identities
-    /// written; their names are appended to meta `recompute_queue`.
+    /// These groups were recreated. Only groups with rows to refill
+    /// are appended to meta `recompute_queue`.
     Recompute(Vec<&'static str>),
     /// The `base` or the `parse` group differs, or the file names no
     /// groups: start an empty index.
@@ -270,7 +276,8 @@ pub fn check_groups(conn: &Connection) -> Result<GroupCheck> {
         .map_err(|e| crate::StoreError::stored_data(format!("meta recompute_queue: {e}")))?
         .unwrap_or_default();
     for name in &recompute {
-        if !queue.iter().any(|q| q == name) {
+        // SQLite populated these indexes in the schema transaction.
+        if *name != "work_indexes" && !queue.iter().any(|q| q == name) {
             queue.push((*name).to_owned());
         }
     }

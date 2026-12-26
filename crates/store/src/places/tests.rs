@@ -985,3 +985,42 @@ fn worked_projects_include_the_start_only_when_a_turn_used_it() {
     assert_eq!(ids(&w, "project:start"), ["later"]);
     assert_eq!(ids(&w, "project:other"), ["later", "same"]);
 }
+
+#[test]
+fn worked_membership_dates_the_start_and_the_call_separately() {
+    let mut w = WriterArchive::new();
+    let old = "https://example.org/op/old";
+    let new = "https://example.org/op/new";
+    lookups(
+        &mut w,
+        vec![
+            dated("/w/tree", 0, holds(old, None)),
+            dated("/w/tree", 2, holds(old, None)),
+            dated("/w/tree", 3, holds(new, None)),
+            dated("/w/tree", 5, holds(new, None)),
+        ],
+    );
+    for id in ["both", "call"] {
+        let mut messages = vec![asks("p1", id, 1)];
+        if id == "both" {
+            messages.push(says(
+                "a1",
+                id,
+                1,
+                vec![Block::Text {
+                    text: "thinking".into(),
+                }],
+            ));
+            messages.push(asks("p2", id, 4));
+        }
+        messages.push(says(
+            "a2",
+            id,
+            4,
+            vec![file("edit", ToolAction::FileEdit, "/w/tree/x.rs")],
+        ));
+        w.write_session(session(id, "/w/tree", 1), messages);
+    }
+    assert_eq!(ids(&w, "project:old"), ["both"]);
+    assert_eq!(ids(&w, "project:new"), ["both", "call"]);
+}
