@@ -440,6 +440,48 @@ impl QueryCase {
 }
 
 #[test]
+fn untimed_messages_with_and_without_a_dated_predecessor() {
+    let user = |at| MessageRow {
+        speaker: ("user", "human"),
+        model: None,
+        cost: None,
+        at,
+        text: None,
+        path: None,
+        calls: vec![],
+    };
+    let rows = Rows {
+        sessions: vec![
+            generated_session(vec![user(Some(reference::day_start(3))), user(None)]),
+            generated_session(vec![user(None)]),
+        ],
+    };
+    let role = Cond::Leaf(Leaf::Role("user"));
+    let either = Cond::Or(
+        Box::new(Cond::Leaf(Leaf::AtUnknown)),
+        Box::new(role.clone()),
+    );
+    let case = QueryCase {
+        rows,
+        unit: Unit::Messages,
+        condition: Cond::Or(Box::new(either), Box::new(role)),
+        order: Order::Default,
+    };
+    // Both undated rows follow the dated one. The second session has
+    // no preceding time, so it comes before the first session's tail.
+    let expected = [
+        "claude-code:g00m00",
+        "claude-code:g01m00",
+        "claude-code:g00m01",
+    ];
+    assert_eq!(case.expected(), expected);
+    assert_eq!(
+        keys(case.unit, &all(&build(&case.rows), &case.query())),
+        expected
+    );
+}
+
+#[test]
 fn generated_cases_include_query_boundaries() {
     let mut runner = TestRunner::new(ProptestConfig {
         // This checks the coverage of a known sample. A fresh draw need
