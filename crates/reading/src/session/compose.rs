@@ -47,6 +47,9 @@ pub(super) struct CardAfterEntry {
     pub child: SessionId,
 }
 
+/// Half-open range of entries in one session.
+type EntryRange = (usize, usize);
+
 /// One composed session reading: its parts, each with the index of its
 /// session, and the link problems found while composing.
 pub(super) struct ComposedSession {
@@ -60,7 +63,7 @@ pub(super) struct ComposedSession {
     pub after: Vec<CardAfterEntry>,
     /// What a joint reading leaves out between the messages of the row before
     /// and this one's: the entries of the one part, in this session.
-    pub gap: Option<(usize, usize)>,
+    pub gap: Option<EntryRange>,
 }
 /// A part that reads a spawned session inline.
 pub(super) fn spawned(part: &CompositionPart) -> bool {
@@ -248,9 +251,9 @@ pub(super) fn compose(
             if context {
                 (0, window.end)
             } else {
-                let (start, end, gap) = window.between(reader, &own, neighbours, around)?;
+                let (shown, gap) = window.between(reader, &own, neighbours, around)?;
                 composed.gap = gap;
-                (start, end)
+                shown
             }
         }
     };
@@ -332,7 +335,7 @@ impl Window {
         own: &SessionIndex,
         neighbours: Neighbours<'_>,
         around: u64,
-    ) -> Result<(usize, usize, Option<(usize, usize)>), Error> {
+    ) -> Result<(EntryRange, Option<EntryRange>), Error> {
         let (mut start, mut end, mut gap) = (self.start, self.end, None);
         if let Some(before) = neighbours.before {
             let before = Self::of(reader, own, before, around)?;
@@ -348,7 +351,7 @@ impl Window {
                 end = end.min(after.first);
             }
         }
-        Ok((start, end, gap))
+        Ok(((start, end), gap))
     }
 }
 
