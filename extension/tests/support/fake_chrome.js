@@ -2,7 +2,15 @@
 // Polylogue host behind native messaging and fake chat pages behind tab
 // ports. The host speaks the real native messaging frames, so the
 // extension's transport runs unchanged.
+import { readFileSync } from "node:fs";
 import "../../src/providers.js";
+
+export const manifest = JSON.parse(readFileSync(new URL("../../manifest.json", import.meta.url), "utf8"));
+
+export function pageScripts(url) {
+  const pattern = `${new URL(url).origin}/*`;
+  return manifest.content_scripts.filter((entry) => entry.matches.includes(pattern)).flatMap((entry) => entry.js);
+}
 
 export function event() {
   const listeners = [];
@@ -177,10 +185,7 @@ export function fakeChrome({ operations = {}, pages = {}, tabs = [], installed =
       onInstalled: event(),
       onStartup: event(),
       getURL: (path) => EXTENSION + path,
-      getManifest: () => ({
-        version: "9.9.9",
-        content_scripts: [{ matches: ["https://chatgpt.com/*"], js: ["src/content/chatgpt.js", "src/content/page.js"] }],
-      }),
+      getManifest: () => ({ ...structuredClone(manifest), version: "9.9.9" }),
       connectNative: () => {
         if (!installed) throw new Error("Specified native messaging host not found.");
         if (disconnectWith) {

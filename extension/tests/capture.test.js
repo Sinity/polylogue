@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { IDBFactory } from "fake-indexeddb";
 import { replySettled } from "../src/background/capture.js";
 import { start } from "../src/background/main.js";
-import { fakeChrome, json, until } from "./support/fake_chrome.js";
+import { fakeChrome, json, pageScripts, until } from "./support/fake_chrome.js";
 import "../src/wording.js";
 
 const CONVERSATION = {
@@ -123,7 +123,7 @@ describe("a capture", () => {
     const after = start(chrome, { indexedDB });
     await until(() => chrome.scripts.length === 1, "the open chat page refreshed");
     expect(chrome.scripts[0]).toEqual({
-      target: { tabId: 1 }, files: ["src/content/chatgpt.js", "src/content/page.js"],
+      target: { tabId: 1 }, files: pageScripts("https://chatgpt.com/"),
     });
     await after.tick();
     expect(chrome.runtime.reload).toHaveBeenCalledTimes(1);
@@ -305,7 +305,7 @@ describe("a capture", () => {
     await extension.tick();
     expect(host.stored).toHaveLength(1);
     expect(inspected).toBe(1);
-    expect(await extension.outbox.unfinished()).toEqual([]);
+    expect(await extension.outbox.pending()).toEqual([]);
   });
 
   it("captures reordered text parts as changed content", async () => {
@@ -619,7 +619,7 @@ describe("the background worker's own messages", () => {
     chrome.tabs.onUpdated.fire(tab.id, { status: "complete" }, tab);
     await until(() => host.stored.length === 1, "the tab's first capture");
     expect(chrome.scripts).toEqual([{
-      target: { tabId: tab.id }, files: ["src/content/chatgpt.js", "src/content/page.js"],
+      target: { tabId: tab.id }, files: pageScripts("https://chatgpt.com/"),
     }]);
     expect(JSON.parse(host.stored[0]).provenance.reason).toBe("opened");
   });
@@ -750,7 +750,7 @@ it.each(["this", "an earlier"])("asks only for the files the host holds no resul
   expect(asked()).toEqual(["refusal not stored", "never asked"]);
   const sent = chrome.calls.filter((call) => call.type === "file").map((call) => call.result.slot.field);
   expect(sent).toEqual(["/files/0", "/files/1", "/files/2", "/files/2", "/files/3"]);
-  expect(await second.outbox.unfinished()).toEqual([]);
+  expect(await second.outbox.pending()).toEqual([]);
 });
 
 it("asks again only for refused files when an import finds a finished capture's files missing", async () => {
@@ -999,4 +999,28 @@ it("sees a chat action's reply as settled only when the active branch ends in it
   expect(replySettled(conversation("in_progress"), "u1")).toBe(false);
   expect(replySettled(conversation("finished_successfully", "u1"), "u1")).toBe(false);
   expect(replySettled(conversation("finished_successfully"), "other")).toBe(false);
+});
+
+it("compares the latest queued observation without changing delivery order", async () => {
+  const { outbox } = start(fakeChrome(), { indexedDB: new IDBFactory() });
+  for (const [provider, conversation, id] of [
+    ["chatgpt", "c1", "first"], ["chatgpt", "c1", "second"],
+    ["grok", "c1", "third"], ["chatgpt", "c2", "last"],
+  ]) {
+    await outbox.add({ provider, conversation, id, scope: "account", fingerprint: id, body: new Blob([id]) });
+  }
+  expect(await outbox.latestQueued("chatgpt", "c1")).toEqual({ id: "second", key: 2, scope: "account", fingerprint: "second" });
+  expect(await outbox.latestQueued("grok", "c2")).toBeNull();
+  expect((await outbox.oldest()).id).toBe("first");
+});
+
+it("keeps the queued original if an accepted observation ID conflicts", async () => {
+  const { outbox } = start(fakeChrome(), { indexedDB: new IDBFactory() });
+  const capture = { provider: "chatgpt", conversation: "c1", id: "same" };
+  await outbox.add({ ...capture, body: new Blob(["first"]) });
+  await outbox.accept(await outbox.oldest(), { input: "original" });
+  await outbox.add({ ...capture, body: new Blob(["second"]) });
+  await expect(outbox.accept(await outbox.oldest(), { input: "conflict" })).rejects.toMatchObject({ name: "ConstraintError" });
+  expect(new TextDecoder().decode((await outbox.oldest()).bytes)).toBe("second");
+  expect(await outbox.pending()).toMatchObject([{ receipt: { input: "original" } }]);
 });

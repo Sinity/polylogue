@@ -5,20 +5,7 @@
   const request = (...args) => (globalThis.polylogueFetch || fetch)(...args);
   const PAGE_SIZE = 60;
 
-  function conversationId(url) {
-    const parts = new URL(url).pathname.split("/").filter(Boolean);
-    const at = parts.indexOf("c");
-    return at >= 0 && parts[at + 1] ? parts[at + 1] : null;
-  }
-
-  // The conversation's own page: this one, or where it would open.
-  function pageUrl(id) {
-    return conversationId(location.href) === id ? location.href : `${location.origin}/c/${encodeURIComponent(id)}`;
-  }
-
-  async function currentConversation() {
-    return { id: conversationId(location.href), temporary: false };
-  }
+  const site = globalThis.polylogueConversation("grok");
 
   async function get(url, required = true) {
     const response = await request(url, { credentials: "include", cache: "no-store" });
@@ -33,7 +20,7 @@
   }
 
   async function fetchConversation(id) {
-    const conversation = id || conversationId(location.href);
+    const conversation = id || site.conversationId(location.href);
     if (!conversation) return { status: 404, error: "no_conversation_on_page" };
     const base = `/rest/app-chat/conversations/${encodeURIComponent(conversation)}`;
     const parts = [];
@@ -49,7 +36,7 @@
     parts.push("}");
     return {
       status: 200,
-      info: { id: conversation, temporary: false, url: pageUrl(conversation) },
+      info: { id: conversation, temporary: false, url: site.pageUrl(conversation) },
       body: new Blob(parts, { type: "application/json" }),
     };
   }
@@ -92,6 +79,6 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "grok", conversationId, currentConversation, fetchConversation, list, fetchFile, generating,
+    ...site, fetchConversation, list, fetchFile, generating,
   };
 })();

@@ -22,6 +22,12 @@ use polylogue_sources::browser_capture::capture_log_path;
 use std::fs;
 use std::path::PathBuf;
 
+fn invalid(problem: impl ToString) -> crate::daemon::Failure {
+    crate::daemon::Failure::refusal(polylogue_model::Reason::NativeMessageInvalid {
+        problem: problem.to_string(),
+    })
+}
+
 /// The native messaging host's registered name.
 pub const HOST_NAME: &str = "com.polylogue.browser_capture";
 

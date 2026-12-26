@@ -2,13 +2,13 @@ use super::*;
 use crate::daemon::server;
 
 /// Every current note annotation.
-fn notes(host: &Arc<BrowserHost>) -> Vec<Value> {
+fn notes(host: &BrowserHost) -> Vec<Value> {
     let data = call(
         host,
         "rows",
         json!({"selection":"annotations where kind:note"}),
     )
-    .json();
+    .unwrap();
     assert_eq!(data["kind"], "listing");
     data["reply"]["rows"].as_array().unwrap().clone()
 }
@@ -29,16 +29,13 @@ fn selected_passage_notes_survive_restart_and_identical_retries() {
     let config = crate::test_daemon::empty_home(dir.path().join("home"), 1);
     let root = dir.path().join("archive");
     let mut runtime = crate::test_daemon::start_runtime(&root, config.clone()).unwrap();
-    let host = Arc::new(BrowserHost::at(&config, runtime.daemon.address().socket).unwrap());
+    let host = BrowserHost::at(&config, runtime.daemon.address().socket).unwrap();
     let mut socket = server::Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    assert_eq!(
-        store_capture(
-            &host,
-            &capture("selection-session", "Exact  provider\npassage")
-        )
-        .status,
-        200
-    );
+    store_capture(
+        &host,
+        &capture("selection-session", "Exact  provider\npassage"),
+    )
+    .unwrap();
     loop {
         if matches!(crate::protocol::into_value(crate::test_daemon::Call::new("status", serde_json::json!({})).answer(&runtime.daemon)), Ok(data) if data["store"]["messages"] == 1 && data["caught_up"] == true)
         {
@@ -47,20 +44,18 @@ fn selected_passage_notes_survive_restart_and_identical_retries() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let input = selection();
-    let saved = save_note(&host, input.to_string().as_bytes());
-    assert_eq!(saved.status, 200, "{}", saved.json());
-    assert_eq!(saved.json()["id"], input["request_id"]);
-    assert_eq!(saved.json()["repeat"], false);
+    let saved = save_note(&host, &input).unwrap();
+    assert_eq!(saved["id"], input["request_id"]);
+    assert_eq!(saved["repeat"], false);
     runtime.stop_accepting();
     socket.shutdown().unwrap();
     runtime.shutdown().unwrap();
     drop(runtime);
     let mut runtime = crate::test_daemon::start_runtime(&root, config).unwrap();
     let mut socket = server::Server::start(Arc::clone(&runtime.daemon)).unwrap();
-    let retry = save_note(&host, input.to_string().as_bytes());
-    assert_eq!(retry.status, 200, "{}", retry.json());
-    assert_eq!(retry.json()["id"], input["request_id"]);
-    assert_eq!(retry.json()["repeat"], true);
+    let retry = save_note(&host, &input).unwrap();
+    assert_eq!(retry["id"], input["request_id"]);
+    assert_eq!(retry["repeat"], true);
     let data = notes(&host);
     assert_eq!(data.len(), 1);
     // This in-process host uses the test process's socket identity.
@@ -86,8 +81,8 @@ fn selected_passage_notes_survive_restart_and_identical_retries() {
     );
     let mut changed = input;
     changed["body"] = "An edit needs a new note ID".into();
-    let conflict = save_note(&host, changed.to_string().as_bytes());
-    assert_eq!(conflict.status, 409, "{}", conflict.json());
+    let conflict = save_note(&host, &changed);
+    assert_eq!(conflict.unwrap_err().kind, FailureKind::Conflict);
     runtime.stop_accepting();
     socket.shutdown().unwrap();
     runtime.shutdown().unwrap();
@@ -98,24 +93,30 @@ fn missing_or_malformed_browser_note_targets_never_acknowledge_a_save() {
     let w = test_daemon::start("unrelated");
     let host = host(&w);
     let input = selection();
-    let missing = save_note(&host, input.to_string().as_bytes());
-    assert_eq!(missing.status, 409, "{}", missing.json());
+    let missing = save_note(&host, &input);
+    assert_eq!(missing.unwrap_err().kind, FailureKind::Conflict);
     // A project's conversation page names the same conversation, so it gets
     // as far as looking for the message.
     let mut project = input.clone();
     project["source"]["page_url"] =
         "https://chatgpt.com/g/g-p-synthetic/c/selection-session".into();
-    assert_eq!(save_note(&host, project.to_string().as_bytes()).status, 409);
+    assert_eq!(
+        save_note(&host, &project).unwrap_err().kind,
+        FailureKind::Conflict
+    );
     for field in ["message_id", "conversation_id", "page_url"] {
         let mut bad = input.clone();
         bad["source"][field] = "".into();
-        assert_eq!(save_note(&host, bad.to_string().as_bytes()).status, 400);
+        assert_eq!(
+            save_note(&host, &bad).unwrap_err().kind,
+            FailureKind::BadRequest
+        );
     }
     let mut elsewhere = input.clone();
     elsewhere["source"]["page_url"] = "https://chatgpt.com/c/another-session".into();
     assert_eq!(
-        save_note(&host, elsewhere.to_string().as_bytes()).status,
-        400
+        save_note(&host, &elsewhere).unwrap_err().kind,
+        FailureKind::BadRequest
     );
     let data = notes(&host);
     assert!(data.is_empty());
@@ -126,14 +127,11 @@ fn a_native_message_id_shared_by_two_conversations_is_not_guessed() {
     let w = test_daemon::start("unrelated");
     let host = host(&w);
     for session in ["selection-session", "another-session"] {
-        assert_eq!(
-            store_capture(&host, &capture(session, "shared native ID")).status,
-            200
-        );
+        store_capture(&host, &capture(session, "shared native ID")).unwrap();
     }
     w.wait_for(|status| status["store"]["sessions_physical"] == 3);
-    let refused = save_note(&host, selection().to_string().as_bytes());
-    assert_eq!(refused.status, 409, "{}", refused.json());
+    let refused = save_note(&host, &selection());
+    assert_eq!(refused.unwrap_err().kind, FailureKind::Conflict);
     let data = notes(&host);
     assert!(data.is_empty());
 }

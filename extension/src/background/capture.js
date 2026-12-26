@@ -260,7 +260,7 @@ export class Capturer {
     for (const row of pending) if (!prior || row.key > prior.key) prior = row;
     // A capture still waiting for the host is the latest observation; the
     // next one is compared with it, not with an older acknowledged one.
-    const queued = (await this.outbox.queued(provider, conversation)).at(-1);
+    const queued = await this.outbox.latestQueued(provider, conversation);
     let item = null;
     if (queued && (!prior || queued.key > prior.key)) {
       if (!force && queued.scope === account && queued.fingerprint === fingerprint) {
@@ -338,7 +338,7 @@ export class Capturer {
    * account. A capture just `delivered` whose page has closed is retired
    * without a tab when it has no files. */
   async resumeFiles(delivered = new Map()) {
-    const unfinished = await this.outbox.unfinished();
+    const unfinished = await this.outbox.pending();
     if (!unfinished.length) return;
     const tabs = await chatTabs(this.chrome);
     const deferred = await this.scheduler.deferredProviders();
@@ -375,33 +375,28 @@ export class Capturer {
         continue;
       }
       const result = { receipt, slot: file.slot, scope, refusal: null };
-      let upload;
-      const stream = {
-        start: async (facts) => {
-          if (facts.status !== 200 || (facts.info?.scope ?? null) !== scope) throw new CaptureError("provider_scope_changed");
-          upload = await this.host.file(result, file.size ?? null);
-        },
-        write: (bytes) => upload.write(bytes),
-        finish: () => upload.finish(),
+      const openStream = (facts) => {
+        if (facts.status !== 200 || (facts.info?.scope ?? null) !== scope) throw new CaptureError("provider_scope_changed");
+        return this.host.file(result, file.size ?? null);
       };
       const request = () => this.scheduler.run(provider, () => askPage(this.chrome, work.tabId, {
         type: "file", file, conversation, scope,
-      }, stream), { background: work.background, owner: work.tabId, before: work.before });
-      try {
-        const first = await request().catch((error) => {
-          if (!(error instanceof PageError) || error.message !== "Failed to fetch") throw error;
-          upload?.close();
-          return null;
-        });
-        const answer = !first || first.status === 408 ? await request() : first;
-        if (answer.status === 429 || answer.status >= 500 || answer.error === "provider_scope_changed"
-          || (work.background && [401, 403].includes(answer.status))) throw refused(answer);
-        if (answer.status !== 200 || !answer.body) {
-          failed = true;
-          upload = await this.host.file({ ...result, refusal: answer.error || `http_${answer.status}` }, 0);
+      }, openStream), { background: work.background, owner: work.tabId, before: work.before });
+      const first = await request().catch((error) => {
+        if (!(error instanceof PageError) || error.message !== "Failed to fetch") throw error;
+        return null;
+      });
+      const answer = !first || first.status === 408 ? await request() : first;
+      if (answer.status === 429 || answer.status >= 500 || answer.error === "provider_scope_changed"
+        || (work.background && [401, 403].includes(answer.status))) throw refused(answer);
+      if (answer.status !== 200 || !answer.body) {
+        failed = true;
+        const upload = this.host.file({ ...result, refusal: answer.error || `http_${answer.status}` }, 0);
+        try {
+          await upload.start();
           await upload.finish();
-        } else stored = true;
-      } finally { upload?.close(); }
+        } finally { upload.close(); }
+      } else stored = true;
     }
     await this.outbox.complete(id);
     return { stored, failed };
@@ -440,14 +435,13 @@ export class Capturer {
           while (this.again) {
             this.again = false;
             for (let item; (item = await this.outbox.oldest());) {
-              const { bytes, key, confirmation, ...metadata } = item;
+              const { bytes, key, confirmation } = item;
               try {
                 const { receipt } = await this.host.storeCapture(new Blob([bytes]));
                 if (receipt?.observation_id !== item.id || receipt.provider !== item.provider
                   || receipt.conversation !== item.conversation || receipt.end - receipt.start !== bytes.byteLength
                   || !receipt.input || !receipt.digest) throw new CaptureError("invalid_capture_receipt");
-                await this.outbox.accept(item, receipt);
-                const accepted = { ...metadata, key, receipt };
+                const accepted = await this.outbox.accept(item, receipt);
                 results.set(item.id, accepted);
                 await this.seen.set({ [`capture receipt ${item.provider}:${item.conversation}`]: accepted });
                 if (confirmation) accepted.reported = await this.reportCapture({ id: item.id, receipt, confirmation });

@@ -684,13 +684,10 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
 /// program when the daemon refuses this build's protocol
 /// ([`mcp_relaunch::open`]); the session continues on the same socket.
 pub(crate) fn serve_stdio(target: Target, relaunch: mcp_relaunch::Relaunch) -> io::Result<()> {
-    let socket = match &target {
-        Target::Daemon(address) => address.socket.clone(),
-        Target::Socket(path) => path.clone(),
-    };
+    let socket = target.socket().as_os_str().to_owned();
     let runtime = runtime()?;
     runtime.block_on(async {
-        let (input, relaunching) = mcp_relaunch::open(relaunch, socket.into_os_string())?;
+        let (input, relaunching) = mcp_relaunch::open(relaunch, socket)?;
         serve(input, tokio::io::stdout(), target, relaunching).await
     })
 }

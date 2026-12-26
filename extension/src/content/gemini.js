@@ -17,15 +17,7 @@
   // The conversation call's options after the continuation, as the page sends them.
   const TURN_OPTIONS = [1, [1], [4, 12], null, 1];
 
-  function conversationId(url) {
-    const parsed = new URL(url);
-    return parsed.pathname.match(/\/app\/([A-Za-z0-9_-]+)/)?.[1]
-      || parsed.searchParams.get("conversation") || null;
-  }
-
-  async function currentConversation() {
-    return { id: conversationId(location.href), temporary: false };
-  }
+  const site = globalThis.polylogueConversation("gemini");
 
   // The settings the page's own calls carry: its sign-in token (`SNlM0e`),
   // its build (`cfb2h`) and its session (`FdrFJe`), from the page's inline
@@ -124,15 +116,15 @@
   // The conversation's title as the page's own list of conversations shows it.
   function shownTitle(id) {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) return null;
-    const link = document.querySelector(`a[href$="/app/${id}"]`);
+    const link = document.querySelector(`a[href$="/${site.path}/${id}"]`);
     const title = (link?.innerText || link?.textContent || "").trim();
     return title || null;
   }
 
   async function fetchConversation(id) {
-    const conversation = id || conversationId(location.href);
+    const conversation = id || site.conversationId(location.href);
     if (!conversation) return { status: 404, error: "no_conversation_on_page" };
-    const url = `${location.origin}/app/${encodeURIComponent(conversation)}`;
+    const url = site.pageUrl(conversation);
     const { turns, failed } = await turnsOf(conversation);
     if (!failed) {
       const row = await rowOf(conversation);
@@ -144,7 +136,7 @@
     }
     // A provider asking to wait is obeyed; it is no reason to read the page.
     if (failed.status === 429 || failed.status >= 500) return failed;
-    const shown = conversationId(location.href) === conversation ? shownTurns() : [];
+    const shown = site.conversationId(location.href) === conversation ? shownTurns() : [];
     if (!shown.length) return failed;
     return {
       status: 200,
@@ -187,6 +179,6 @@
   }
 
   globalThis.polylogueProvider = {
-    name: "gemini", conversationId, currentConversation, fetchConversation, list, fetchFile, generating, messageAt,
+    ...site, fetchConversation, list, fetchFile, generating, messageAt,
   };
 })();

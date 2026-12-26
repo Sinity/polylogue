@@ -5,6 +5,7 @@ use super::native::{read_frame, serve, write_frame};
 use super::*;
 use crate::test_daemon::{self, TestDaemon};
 use base64::Engine as _;
+use command_surface::FailureKind;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,58 +26,43 @@ fn extension_id_matches_the_manifest_key() {
     assert_eq!(id, super::native::CHROME_EXTENSION_ID);
 }
 
-fn host(w: &TestDaemon) -> Arc<BrowserHost> {
-    Arc::new(BrowserHost::at(&w.config, w.daemon.address().socket).unwrap())
+fn host(w: &TestDaemon) -> BrowserHost {
+    BrowserHost::at(&w.config, w.daemon.address().socket).unwrap()
 }
 
-struct Answer {
-    status: u16,
-    data: Value,
-}
-impl Answer {
-    fn json(&self) -> Value {
-        self.data.clone()
-    }
-}
-fn exchange(host: &Arc<BrowserHost>, message: Value) -> Answer {
+type Reply = Result<Value, command_surface::Failure>;
+
+fn exchange(host: &BrowserHost, message: Value) -> Reply {
     let mut input = Vec::new();
     super::native::write_message(&mut input, &message).unwrap();
     let mut out = Vec::new();
-    serve(Arc::clone(host), &mut input.as_slice(), &mut out).unwrap();
-    let frame = read_frame(&mut out.as_slice()).unwrap().unwrap();
-    assert_eq!(frame["version"], 2);
+    serve(host, &mut input.as_slice(), &mut out).unwrap();
+    let mut response = out.as_slice();
+    let mut frame = native::read_message(&mut response).unwrap().unwrap();
+    assert!(response.is_empty());
     assert_eq!(frame["type"], "answer");
-    let answer: command_surface::Answer<Value> =
-        serde_json::from_value(frame["answer"].clone()).unwrap();
-    match crate::protocol::into_value(answer) {
-        Ok(data) => Answer { status: 200, data },
-        Err(error) => Answer {
-            status: error.kind.http_status().unwrap_or(503),
-            data: json!({"error":error.code,"message":error.message,"reason":error.reason()}),
-        },
-    }
+    crate::protocol::into_value(serde_json::from_value(frame["answer"].take()).unwrap())
 }
-fn call(host: &Arc<BrowserHost>, operation: &str, arguments: Value) -> Answer {
+fn call(host: &BrowserHost, operation: &str, arguments: Value) -> Reply {
     exchange(
         host,
         json!({"version":2,"type":"call","operation":operation,
         "arguments":arguments,"request_id":uuid::Uuid::now_v7().to_string()}),
     )
 }
-fn store_capture(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
+fn store_capture(host: &BrowserHost, bytes: &[u8]) -> Reply {
     exchange(
         host,
         json!({"version":2,"type":"capture","capture":std::str::from_utf8(bytes).unwrap()}),
     )
 }
-fn inspect(host: &Arc<BrowserHost>, receipt: &Value) -> Answer {
+fn inspect(host: &BrowserHost, receipt: &Value) -> Reply {
     exchange(
         host,
         json!({"version":2,"type":"inspect","receipt":receipt}),
     )
 }
-fn save_note(host: &Arc<BrowserHost>, bytes: &[u8]) -> Answer {
-    let note: Value = serde_json::from_slice(bytes).unwrap();
+fn save_note(host: &BrowserHost, note: &Value) -> Reply {
     let mut args = note["source"].clone();
     args["body"] = note["body"].clone();
     args["quote"] = note["quote"].clone();
@@ -117,31 +103,28 @@ fn until(mut answer: impl FnMut() -> Value, done: impl Fn(&Value) -> bool) -> Va
     panic!("the daemon never reached the expected state");
 }
 
-fn conversations(host: &Arc<BrowserHost>, ids: &[&str]) -> Value {
+fn conversations(host: &BrowserHost, ids: &[&str]) -> Value {
     call(
         host,
         "internal conversations",
         json!({"provider": "chatgpt", "ids": ids}),
     )
-    .json()
+    .unwrap()
 }
 
 #[test]
 fn a_capture_is_stored_durably_and_archived_by_the_loop() {
     let w = test_daemon::start("x");
     let host = host(&w);
-    let status = call(&host, "set", json!({"key":"browser.actions"}));
-    assert_eq!(status.status, 200);
-    assert_eq!(status.json()["value"]["type"], "boolean");
-    assert_eq!(status.json()["value"]["value"], false);
+    let status = call(&host, "set", json!({"key":"browser.actions"})).unwrap();
+    assert_eq!(status["value"]["type"], "boolean");
+    assert_eq!(status["value"]["value"], false);
 
     // A large logical message arrives whole.
     let text = "captured in the browser ".repeat(5000);
     let bytes = capture("conv-1", &text);
     assert!(bytes.len() > 64 * 1024);
-    let a = store_capture(&host, &bytes);
-    assert_eq!(a.status, 200, "{:?}", a.json());
-    let stored = a.json();
+    let stored = store_capture(&host, &bytes).unwrap();
     assert_eq!(stored["new"], true);
     assert_eq!(stored["receipt"]["conversation"], "conv-1");
     assert_eq!(
@@ -157,7 +140,7 @@ fn a_capture_is_stored_durably_and_archived_by_the_loop() {
     // The same bytes again, as an extension resending what it still holds
     // after a restart, change nothing.
     let again = store_capture(&host, &bytes);
-    assert_eq!(again.json()["new"], false);
+    assert_eq!(again.unwrap()["new"], false);
     assert_eq!(std::fs::read(&log).unwrap(), on_disk);
 
     // The daemon's loop reads the spool; the conversation's state follows.
@@ -181,20 +164,19 @@ fn config_at(dir: &std::path::Path) -> polylogue_engine::Config {
     crate::test_daemon::empty_home(dir.join("home"), 2)
 }
 
-fn host_without_daemon(dir: &std::path::Path) -> Arc<BrowserHost> {
+fn host_without_daemon(dir: &std::path::Path) -> BrowserHost {
     let config = config_at(dir);
     // No daemon answers on this socket.
-    Arc::new(BrowserHost::at(&config, dir.join("daemon.sock")).unwrap())
+    BrowserHost::at(&config, dir.join("daemon.sock")).unwrap()
 }
 
 #[test]
 fn native_host_reports_its_revision_without_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let host = host_without_daemon(dir.path());
-    let status = exchange(&host, json!({"version":2,"type":"status"}));
-    assert_eq!(status.status, 200);
+    let status = exchange(&host, json!({"version":2,"type":"status"})).unwrap();
     assert_eq!(
-        status.json(),
+        status,
         json!({"revision": option_env!("POLYLOGUE_REVISION").filter(|revision| *revision != "unavailable")})
     );
 }
@@ -269,7 +251,7 @@ fn send(
     }
 }
 
-fn report(host: &Arc<BrowserHost>, id: &str, claim: &Value, update: Value) -> Answer {
+fn report(host: &BrowserHost, id: &str, claim: &Value, update: Value) -> Reply {
     call(
         host,
         "internal chat report",
@@ -281,11 +263,7 @@ fn report(host: &Arc<BrowserHost>, id: &str, claim: &Value, update: Value) -> An
 fn the_extension_claims_and_reports_actions_the_operator_queued() {
     let w = test_daemon::start("x");
     let host = host(&w);
-    let claim = |by: &str| {
-        let answer = call(&host, "internal chat claim", json!({"by":by}));
-        assert_eq!(answer.status, 200, "claim by {by}");
-        answer.json()
-    };
+    let claim = |by: &str| call(&host, "internal chat claim", json!({"by":by})).unwrap();
     // Off by default: nothing queues and nothing is handed out.
     assert_eq!(
         send(&w, "k1", chat_request(None, false), vec![]).unwrap_err(),
@@ -293,7 +271,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
     );
     w.set("browser.actions", "on");
     assert_eq!(
-        call(&host, "set", json!({"key":"browser.actions"})).json()["value"]["value"],
+        call(&host, "set", json!({"key":"browser.actions"})).unwrap()["value"]["value"],
         true
     );
     let file = actions::ChatFile {
@@ -309,7 +287,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         "rows",
         json!({"selection": "deliveries where NOT chat_state:unknown"}),
     )
-    .json();
+    .unwrap();
     let row = listed["reply"]["rows"]
         .as_array()
         .unwrap_or_else(|| panic!("{listed}"))
@@ -341,21 +319,25 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
             "internal chat attachment",
             attachment_request(&wrong)
         )
-        .status,
-        409
+        .unwrap_err()
+        .kind,
+        FailureKind::Conflict
     );
     w.set("browser.actions", "off");
     assert_eq!(
-        call(&host, "internal chat attachment", attachment_request(owner)).json()["error"],
-        "browser_actions_off"
+        call(&host, "internal chat attachment", attachment_request(owner))
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("browser_actions_off")
     );
     w.set("browser.actions", "on");
-    let bytes = call(&host, "internal chat attachment", attachment_request(owner));
+    let bytes = call(&host, "internal chat attachment", attachment_request(owner)).unwrap();
     assert_eq!(
-        B64.decode(bytes.json()["bytes"].as_str().unwrap()).unwrap(),
+        B64.decode(bytes["bytes"].as_str().unwrap()).unwrap(),
         b"attached bytes"
     );
-    assert_eq!(bytes.json()["media_type"], "text/plain");
+    assert_eq!(bytes["media_type"], "text/plain");
     // One action out at a time.
     let b = send(&w, "k2", chat_request(None, false), vec![]).unwrap();
     let b_id = b["id"].as_str().unwrap().to_owned();
@@ -363,7 +345,12 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
 
     // Only the holder reports; a draft-only action cannot submit.
     let draft = json!({"outcome":"drafted", "model":"GPT X", "url":"https://chatgpt.com/", "attachment_count":1});
-    assert_eq!(report(&host, &a_id, &wrong, draft.clone()).status, 409);
+    assert_eq!(
+        report(&host, &a_id, &wrong, draft.clone())
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
+    );
     assert_eq!(
         report(
             &host,
@@ -371,12 +358,12 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
             owner,
             json!({"outcome":"begin_submit","binding":{"tab":1,"document":"doc","scope":"account"}})
         )
-        .status,
-        409
+        .unwrap_err()
+        .kind,
+        FailureKind::Conflict
     );
-    let done = report(&host, &a_id, owner, draft);
-    assert_eq!(done.status, 200);
-    assert_eq!(done.json()["action"]["status"], "drafted");
+    let done = report(&host, &a_id, owner, draft).unwrap();
+    assert_eq!(done["action"]["status"], "drafted");
     let second = claim("tab-b");
     assert_eq!(second["action"]["id"], b_id.as_str());
 
@@ -390,7 +377,7 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         "rows",
         json!({"selection":"deliveries where chat_state:awaiting_approval"}),
     )
-    .json();
+    .unwrap();
     assert_eq!(
         listed["reply"]["rows"].as_array().unwrap().len(),
         1,
@@ -402,16 +389,13 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         "awaiting_approval"
     );
     assert_eq!(listed["reply"]["rows"][0]["chat"]["conversation"], "conv-9");
-    assert_eq!(
-        report(
-            &host,
-            &b_id,
-            &second["grant"]["claim"],
-            json!({"outcome":"failed_before_transfer","reason":"network_error","detail":"offline"})
-        )
-        .status,
-        200
-    );
+    report(
+        &host,
+        &b_id,
+        &second["grant"]["claim"],
+        json!({"outcome":"failed_before_transfer","reason":"network_error","detail":"offline"}),
+    )
+    .unwrap();
     assert_eq!(claim("tab-a")["action"], Value::Null);
     // In-process framing has the test process as its socket peer. Exercise
     // the popup's authenticated channel explicitly here. The native-host
@@ -465,11 +449,11 @@ fn the_extension_claims_and_reports_actions_the_operator_queued() {
         "rows",
         json!({"selection":"deliveries where chat_state:awaiting_approval"}),
     )
-    .json();
+    .unwrap();
     assert_eq!(listed["reply"]["rows"], json!([]));
 }
 
-fn import_job_report(host: &Arc<BrowserHost>, id: &str, by: &str, body: Value) -> Answer {
+fn import_job_report(host: &BrowserHost, id: &str, by: &str, body: Value) -> Reply {
     call(
         host,
         "internal import report",
@@ -493,11 +477,7 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     };
     let id = data["job"]["id"].as_str().unwrap().to_owned();
     assert_eq!(data["job"]["status"], "waiting");
-    let claim = |by: &str| {
-        let answer = call(&host, "internal import claim", json!({"by": by}));
-        assert_eq!(answer.status, 200, "claim by {by}");
-        answer.json()
-    };
+    let claim = |by: &str| call(&host, "internal import claim", json!({"by": by})).unwrap();
     let job = claim("ext-1");
     assert_eq!(job["job"]["id"], id.as_str());
     let first = &job["claim"]["generation"];
@@ -509,21 +489,20 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
             "counts": {"listed": 28, "captured": 0, "unchanged": 0, "failed": 0}
         })
     };
-    assert_eq!(
-        import_job_report(&host, &id, "ext-1", verified(first, "workspace-a")).status,
-        200
-    );
+    import_job_report(&host, &id, "ext-1", verified(first, "workspace-a")).unwrap();
 
     // The extension captures what the provider listed and reports.
     let bytes = capture("listed-1", "an older conversation");
-    assert_eq!(store_capture(&host, &bytes).status, 200);
+    store_capture(&host, &bytes).unwrap();
     let progress = json!({"kind": "progress", "generation": first, "scope": "workspace-a",
         "counts": {"listed": 28, "captured": 1, "unchanged": 27, "failed": 0}});
+    import_job_report(&host, &id, "ext-1", progress.clone()).unwrap();
     assert_eq!(
-        import_job_report(&host, &id, "ext-1", progress.clone()).status,
-        200
+        import_job_report(&host, &id, "ext-2", progress)
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
     );
-    assert_eq!(import_job_report(&host, &id, "ext-2", progress).status, 409);
     // The check before each provider request writes nothing.
     let check = |by: &str, generation: &Value| {
         call(
@@ -532,15 +511,17 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
             json!({"id": id, "by": by, "generation": generation}),
         )
     };
-    let held = check("ext-1", first);
-    assert_eq!(held.status, 200);
-    let remaining = held.json()["expires_in_ms"].as_i64().unwrap();
+    let held = check("ext-1", first).unwrap();
+    let remaining = held["expires_in_ms"].as_i64().unwrap();
     assert!(remaining > 0 && remaining <= polylogue_model::user::IMPORT_JOB_CLAIM_MS);
-    assert_eq!(check("ext-2", first).status, 409);
-    let before = call(&host, "rows", json!({"selection":"import_jobs"})).json();
-    check("ext-1", first);
     assert_eq!(
-        call(&host, "rows", json!({"selection":"import_jobs"})).json()["reply"]["rows"],
+        check("ext-2", first).unwrap_err().kind,
+        FailureKind::Conflict
+    );
+    let before = call(&host, "rows", json!({"selection":"import_jobs"})).unwrap();
+    check("ext-1", first).unwrap();
+    assert_eq!(
+        call(&host, "rows", json!({"selection":"import_jobs"})).unwrap()["reply"]["rows"],
         before["reply"]["rows"]
     );
 
@@ -555,8 +536,11 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     let next = &job["claim"]["generation"];
     assert_ne!(next, first);
     // A successor claim, even by the same instance, ends the earlier one.
-    assert_eq!(check("ext-1", first).status, 409);
-    assert_eq!(check("ext-1", next).status, 200);
+    assert_eq!(
+        check("ext-1", first).unwrap_err().kind,
+        FailureKind::Conflict
+    );
+    check("ext-1", next).unwrap();
     assert_eq!(job["job"]["captured"], 1);
     // Another instance has nothing to take.
     assert_eq!(claim("ext-2")["job"], Value::Null);
@@ -564,24 +548,27 @@ fn a_import_job_runs_through_the_daemon_and_survives_an_extension_restart() {
     let finished = json!({"kind": "finished", "generation": next, "scope": "workspace-a",
         "counts": {"listed": 40, "captured": 2, "unchanged": 38, "failed": 0}});
     assert_eq!(
-        import_job_report(&host, &id, "ext-1", verified(first, "workspace-a")).status,
-        409
+        import_job_report(&host, &id, "ext-1", verified(first, "workspace-a"))
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
     );
     assert_eq!(
-        import_job_report(&host, &id, "ext-1", verified(next, "workspace-b")).status,
-        409
+        import_job_report(&host, &id, "ext-1", verified(next, "workspace-b"))
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
     );
     assert_eq!(
-        import_job_report(&host, &id, "ext-1", finished.clone()).status,
-        409
+        import_job_report(&host, &id, "ext-1", finished.clone())
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
     );
-    assert_eq!(
-        import_job_report(&host, &id, "ext-1", verified(next, "workspace-a")).status,
-        200
-    );
-    let done = import_job_report(&host, &id, "ext-1", finished);
-    assert_eq!(done.json()["job"]["status"], "finished");
-    let listed = call(&host, "rows", json!({"selection":"import_jobs"})).json();
+    import_job_report(&host, &id, "ext-1", verified(next, "workspace-a")).unwrap();
+    let done = import_job_report(&host, &id, "ext-1", finished).unwrap();
+    assert_eq!(done["job"]["status"], "finished");
+    let listed = call(&host, "rows", json!({"selection":"import_jobs"})).unwrap();
     assert_eq!(listed["reply"]["rows"][0]["id"], id.as_str());
     assert_eq!(listed["reply"]["rows"][0]["state"], "finished");
     assert_eq!(listed["reply"]["rows"][0]["listed"], 40);
@@ -619,16 +606,15 @@ fn inspection_is_pinned_to_synced_bytes_without_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let host = host_without_daemon(dir.path());
     let mut receipt =
-        store_capture(&host, &capture("files-session", "first")).json()["receipt"].clone();
-    assert_eq!(
-        store_capture(&host, &capture("files-session", "later")).status,
-        200
-    );
-    let answer = inspect(&host, &receipt);
-    assert_eq!(answer.status, 200, "{:?}", answer.json());
-    assert_eq!(answer.json()["conversation"]["messages"], 1);
+        store_capture(&host, &capture("files-session", "first")).unwrap()["receipt"].clone();
+    store_capture(&host, &capture("files-session", "later")).unwrap();
+    let answer = inspect(&host, &receipt).unwrap();
+    assert_eq!(answer["conversation"]["messages"], 1);
     receipt["start"] = json!(0);
-    assert_eq!(inspect(&host, &receipt).status, 400);
+    assert_eq!(
+        inspect(&host, &receipt).unwrap_err().kind,
+        FailureKind::BadRequest
+    );
 }
 
 /// law: capture-holds-conversation
@@ -643,19 +629,22 @@ fn a_capture_without_conversation_content_is_refused_and_not_spooled() {
         "provenance": {"captured_at": "2026-11-02T16:20:59Z", "source_url": "https://chatgpt.com/c/empty"},
         "session": {"provider": "chatgpt", "provider_session_id": "empty", "session_kind": "standard", "attachments": []}
     });
-    let a = store_capture(&host, empty.to_string().as_bytes());
-    assert_eq!(a.status, 400);
-    assert_eq!(a.json()["reason"]["name"], "capture_has_no_conversation");
+    let error = store_capture(&host, empty.to_string().as_bytes()).unwrap_err();
+    assert_eq!(error.kind, FailureKind::BadRequest);
+    assert_eq!(error.reason().unwrap().name, "capture_has_no_conversation");
     let mut empty_raw = empty.clone();
     empty_raw["raw_provider_payload"] = json!({});
     let b = store_capture(&host, empty_raw.to_string().as_bytes());
-    assert_eq!(b.json()["reason"]["name"], "capture_has_no_conversation");
+    assert_eq!(
+        b.unwrap_err().reason().unwrap().name,
+        "capture_has_no_conversation"
+    );
     assert_eq!(
         exchange(
             &host,
             json!({"version":2,"type":"spooled","provider":"chatgpt","ids":["empty"]})
         )
-        .json()["spooled"],
+        .unwrap()["spooled"],
         json!([false])
     );
 }
@@ -666,10 +655,9 @@ fn a_large_capture_is_accepted() {
     let host = host(&w);
     let bytes = capture("conv-large", &"a long conversation ".repeat(200_000));
     assert!(bytes.len() > 3 * 1024 * 1024);
-    let sent = store_capture(&host, &bytes);
-    assert_eq!(sent.status, 200, "{:?}", sent.json());
-    assert_eq!(sent.json()["new"], true);
-    assert_eq!(inspect(&host, &sent.json()["receipt"]).status, 200);
+    let sent = store_capture(&host, &bytes).unwrap();
+    assert_eq!(sent["new"], true);
+    inspect(&host, &sent["receipt"]).unwrap();
 }
 
 /// A Grok capture whose question names one file, `raw-file`.
@@ -688,7 +676,7 @@ fn grok_capture() -> Value {
 /// a capture holding `text`.
 fn grok_file_blobs(
     w: &TestDaemon,
-    host: &Arc<BrowserHost>,
+    host: &BrowserHost,
     text: &str,
 ) -> Vec<Option<polylogue_model::BlobHash>> {
     let session = polylogue_model::SessionId::parse("grok:grok-raw").unwrap();
@@ -845,11 +833,11 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
             json!({"version":2, "type":"call","operation":"internal chat claim","arguments":{"by":by},"request_id":generation}),
         )
     };
-    let first = take().json();
+    let first = take().unwrap();
     assert_eq!(first["action"]["id"], id);
     let claim = &first["grant"]["claim"];
     assert_eq!(claim["generation"], generation);
-    assert_eq!(take().json()["grant"], Value::Null);
+    assert_eq!(take().unwrap()["grant"], Value::Null);
     let binding = json!({"tab":7,"document":"doc","scope":"workspace"});
     let update = json!({"outcome":"begin_submit", "binding":binding});
     let grant_request = uuid::Uuid::now_v7().to_string();
@@ -861,11 +849,14 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
         )
     };
     assert_eq!(
-        begin().json()["grant"],
+        begin().unwrap()["grant"],
         json!({"kind":"submit","claim":claim,"binding":binding})
     );
-    assert_eq!(begin().json()["grant"], Value::Null);
-    assert_eq!(report(&host, id, claim, update.clone()).status, 409);
+    assert_eq!(begin().unwrap()["grant"], Value::Null);
+    assert_eq!(
+        report(&host, id, claim, update.clone()).unwrap_err().kind,
+        FailureKind::Conflict
+    );
     now.fetch_add(polylogue_model::chat::CHAT_CLAIM_MS + 1, Ordering::SeqCst);
     let listed = crate::test_daemon::Call::new(
         "rows",
@@ -876,12 +867,14 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
     assert_eq!(action["state"], "outcome_unknown");
     assert_eq!(action["claimed_by"], Value::Null);
     assert_eq!(
-        call(&host, "internal chat claim", json!({"by":"tab-b"})).json()["action"],
+        call(&host, "internal chat claim", json!({"by":"tab-b"})).unwrap()["action"],
         Value::Null
     );
     assert_eq!(
-        report(&host, id, claim, json!({"outcome":"renew"})).status,
-        409
+        report(&host, id, claim, json!({"outcome":"renew"}))
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
     );
     let observation = format!("{by}:{generation}");
     let envelope = json!({
@@ -893,15 +886,21 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
     });
     // The confirmation can be surrounded by ordinary observations. Only
     // this generation's original provider response authorizes the event.
-    let previous = store_capture(&host, &capture("conversation-1", "earlier")).json();
-    let receipt = &store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).json()["receipt"];
+    let previous = store_capture(&host, &capture("conversation-1", "earlier")).unwrap();
+    let receipt =
+        &store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).unwrap()["receipt"];
     assert_eq!(receipt["observation_id"], observation);
-    let later = store_capture(&host, &capture("conversation-1", "later")).json();
+    let later = store_capture(&host, &capture("conversation-1", "later")).unwrap();
     let confirmation = json!({"outcome":"submitted", "binding":binding,
         "conversation":"conversation-1", "turn":"captured-turn","capture":receipt,"evidence":{"current_node":"m"}});
     let mut stale = claim.clone();
     stale["generation"] = json!("other");
-    assert_eq!(report(&host, id, &stale, confirmation.clone()).status, 409);
+    assert_eq!(
+        report(&host, id, &stale, confirmation.clone())
+            .unwrap_err()
+            .kind,
+        FailureKind::Conflict
+    );
     let request = uuid::Uuid::now_v7().to_string();
     let confirm = |update: &Value| {
         exchange(
@@ -934,14 +933,13 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
         other["session"]["provider_session_id"] = json!(conversation);
         other["raw_provider_payload"]["conversation_id"] = json!(conversation);
         *other.pointer_mut(field).unwrap() = json!(value);
-        let stored = store_capture(&host, &serde_json::to_vec(&other).unwrap());
-        assert_eq!(stored.status, 200);
+        let stored = store_capture(&host, &serde_json::to_vec(&other).unwrap()).unwrap();
         let mut changed = confirmation.clone();
         changed["conversation"] = json!(conversation);
-        changed["capture"] = stored.json()["receipt"].clone();
+        changed["capture"] = stored["receipt"].clone();
         assert_eq!(
-            confirm(&changed).json()["error"],
-            "submission_receipt_required",
+            confirm(&changed).unwrap_err().code.as_deref(),
+            Some("submission_receipt_required"),
             "{conversation}"
         );
     }
@@ -950,8 +948,8 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
         changed["capture"] = wrong["receipt"].clone();
         changed["capture"]["observation_id"] = json!(observation);
         assert_eq!(
-            confirm(&changed).json()["error"],
-            "submission_receipt_required"
+            confirm(&changed).unwrap_err().code.as_deref(),
+            Some("submission_receipt_required")
         );
     }
     for (field, value) in [
@@ -962,30 +960,29 @@ fn expired_sending_action_accepts_only_its_holders_late_confirmation() {
         let mut changed = confirmation.clone();
         changed["capture"][field] = value;
         assert_eq!(
-            confirm(&changed).json()["error"],
-            "submission_receipt_required",
+            confirm(&changed).unwrap_err().code.as_deref(),
+            Some("submission_receipt_required"),
             "{field}"
         );
     }
-    let response = confirm(&confirmation);
-    assert_eq!(response.status, 200, "{}", response.json());
-    assert_eq!(response.json()["action"]["status"], "submitted");
-    assert_eq!(response.json()["action"]["receipt"], confirmation);
-    let retry = confirm(&confirmation).json();
+    let response = confirm(&confirmation).unwrap();
+    assert_eq!(response["action"]["status"], "submitted");
+    assert_eq!(response["action"]["receipt"], confirmation);
+    let retry = confirm(&confirmation).unwrap();
     assert_eq!(retry["action"]["receipt"], confirmation);
     assert_eq!(retry["grant"], Value::Null);
     let mut changed = confirmation;
     changed["evidence"]["current_node"] = json!("different");
-    assert_eq!(confirm(&changed).status, 409);
+    assert_eq!(confirm(&changed).unwrap_err().kind, FailureKind::Conflict);
 }
 
 #[test]
 fn malformed_captures_and_spool_symlinks_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let host = host_without_daemon(dir.path());
-    let refused = store_capture(&host, b"[1]").json();
+    let refused = store_capture(&host, b"[1]").unwrap_err();
     assert_eq!(
-        refused["reason"],
+        serde_json::to_value(refused.reason()).unwrap(),
         json!({"name":"capture_not_json","fields":{}})
     );
     let log = host.capture_log("chatgpt", "linked");
@@ -994,19 +991,22 @@ fn malformed_captures_and_spool_symlinks_are_refused() {
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&target, &log).unwrap();
     assert_eq!(
-        store_capture(&host, &capture("linked", "x")).json()["error"],
-        "io"
+        store_capture(&host, &capture("linked", "x"))
+            .unwrap_err()
+            .code
+            .as_deref(),
+        Some("io")
     );
     assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
 }
 
-fn file_exchange(host: &Arc<BrowserHost>, frames: &[Value]) -> Vec<Value> {
+fn exchange_frames(host: &BrowserHost, frames: &[Value]) -> Vec<Value> {
     let mut request = Vec::new();
     for frame in frames {
         write_frame(&mut request, frame).unwrap();
     }
     let mut response = Vec::new();
-    serve(host.clone(), &mut request.as_slice(), &mut response).unwrap();
+    serve(host, &mut request.as_slice(), &mut response).unwrap();
     let mut response = response.as_slice();
     let mut frames = Vec::new();
     while let Some(frame) = read_frame(&mut response).unwrap() {
@@ -1031,8 +1031,8 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
         .unwrap()
         .extend(capture.as_object().unwrap().clone());
     let receipt =
-        store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).json()["receipt"].clone();
-    let read = inspect(&host, &receipt).json();
+        store_capture(&host, &serde_json::to_vec(&envelope).unwrap()).unwrap()["receipt"].clone();
+    let read = inspect(&host, &receipt).unwrap();
     let slot = &read["files"][0]["slot"];
     assert_eq!(
         slot["field"],
@@ -1055,7 +1055,7 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
             .count()
     };
     for cut in 1..frames.len() {
-        let reply = file_exchange(&host, &frames[..cut]);
+        let reply = exchange_frames(&host, &frames[..cut]);
         assert_eq!(reply.last().unwrap()["answer"]["outcome"], "error");
         assert_eq!(count(), 0);
     }
@@ -1066,12 +1066,12 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
     ] {
         let mut invalid = frames.clone();
         invalid[i][key] = value;
-        let reply = file_exchange(&host, &invalid);
+        let reply = exchange_frames(&host, &invalid);
         assert_eq!(reply.last().unwrap()["answer"]["outcome"], "error");
         assert_eq!(count(), 0);
     }
-    let stored = |host: &Arc<BrowserHost>| {
-        inspect(host, &receipt).json()["files"][0]
+    let stored = |host: &BrowserHost| {
+        inspect(host, &receipt).unwrap()["files"][0]
             .get("result")
             .cloned()
     };
@@ -1084,12 +1084,12 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
         json!({"version":2,"type":"finish","offset":0,"checksum":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}),
     ];
     for new in [true, false] {
-        let reply = file_exchange(&host, &refused);
+        let reply = exchange_frames(&host, &refused);
         assert_eq!(reply.last().unwrap()["answer"]["value"]["new"], new);
         assert_eq!(count(), 1);
     }
     assert_eq!(stored(&host), Some(json!({"refusal":"gone"})));
-    let frames_out = file_exchange(&host, &frames);
+    let frames_out = exchange_frames(&host, &frames);
     assert_eq!(
         frames_out
             .iter()
@@ -1108,12 +1108,12 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
     let mut again = ack.clone();
     again["new"] = json!(false);
     assert_eq!(
-        file_exchange(&restarted, &frames).last().unwrap()["answer"]["value"],
+        exchange_frames(&restarted, &frames).last().unwrap()["answer"]["value"],
         again
     );
     frames[0]["result"]["scope"] = json!("other");
     assert_eq!(
-        file_exchange(&restarted, &frames).last().unwrap()["answer"]["outcome"],
+        exchange_frames(&restarted, &frames).last().unwrap()["answer"]["outcome"],
         "error"
     );
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
@@ -1124,4 +1124,40 @@ fn independent_raw_file_has_one_synced_receipt_across_interruption_and_lost_ack(
     std::fs::rename(&path, path.with_file_name(earlier)).unwrap();
     assert_eq!(stored(&restarted), Some(json!({"refusal":null})));
     assert_eq!(std::fs::read(&log).unwrap(), before);
+}
+
+#[test]
+fn native_spool_reply_preserves_order_and_unicode_across_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_without_daemon(dir.path());
+    let ids: Vec<_> = (0..4096).map(|i| format!("conversation-🦀-{i}")).collect();
+    let path = host.capture_log("chatgpt", &ids[2048]);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, []).unwrap();
+    let reply = exchange(
+        &host,
+        json!({"version":2,"type":"spooled","provider":"chatgpt","ids":ids}),
+    )
+    .unwrap();
+    assert_eq!(reply["ids"], json!(ids));
+    let spooled = reply["spooled"].as_array().unwrap();
+    assert_eq!(spooled.len(), ids.len());
+    for (i, held) in spooled.iter().enumerate() {
+        assert_eq!(held, &(i == 2048));
+    }
+}
+
+#[test]
+fn oversized_decoded_part_is_refused_even_when_its_base64_length_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_without_daemon(dir.path());
+    let mut payload = br#"{"version":2,"type":"status"}"#.to_vec();
+    payload.resize(65537, b' ');
+    let part =
+        json!({"version":2,"type":"part","sequence":0,"last":true,"data":B64.encode(payload)});
+    let reply = exchange_frames(&host, &[part]);
+    assert_eq!(
+        reply[0]["answer"]["error"]["reason"]["name"],
+        "native_message_invalid"
+    );
 }
