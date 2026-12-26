@@ -56,6 +56,7 @@ pub struct Interval {
 
 struct Placed {
     item: ReadItem,
+    bytes: usize,
     lower: ItemPlace,
     tokens_before: u64,
     // A resumed item can be trimmed again if signing takes more space.
@@ -568,6 +569,7 @@ impl PageBuilder {
         self.units += usize::from(first);
         self.placed.push(Placed {
             item,
+            bytes,
             lower: ItemPlace {
                 character: if self.backwards { 0 } else { place.character },
                 ..place
@@ -690,10 +692,10 @@ impl PageBuilder {
                     && keep != low
                     && let Some(preferred) = try_piece(keep)?
                 {
-                    return Ok(preferred);
+                    return self.assemble(preferred).map_err(E::from);
                 }
                 if let Some(result) = best {
-                    return Ok(result);
+                    return self.assemble(result).map_err(E::from);
                 }
                 if self.placed.is_empty() {
                     return Err(PageError::MetadataTooLarge.into());
@@ -701,7 +703,7 @@ impl PageBuilder {
                 self.more = Some(slice.lower);
             }
             if let Some(result) = self.trial(None, self.more, self.ended_by, &mut footer)? {
-                return Ok(result);
+                return self.assemble(result).map_err(E::from);
             }
             let Some(mut last) = self.placed.pop() else {
                 return Err(PageError::MetadataTooLarge.into());
@@ -715,6 +717,7 @@ impl PageBuilder {
                 && item != last.item
                 && self.cut(&last.item)?.is_none()
             {
+                last.bytes = json_size(&item).map_err(serialization)?;
                 last.item = item;
                 self.placed.push(last);
                 continue;
@@ -745,6 +748,29 @@ impl PageBuilder {
                 return Err(PageError::MetadataTooLarge.into());
             }
         }
+    }
+
+    /// The trial page holds only the proposed edge piece. Move the accepted
+    /// items into it once the signed interval fits.
+    fn assemble(
+        self,
+        (mut page, interval): (ReadPage, Interval),
+    ) -> Result<(ReadPage, Interval), PageError> {
+        let items = &mut page.document.items;
+        let edge = items.pop();
+        *items = self.placed.into_iter().map(|p| p.item).collect();
+        if self.backwards
+            && let Some(first) = interval.first
+        {
+            for item in &mut *items {
+                number_from(item, first)?;
+            }
+        }
+        items.extend(edge);
+        if self.backwards {
+            items.reverse();
+        }
+        Ok((page, interval))
     }
 
     fn trial<E: From<PageError>>(
@@ -796,28 +822,32 @@ impl PageBuilder {
             ended_by: if self.backwards { None } else { ended_by },
         };
         let mut footer = footer(&interval)?;
-        let mut items: Vec<_> = self.placed.iter().map(|p| p.item.clone()).collect();
-        if let Some((_, item)) = extra {
-            items.push(item);
+        let mut items: Vec<_> = extra.into_iter().map(|(_, item)| item).collect();
+        let shown = self.placed.len() + items.len();
+        // The compact array already has its brackets. Only its commas and
+        // the previously measured items are missing from the trial encoding.
+        let mut bytes = shown.saturating_sub(1);
+        for placed in &self.placed {
+            bytes += if self.backwards
+                && let Some(first) = first
+                && matches!(
+                    placed.item.kind,
+                    ItemKind::Fragment { .. } | ItemKind::TextPiece { .. }
+                ) {
+                let mut piece = placed.item.clone();
+                number_from(&mut piece, first)?;
+                json_size(&piece).map_err(serialization)?
+            } else {
+                placed.bytes
+            };
         }
-        if self.backwards {
-            items.reverse();
-            // A page numbers its rows from its first.
-            if let Some(first) = first {
-                for item in &mut items {
-                    if let ItemKind::Fragment { position, .. }
-                    | ItemKind::TextPiece { position, .. } = &mut item.kind
-                    {
-                        position.selection.row = first
-                            .selection
-                            .row
-                            .checked_sub(position.selection.row)
-                            .ok_or(PageError::InvalidPosition)?;
-                    }
-                }
-            }
+        if self.backwards
+            && let Some(first) = first
+            && let Some(piece) = items.first_mut()
+        {
+            number_from(piece, first)?;
         }
-        footer.shown = items.len() as u64;
+        footer.shown = shown as u64;
         footer.estimator = Some(TOKEN_ESTIMATOR.into());
         footer.ended_by = interval.ended_by;
         let page = ReadPage {
@@ -830,10 +860,23 @@ impl PageBuilder {
             },
         };
         Ok(
-            (json_size(&page).map_err(serialization)? <= self.budget.bytes.get())
+            (bytes + json_size(&page).map_err(serialization)? <= self.budget.bytes.get())
                 .then_some((page, interval)),
         )
     }
+}
+
+fn number_from(item: &mut ReadItem, first: ItemPlace) -> Result<(), PageError> {
+    if let ItemKind::Fragment { position, .. } | ItemKind::TextPiece { position, .. } =
+        &mut item.kind
+    {
+        position.selection.row = first
+            .selection
+            .row
+            .checked_sub(position.selection.row)
+            .ok_or(PageError::InvalidPosition)?;
+    }
+    Ok(())
 }
 
 fn backward_order(

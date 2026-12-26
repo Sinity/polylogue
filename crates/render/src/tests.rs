@@ -3972,6 +3972,51 @@ fn a_saved_result_link_quotes_the_opaque_key_for_the_query_reader() {
 }
 
 #[test]
+fn a_transcript_piece_fills_the_space_left_by_escaped_items_in_both_directions() {
+    for direction in [ReadDirection::After, ReadDirection::Before] {
+        let limits = PageBudget {
+            bytes: NonZeroUsize::new(4096).unwrap(),
+            ..PageBudget::default().with_tokens(ReadBudget::Unlimited)
+        };
+        let mut builder =
+            pager::PageBuilder::new(frame(), limits, direction, None, framing()).unwrap();
+        let earlier = text(&"\u{9b}\u{202e}".repeat(50));
+        for row in 0..3 {
+            builder
+                .push_entry(
+                    SelectionLocator { row, ..selection() },
+                    Some(1),
+                    vec![earlier.clone()],
+                )
+                .unwrap();
+        }
+        builder
+            .push_entry(
+                SelectionLocator {
+                    row: 3,
+                    ..selection()
+                },
+                Some(1),
+                vec![text(&"x".repeat(9000))],
+            )
+            .unwrap();
+        let (page, interval) = finish(builder);
+        assert!(interval.more.is_some());
+        assert_eq!(page.document.footer.shown, 4);
+        let mut items = page.document.items.iter();
+        let edge = if direction == ReadDirection::Before {
+            items.next()
+        } else {
+            items.next_back()
+        }
+        .unwrap();
+        assert!(matches!(edge.kind, ItemKind::TextPiece { .. }));
+        assert!(items.eq([&earlier, &earlier, &earlier]));
+        assert_eq!(crate::json_bytes(&page).unwrap().len(), limits.bytes.get());
+    }
+}
+
+#[test]
 fn the_final_signed_wire_includes_backward_row_numbers_and_control_escapes() {
     let original = text(&"λ🙂".repeat(500));
     let upper = ItemPlace {
