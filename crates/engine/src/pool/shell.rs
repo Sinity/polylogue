@@ -132,6 +132,9 @@ struct State<C> {
     closed: bool,
     /// Workers waiting for a task, the most recently idle last.
     idle: Vec<usize>,
+    /// The worker notified for the next take. Multiple releases of
+    /// writer bytes can all make the same waiting task runnable.
+    waking: Option<usize>,
 }
 
 /// A new task wakes the worker that went idle last: its allocator keeps
@@ -199,10 +202,8 @@ impl<C: Send + Sync + 'static> Drop for Counted<C> {
             return;
         }
         let mut state = locked(&self.shell.state);
-        if state.policy.release(self.bytes)
-            && let Some(worker) = state.idle.pop()
-        {
-            self.shell.wake[worker].notify_one();
+        if state.policy.release(self.bytes) {
+            self.shell.wake_next(&mut state);
         }
         drop(state);
         self.shell.room.notify_all();
@@ -257,6 +258,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
                 halted: false,
                 closed: false,
                 idle: Vec::with_capacity(workers),
+                waking: None,
             }),
             starting: Mutex::new(()),
             wake: (0..workers).map(|_| Condvar::new()).collect(),
@@ -390,11 +392,7 @@ impl<C: Send + Sync + 'static> Shell<C> {
             return self.end(task, Some(Cut::Stopped));
         }
         match state.policy.arrive(task, shape) {
-            Ok(()) => {
-                if let Some(worker) = state.idle.pop() {
-                    self.wake[worker].notify_one();
-                }
-            }
+            Ok(()) => self.wake_next(&mut state),
             Err(task) => {
                 drop(state);
                 self.end(task, Some(Cut::Stopped));
@@ -531,11 +529,8 @@ impl<C: Send + Sync + 'static> Shell<C> {
         let mut state = self.state();
         state.unanswered -= 1;
         // What it kept is committed, or gone with it.
-        if kept > 0
-            && state.policy.let_go(kept)
-            && let Some(worker) = state.idle.pop()
-        {
-            self.wake[worker].notify_one();
+        if kept > 0 && state.policy.let_go(kept) {
+            self.wake_next(&mut state);
         }
         drop(state);
         self.room.notify_all();
@@ -544,12 +539,17 @@ impl<C: Send + Sync + 'static> Shell<C> {
     /// Wakes an idle worker when a task waits that a worker would be
     /// given now.
     fn wake_for_work(&self) {
-        let mut state = self.state();
-        if !state.halted
+        self.wake_next(&mut self.state());
+    }
+
+    fn wake_next(&self, state: &mut State<C>) {
+        if state.waking.is_none()
+            && !state.halted
             && !state.closed
             && state.policy.has_work()
             && let Some(worker) = state.idle.pop()
         {
+            state.waking = Some(worker);
             self.wake[worker].notify_one();
         }
     }
@@ -591,11 +591,26 @@ fn work<C: Send + Sync + 'static>(
     abandoned: &Arc<Mutex<bool>>,
     reply: &Sender<Ended>,
 ) {
+    let mut completed = None;
+    let mut cold = true;
     loop {
         let mut held = {
             let mut state = shell.state();
-            let mut woken = false;
+            // The unbounded reply can cause another submission immediately.
+            // Keep the lock until we have taken work or joined the idle list.
+            // Ending work itself can block and stays outside the lock.
+            if let Some(answer) = completed.take()
+                && let Err(unsent) = reply.send(answer)
+            {
+                drop(state);
+                shell.answer(unsent.0);
+                state = shell.state();
+            }
+            shell.room.notify_all();
             loop {
+                if state.waking == Some(me) {
+                    state.waking = None;
+                }
                 if *locked(abandoned) {
                     state.idle.retain(|&worker| worker != me);
                     return;
@@ -611,20 +626,20 @@ fn work<C: Send + Sync + 'static>(
                     state = shell.state();
                     state.policy.returned();
                     // Return at the cold end of the idle list.
-                    woken = true;
+                    cold = true;
                     continue;
                 }
+                // A late starter must not take the task just given to
+                // a warm worker that has yet to reacquire the lock.
                 if !state.halted
                     && !state.closed
+                    && (!cold || state.waking.is_none())
                     && let Ask::Run(held) = state.policy.ask()
                 {
                     state.idle.retain(|&worker| worker != me);
                     // What this take left may be for another worker.
-                    if state.policy.has_work()
-                        && let Some(worker) = state.idle.pop()
-                    {
-                        shell.wake[worker].notify_one();
-                    }
+                    shell.wake_next(&mut state);
+                    cold = false;
                     break held;
                 }
                 if state.closed {
@@ -635,13 +650,13 @@ fn work<C: Send + Sync + 'static>(
                 // as the least recently idle, so the one that ran the last
                 // task stays first.
                 state.idle.retain(|&worker| worker != me);
-                if woken {
+                if cold {
                     state.idle.insert(0, me);
                 } else {
                     state.idle.push(me);
                 }
                 state = wait(&shell.wake[me], state);
-                woken = true;
+                cold = true;
             }
         };
         // The task's parts. What follows a part is decided under the one
@@ -720,11 +735,6 @@ fn work<C: Send + Sync + 'static>(
                 }
             }
         };
-        if let Some((task, cut, kept)) = ended_as
-            && let Err(unsent) = reply.send(ended(task, cut, kept))
-        {
-            shell.answer(unsent.0);
-        }
-        shell.room.notify_all();
+        completed = ended_as.map(|(task, cut, kept)| ended(task, cut, kept));
     }
 }

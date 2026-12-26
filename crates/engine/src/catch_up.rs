@@ -403,7 +403,15 @@ impl CatchUp {
     /// and capture goes on in between.
     fn read_listed(&mut self, workers: usize, phases: &mut Phases) {
         let ahead = workers.max(1) * READ_AHEAD_PER_WORKER;
-        if self.ready.len() >= ahead {
+        // Listed parses sort last. A flood of live inputs must not keep
+        // the walk out of the pool's longest-waiting rotation.
+        if self
+            .ready
+            .iter()
+            .rev()
+            .nth(ahead - 1)
+            .is_some_and(|place| matches!(place.rank, Rank::Parse { walked: true, .. }))
+        {
             return;
         }
         let Walk::Listed { left, stage } = &mut self.walk else {
