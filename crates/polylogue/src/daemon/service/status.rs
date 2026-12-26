@@ -1,4 +1,11 @@
 //! One typed status constructor over current archive and runtime observations.
+//!
+//! The log retains events after work ends. Thread guards describe nested
+//! work and SQL open right now, including waits with no measurable total.
+//! A progress stage can span several of those threads. Request timings
+//! follow the request across readers and survive its deadline. Loop phase
+//! sums cover repeated steps between idle points, including short steps
+//! that the live view coalesces.
 use super::Daemon;
 use crate::protocol::ProductCode as _;
 use polylogue_model::LockExt as _;
@@ -41,11 +48,6 @@ struct Snapshot {
     unpriced_read: std::time::Instant,
     /// What the index has not caught up on.
     missing: polylogue_store::Result<Vec<Missing>>,
-    /// When each pending summary not in `missing`, because its session was
-    /// still changing, becomes due (Unix ms): a reply composed later counts
-    /// those past due without a commit to read the snapshot again, so a
-    /// stuck summary worker shows.
-    summaries_due: Vec<i64>,
     /// Every stored file's state by origin.
     files: Result<polylogue_store::read::FileCounts, String>,
     /// The newest of the chains whose parse failed, with the reason its
@@ -76,18 +78,17 @@ impl Snapshot {
             }
         };
         let scope = reader.scope_token();
-        let summaries_due = reader.summaries_due();
-        let (missing, summaries_due) = match (reader.missing(&contracts, None), summaries_due) {
-            (Ok(missing), Ok(due)) => (Ok(missing), due),
-            (Err(error), _) | (_, Err(error)) => (Err(error), Vec::new()),
+        let store = reader.status().map_err(text);
+        let missing = match &store {
+            Ok(store) => reader.status_missing(&contracts, store.summaries_pending),
+            Err(_) => reader.missing(&contracts, None),
         };
         let files = reader.file_counts(&contracts).map_err(text);
         restart();
         let missing_context =
             crate::hook::missing_context(reader).map_err(|error| error.to_string());
         restart();
-        let store = reader.status().map_err(text);
-        restart();
+
         let notices = crate::notices::recent(reader, now).map_err(text);
         restart();
         let running = reader.running_candidates(now).map_err(text);
@@ -137,7 +138,6 @@ impl Snapshot {
             missing_context,
             store,
             notices,
-            summaries_due,
             running,
             quota,
             unpriced_models,
@@ -224,7 +224,7 @@ impl Default for StatusSnapshot {
 impl StatusSnapshot {
     /// Reads a new snapshot from `reader`, opened after the writer had made
     /// `commits_read` commits, and publishes it. The lock is held only for
-    /// the swap.
+    /// the in-memory publication, never during the archive read.
     pub(crate) fn refresh(
         &self,
         d: &Daemon,
@@ -234,24 +234,24 @@ impl StatusSnapshot {
         let started = std::time::Instant::now();
         let snapshot = std::sync::Arc::new(Snapshot::read(d, reader, commits_read));
         {
+            let mut latest = self.latest.locked();
+            if snapshot.scope.check().is_err() {
+                return;
+            }
+            let facts = polylogue_store::writer::facts();
             let store = snapshot.store.as_ref().ok();
             let mut progress = self.progress.locked();
             let measured = super::time_left::measure(
                 snapshot.files.as_ref().ok(),
-                store.map(|store| store.messages),
-                polylogue_store::writer::facts().messages,
-                snapshot.missing.as_ref().ok().map(|missing| {
-                    (
-                        session_details(missing),
-                        polylogue_store::writer::facts().summaries_finished,
-                    )
-                }),
+                store.and_then(|store| store.totals).map(|t| t.messages),
+                facts.messages,
+                store.map(|store| (store.summaries_pending, facts.summaries_finished)),
                 store.map(|store| (store.search_pending, store.search_pending_is_minimum)),
                 Some(&progress),
             );
             progress.record(std::time::Instant::now(), measured);
+            *latest = LatestSnapshot::Read(snapshot);
         }
-        *self.latest.locked() = LatestSnapshot::Read(snapshot);
         let ended = std::time::Instant::now();
         *self.read_end.locked() = Some((ended, ended - started));
         d.status.changed();
@@ -431,33 +431,6 @@ fn under_way<'a>(rows: &'a mut Vec<Stage>, name: &str) -> &'a mut Stage {
     &mut rows[at]
 }
 
-/// The sessions whose details `missing` counts as still being computed.
-fn session_details(missing: &[Missing]) -> u64 {
-    missing
-        .iter()
-        .find(|item| item.kind == MissingKind::SessionDetails)
-        .and_then(|item| item.count)
-        .unwrap_or(0)
-}
-
-/// `missing` with the pending summaries of `due` (Unix ms) that are due by
-/// `now` counted among the session details still being computed.
-fn with_summaries_due(mut missing: Vec<Missing>, due: &[i64], now: i64) -> Vec<Missing> {
-    let late = due.iter().filter(|at| **at <= now).count() as u64;
-    if late == 0 {
-        return missing;
-    }
-    match missing
-        .iter_mut()
-        .find(|item| item.kind == MissingKind::SessionDetails)
-    {
-        Some(item) if !item.at_least => item.count = Some(item.count.unwrap_or(0) + late),
-        Some(_) => {}
-        None => missing.push(Missing::counted(MissingKind::SessionDetails, late, false)),
-    }
-    missing
-}
-
 /// The problems status names from the file counts: files that could not be
 /// parsed, in one sentence with the path and reason of the newest, and files
 /// of an origin this version does not know. Files of a tool with no reader
@@ -547,12 +520,9 @@ fn compose(
     let (vectors, vectors_error) = split(vectors);
     let stages = shown_work(polylogue_store::activity::stages(), details);
     let mut problems = Vec::new();
-    let missing = match snapshot.map(|snapshot| (&snapshot.missing, snapshot)) {
-        Some((Ok(missing), snapshot)) => d.missing_at(
-            with_summaries_due(missing.clone(), &snapshot.summaries_due, now),
-            &loop_status,
-        ),
-        Some((Err(problem), _)) => {
+    let missing = match snapshot.map(|snapshot| &snapshot.missing) {
+        Some(Ok(missing)) => d.missing_at(missing.clone(), &loop_status),
+        Some(Err(problem)) => {
             problems.push(format!("what the index has not caught up on: {problem}"));
             Vec::new()
         }

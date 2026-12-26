@@ -36,3 +36,24 @@ fn a_handle_reports_its_children_and_the_ones_to_come() {
     child.finish();
     stage.finish();
 }
+
+#[test]
+fn status_keeps_one_failure_with_the_stages_start_and_duration() {
+    let name = "recomputing sample entries";
+    let stage = StageHandle::start(name);
+    let worker = stage.clone();
+    stage.fail("input unavailable");
+    worker.finish();
+    drop(stage);
+    let finished = stages().into_iter().find(|row| row.name == name).unwrap();
+    assert!(finished.failed && finished.ended.is_some());
+    let records = crate::log::recent(crate::log::KEPT);
+    let failures = records
+        .iter()
+        .filter(|r| r.priority == crate::log::Priority::Error && r.text.contains(name))
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 1);
+    let text = &failures[0].text;
+    assert!(text.contains("failed after") && text.contains("input unavailable"));
+    assert!(text.contains(&finished.started.unwrap().to_string()));
+}

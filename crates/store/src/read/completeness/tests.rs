@@ -594,6 +594,10 @@ fn a_table_group_being_recomputed_is_missing_until_it_is_refilled() {
             .again(crate::writer::Again::Group(group.into()))
             .unwrap();
         assert_eq!(missing(), [Missing::new(kind)]);
+        if group == "summary" {
+            let status = pool.reader().unwrap().status().unwrap();
+            assert!(status.totals.is_none() && status.last_summaries.is_none());
+        }
         while fixture.writer.recompute_step(1).unwrap().is_some() {}
         assert!(missing().is_empty(), "{group}");
     }

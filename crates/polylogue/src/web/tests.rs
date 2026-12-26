@@ -1439,3 +1439,57 @@ fn reader_address_operation_requires_a_running_web_listener() {
     server.shutdown().unwrap();
     assert_eq!(ask()["error"]["reason"], refused);
 }
+
+#[test]
+fn pending_summaries_keep_status_busy_across_socket_mcp_and_http() {
+    let r = reader();
+    let daemon = &r.w;
+    daemon.wait_for(|s| s["caught_up"] == true);
+    let d = &daemon.daemon;
+    let pause = d.writer().pause_summary_for_test();
+    std::fs::write(
+        daemon.home.join(".claude/projects/-p/second.jsonl"),
+        polylogue_testkit::claude_user("second", "second", "new session"),
+    )
+    .unwrap();
+    pause.wait().unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let socket = loop {
+        let seen = d.status.changes();
+        let reply = test_daemon::Call::new("status", serde_json::json!({})).answer(d);
+        if reply.value().unwrap()["store"]["summaries_pending"] == 1 {
+            break reply;
+        }
+        assert!(std::time::Instant::now() < until, "{reply:?}");
+        d.status.wait_past(seen, until, None);
+    };
+    let archive = polylogue_store::paths::HomePaths::of(&d.archive.root);
+    let mcp = crate::mcp::tests::structured_call_as(
+        &archive,
+        "status",
+        serde_json::Map::new(),
+        "status-pending",
+    );
+    let (code, _, body) = rt().block_on(send(
+        &r,
+        authed(get("/api/v1/status")).body(Body::empty()).unwrap(),
+    ));
+    let (_, _, page) = rt().block_on(send(&r, authed(get("/")).body(Body::empty()).unwrap()));
+    pause.release();
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        page.contains("Last summaries · messages 1 · tool calls 0"),
+        "{page}"
+    );
+    assert_eq!(socket.exit_code(), 0, "{socket:?}");
+    assert_eq!(mcp.exit_code(), 0, "{mcp:?}");
+    let http: serde_json::Value = serde_json::from_str(&body).unwrap();
+    for s in [socket.value().unwrap(), mcp.value().unwrap(), &http] {
+        assert_eq!(s["caught_up"], false);
+        assert_eq!(s["headline"]["state"], "working");
+        assert_eq!(s["store"]["last_summaries"]["messages"], 1);
+        assert!(s["store"].get("messages").is_none());
+        assert!(s["store"].get("tool_calls").is_none());
+    }
+    daemon.wait_for(|s| s["caught_up"] == true && s["store"]["messages"] == 2);
+}

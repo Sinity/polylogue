@@ -209,9 +209,9 @@ fn status_is_correct_after_a_writer_killed_mid_transaction() {
         (
             status.sessions,
             status.sessions_physical,
-            status.messages,
+            status.totals.unwrap().messages,
             status.documents,
-            status.tool_calls,
+            status.totals.unwrap().tool_calls,
         )
     };
     let before = status();
@@ -357,9 +357,9 @@ fn scenario_record(w: &ClaudeHome) -> ScenarioRecord {
         blobs,
         counts: (
             status.sessions,
-            status.messages,
+            status.totals.unwrap().messages,
             status.documents,
-            status.tool_calls,
+            status.totals.unwrap().tool_calls,
         ),
         files: w.read(|reader| reader.file_counts(&polylogue_engine::parser_contracts())),
     }
