@@ -2145,12 +2145,26 @@ impl<'c> Reducer<'c> {
     ) -> Result<Vec<ResolvedMessage>> {
         let conn = self.conn;
         let mut resolved = Vec::new();
+        // Selection reads every statement naming the same displayed
+        // message. Skip those later in this range, including aliases.
+        // Other ranges independently choose the same earliest owner.
+        let mut seen = vec![false; (last - first + 1) as usize];
         let mut stated = conn.prepare_cached(STATED_IN_RANGE)?;
         let mut rows = stated.query([first, last])?;
         while let Some(row) = rows.next()? {
-            let (pk, id, session) = <(i64, String, String)>::try_from(row)?;
+            let pk: i64 = row.get(0)?;
+            if seen[(pk - first) as usize] {
+                continue;
+            }
+            let id: String = row.get(1)?;
+            let session: String = row.get(2)?;
             let shown = self.shown_message(&session, &id)?;
             let selected = self.select_statements(&shown)?;
+            for existing in &selected.standing {
+                if existing.pk > pk && existing.pk <= last {
+                    seen[(existing.pk - first) as usize] = true;
+                }
+            }
             if selected.standing.iter().map(|existing| existing.pk).min() == Some(pk) {
                 resolved.push(self.resolve_selected(&shown, &selected)?);
             }
