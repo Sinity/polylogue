@@ -2186,3 +2186,236 @@ fn a_workflow_retry_names_the_attempt_it_repeats() {
         ]
     );
 }
+
+#[test]
+fn undeclared_record_type_is_drift() {
+    let bytes = jsonl(&[
+        json!({"type":"mode","mode":"normal"}),
+        json!({"type":"later-record","payload":{"note":"unread"}}),
+    ]);
+    let step = run(&main_file("s1"), &mut ParserState::default(), &bytes, 0).unwrap();
+    let drift = crate::records::tests::unexpected(&step.counts, ("unlisted_record", None, "/type"));
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].unknown_kinds, 1);
+    assert_eq!(drift[0].last_end, Some(bytes.len() as u64 - 1));
+    assert_eq!(
+        step.counts.skipped["later-record: unrecognized record type"],
+        1
+    );
+    assert_eq!(step.counts.unread_fields["later-record.payload.note"], 1);
+    assert!(step.output.messages.is_empty());
+}
+
+#[test]
+fn undeclared_attachment_subtype_is_drift() {
+    let records = [
+        json!({"type":"attachment","sessionId":"s1","attachment":{"type":"file","path":"notes"}}),
+        json!({"type":"attachment","sessionId":"s1","attachment":{"type":"new_context","details":{"a":1}}}),
+    ];
+    let step = run(
+        &main_file("s1"),
+        &mut ParserState::default(),
+        &jsonl(&records),
+        0,
+    )
+    .unwrap();
+    let drift =
+        crate::records::tests::unexpected(&step.counts, ("attachment", None, "/attachment/type"));
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].unknown_kinds, 1);
+    assert_eq!(step.counts.unexpected_fields.len(), 1);
+    assert_eq!(step.counts.used["attachment"], 2);
+    assert_eq!(step.output.events[1].event.data, records[1]);
+}
+
+#[test]
+fn empty_and_unrelated_records_do_not_create_messages_or_sessions() {
+    let parser = main_file("s1");
+    let mut state = ParserState::default();
+    let empty = run(&parser, &mut state, b"", 0).unwrap();
+    assert_eq!(empty.counts.records, 0);
+    assert!(empty.output.sessions.is_empty());
+    let bytes = jsonl(&[
+        json!({"analysis":"notes","conversation":"other"}),
+        json!({"tool_use_id":"orphan"}),
+        json!({"type":"user","id":"u","content":"Gemini prompt"}),
+        json!({"type":"progress","data":{"type":"bash_progress"}}),
+    ]);
+    let step = run(&parser, &mut state, &bytes, 0).unwrap();
+    assert_eq!(step.counts.counted(), 4);
+    assert!(step.output.messages.is_empty());
+    assert!(step.output.sessions.is_empty());
+}
+
+#[test]
+fn a_long_checkpoint_prefix_does_not_hide_the_first_prompt() {
+    let checkpoint = json!({"type":"file-history-snapshot","sessionId":"s1","snapshot":{"trackedFileBackups":{}}});
+    let prefix = jsonl(&vec![checkpoint; 32]);
+    let parser = main_file("s1");
+    let mut state = ParserState::default();
+    let step = run(&parser, &mut state, &prefix, 0).unwrap();
+    assert!(step.output.messages.is_empty());
+    assert_eq!(step.output.events.len(), 32);
+    let next = jsonl(&[
+        json!({"type":"user","uuid":"u","sessionId":"s1","message":{"role":"user","content":"begin"}}),
+    ]);
+    let step = run(&parser, &mut state, &next, prefix.len() as u64).unwrap();
+    assert_eq!(step.output.messages.len(), 1);
+    assert_eq!(step.output.messages[0].message.text(), "begin");
+    assert_eq!(step.output.messages[0].offset, prefix.len() as u64);
+}
+
+#[test]
+fn a_malformed_line_does_not_change_the_next_records_bytes() {
+    for line in [
+        b"{\"type\":\"user\",\"uuid\":\"\xff\"}\n".as_slice(),
+        b"{\"type\":\"user\",\"costUSD\":NaN}\n",
+    ] {
+        let mut bytes = line.to_vec();
+        bytes.extend(jsonl(&[json!({"type":"user","uuid":"u","sessionId":"s1","message":{"role":"user","content":"a\u{2028}b\u{2029}c\u{85}d"}})]));
+        let step = run(&main_file("s1"), &mut ParserState::default(), &bytes, 0).unwrap();
+        assert_eq!(step.counts.records, 2);
+        assert_eq!(step.counts.unreadable.values().sum::<u64>(), 1);
+        assert_eq!(step.output.messages.len(), 1);
+        let row = &step.output.messages[0];
+        assert_eq!(
+            (row.offset, row.end),
+            (line.len() as u64, bytes.len() as u64 - 1)
+        );
+        assert_eq!(row.message.text(), "a\u{2028}b\u{2029}c\u{85}d");
+    }
+}
+
+#[test]
+fn competing_fork_claims_keep_both_parents_for_lineage_resolution() {
+    let bytes = jsonl(&[
+        json!({"type":"user","uuid":"a","sessionId":"child","forkedFrom":{"sessionId":"left","messageUuid":"l"},"message":{"role":"user","content":"first"}}),
+        json!({"type":"user","uuid":"b","sessionId":"child","forkedFrom":{"sessionId":"right","messageUuid":"r"},"message":{"role":"user","content":"second"}}),
+    ]);
+    let out = run(&main_file("child"), &mut ParserState::default(), &bytes, 0)
+        .unwrap()
+        .output;
+    let claims: Vec<_> = out
+        .links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Fork)
+        .map(|l| (l.parent.native().as_str(), l.child.native().as_str()))
+        .collect();
+    assert_eq!(claims, [("left", "child"), ("right", "child")]);
+}
+
+#[test]
+fn an_older_summary_envelope_and_microcompaction_are_different_boundaries() {
+    let bytes = jsonl(&[
+        json!({"type":"summary","uuid":"s","sessionId":"s1","message":{"role":"user","content":"Earlier work."}}),
+        json!({"type":"system","subtype":"microcompact_boundary","sessionId":"s1","microcompactMetadata":{"tokensSaved":12}}),
+    ]);
+    let step = run(&main_file("s1"), &mut ParserState::default(), &bytes, 0).unwrap();
+    assert_eq!(step.output.messages.len(), 1);
+    let summary = &step.output.messages[0].message;
+    assert_eq!(summary.text(), "Earlier work.");
+    assert_eq!(summary.prompt_kind, Some(PromptKind::CompactionSummary));
+    assert_eq!(step.output.events.len(), 2);
+    assert_eq!(step.output.events[0].event.kind, "compaction");
+    assert_eq!(step.output.events[0].event.data["summary"], "claude-code:s");
+    assert_eq!(step.output.events[1].event.kind, "microcompaction");
+    assert_eq!(step.output.events[1].event.data["tokens_saved"], 12);
+    assert!(
+        step.counts
+            .unexpected_fields
+            .iter()
+            .all(|field| field.unknown_kinds == 0)
+    );
+}
+
+#[test]
+fn a_fork_reference_before_any_session_id_states_the_exact_parent_prefix() {
+    let sub = ClaudeCode {
+        file: File::Subagent {
+            stem: "agent-x".into(),
+        },
+    };
+    let bytes = jsonl(&[
+        json!({"type":"fork-context-ref","agentId":"x","parentSessionId":"p",
+               "parentLastUuid":"cut","contextLength":477}),
+        json!({"type":"user","uuid":"u","sessionId":"p","agentId":"x","isSidechain":true,
+               "message":{"role":"user","content":"Find the callers."}}),
+    ]);
+    let out = run(&sub, &mut ParserState::default(), &bytes, 0)
+        .unwrap()
+        .output;
+    let [link] = out.links.as_slice() else {
+        panic!("expected one spawn")
+    };
+    assert_eq!(link.kind, LinkKind::Spawn);
+    assert_eq!(link.parent.native().as_str(), "p");
+    assert_eq!(link.child.native().as_str(), "agent-x");
+    assert_eq!(link.branch_point, message_id("cut"));
+    assert!(link.copies_prefix);
+    assert_eq!(out.messages.len(), 1);
+    assert_eq!(out.messages[0].message.session, link.child);
+}
+
+#[test]
+fn interleaved_results_keep_both_calls_on_one_response() {
+    let call = |uuid: &str, id: &str| {
+        assistant(
+            uuid,
+            "one",
+            json!({"type":"tool_use","id":id,"name":"Read","input":{"file_path":id}}),
+        )
+    };
+    let result = |uuid: &str, parent: &str, id: &str| {
+        json!({
+            "type":"user","uuid":uuid,"parentUuid":parent,"sessionId":"s1",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":id,"content":"ok"}]}
+        })
+    };
+    let bytes = jsonl(&[
+        call("a1", "left"),
+        result("u1", "a1", "left"),
+        call("a2", "right"),
+        result("u2", "a2", "right"),
+    ]);
+    let step = run(&main_file("s1"), &mut ParserState::default(), &bytes, 0).unwrap();
+    assert!(step.output.links.is_empty());
+    let rows = final_messages(&[step]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].id.native().as_str(), "a1");
+    assert_eq!(rows[0].blocks.len(), 2);
+    for ((block, reply), id) in rows[0].blocks.iter().zip(&rows[1..]).zip(["left", "right"]) {
+        assert!(matches!(block, Block::ToolCall { call_id: Some(key), .. } if key == id));
+        assert_eq!(reply.parent.as_ref(), Some(&rows[0].id));
+        assert!(
+            matches!(reply.blocks.as_slice(), [Block::ToolResult { call_id: Some(key), .. }] if key == id)
+        );
+    }
+}
+
+#[test]
+fn zero_usage_is_distinct_from_missing_and_invalid_counters() {
+    let measured = usage_of(json!({"input_tokens":0,"cache_read_input_tokens":0,
+        "cache_creation_input_tokens":0,"output_tokens":0,"thinking_tokens":0}));
+    assert_eq!(
+        [
+            measured.input,
+            measured.cached_input,
+            measured.cache_write,
+            measured.output,
+            measured.reasoning
+        ],
+        [Some(0); 5]
+    );
+    let other = usage_of(json!({"input_tokens":-1,"cache_read_input_tokens":null,
+        "output_tokens":3.5,"thinking_tokens":"unknown"}));
+    assert_eq!(
+        [
+            other.input,
+            other.cached_input,
+            other.cache_write,
+            other.output,
+            other.reasoning
+        ],
+        [None; 5]
+    );
+}

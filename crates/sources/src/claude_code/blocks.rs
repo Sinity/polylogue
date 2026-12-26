@@ -157,7 +157,7 @@ fn block(record: &Json, item: &Json, sole_result: bool, blobs: &mut Vec<Extracte
             Block::ToolCall {
                 written_text: written_text(tool.as_deref().unwrap_or(""), &input),
                 run_by_script: false,
-                call_id: item.str("id").map(str::to_owned),
+                call_id: item.text("id").map(str::to_owned),
                 action: action(tool.as_deref().unwrap_or("")),
                 tool,
                 command: input.str("command").map(str::to_owned),
@@ -249,7 +249,7 @@ fn tool_result(
         reported_duration_ms: meta
             .and_then(|m| m.get("durationMs").or_else(|| m.get("duration_ms")))
             .and_then(Json::as_u64),
-        call_id: item.str("tool_use_id").map(str::to_owned),
+        call_id: item.text("tool_use_id").map(str::to_owned),
         outcome: outcome(record, item, meta, output.as_deref()),
         output,
         data: match item.get("content") {
@@ -297,7 +297,7 @@ pub(crate) fn started_agents(record: &Json, content: &Json) -> Vec<(String, Opti
 /// unkeyed result belongs to a block only when the record has one result.
 fn result_metadata<'a>(record: &'a Json, item: &Json, sole: bool) -> Option<&'a Json> {
     let result = record.get("toolUseResult")?;
-    let id = item.str("tool_use_id");
+    let id = item.text("tool_use_id");
     let matches = |value: &&Json| {
         id.is_some_and(|id| {
             ["tool_use_id", "toolUseId", "call_id", "id"]

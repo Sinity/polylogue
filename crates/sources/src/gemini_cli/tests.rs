@@ -1,5 +1,5 @@
 use super::*;
-use polylogue_model::ToolOutcome;
+use polylogue_model::{ToolOutcome, WrittenBy};
 use serde_json::json;
 
 /// The rule as a file found at a location meets it: its first bytes alone.
@@ -286,6 +286,7 @@ fn a_subagent_chat_is_its_own_session_spawned_by_its_parent() {
     let main = read(&doc("main", "m1"));
     assert_eq!(main.sessions[0].id.to_string(), "gemini-cli:s1");
     assert!(main.links.is_empty());
+    assert_eq!(WrittenBy::of(&main.messages[0].message), WrittenBy::Human);
     let sub = read(&doc("subagent", "x1"));
     assert_eq!(sub.sessions[0].id.to_string(), "gemini-cli:s1/x1");
     assert_eq!(sub.sessions[0].kind, SessionKind::Subagent);
@@ -294,6 +295,7 @@ fn a_subagent_chat_is_its_own_session_spawned_by_its_parent() {
             .iter()
             .all(|row| row.message.session == sub.sessions[0].id)
     );
+    assert_eq!(WrittenBy::of(&sub.messages[0].message), WrittenBy::Model);
     assert_eq!(sub.links.len(), 1);
     assert_eq!(sub.links[0].kind, polylogue_model::LinkKind::Spawn);
     assert_eq!(sub.links[0].parent, main.sessions[0].id);
@@ -309,6 +311,10 @@ fn a_subagent_chat_is_its_own_session_spawned_by_its_parent() {
     let path = Path::new(".gemini/tmp/project/chats/s1/agent.jsonl");
     let step = crate::export::fixture::parse(&mut open(path).unwrap(), jsonl.as_bytes()).unwrap();
     assert_eq!(step.output.sessions[0].id.to_string(), "gemini-cli:s1/y1");
+    assert_eq!(
+        WrittenBy::of(&step.output.messages[0].message),
+        WrittenBy::Model
+    );
     assert_eq!(step.output.links[0].parent.to_string(), "gemini-cli:s1");
 }
 
@@ -360,4 +366,22 @@ fn an_unresolved_rewind_or_invalid_checkpoint_keeps_the_readable_history() {
     assert_eq!(step.counts.skipped.values().sum::<u64>(), 0);
     // The malformed line, the unresolved rewind and the invalid messages value.
     assert_eq!(step.counts.unreadable.values().sum::<u64>(), 3);
+}
+
+#[test]
+fn a_checkpoint_can_hold_the_only_copy_of_the_typed_prompt() {
+    let bytes = concat!(
+        r#"{"sessionId":"s","projectHash":"p"}"#,"\n",
+        r#"{"$set":{"messages":[{"type":"user","id":"u","displayContent":"Read @draft"},{"type":"gemini","id":"a","displayContent":"UI placeholder","tokens":{"input":10,"cached":0}}]}}"#,"\n",
+    ).as_bytes();
+    let mut parser = open(Path::new(".gemini/tmp/p/chats/session-test.jsonl")).unwrap();
+    let step = crate::export::fixture::parse(&mut parser, bytes).unwrap();
+    let rows = &step.output.messages;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].message.text(), "Read @draft");
+    assert!(rows[1].message.blocks.is_empty());
+    assert_eq!(rows[1].message.usage.input, Some(10));
+    let raw: Json =
+        serde_json::from_slice(&bytes[rows[0].offset as usize..rows[0].end as usize]).unwrap();
+    assert_eq!(raw["displayContent"], "Read @draft");
 }

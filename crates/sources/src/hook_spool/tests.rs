@@ -379,3 +379,26 @@ fn archived_hook_layouts_read_stated_time_provider_and_source_range() {
     assert_eq!(step.counts.unreadable["Stop: no provider"], 1);
     assert!(step.output.events.is_empty());
 }
+
+#[test]
+fn both_prompt_payload_spellings_preserve_the_same_session_and_paste_evidence() {
+    let prompt = "Check [Pasted text #1]";
+    for payload in [
+        json!({"sessionId":"s","promptId":"p","hookEventName":"UserPromptSubmit","prompt":prompt}),
+        json!({"session_id":"s","prompt_id":"p","hook_event_name":"UserPromptSubmit","prompt":prompt}),
+    ] {
+        let input =
+            lines(&[json!({"event":"UserPromptSubmit","provider":"codex","payload":payload})]);
+        let step = run(&HookSpool::default(), &mut NoState::default(), &input, 0).unwrap();
+        assert!(step.output.sessions.is_empty() && step.output.messages.is_empty());
+        let [row] = step.output.events.as_slice() else {
+            panic!("expected one prompt event")
+        };
+        assert_eq!(row.event.kind, "hook_user_prompt_submit");
+        assert_eq!(row.event.session.as_ref().unwrap().to_string(), "codex:s");
+        assert_eq!(row.event.range, Some((0, input.len() as u64 - 1)));
+        for (name, value) in payload.as_object().unwrap() {
+            assert_eq!(&row.event.data[name], value);
+        }
+    }
+}

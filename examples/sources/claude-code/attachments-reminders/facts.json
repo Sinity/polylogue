@@ -1,0 +1,11 @@
+{
+  "sessions": [{"id":"claude-code:s1","kind":"main","messages":[]}],
+  "events": [
+    {"session":"claude-code:s1","kind":"attachment","at":null},
+    {"session":"claude-code:s1","kind":"attachment","at":null},
+    {"session":"claude-code:s1","kind":"attachment","at":null},
+    {"session":"claude-code:s1","kind":"attachment","at":null}
+  ],
+  "unknown_kinds": 0,
+  "counts": {"records":4,"used":{"attachment":4},"skipped":{},"unreadable":{}}
+}

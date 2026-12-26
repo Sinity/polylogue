@@ -426,3 +426,32 @@ fn a_response_copied_into_a_fork_keeps_its_identity() {
         .collect();
     assert_eq!(owners, [PARENT, THREAD]);
 }
+
+#[test]
+fn untimed_usage_counts_once_across_input_cuts() {
+    let mut trace = [
+        meta(json!({})),
+        count(2, counters(10, 2), counters(10, 2)),
+        count(3, counters(10, 2), counters(10, 2)),
+        count(4, counters(30, 5), counters(20, 3)),
+    ];
+    for record in &mut trace[1..] {
+        record.as_object_mut().unwrap().remove("timestamp");
+    }
+    for records in [1, 2, 4] {
+        let mut state = ParserState::default();
+        let mut offset = 0;
+        let mut input = 0;
+        let mut output = 0;
+        for chunk in trace.chunks(records) {
+            let step = run(&rollout(), &mut state, &jsonl(chunk), offset).unwrap();
+            offset += step.consumed;
+            for report in reports(&step) {
+                assert_eq!(report.measured_at, None);
+                input += report.usage.input.unwrap_or_default();
+                output += report.usage.output.unwrap_or_default();
+            }
+        }
+        assert_eq!((input, output), (30, 5));
+    }
+}
