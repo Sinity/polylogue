@@ -499,3 +499,13 @@ fn capture_facts_taken_in_steps_in_either_direction_equal_one_pass() {
     let oldest_first: Vec<(u64, u64)> = (1..=through).map(|k| (k - 1, k)).collect();
     assert_eq!(taken(&mut conn, &oldest_first), once);
 }
+
+#[test]
+fn rebuilding_work_indexes_keeps_summaries_without_queueing_a_refill() {
+    let fresh = filled();
+    let expected = rows(&fresh, &["summary"]);
+    assert!(!expected.is_empty());
+    let reopened = reopen_with_changed_rule(fresh, "work_indexes");
+    assert_eq!(rows(&reopened, &["summary"]), expected);
+    assert!(reopened.writer.recompute_step(1).unwrap().is_none());
+}

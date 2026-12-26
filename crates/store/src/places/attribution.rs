@@ -420,8 +420,7 @@ impl Population {
         // when later calls name thousands of other places.
         let directories = if matches!(self, Self::Worked) {
             let fallback = "(NOT EXISTS (SELECT 1 FROM session_place p WHERE p.session_pk = s.pk AND p.calls > 0)
-                     OR (SELECT w.basis FROM work_span w WHERE w.session_pk = s.pk
-                         ORDER BY w.from_order LIMIT 1) = 'start')";
+                     OR EXISTS (SELECT 1 FROM work_span w WHERE w.session_pk = s.pk AND w.basis = 'start'))";
             if !ranged {
                 // session_directory indexes the entries of cwd_json. With
                 // no path constraint, read the first entry in session order.

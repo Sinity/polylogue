@@ -171,7 +171,7 @@ fn a_changed_rule_recreates_that_group_and_its_dependents_only() {
     .unwrap();
     assert_eq!(
         check_groups(&conn).unwrap(),
-        GroupCheck::Recompute(vec!["summary"])
+        GroupCheck::Recompute(vec!["summary", "work_indexes"])
     );
     let kept: i64 = conn
         .query_row("SELECT count(*) FROM input_key", [], |r| r.get(0))

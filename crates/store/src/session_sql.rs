@@ -294,8 +294,15 @@ pub fn current(s: &str, name: &str) -> String {
 }
 
 pub fn span(s: &str, column: &str) -> String {
+    // A rowid seek otherwise wins even when the comparison needs only
+    // wall time for the entire repository population.
+    let index = if column == "wall_ms" {
+        " INDEXED BY session_wall"
+    } else {
+        ""
+    };
     format!(
-        "(SELECT ss.{column} FROM session_timing ss WHERE ss.session_pk={s}.pk AND {})",
+        "(SELECT ss.{column} FROM session_timing ss{index} WHERE ss.session_pk={s}.pk AND {})",
         current(s, "session_span")
     )
 }
