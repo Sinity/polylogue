@@ -7,6 +7,29 @@ fn owned(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn only_known_unrelated_changes_skip_nix_and_extension_checks() {
+    let mut files = owned(&[
+        "crates/store/src/lib.rs",
+        "xtask/src/main.rs",
+        "docs/index.md",
+    ]);
+    assert!(!needs_nix_and_extension(&files));
+    assert!(needs_nix_and_extension(&[]));
+    for input in [
+        "flake.lock",
+        "crates/store/src/schema/snapshots/44/numbers.json",
+        "extension/src/providers.js",
+        "docs/example.nix",
+        "Cargo.toml",
+        "new-input",
+    ] {
+        files.push(input.into());
+        assert!(needs_nix_and_extension(&files), "{input}");
+        files.pop();
+    }
+}
+
+#[test]
 fn the_workspace_hack_is_skipped_while_linked() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
