@@ -677,6 +677,19 @@ describe("the background worker's own messages", () => {
     expect(await extension.popup(null)).toMatchObject({ importJob: [], importError: "the index is being built", approvals: [], approvalsError: null });
   });
 
+  it("distinguishes an unreadable job or approval list from an empty one", async () => {
+    const { extension } = worker({ rows: () => ({ json: { reply: {} } }) });
+    expect(await extension.popup(null)).toMatchObject({
+      importError: "Polylogue returned no list.", approvalsError: "Polylogue returned no list.",
+      actionsError: "Polylogue returned no list.",
+    });
+  });
+
+  it("keeps the reason when the daemon refuses both jobs and approvals", async () => {
+    const { extension } = worker({ rows: () => ({ status: 503, json: { error: "busy", message: "Index opening" } }) });
+    expect(await extension.popup(null)).toMatchObject({ importError: "Index opening", approvalsError: "Index opening" });
+  });
+
   it("shows on each tab's badge what is wrong with its conversation, and nothing while all is well", async () => {
     let messages = 2;
     const { chrome, extension } = worker({
@@ -753,7 +766,7 @@ it.each(["this", "an earlier"])("asks only for the files the host holds no resul
   expect(await second.outbox.pending()).toEqual([]);
 });
 
-it("asks again only for refused files when an import finds a finished capture's files missing", async () => {
+it.each(["import_job", "sweep"])("asks again only for refused files on %s", async (reason) => {
   const host = storingHost([{ id: "body", message: "m1" }, { id: "refused", message: "m1" }]);
   const page = chatgptPage();
   let available = false;
@@ -765,6 +778,7 @@ it("asks again only for refused files when an import finds a finished capture's 
         ? { status: 200, info: { scope: "account" }, body: new Blob(["body"]) } : { status: 404, error: "expired" };
     }
     const reply = await page.answer(request);
+    if (request.type === "page") Object.assign(reply, { shown: "same", proof: HELLO_PROOF });
     return { ...reply, info: { ...reply.info, scope: "account" } };
   };
   const { inspect } = host.operations;
@@ -772,10 +786,18 @@ it("asks again only for refused files when an import finds a finished capture's 
   host.operations["internal conversations"] = () => ({ json: { conversations: [{ id: "c1", messages: 1, files_missing: true }] } });
   const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
   const { capturer } = start(chrome, { indexedDB: new IDBFactory() });
-  const capture = async () => (await capturer.capture(1, "chatgpt", { id: "c1", reason: "import_job" })).files;
-  expect(await capture()).toEqual({ stored: true, failed: true });
+  const capture = async () => {
+    const result = await capturer.capture(1, "chatgpt", reason === "sweep" ? { reason } : { id: "c1", reason });
+    await capturer.downloads();
+    return result;
+  };
+  const first = await capture();
+  expect(first.outcome).toBe("stored");
+  if (reason === "import_job") expect(await first.files).toEqual({ stored: true, failed: true });
   available = true;
-  expect(await capture()).toEqual({ stored: true, failed: false });
+  const next = await capture();
+  expect(next.outcome).toBe("unchanged");
+  expect(await next.files).toEqual({ stored: true, failed: false });
   expect(asked).toEqual(["body", "refused", "refused"]);
 });
 
@@ -1023,4 +1045,42 @@ it("keeps the queued original if an accepted observation ID conflicts", async ()
   await expect(outbox.accept(await outbox.oldest(), { input: "conflict" })).rejects.toMatchObject({ name: "ConstraintError" });
   expect(new TextDecoder().decode((await outbox.oldest()).bytes)).toBe("second");
   expect(await outbox.pending()).toMatchObject([{ receipt: { input: "original" } }]);
+});
+
+it("records a temporary transition even with identical turns, and a delayed saved result cannot restore a link", async () => {
+  const host = storingHost();
+  const page = chatgptPage();
+  let temporary = false;
+  const answer = async (request) => {
+    const reply = await page.answer(request);
+    return { ...reply, info: { ...reply.info, temporary }, shown: "same", proof: HELLO_PROOF };
+  };
+  const chrome = fakeChrome({ operations: host.operations, pages: { 1: answer }, tabs: [{ id: 1, url: "https://chatgpt.com/c/c1" }] });
+  const extension = start(chrome, { indexedDB: new IDBFactory() });
+  await extension.captureTab(1, "changed");
+  await extension.capturer.downloads();
+  temporary = true;
+  expect((await extension.popup(1)).recent[0].temporary).toBe(true);
+  await extension.captureTab(1, "sweep");
+  await extension.capturer.downloads();
+  expect(host.stored.map((body) => JSON.parse(body).session.session_kind)).toEqual(["standard", "temporary"]);
+  temporary = false;
+  await extension.captureTab(1, "asked", true);
+  expect((await extension.popup(null)).recent[0]).toMatchObject({ title: "Synthetic", temporary: true });
+});
+
+it("keeps other recent captures readable when one provider lookup fails", async () => {
+  const host = storingHost();
+  host.operations["internal conversations"] = ({ provider }) => provider === "grok"
+    ? { status: 503, json: { error: "busy", message: "Lookup unavailable" } }
+    : { json: { conversations: [{ id: "c1", session: "chatgpt:c1", messages: 3 }] } };
+  const chrome = fakeChrome({ operations: host.operations });
+  const stored = (provider, at) => ({ at, outcome: "stored", temporary: false, stored: { provider, conversation: "c1", at } });
+  await chrome.storage.session.set({ results: {
+    "grok:c1": stored("grok", "2026-01-02T00:00:00Z"),
+    "chatgpt:c1": stored("chatgpt", "2026-01-01T00:00:00Z"),
+  } });
+  const { recent } = await start(chrome, { indexedDB: new IDBFactory() }).popup(null);
+  expect(recent[0]).toMatchObject({ provider: "grok", error: "Lookup unavailable" });
+  expect(recent[1]).toMatchObject({ session: "chatgpt:c1", messages: 3, state: "archived" });
 });

@@ -94,7 +94,8 @@
     const said = words.conversation(page);
     setDot("page-dot", said.tone);
     $("page-state").textContent = said.label;
-    $("page-detail").textContent = said.detail;
+    $("page-heading").textContent = page?.title || "This page";
+    $("page-detail").textContent = [page?.session && `session:${page.session}`, said.detail].filter(Boolean).join(" · ");
     // A failed request leaves Capture available, so the operator can retry.
     $("capture").disabled = page?.capturing || (!page?.conversation && !page?.error);
     $("reader").disabled = !globalThis.polylogueCaptureState.inArchive(said.state);
@@ -134,7 +135,9 @@
         button.textContent = label;
         if (value === "allow") button.className = "primary";
         onClick(button, status, async () => {
-          await ask({ type: "polylogue.answer", id: action.id, value });
+          const answer = await ask({ type: "polylogue.answer", id: action.id, value });
+          $("decision").hidden = false;
+          $("decision").textContent = `${words.providerName(action.provider)}: ${answer.action?.status || (value === "allow" ? "Allowed" : "Denied")}.`;
           await refresh();
         });
         buttons.append(button);
@@ -142,6 +145,75 @@
       li.append(buttons, status);
       return li;
     }));
+  }
+
+  function showRecent(rows) {
+    const entries = rows.map((row) => ({ row, ago: words.ago(row.at), said: words.conversation(row) }));
+    draw("recent", entries, null, () => entries.map(({ row, ago, said }) => {
+      const site = globalThis.polylogueProviders[row.provider];
+      const li = item(row.title || row.conversation, `${site.label} · ${ago} · ${said.label}`);
+      if (row.error || ["failed", "refused"].includes(row.last?.outcome)) {
+        const failure = statusLine();
+        failure.textContent = said.detail;
+        li.append(failure);
+      }
+      const title = li.firstChild;
+      if (row.temporary === false && /^[A-Za-z0-9_-]+$/.test(row.conversation)) {
+        const link = document.createElement("a");
+        link.href = new URL(`/${site.path}/${encodeURIComponent(row.conversation)}`, site.home).href;
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        link.textContent = title.textContent;
+        title.replaceChildren(link);
+      } else if (row.temporary) {
+        title.append(" (temporary)");
+      }
+      if (row.session && globalThis.polylogueCaptureState.inArchive(said.state)) {
+        const info = document.createElement("div");
+        info.append(...li.childNodes);
+        const button = document.createElement("button");
+        button.textContent = "Open in Polylogue";
+        const status = statusLine();
+        onClick(button, status, () => ask({ type: "polylogue.reader", session: row.session }));
+        info.append(status);
+        li.className = "row";
+        li.append(info, button);
+      }
+      return li;
+    }));
+  }
+
+  function showProviders(state) {
+    const rows = state.providers.map(({ provider, last, deferred, job }) => {
+      const name = words.providerName(provider);
+      const retry = `Run polylogue import ${provider} to try again.`;
+      let guidance;
+      if (deferred) guidance = "Provider requests paused. Polylogue will retry automatically.";
+      else if (last?.outcome === "refused") guidance = "Export the refused capture below.";
+      else if (last?.outcome === "failed") guidance = `${last.text}. Open the conversation and choose Capture now.`;
+      else if (["paused", "failed", "incomplete"].includes(job?.state)) {
+        guidance = job.detail?.includes(`polylogue import ${provider}`) ? job.detail : [job.detail, retry].filter(Boolean).join(" ");
+      } else if (state.importError) guidance = "Import status unavailable. See Provider imports.";
+      else if (state.status.daemon !== "running") guidance = "Check the Polylogue connection below.";
+      else if (job && !["finished", "cancelled"].includes(job.state)) return [name, `Import ${job.state}. See progress below.`];
+      else if (last?.outcome === "waiting") guidance = "Waiting for storage. Check the connection below.";
+      else if (last) return [name, `Last check: ${last.text}.`];
+      else return [name, `${job ? `Import ${job.state}.` : "No page checked yet."} Open a conversation to capture it.`];
+      return [name, guidance, true];
+    });
+    draw("providers", rows, null, () => rows.map(([name, detail, attention]) => {
+      const li = item(name, detail);
+      if (attention) li.firstChild.className = "warn";
+      return li;
+    }));
+  }
+
+  function showActions(actions, error) {
+    const labels = { claimed: "Preparing", queued: "Queued", drafted: "Drafted", outcome_unknown: "Submission uncertain" };
+    draw("actions", actions, error, () => actions.map((action) => item(
+      `${words.providerName(action.provider)} · ${labels[action.state] || action.state}`,
+      action.conversation || "New conversation", action.detail || "",
+    )));
   }
 
   function showImportJobs(jobs, error) {
@@ -191,14 +263,19 @@
     let state;
     try { state = await ask({ type: "polylogue.popup", tabId }); }
     catch (error) {
+      if (turn !== asked) return;
       setDot("polylogue-dot", "bad");
       $("polylogue-state").textContent = `The extension could not answer: ${error.message}`;
       return;
     }
+    if (turn !== asked) return;
     showPolylogue(state);
     // A capture asked for meanwhile has the newer word about the page.
-    if (turn === asked && !capturing) showPage(state.page);
+    if (!capturing) showPage(state.page);
     showApprovals(state.approvals, state.approvalsError);
+    showRecent(state.recent);
+    showProviders(state);
+    showActions(state.actions, state.actionsError);
     showImportJobs(state.importJob, state.importError);
     showRefused(state.refused || []);
     showProblems(state.problems);
@@ -223,6 +300,7 @@
     // A refresh would replace the failure with the page's state.
     if (!answer?.error) await refresh();
   });
+  onClick($("home"), $("home-error"), () => ask({ type: "polylogue.reader" }));
   $("reader").addEventListener("click", async () => {
     $("page-error").textContent = "";
     await ask({ type: "polylogue.reader", session: page?.session })

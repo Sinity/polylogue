@@ -534,3 +534,10 @@ it("renews the claim when little of it remains even without new progress", async
   expect(renewals).toHaveLength(run.checks.length + 1);
   expect(run.reports.at(-1).kind).toBe("finished");
 });
+
+it("reports a thrown list error on the import job", async () => {
+  const job = { id: "listing", provider: "chatgpt", claimed_by: "ext-1" };
+  const { importJob, reports } = setup({ job, held: {}, listing: () => { throw new Error("unreadable list"); } });
+  await importJob.step();
+  expect(reports.at(-1)).toMatchObject({ kind: "failed", detail: expect.stringContaining("unreadable list") });
+});
