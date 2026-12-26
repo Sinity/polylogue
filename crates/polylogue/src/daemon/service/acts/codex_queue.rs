@@ -15,10 +15,11 @@ pub(super) const QUEUE_TAKEN: std::time::Duration = std::time::Duration::from_se
 
 /// Puts an accepted message in a Codex thread's queue on the shared
 /// app-server (`thread/queue/add`, with the delivery ID as the client
-/// message ID), on a connection subscribed to the thread first
+/// message ID), for a loaded thread on a connection subscribed first
 /// (`thread/resume`, which subscribes a connection to a thread's
-/// notifications). The queue's answer says only that the submission is
-/// queued, and a queued submission can still be edited or dropped, so it
+/// notifications). A standalone Codex process is verified by its current
+/// main Stop hook and observed only through the rollout.
+/// A queued submission can still be edited or dropped, so it
 /// stays `unknown`, as recorded before the submission. It is `delivered`
 /// only when the app-server reports the user message item that carries this
 /// delivery's client ID (a `userMessage` item whose `clientId` is the
@@ -57,16 +58,16 @@ pub(super) fn codex_queue_send(
         .map(|()| false)
     };
     let thread = session.native().as_str();
-    let subscribed = d
+    let target = d
         .acts
         .codex_for_act()
         .and_then(|socket| CodexConnection::open_experimental(&socket))
         .and_then(|mut connection| {
-            let resumed = connection.subscribe_loaded(thread)?;
-            Ok((connection, resumed))
+            let (target, subscribed) = connection.queue_target(thread)?;
+            Ok((connection, target, subscribed))
         });
-    let (mut connection, resumed) = match subscribed {
-        Ok(subscribed) => subscribed,
+    let (mut connection, target, subscribed) = match target {
+        Ok(target) => target,
         Err(error) => {
             return not_sent(format!(
                 "Codex's app-server could not be reached or subscribed to the thread: {error}"
@@ -75,12 +76,20 @@ pub(super) fn codex_queue_send(
     };
     // The rollout's end before the submission: the item Codex completes
     // when a turn takes it lands after this.
-    let pinned = resumed
+    let pinned = target
         .pointer("/thread/path")
         .and_then(Value::as_str)
         .map(std::path::Path::new)
         .and_then(|path| transcript_offset(d, session, path));
+    if !subscribed
+        && (pinned.is_none()
+            || d.callers.current_hook(session) != crate::hook::open_calls::HookPresence::IdleCodex
+            || d.acts.is_hosted(session))
+    {
+        return not_sent("no idle standalone Codex process with an identifiable rollout".into());
+    }
     begin_inbox(d, invocation, session, delivery, pinned.as_ref())?;
+    invocation.check_parent_lifetime()?;
     let added = connection.call(
         "thread/queue/add",
         json!({
@@ -89,6 +98,17 @@ pub(super) fn codex_queue_send(
             "input": [{"type": "text", "text": pack, "text_elements": []}],
         }),
     );
+    let watch = || {
+        let Some(anchor) = pinned else { return false };
+        register(
+            d,
+            session,
+            Channel::Inbox,
+            anchor,
+            vec![delivery.to_owned()],
+        );
+        true
+    };
     let submission = match added {
         Ok(answer) => answer
             .pointer("/queuedSubmission/id")
@@ -104,20 +124,15 @@ pub(super) fn codex_queue_send(
         }
         Err(error) => {
             let detail = format!("the thread queue's answer was lost: {error}");
-            return record(DeliveryOutcome::Unknown, detail).map(|()| false);
+            record(DeliveryOutcome::Unknown, detail)?;
+            // The request may have made it through. Keep watching even
+            // when this connection cannot acknowledge the submission.
+            return Ok(watch());
         }
     };
-    // A turn may take the submission long after this reply: the rollout
-    // records it, and the transcript observer settles the delivery then.
-    let watched = pinned.is_some();
-    if let Some(anchor) = pinned {
-        register(
-            d,
-            session,
-            Channel::Inbox,
-            anchor,
-            vec![delivery.to_owned()],
-        );
+    let watched = watch();
+    if !subscribed {
+        return Ok(watched);
     }
     let taken = |message: &Value| started_user_message(message, thread, delivery);
     let mut started = connection.take_pending().iter().any(taken);

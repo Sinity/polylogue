@@ -3137,6 +3137,86 @@ fn a_record_without_a_channel_or_a_reason_is_repeated_as_unrecorded() {
     );
 }
 
+/// A standalone Codex process polls its own queue. Loading a second copy
+/// would lose the process environment and give the thread two owners.
+#[test]
+fn an_idle_standalone_codex_takes_its_queue_without_a_resume() {
+    use crate::live_events::fake_codex::FakeCodex;
+    use std::io::Write as _;
+    let d = test_daemon::start_with_clock("standalone queue", at("2026-03-01T10:05:00Z"));
+    let id = crate::live_events::live_identity(std::process::id()).unwrap();
+    let spool = &d.daemon.acts.spool;
+    std::fs::create_dir_all(spool).unwrap();
+    let hooks = spool.join(format!("{}-{}-{}.ndjson", id.boot, id.pid, id.start));
+    let event = |name: &str| {
+        let row = json!({"provider":"codex","event":name,"session_id":"solo",
+            "payload":{"session_id":"solo"},"harness_pid":id.pid,"harness_start":id.start});
+        writeln!(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&hooks)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    };
+    let path = d.home.join("rollout-test-solo.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let socket = d.daemon.acts.codex();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let _server = FakeCodex::start(&socket, Vec::new(), move |request| match request["method"]
+        .as_str()
+        .unwrap()
+    {
+        "thread/read" => {
+            json!({"thread":{"id":"solo","path":path,"status":{"type":"notLoaded"}}})
+        }
+        "thread/resume" => panic!("must not load a standalone thread"),
+        "thread/queue/add" => {
+            let params = &request["params"];
+            let client = &params["clientUserMessageId"];
+            tx.send((params["threadId"].clone(), client.clone()))
+                .unwrap();
+            let row = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":"solo",
+                    "item":{"type":"UserMessage","client_id":client}}});
+            writeln!(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap(),
+                "{row}"
+            )
+            .unwrap();
+            json!({"queuedSubmission":{"id":"submission"}})
+        }
+        _ => json!({}),
+    });
+    event("Stop");
+    let refused = sent_row(send_text(
+        &d,
+        &invocation(&d).with_wake(Wake::Refused("remote caller".into())),
+        "remote",
+        "codex:solo",
+        "hello",
+        false,
+    ));
+    assert_eq!(refused["outcome"], "not_sent", "{refused}");
+    for _ in 0..2 {
+        let reply = send_as(&d, "wake", "codex:solo", "hello").unwrap();
+        assert_eq!(
+            reply["deliveries"][0]["outcome"], "in_conversation",
+            "{reply}"
+        );
+    }
+    assert_eq!(rx.try_recv().unwrap(), (json!("solo"), json!("wake-0")));
+    event("UserPromptSubmit");
+    let reply = send_as(&d, "busy", "codex:solo", "follow-up").unwrap();
+    assert_eq!(reply["deliveries"][0]["channel"], "hook", "{reply}");
+    assert!(rx.try_recv().is_err());
+}
+
 /// A message to a Codex thread goes into its queue on the shared app-server
 /// under its delivery ID, on a connection subscribed to the thread first.
 /// Queued is not delivered: the queue's answer is recorded `unknown`, and
