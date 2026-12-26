@@ -367,3 +367,38 @@ fn a_refused_input_takes_a_new_parser_version() {
     );
     every_chain_takes_the_new_version(&w.root, &["hook-spool"], || w.engine(64 << 20));
 }
+
+#[test]
+fn blank_codex_names_leave_the_previous_title_across_append_restart_and_replacement() {
+    use std::io::Write as _;
+
+    for split in [false, true] {
+        let home = ClaudeHome::new();
+        let dir = home.home.join(".codex");
+        fs::create_dir_all(&dir).unwrap();
+        let mut file = fs::File::create(dir.join("session_index.jsonl")).unwrap();
+        let name = |value: &str| serde_json::json!({"id":"thread", "thread_name":value});
+        let check = |engine: &mut Engine, expected: &str| {
+            let pass = engine.run_until_idle().unwrap();
+            assert!(pass.errors.is_empty(), "{pass:?}");
+            let titles =
+                home.read(|r| r.query("SELECT title FROM session WHERE id='codex:thread'", &[]));
+            assert_eq!(titles, [serde_json::json!({"title":expected})]);
+        };
+
+        writeln!(file, "{}", name("Alpha")).unwrap();
+        if split {
+            let (mut engine, _lock) = home.engine(4096);
+            check(&mut engine, "Alpha");
+            assert_eq!(home.count("SELECT count(*) AS n FROM parser_checkpoint"), 1);
+        }
+        writeln!(file, "{}", name("  \t ")).unwrap();
+        let (mut engine, _lock) = home.engine(4096);
+        check(&mut engine, "Alpha");
+        let (chains, _) = polylogue_store::fixture::older_parse(&engine.archive, "codex").unwrap();
+        assert_eq!(chains, 1);
+        check(&mut engine, "Alpha");
+        writeln!(file, "{}", name("Beta")).unwrap();
+        check(&mut engine, "Beta");
+    }
+}
