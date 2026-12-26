@@ -237,3 +237,59 @@ fn an_immediate_suffix_read_uses_the_checked_snapshot_and_rechecks_after_release
     assert!(parsing.read_range(&blobs, 4, 6).is_err());
     assert_eq!(stored_bytes(&w), b"abcabc");
 }
+
+/// Grow after every parse starts, before the writer sees its rows. Each
+/// accepted prefix must leave just the next range for the next parser.
+#[test]
+fn an_in_flight_prefix_commits_while_the_same_file_grows() {
+    let w = test_archive();
+    let reads = ReadPool::open(&w.archive).unwrap();
+    let grow = |from, inode| {
+        let mut next = bytes(&w.archive, from, &[b'x'; 100]);
+        next.batch_mut().observation.as_mut().unwrap().facts = Some(crate::FileFacts {
+            device: 1,
+            inode,
+            size: from + 100,
+            mtime_ns: 3,
+            ctime_ns: 4,
+        });
+        store(&w, next).unwrap();
+    };
+    grow(0, 1);
+    for n in 0..17 {
+        let start = n * 100;
+        let part = batch("input", Route::Live, start, vec![], &[]);
+        let checkpoint = reads
+            .reader()
+            .unwrap()
+            .parse_checkpoint(&part.input, 1, start + 100, "synthetic=1")
+            .unwrap();
+        assert_eq!(checkpoint.parsed_to(), start);
+        // A new observation on the final append must still invalidate the plan.
+        grow(start + 100, if n == 16 { 2 } else { 1 });
+        let result = w
+            .writer
+            .enqueue_parse(part.parsed(checkpoint), vec![], Waits::Reader)
+            .unwrap()
+            .recv()
+            .unwrap();
+        if n == 16 {
+            assert!(
+                matches!(result, Err(StoreError::SourceChanged(_))),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap().parsed_to(), start + 100);
+            assert!(w.writer.flush_rows().unwrap().errors.is_empty());
+        }
+    }
+    assert_eq!(
+        reads
+            .reader()
+            .unwrap()
+            .chain_state("input", 1)
+            .unwrap()
+            .parsed_to(),
+        1600
+    );
+}

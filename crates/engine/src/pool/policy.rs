@@ -75,7 +75,7 @@ pub(crate) enum Rank {
     New(u64),
 }
 
-/// The three kinds of rank: tasks of one kind share a waiting allowance.
+/// The three classes that take turns in rank order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Class {
     Changed,
@@ -329,7 +329,13 @@ impl<T> Policy<T> {
             .tasks
             .iter()
             .filter(|entry| {
-                slot(entry.shape.kind) == slot(kind) && entry.shape.rank.class() == rank.class()
+                // Long documents and exports share execution slots, but
+                // live and listed parses need independent waiting space.
+                slot(entry.shape.kind) == slot(kind)
+                    && match (entry.shape.rank, rank) {
+                        (Rank::Parse { walked: a, .. }, Rank::Parse { walked: b, .. }) => a == b,
+                        (a, b) => a.class() == b.class(),
+                    }
             })
             .count();
         !self.stopped && waiting < holds * WAITING_PER_WORKER

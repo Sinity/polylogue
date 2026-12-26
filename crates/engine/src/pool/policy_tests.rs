@@ -763,3 +763,33 @@ fn tasks_set_aside_at_once_count_each_others_rows() {
     assert!(policy.put_back(second).is_err());
     assert_eq!(policy.figures().aside, 0);
 }
+
+#[test]
+fn live_and_listed_parses_can_both_wait_for_a_long_or_export_slot() {
+    for kind in [Kind::Long, Kind::Export] {
+        let mut policy = Policy::new(1, 100);
+        let rank = |walked| Rank::Parse {
+            walked,
+            activity: std::cmp::Reverse(None),
+        };
+        for id in 0..super::policy::WAITING_PER_WORKER {
+            assert!(policy.admits(kind, rank(false)));
+            assert!(
+                policy
+                    .arrive(
+                        id,
+                        Shape {
+                            kind,
+                            rank: rank(false),
+                            bytes: 1,
+                            long: true,
+                            keeps: false
+                        }
+                    )
+                    .is_ok()
+            );
+        }
+        assert!(!policy.admits(kind, rank(false)));
+        assert!(policy.admits(kind, rank(true)));
+    }
+}
