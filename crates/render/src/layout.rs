@@ -599,18 +599,13 @@ fn block_items(
                 {
                     return Ok(false);
                 }
-                let mut call = call_item(
-                    &pair.call.block,
-                    result.as_deref(),
-                    options.tools() == Expansion::Full,
-                );
+                let mut call = call_item(Some(&pair.call.block), result.as_deref(), options);
                 if !matches!(pair.duration_ms, ValueState::Unknown { .. }) {
                     call.duration_ms = pair.duration_ms.clone();
                 }
                 call.error_line = pair.error_line.clone().or(call.error_line);
                 call.output_file = pair.output_file.clone();
                 call.result_source = pair.result.as_ref().map(|r| r.source.clone());
-                excerpt_output(&mut call, options.output_lines());
                 if !visit(ReadItem {
                     source: pair.call.source.clone(),
                     kind: ItemKind::Call {
@@ -624,31 +619,10 @@ fn block_items(
                 }
                 return Ok(true);
             }
-            let mut call = match block {
-                Block::ToolCall { .. } => {
-                    call_item(block, None, options.tools() == Expansion::Full)
-                }
-                _ => call_item(
-                    &Block::ToolCall {
-                        written_text: None,
-                        call_id: None,
-                        tool: None,
-                        action: Default::default(),
-                        input: Value::Null,
-                        command: None,
-                        path: None,
-                        run_by_script: false,
-                    },
-                    Some(block),
-                    options.tools() == Expansion::Full,
-                ),
+            let call = match block {
+                Block::ToolCall { .. } => call_item(Some(block), None, options),
+                _ => call_item(None, Some(block), options),
             };
-            call.orphan = matches!(block, Block::ToolResult { .. });
-            if call.orphan {
-                // No call was recorded, so there is no input to show.
-                call.input = None;
-            }
-            excerpt_output(&mut call, options.output_lines());
             if !visit(ReadItem {
                 source: source.clone(),
                 kind: ItemKind::Call {
@@ -719,24 +693,33 @@ fn result_extras(
     }
     Ok(true)
 }
-fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
-    let Block::ToolCall {
-        call_id,
-        tool,
-        action,
-        input,
-        command,
-        path,
-        ..
-    } = call
-    else {
-        unreachable!("validated call")
+fn call_item(call: Option<&Block>, result: Option<&Block>, options: &ReadOptions) -> CallItem {
+    let full = options.tools() == Expansion::Full;
+    let (call_id, tool, action, input, target) = match call {
+        Some(Block::ToolCall {
+            call_id,
+            tool,
+            action,
+            input,
+            command,
+            path,
+            ..
+        }) => {
+            let target = command
+                .as_deref()
+                .or(path.as_deref())
+                .or_else(|| input.as_object()?.values().find_map(Value::as_str));
+            (
+                call_id.clone(),
+                tool.clone(),
+                *action,
+                full.then(|| input.clone()),
+                target.map(str::to_owned),
+            )
+        }
+        None => Default::default(),
+        _ => unreachable!("validated call"),
     };
-    let target = command.clone().or_else(|| path.clone()).or_else(|| {
-        input
-            .as_object()
-            .and_then(|o| o.values().find_map(Value::as_str).map(str::to_owned))
-    });
     let (outcome, exit, duration_ms, output) = match result {
         Some(Block::ToolResult {
             outcome,
@@ -772,7 +755,7 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
                 reported_duration_ms
                     .map(ValueState::known)
                     .unwrap_or_default(),
-                if full { output.clone() } else { None },
+                if full { output.as_deref() } else { None },
             )
         }
         _ => (
@@ -784,15 +767,16 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
             None,
         ),
     };
+    let output_excerpt = output.and_then(|text| excerpt_output(text, options.output_lines()));
     CallItem {
-        orphan: false,
-        call_id: call_id.clone().or_else(|| match result {
+        orphan: call.is_none(),
+        call_id: call_id.or_else(|| match result {
             Some(Block::ToolResult { call_id, .. }) => call_id.clone(),
             _ => None,
         }),
-        tool: tool.clone().map(ValueState::known).unwrap_or_default(),
+        tool: tool.map(ValueState::known).unwrap_or_default(),
         target: target.map(ValueState::known).unwrap_or_default(),
-        action: *action,
+        action,
         outcome,
         exit,
         duration_ms,
@@ -812,9 +796,11 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
             }),
             _ => None,
         },
-        input: full.then(|| input.clone()),
-        output,
-        output_excerpt: None,
+        input,
+        output: output
+            .filter(|_| output_excerpt.is_none())
+            .map(str::to_owned),
+        output_excerpt,
         output_file: None,
         result_source: None,
         child: None,
@@ -824,95 +810,68 @@ fn call_item(call: &Block, result: Option<&Block>, full: bool) -> CallItem {
 
 /// Kept lines and each long line's kept ends remain substrings of the original.
 /// Every omitted interval names original Unicode offsets and counts.
-fn excerpt_output(call: &mut CallItem, lines: u64) {
+fn excerpt_output(output: &str, lines: u64) -> Option<OutputExcerpt> {
     if lines == 0 {
-        return;
+        return None;
     }
-    let Some(output) = &call.output else { return };
-    let source_lines: Vec<&str> = output.split_inclusive('\n').collect();
     let n = usize::try_from(lines).unwrap_or(usize::MAX);
-    let trim_lines = n < source_lines.len().div_ceil(2);
+    let mut lines = output.split_inclusive('\n');
+    let head: usize = lines.by_ref().take(n).map(str::len).sum();
+    let tail: usize = lines.rev().take(n).map(str::len).sum();
+    let end = output.len() - tail;
+
+    // Copy each retained span once, only when we encounter a gap.
     let mut parts = Vec::new();
-    let mut offset = 0u64;
-    let mut omitted = false;
-    for (index, line) in source_lines.iter().enumerate() {
-        let count = line.chars().count() as u64;
-        if trim_lines && index >= n && index < source_lines.len() - n {
-            match parts.last_mut() {
-                Some(OutputPart::Omission {
-                    lines,
-                    characters,
-                    until,
-                    ..
-                }) => {
-                    *lines += 1;
-                    *characters += count;
-                    *until += count;
-                }
-                _ => parts.push(OutputPart::Omission {
-                    lines: 1,
-                    characters: count,
-                    from: offset,
-                    until: offset + count,
-                }),
-            }
-            omitted = true;
-            offset += count;
-            continue;
-        }
-        let content_characters = line.strip_suffix('\n').unwrap_or(line).chars().count();
-        if content_characters > 4000 {
-            let from = line
-                .char_indices()
-                .nth(2000)
-                .map(|(i, _)| i)
-                .expect("long line");
-            let tail = line
-                .char_indices()
-                .rev()
-                .nth(1999)
-                .map(|(i, _)| i)
-                .expect("long line");
-            let before = &line[..from];
-            let middle = &line[from..tail];
-            let after = &line[tail..];
-            let first = before.chars().count() as u64;
-            let missing = middle.chars().count() as u64;
-            append_output_text(&mut parts, before, offset, offset + first);
-            parts.push(OutputPart::Omission {
-                lines: 0,
-                characters: missing,
-                from: offset + first,
-                until: offset + first + missing,
+    let mut start = 0;
+    let mut offset = 0;
+    let mut omit = |from: usize, until: usize, lines| {
+        let kept = &output[start..from];
+        let at = offset + kept.chars().count() as u64;
+        if !kept.is_empty() {
+            parts.push(OutputPart::Text {
+                text: kept.into(),
+                from: offset,
+                until: at,
             });
-            append_output_text(&mut parts, after, offset + first + missing, offset + count);
-            omitted = true;
-        } else {
-            append_output_text(&mut parts, line, offset, offset + count);
         }
-        offset += count;
-    }
-    if omitted {
-        call.output_excerpt = Some(OutputExcerpt { parts, open: None });
-        call.output = None;
-    }
-}
-fn append_output_text(parts: &mut Vec<OutputPart>, text: &str, from: u64, until: u64) {
-    if let Some(OutputPart::Text {
-        text: previous,
-        until: end,
-        ..
-    }) = parts.last_mut()
-    {
-        previous.push_str(text);
-        *end = until;
-    } else {
-        parts.push(OutputPart::Text {
-            text: text.into(),
-            from,
-            until,
+        let characters = output[from..until].chars().count() as u64;
+        offset = at + characters;
+        parts.push(OutputPart::Omission {
+            lines,
+            characters,
+            from: at,
+            until: offset,
         });
+        start = until;
+    };
+    for (mut pos, section) in [(0, &output[..head]), (end, &output[end..])] {
+        if pos == end && head < end {
+            omit(
+                head,
+                end,
+                output[head..end].bytes().filter(|&b| b == b'\n').count() as u64,
+            );
+        }
+        for line in section.split_inclusive('\n') {
+            let content = line.strip_suffix('\n').unwrap_or(line);
+            if content.len() > 4000 && content.chars().nth(4000).is_some() {
+                let from = line.char_indices().nth(2000).expect("long line").0;
+                let until = line.char_indices().rev().nth(1999).expect("long line").0;
+                omit(pos + from, pos + until, 0);
+            }
+            pos += line.len();
+        }
     }
+    if parts.is_empty() {
+        return None;
+    }
+    let rest = &output[start..];
+    parts.push(OutputPart::Text {
+        text: rest.into(),
+        from: offset,
+        until: offset + rest.chars().count() as u64,
+    });
+    Some(OutputExcerpt { parts, open: None })
 }
 
 fn absent_thinking(source: Source, blocks: u64) -> ReadItem {

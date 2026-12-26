@@ -1012,6 +1012,59 @@ fn expanded_tool_output_has_omission_counts_and_zero_means_all() {
     assert!(call.output_excerpt.is_none());
 }
 #[test]
+fn output_excerpt_keeps_source_offsets_across_long_and_skipped_lines() {
+    let options = ReadOptions {
+        show: vec!["tools:1".into()],
+        ..Default::default()
+    };
+    let head = "λ".repeat(2000);
+    let tail = "🙂".repeat(1999);
+    let original = format!("{head}abc{tail}\n\nβ\r\nlast");
+    let (_, call) = result_output(original, options.clone());
+    assert_eq!(
+        call.output_excerpt.unwrap().parts,
+        vec![
+            OutputPart::Text {
+                text: head,
+                from: 0,
+                until: 2000
+            },
+            OutputPart::Omission {
+                lines: 0,
+                characters: 3,
+                from: 2000,
+                until: 2003
+            },
+            OutputPart::Text {
+                text: format!("{tail}\n"),
+                from: 2003,
+                until: 4003
+            },
+            OutputPart::Omission {
+                lines: 2,
+                characters: 4,
+                from: 4003,
+                until: 4007
+            },
+            OutputPart::Text {
+                text: "last".into(),
+                from: 4007,
+                until: 4011
+            },
+        ]
+    );
+    for original in [
+        String::new(),
+        "a\n\n".into(),
+        format!("{}\nx", "λ".repeat(4000)),
+    ] {
+        let (_, call) = result_output(original.clone(), options.clone());
+        assert_eq!(call.output, Some(original));
+        assert!(call.output_excerpt.is_none());
+    }
+}
+
+#[test]
 fn a_single_long_output_line_is_shortened_at_unicode_boundaries() {
     let original = "λ🙂".repeat(5000);
     let (_, call) = result_output(
