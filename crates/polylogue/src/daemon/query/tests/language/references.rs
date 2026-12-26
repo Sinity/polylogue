@@ -46,7 +46,10 @@ fn conversation_urls_select_sessions_by_declared_shape() {
             "chatgpt:a%2Fb",
         ),
         ("https://chatgpt.com/g/project/c/a%2Fb", "chatgpt:a%2Fb"),
-        ("http://chatgpt.com/c/a%2Fb", "chatgpt:a%2Fb"),
+        (
+            "https://www.Claude.ai/chat/claude-id/",
+            "claude-ai:claude-id",
+        ),
         ("https://claude.ai/chat/claude-id", "claude-ai:claude-id"),
         (
             "https://gemini.google.com/u/0/app/gemini-id",
@@ -61,6 +64,11 @@ fn conversation_urls_select_sessions_by_declared_shape() {
         assert_eq!(ids(&q(&archive, url)), [expected], "{url}");
     }
     for url in [
+        "http://chatgpt.com/c/a%2Fb",
+        "https://u@chatgpt.com/c/a%2Fb",
+        "https://chatgpt.com:443/c/a%2Fb",
+        "https://gemini.google.com/u/account/app/gemini-id",
+        "https://claude.ai/other/../chat/claude-id",
         "https://chatgpt.com/other/c/a%2Fb",
         "https://chatgpt.com/c/a%2Fb/extra",
         "https://chatgpt.com/share/a%2Fb",

@@ -171,7 +171,7 @@ fn activity_at(raw: &[u8]) -> Option<i64> {
 /// Where a recording states its session's kind and project, when a line
 /// of its own states them; otherwise the whole recording does.
 #[derive(Default)]
-struct Stated {
+struct SessionFieldRanges {
     kind: Option<(u64, u64)>,
     project: Option<(u64, u64)>,
 }
@@ -227,7 +227,7 @@ impl ExportParser for GeminiCli {
             if let Some(doc) = metadata {
                 self.start_session(
                     &doc,
-                    Stated {
+                    SessionFieldRanges {
                         kind: kind_range,
                         project: project_range,
                     },
@@ -244,7 +244,7 @@ impl ExportParser for GeminiCli {
             let mut records = Records::default();
             self.start_session(
                 &doc,
-                Stated::default(),
+                SessionFieldRanges::default(),
                 &mut Sink::new(&mut output, &mut records, 0..length),
             );
             records
@@ -317,7 +317,7 @@ impl ExportParser for GeminiCli {
 }
 
 impl GeminiCli {
-    fn start_session(&mut self, doc: &Json, stated: Stated, sink: &mut Sink<'_>) {
+    fn start_session(&mut self, doc: &Json, stated: SessionFieldRanges, sink: &mut Sink<'_>) {
         if !doc.is_object() {
             return sink
                 .records

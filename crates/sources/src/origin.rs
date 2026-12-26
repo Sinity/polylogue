@@ -1582,22 +1582,31 @@ pub fn extension_providers_module() -> String {
     out
 }
 
-/// The session a provider conversation URL names, whether or not the
-/// archive holds it.
+/// Page evidence in captures and archived messages retains the browser's
+/// URL normalization and excludes encoded path separators.
 pub fn conversation_session(url: &str) -> Option<polylogue_model::SessionId> {
-    conversation_query_session(&plain_host_url(url.trim())?)
+    let url = url::Url::parse(&plain_host_url(url.trim())?).ok()?;
+    conversation_path(url.host_str()?, url.path())
 }
 
-/// Bind a URL atom in a query: a declared host, or it with `www.`, then the
-/// conversation path with an optional declared prefix and an optional closing
-/// `/`. The segment that holds the ID is the provider's ID as it is spelled,
-/// percent escapes included. A direct pasted address also has to pass the
-/// plain-host check.
-pub fn conversation_query_session(url: &str) -> Option<polylogue_model::SessionId> {
-    let url = url::Url::parse(url).ok()?;
-    let host = url.host_str()?;
+/// Explicit references in prompts, reads and queries use the literal ID.
+/// Match the authority and path as written, before a browser could discard
+/// credentials, a default port or an extra path segment like `../`.
+pub fn conversation_reference(url: &str) -> Option<polylogue_model::SessionId> {
+    let address = url.strip_prefix("https://")?.split(['?', '#']).next()?;
+    let (host, path) = address.split_at(address.find('/')?);
+    if path.contains('\\')
+        || address.chars().any(char::is_whitespace)
+        || url::Url::parse(url).ok()?.path() != path
+    {
+        return None;
+    }
+    conversation_path(&host.to_ascii_lowercase(), path)
+}
+
+fn conversation_path(host: &str, path: &str) -> Option<polylogue_model::SessionId> {
     let host = host.strip_prefix("www.").unwrap_or(host);
-    let path = url.path().strip_prefix('/')?;
+    let path = path.strip_prefix('/')?;
     let segments: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
     let (origin, web) = ORIGINS.iter().find_map(|origin| {
         let web = origin.web.as_ref()?;

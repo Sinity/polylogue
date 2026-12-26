@@ -42,21 +42,21 @@ pub(crate) fn state(
     touched: &mut BTreeSet<String>,
 ) -> Result<()> {
     let path = directory_key(&statement.path);
-    let row = Stated::of(&statement.was);
+    let row = DirectoryFacts::of(&statement.was);
     let at = statement.at.map(|at| at.unix_ms());
     let until = statement
         .until
         .map(|until| until.unix_ms())
         .filter(|until| at.is_some_and(|at| *until > at));
     touched.insert(path.to_owned());
-    let last: Option<(i64, Stated, Option<i64>)> = tx
+    let last: Option<(i64, DirectoryFacts, Option<i64>)> = tx
         .prepare_cached(
             "SELECT position, was, repository, remote, root, main, from_at
              FROM directory_statement WHERE path = ?1 AND input_pk = ?2 AND chain = ?3
              ORDER BY position DESC LIMIT 1",
         )?
         .query_row(params![path, input_pk, chain], |r| {
-            Ok((r.get(0)?, Stated::read(r, 1)?, r.get(6)?))
+            Ok((r.get(0)?, DirectoryFacts::read(r, 1)?, r.get(6)?))
         })
         .optional()?;
     if let Some((position, said, from)) = last
@@ -95,7 +95,7 @@ fn insert(
     position: i64,
     path: &str,
     (at, until): (Option<i64>, Option<i64>),
-    row: &Stated,
+    row: &DirectoryFacts,
 ) -> Result<()> {
     tx.prepare_cached(
         "INSERT INTO directory_statement(input_pk, chain, position, path, from_at, until_at,
@@ -120,7 +120,7 @@ fn insert(
 
 /// What a stored statement says, apart from where and when.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Stated {
+struct DirectoryFacts {
     was: String,
     repository: Option<String>,
     remote: Option<String>,
@@ -128,7 +128,7 @@ struct Stated {
     main: Option<String>,
 }
 
-impl Stated {
+impl DirectoryFacts {
     fn of(was: &DirectoryWas) -> Self {
         let (name, repository, main) = match was {
             DirectoryWas::Checkout { repository, main } => {
@@ -262,7 +262,7 @@ fn compose_one(tx: &Connection, path: &str) -> Result<bool> {
         )?
         .query_map(params![path, first, end], |r| {
             Ok(Statement {
-                said: Stated::read(r, 0)?,
+                said: DirectoryFacts::read(r, 0)?,
                 from: r.get(5)?,
                 until: r.get(6)?,
             })
@@ -308,7 +308,7 @@ fn stretches(conn: &Connection, path: &str) -> Result<Vec<Stretch>> {
 
 #[derive(Debug, Clone)]
 struct Statement {
-    said: Stated,
+    said: DirectoryFacts,
     from: Option<i64>,
     until: Option<i64>,
 }
@@ -439,7 +439,7 @@ fn directory_name(directory: &str) -> Option<&str> {
 
 /// What statements that agree say together, over all time.
 fn stretch(path: &str, run: &[Statement]) -> Stretch {
-    let latest = |pick: fn(&Stated) -> Option<&String>| {
+    let latest = |pick: fn(&DirectoryFacts) -> Option<&String>| {
         run.iter().rev().find_map(|s| pick(&s.said).cloned())
     };
     let holds_git = run.iter().any(|s| s.said.was == "checkout");
