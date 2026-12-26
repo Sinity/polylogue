@@ -531,18 +531,23 @@ fn sidecar_parsing_is_scoped_to_its_declared_role_in_each_import() {
         std::fs::write(directory.join("conversations.json"), conversation()).unwrap();
         std::fs::write(directory.join("file-Native.dat"), bytes).unwrap();
         std::fs::write(directory.join(sidecar), names).unwrap();
+        let path = directory.join(sidecar);
         let report = engine.import(&[directory]).unwrap();
         if sidecar == "library_files.json" {
+            // The index can expose the committed failure before the worker
+            // reports its progress. Read the same receipt as the caller.
+            let Readable::Incomplete { pending, failed } = &report.readable else {
+                panic!("malformed library sidecar was reported readable: {report:?}");
+            };
+            assert!(pending.is_empty(), "{pending:?}");
+            assert_eq!(failed.len(), 1, "{failed:?}");
+            assert_eq!(failed[0].subject, path.display().to_string());
             assert!(
-                report
-                    .work
-                    .errors
-                    .iter()
-                    .any(|error| error.to_string().contains("asset sidecar")),
-                "{:?}",
-                report.work.errors
+                failed[0].to_string().contains("asset sidecar"),
+                "{failed:?}"
             );
         } else {
+            assert_eq!(report.readable, Readable::Now);
             assert!(report.work.errors.is_empty(), "{:?}", report.work.errors);
         }
     }

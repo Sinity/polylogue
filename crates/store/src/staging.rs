@@ -406,6 +406,7 @@ pub fn prepare_write<T>(
         let mut encoded =
             preparation.plain_writer(staged.as_file().try_clone()?, crate::blobs::LEVEL)?;
         let value = write(&mut encoded)?;
+        crate::fault::check("staging.before_finish", "")?;
         let descriptor = encoded.finish()?.descriptor();
         HELD_STAGED.fetch_add(descriptor.stored_len, Ordering::Relaxed);
         let held = Held::Staged(staged.into_temp_path(), descriptor.stored_len);
