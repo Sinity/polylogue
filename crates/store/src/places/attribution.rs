@@ -411,9 +411,20 @@ impl Population {
                 path_range(column, ["?1", "?2", "?3"].map(str::to_owned))
             }
         };
+        // A dated call already supplies everything repository attribution
+        // needs. Only undated calls need the session's start time.
+        let join = if project {
+            " CROSS JOIN session s ON s.pk=p.session_pk"
+        } else {
+            ""
+        };
         let (at, calls) = match self {
             Self::Named => ("p.at", ""),
-            _ => ("coalesce(p.at, s.started_at)", " AND p.calls > 0"),
+            _ if project => ("coalesce(p.at, s.started_at)", " AND p.calls > 0"),
+            _ => (
+                "coalesce(p.at, (SELECT started_at FROM session WHERE pk=p.session_pk))",
+                " AND p.calls > 0",
+            ),
         };
         // The work fold carries the last stated directory across turns.
         // Only the first span can therefore fall back to the start, even
@@ -446,7 +457,7 @@ impl Population {
         [
             format!(
                 "SELECT p.directory, p.session_pk, {at}, {start}
-                FROM session_place p CROSS JOIN session s ON s.pk=p.session_pk WHERE {}{calls}",
+                FROM session_place p{join} WHERE {}{calls}",
                 scope("p.directory")
             ),
             directories,
@@ -536,14 +547,21 @@ fn sessions(
 /// query, but needs the keys grouped by session, without a JSON round trip.
 pub(crate) fn worked_repositories(
     conn: &Connection,
-    selected: Option<&[i64]>,
+    checkouts: &Arc<Checkouts>,
+    selected: &[i64],
 ) -> Result<BTreeMap<i64, Vec<String>>> {
     let places = Places {
-        checkouts: Arc::new(Checkouts::read(conn)?),
+        checkouts: Arc::clone(checkouts),
         stated: Arc::default(),
     };
-    let SessionPlaces::All(pairs) =
-        sessions(conn, &places, Of::Key, Population::Worked, None, selected)?
+    let SessionPlaces::All(pairs) = sessions(
+        conn,
+        &places,
+        Of::Key,
+        Population::Worked,
+        None,
+        Some(selected),
+    )?
     else {
         unreachable!("no named filter")
     };
