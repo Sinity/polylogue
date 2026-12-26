@@ -117,7 +117,10 @@ export class ImportJob {
       while (!verified || !state.pending) {
         const page = await scheduler.run(job.provider, () => askPage(this.chrome, tab.id, {
           type: "list", position: state.pending ? null : state.position,
-        }), { background: true, owner: tab.id, before });
+        }), { background: true, owner: tab.id, before }).catch((error) => {
+          if (error instanceof ClaimLost || error instanceof ProviderDeferred || error.until) throw error;
+          return { status: error.status, error: error.message };
+        });
         if (retryable(page)) {
           await report("progress", "The provider asked to wait; continuing later.");
           return;

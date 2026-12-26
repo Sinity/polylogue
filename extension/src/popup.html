@@ -15,8 +15,16 @@
           --ok: #4ec98f; --warn: #e6b552; --bad: #f06a6a; --neutral: #8b95a3; --accent: #78a6d8; --on-accent: #0f1217; }
       }
       * { box-sizing: border-box; }
-      body { width: 640px; min-height: 600px; margin: 0; color: var(--ink); background: var(--surface); font: 14px/1.45 system-ui, sans-serif; }
+      body { width: 640px; max-width: 100%; overflow-wrap: anywhere; min-height: 600px; margin: 0; color: var(--ink); background: var(--surface); font: 14px/1.45 system-ui, sans-serif; }
       main { display: grid; gap: 14px; padding: 16px; }
+      main, section, li { min-width: 0; }
+      a { color: var(--accent); }
+      .row { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; justify-content: space-between; }
+      .row > div { min-width: 0; flex: 1 1 180px; }
+      .row > button { margin-left: auto; }
+      #providers { align-items: start; grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr)); gap: 12px; }
+      #providers span, #recent span { font-weight: 600; }
+      #providers .warn { color: var(--warn); }
       h1 { margin: 0; font-size: 17px; }
       h2 { margin: 0 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
       p { margin: 0; }
@@ -42,13 +50,6 @@
     <main>
       <h1>Polylogue</h1>
 
-      <section aria-labelledby="polylogue-heading">
-        <h2 id="polylogue-heading">Polylogue</h2>
-        <div class="line"><span id="polylogue-dot" class="dot"></span><span id="polylogue-state">Checking…</span></div>
-        <p id="polylogue-detail" class="meta"></p>
-        <p id="waiting" class="meta" hidden></p>
-      </section>
-
       <section aria-labelledby="page-heading">
         <h2 id="page-heading">This page</h2>
         <div class="line"><span id="page-dot" class="dot"></span><span id="page-state">Checking…</span></div>
@@ -64,6 +65,23 @@
       <section id="approvals-section" hidden aria-labelledby="approvals-heading">
         <h2 id="approvals-heading">Waiting for your approval</h2>
         <ul id="approvals"></ul>
+      </section>
+
+      <p class="meta" role="status" id="decision" hidden></p>
+
+      <section id="actions-section" hidden aria-labelledby="actions-heading">
+        <h2 id="actions-heading">Chat actions</h2>
+        <ul id="actions"></ul>
+      </section>
+
+      <section id="recent-section" hidden aria-labelledby="recent-heading">
+        <h2 id="recent-heading">Recent captures in this browser session</h2>
+        <ul id="recent"></ul>
+      </section>
+
+      <section id="providers-section" hidden aria-labelledby="providers-heading">
+        <h2 id="providers-heading">Providers</h2>
+        <ul id="providers"></ul>
       </section>
 
       <section id="import_job-section" hidden aria-labelledby="import_job-heading">
@@ -93,6 +111,15 @@
         <p class="meta">Import a provider's older conversations with <code>polylogue import chatgpt</code>.</p>
         <p id="version" class="meta"></p>
       </section>
+      <section aria-labelledby="polylogue-heading">
+        <h2 id="polylogue-heading">Connection</h2>
+        <div class="line"><span id="polylogue-dot" class="dot"></span><span id="polylogue-state">Checking…</span></div>
+        <p id="polylogue-detail" class="meta"></p>
+        <p id="waiting" class="meta" hidden></p>
+        <div class="buttons"><button id="home">Open the web reader</button></div>
+        <p id="home-error" class="meta" role="status"></p>
+      </section>
+
     </main>
     <script src="providers.js"></script>
     <script src="capture_state.js"></script>

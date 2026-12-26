@@ -26,6 +26,7 @@
   // as they come: the browser's own list of them stops when it is full.
   let lastFetched = null;
   function noteFetched(entries) {
+    if (!temporary(location.href)) return;
     for (const entry of entries) {
       const url = new URL(entry.name, location.href);
       const id = url.origin === location.origin
@@ -43,9 +44,12 @@
 
   async function currentConversation() {
     const id = site.conversationId(location.href);
-    if (id) return { id, temporary: false };
-    if (temporary(location.href)) return { id: temporaryId(), temporary: true };
-    return { id: null, temporary: false };
+    if (temporary(location.href)) return { id: id || temporaryId(), temporary: true };
+    // A long-lived tab can switch from a saved conversation to a new
+    // temporary one before its first conversation request arrives.
+    fetches.takeRecords();
+    lastFetched = null;
+    return { id, temporary: false };
   }
 
   // The failure record for a response that asks to try again later.

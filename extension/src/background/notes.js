@@ -7,9 +7,8 @@ import "../providers.js";
 
 const PROVIDERS = globalThis.polylogueProviders;
 
-export function notePayload(note, sender) {
+export function noteSource(source, sender) {
   if (!sender?.tab || (sender.frameId !== undefined && sender.frameId !== 0)) throw new Error("note_not_from_a_chat_page");
-  const source = note?.source;
   const pageUrl = sender.url || sender.tab.url;
   if (!source || source.page_url !== pageUrl) throw new Error("page_changed_since_the_selection");
   const url = new URL(pageUrl);
@@ -26,6 +25,11 @@ export function notePayload(note, sender) {
     throw new Error("the_page_is_not_that_conversation");
   }
   if (typeof source.message_id !== "string" || !source.message_id) throw new Error("the_selection_names_no_message");
+}
+
+export function notePayload(note, sender) {
+  const source = note?.source;
+  noteSource(source, sender);
   if (typeof note.request_id !== "string" || typeof note.body !== "string" || !note.body.trim()
       || typeof note.quote !== "string" || !note.quote.trim()) {
     throw new Error("the_note_needs_text_and_a_quote");

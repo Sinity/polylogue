@@ -158,7 +158,7 @@ export class Capturer {
   async shownOnPage(tabId) {
     const page = await askPage(this.chrome, tabId, { type: "page", shown: true }).catch(() => null);
     if (page?.status !== 200 || !page.info?.id || typeof page.shown !== "string") return null;
-    return { conversation: page.info.id, digest: page.shown, proof: page.proof };
+    return { conversation: page.info.id, digest: page.info.temporary ? `temporary:${page.shown}` : page.shown, proof: page.proof };
   }
 
   async shownUnchanged(provider, shown) {
@@ -166,7 +166,8 @@ export class Capturer {
     const known = await this.seen.get({ [`covered page ${key}`]: null });
     if (known[`covered page ${key}`] !== shown.digest || (await this.outbox.pending(provider, shown.conversation)).length) return false;
     const held = await this.held(provider, shown.conversation).catch(() => null);
-    return held !== null && captureState.holdsCapture(held) && held !== captureState.IN_ARCHIVE_FILES_DOWNLOADING;
+    return held !== null && captureState.holdsCapture(held)
+      && ![captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(held);
   }
 
   /** The capture state of a conversation, as the host answers it. */
@@ -248,7 +249,10 @@ export class Capturer {
       evidence = { ...confirm.evidence, current_node: snapshot.current_node ?? null, conversation_update_time: snapshot.update_time ?? null,
         user_turn_status: turn.status ?? null, project: snapshot.gizmo_id ?? null };
     }
-    const fingerprint = await sha256(JSON.stringify([account, content(snapshot ?? info.session)]));
+    // Identical turns can acquire temporary status without a text change.
+    const identity = [account, content(snapshot ?? info.session)];
+    if (info.temporary) identity.push("temporary");
+    const fingerprint = await sha256(JSON.stringify(identity));
     const seenKey = `capture receipt ${key}`;
     let prior = (await this.seen.get({ [seenKey]: null }))[seenKey];
     const observed = provider === "chatgpt" && shown?.conversation === conversation && await coversPage(snapshot, shown);
@@ -266,7 +270,7 @@ export class Capturer {
       if (!force && queued.scope === account && queued.fingerprint === fingerprint) {
         const result = (await this.deliver()).get(queued.id);
         if (!result?.receipt) {
-          return { outcome: result?.refused ? "refused" : "waiting", provider, conversation, confirmedTurn: null };
+          return { outcome: result?.refused ? "refused" : "waiting", provider, conversation, temporary: info.temporary, confirmedTurn: null };
         }
         item = result;
       }
@@ -280,7 +284,7 @@ export class Capturer {
         const state = await this.held(provider, conversation);
         if (captureState.holdsCapture(state)) {
           const settled = replyTo ? { settled: replySettled(snapshot, replyTo) } : {};
-          if ((work.background || replyTo) && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
+          if ((work.background || replyTo || reason === "sweep") && prior.receipt && [captureState.IN_ARCHIVE_FILES_DOWNLOADING, captureState.IN_ARCHIVE_FILES_MISSING].includes(state)) {
             return { outcome, provider, conversation, observed, files: this.retrieve(prior, { ...work, retry: true }), ...settled };
           }
           return { outcome, provider, conversation, observed, confirmedTurn: null, ...settled };
@@ -299,13 +303,15 @@ export class Capturer {
       const result = results.get(observation) ?? (await this.outbox.pending(provider, conversation))
         .find((row) => row.id === observation);
       if (!result?.receipt) {
-        return { outcome: result?.refused ? "refused" : "waiting", provider, conversation, confirmedTurn: null };
+        return { outcome: result?.refused ? "refused" : "waiting", provider, conversation, temporary: info.temporary, confirmedTurn: null };
       }
       item = result;
       outcome = "stored";
     }
     const files = this.retrieve(item, work);
-    return { outcome, provider, conversation, confirmedTurn, evidence, observed, receipt: item.receipt, reported: item.reported,
+    return { outcome, provider, conversation, confirmedTurn, evidence, observed,
+      temporary: info.temporary === true, title: info.session?.title || snapshot?.title || snapshot?.name || snapshot?.conversation?.title,
+      receipt: item.receipt, reported: item.reported,
       ...((work.background || replyTo) && { files }), ...(replyTo && { settled: replySettled(snapshot, replyTo) }) };
   }
 

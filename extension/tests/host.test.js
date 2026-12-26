@@ -49,6 +49,24 @@ describe("a note on a selected passage", () => {
     source: { provider: "chatgpt", conversation_id: "c1", message_id: "m1", page_url: "https://chatgpt.com/c/c1", selected_at: "2026-10-26T00:00:00Z" },
   };
 
+  it("opens the exact saved revision and the message with its notes without sharing reader credentials", async () => {
+    const chrome = fakeChrome({ operations: {
+      "internal reader-url": () => ({ json: { url: "http://127.0.0.1:8000/auth#synthetic" } }),
+      "internal conversations": () => ({ json: { conversations: [{ session: "chatgpt:c1" }] } }),
+    } });
+    start(chrome, { indexedDB: new IDBFactory() });
+    const open = (target, source = note.source) => chrome.runtime.sendMessage({
+      type: "polylogue.open-note", source, id: note.request_id, target,
+    }, sender);
+    expect(await open("note")).toEqual({ ok: true });
+    expect(await open("message")).toEqual({ ok: true });
+    expect(await open("message", { ...note.source, conversation_id: "another" })).toHaveProperty("error");
+    expect(chrome.tabs.list.map((tab) => tab.url)).toEqual([
+      "http://127.0.0.1:8000/a/annotation%3A019c6e27-e55b-73d1-87d8-4e01f1f75043%40019c6e27-e55b-73d1-87d8-4e01f1f75043",
+      "http://127.0.0.1:8000/m/chatgpt%3Am1",
+    ]);
+  });
+
   it("is accepted only from the conversation page it names", () => {
     expect(notePayload(note, sender)).toEqual(note);
     expect(() => notePayload({ ...note, source: { ...note.source, conversation_id: "other" } }, sender)).toThrow("the_page_is_not_that_conversation");
