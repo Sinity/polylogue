@@ -8,8 +8,8 @@ use crate::{Timestamp, ToolAction};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Version of the rules that find a call's directories.
-pub const VERSION: i64 = 1;
+/// Version of the rules that find call directories and assign them to responses.
+pub const VERSION: i64 = 2;
 
 /// One record of what a directory was: at an instant, over a period, or at
 /// a time the source does not give.

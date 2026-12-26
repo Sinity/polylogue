@@ -988,6 +988,52 @@ fn same_rows_in_any_order(
 mod saved_cases {
     use super::*;
 
+    /// The live statement displaces the call but leaves a tied result in place.
+    #[test]
+    fn a_replaced_call_leaves_no_work_span_at_a_tied_result() {
+        let live = Part {
+            turns: vec![
+                turn("t1", Some(1000), Body::Text(0)),
+                turn("t3", None, Body::Text(0)),
+            ],
+            ..Default::default()
+        };
+        let export = Part {
+            ordered: true,
+            turns: vec![
+                Turn {
+                    order: 7,
+                    ..turn("t0", None, Body::Result)
+                },
+                Turn {
+                    order: 7,
+                    ..turn("t3", None, Body::Call)
+                },
+            ],
+            ..Default::default()
+        };
+        let mut priorities = vec![0; 16];
+        priorities[0] = 1_444_115_658;
+        same_rows_in_any_order((
+            World {
+                inputs: vec![
+                    input("a", Route::Live, vec![live]),
+                    chain("b", Route::Capture, "c", vec![Part::default()]),
+                    Input {
+                        delivered: true,
+                        ..input("x", Route::Export, vec![export])
+                    },
+                ],
+                ..Default::default()
+            },
+            priorities,
+            vec![false; 8],
+            vec![false; 8],
+            None,
+        ))
+        .unwrap();
+    }
+
     /// A live file states a call, then a part that holds only a header. (saved as `cc 5b62912b3537…`)
     #[test]
     fn a_call_then_a_part_holding_only_a_header() {

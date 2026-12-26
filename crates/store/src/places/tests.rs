@@ -514,6 +514,44 @@ fn a_checkout_in_a_directory_called_repo_is_named_after_the_one_above() {
     );
 }
 
+#[test]
+fn responses_tied_at_one_source_position_keep_their_own_directories() {
+    let mut w = WriterArchive::new();
+    lookups(
+        &mut w,
+        vec![
+            checkout("/w/api", Some("https://example.org/acme/api"), &[]),
+            checkout("/w/web", Some("https://example.org/acme/web"), &[]),
+        ],
+    );
+    let response = |offset, id, command| {
+        let m = says(id, "s", 1, vec![shell_block(id, command)]);
+        let mut row = crate::fixture::writer::row(offset, m);
+        row.attributes.order = Some(7);
+        row
+    };
+    w.write_output(
+        "input-s",
+        "claude-code",
+        "/p/s",
+        polylogue_model::Output {
+            sessions: vec![session("s", "/w/web", 1)],
+            messages: vec![
+                response(0, "z", "cd /w/web && make"),
+                response(1, "a", "cd /w/api && make"),
+            ],
+            ..Default::default()
+        },
+        2,
+    );
+    assert_eq!(
+        w.rows("SELECT count(DISTINCT session_order) AS n FROM message")[0]["n"],
+        1
+    );
+    assert_eq!(ids(&w, "messages where worked_in:api"), ["s-a"]);
+    assert_eq!(ids(&w, "messages where worked_in:web"), ["s-z"]);
+}
+
 /// One turn's responses take the turn's own evidence, the next turn's first
 /// response what was carried, and one with two repositories is shared.
 #[test]

@@ -10,7 +10,8 @@
 //!
 //! A response before any statement of its turn is open until one comes or
 //! the turn ends. The fold keeps its place, and a run's write replaces the
-//! spans from the first place its state left open.
+//! spans from the first place its state left open. Like a checkpoint,
+//! `work_span.from_order` includes the ID to distinguish messages at one place.
 
 use super::Output;
 use super::ordered::{Context, Key, MessageRow, OrderedSummary, ResumeCheck, SessionRow};
@@ -61,7 +62,7 @@ pub(crate) struct State {
     /// The latest statement of an earlier turn.
     carried: Places,
     /// The first response since the latest statement of this turn.
-    open: Option<Vec<u8>>,
+    open: Option<Key>,
     /// The answer of the last span.
     last: Option<(Basis, Places)>,
     after_prompt: bool,
@@ -70,7 +71,7 @@ pub(crate) struct State {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Span {
-    pub(super) from: Vec<u8>,
+    pub(super) from: Key,
     pub(super) places: Places,
     pub(super) basis: Basis,
 }
@@ -79,13 +80,14 @@ pub(super) struct Span {
 /// directories of the whole session.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Found {
-    from: Option<Vec<u8>>,
+    /// An open response can precede the checkpoint. All later rows are replaced anyway.
+    from: Option<Key>,
     pub(super) spans: Vec<Span>,
     pub(super) used: BTreeMap<String, Use>,
 }
 
 impl State {
-    fn say(&mut self, from: Vec<u8>, places: &Places, basis: Basis, out: &mut Found) {
+    fn say(&mut self, from: Key, places: &Places, basis: Basis, out: &mut Found) {
         let answer = (basis, places.clone());
         if self.last.as_ref() != Some(&answer) {
             out.spans.push(Span {
@@ -192,10 +194,10 @@ impl State {
             if let Some(open) = self.open.take() {
                 self.say(open, &named, Basis::SameTurn, found);
             }
-            self.say(m.order.clone(), &named, basis, found);
+            self.say(m.key.clone(), &named, basis, found);
             self.turn = named;
         } else if m.written_by == "model" && self.open.is_none() {
-            self.open = Some(m.order.clone());
+            self.open = Some(m.key.clone());
         }
     }
 
@@ -231,7 +233,7 @@ impl OrderedSummary for Work {
             return Ok(ResumeCheck::Continue);
         };
         let found = out.work.get_or_insert_with(|| Found {
-            from: Some(state.open.clone().unwrap_or_else(|| m.order.clone())),
+            from: state.open.clone(),
             ..Found::default()
         });
         state.add(m, found);
@@ -258,21 +260,28 @@ pub(super) fn apply_spans(
     until: Option<&Key>,
     found: &Found,
 ) -> Result<()> {
-    tx.prepare_cached(
-        "DELETE FROM work_span WHERE session_pk = ?1 AND (from_order > ?2 OR from_order >= ?3)",
-    )?
-    .execute(params![session_pk, after.order(), found.from])?;
+    let (delete, boundary) = match &found.from {
+        Some(open) => (
+            "DELETE FROM work_span WHERE session_pk = ?1 AND from_order >= ?2",
+            open,
+        ),
+        None => (
+            "DELETE FROM work_span WHERE session_pk = ?1 AND from_order > ?2",
+            after,
+        ),
+    };
+    tx.prepare_cached(delete)?
+        .execute(params![session_pk, boundary.0])?;
     let mut insert = tx.prepare_cached(
-        "INSERT INTO work_span(session_pk, from_order, places, basis) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(session_pk, from_order) DO UPDATE SET places = excluded.places, basis = excluded.basis",
+        "INSERT INTO work_span(session_pk, from_order, places, basis) VALUES (?1, ?2, ?3, ?4)",
     )?;
     for span in &found.spans {
-        if until.is_some_and(|until| span.from.as_slice() > until.order()) {
+        if until.is_some_and(|until| &span.from > until) {
             continue;
         }
         insert.execute(params![
             session_pk,
-            span.from,
+            span.from.0,
             serde_json::to_string(&span.places)?,
             span.basis.as_str()
         ])?;

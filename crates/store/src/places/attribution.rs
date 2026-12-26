@@ -633,6 +633,13 @@ fn refused(error: impl std::fmt::Display) -> rusqlite::Error {
 pub(crate) fn register(conn: &Connection) -> rusqlite::Result<()> {
     const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8;
     let rows = Held::default();
+    conn.create_scalar_function("pl_message_key", 2, FLAGS, |ctx| {
+        Ok(polylogue_model::session_order::Key::message(
+            ctx.get_raw(0).as_blob()?,
+            ctx.get_raw(1).as_str()?,
+        )
+        .0)
+    })?;
     conn.create_scalar_function("pl_call_span", 4, FLAGS, |ctx| {
         let action: Option<String> = ctx.get(0)?;
         let directory: Option<String> = ctx.get(1)?;
@@ -814,7 +821,7 @@ pub(crate) fn sessions_named(of: &str, population: &str, value: &str) -> String 
 fn span(m: &str) -> String {
     format!(
         "(SELECT ws.basis || ws.places FROM main.work_span ws WHERE ws.session_pk = {m}.session_pk \
-         AND ws.from_order <= {m}.session_order ORDER BY ws.from_order DESC LIMIT 1)"
+         AND ws.from_order <= pl_message_key({m}.session_order, {m}.id) ORDER BY ws.from_order DESC LIMIT 1)"
     )
 }
 

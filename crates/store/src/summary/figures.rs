@@ -262,7 +262,7 @@ pub(crate) fn figures(conn: &Connection, pk: i64) -> Result<Figures> {
                 .into_iter()
                 .map(|span| {
                     Ok((
-                        vec![span.from.into()],
+                        vec![span.from.0.into()],
                         vec![
                             serde_json::to_string(&span.places)?.into(),
                             span.basis.as_str().into(),
