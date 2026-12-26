@@ -202,6 +202,9 @@ const INDEPENDENT_STATEMENTS: &str =
                       WHERE w.message_id=json_each.value
                       AND (w.input_pk<>?2 OR w.chain<>?3) LIMIT 1)
             FROM json_each(?1))";
+const TAIL: &str = "SELECT position,record_position,order_time FROM message_parse
+    WHERE input_pk=?1 AND chain=?2 AND session_id=?3
+    ORDER BY position DESC,record_position DESC,message_id DESC LIMIT 1";
 const PREDECESSOR: &str = "SELECT order_time FROM message_parse
     WHERE input_pk=?1 AND chain=?2 AND session_id=?3
       AND (position,record_position,message_id)<(?4,?5,?6)
@@ -241,6 +244,7 @@ pub(crate) fn statement_reads() -> Vec<String> {
         BY_ID.as_str(),
         THIS_CHAIN_STATEMENTS.as_str(),
         INDEPENDENT_STATEMENTS,
+        TAIL,
         PREDECESSOR,
         ORDER_PAGE,
         SPARSE_NAMES,
@@ -592,7 +596,7 @@ struct FirstStatement<'a> {
 fn store_first(
     tx: &Connection,
     source: (i64, i64),
-    firsts: Vec<FirstStatement<'_>>,
+    mut firsts: Vec<FirstStatement<'_>>,
     touched: &mut ChangedNames,
 ) -> Result<()> {
     static INSERT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -601,6 +605,11 @@ fn store_first(
             STATED.join(",")
         )
     });
+    if !seed_append(tx, &mut firsts, touched)? {
+        for first in &firsts {
+            dirty_order(&first.statement, touched);
+        }
+    }
     let replaced = touched.replaced.contains_key(&source);
     let mut pks = Vec::with_capacity(firsts.len());
     for chunk in firsts.chunks(parses::ROWS_PER_INSERT) {
@@ -717,6 +726,10 @@ pub(in crate::writer) fn validate_sparse(tx: &Connection, touched: &ChangedNames
         && touched.message_additions.is_empty()
         && touched.whole.is_empty()
     {
+        return Ok(());
+    }
+    // No aliases can lead to sparse statements when the partial index is empty.
+    if !tx.exists("SELECT EXISTS(SELECT 1 FROM message_parse INDEXED BY message_parse_sparse WHERE typeof(block_shape)='blob')", [])? {
         return Ok(());
     }
     let mut ids = Identities::new(tx);
@@ -899,6 +912,46 @@ pub(in crate::writer) fn withdraw_unrestated(
 
 type Coordinate = (i64, i64, String);
 pub(in crate::writer) type OrderChanges = BTreeMap<(i64, i64, String), (Coordinate, Coordinate)>;
+
+/// A run strictly after an intact prefix can carry its maximum directly
+/// into the inserts. A move, a tie with stored rows or an unsorted run
+/// needs the ordinary fold over the final statements instead.
+fn seed_append(
+    tx: &Connection,
+    rows: &mut [FirstStatement<'_>],
+    touched: &ChangedNames,
+) -> Result<bool> {
+    let Some(first) = rows.first() else {
+        return Ok(true);
+    };
+    let start = &first.statement;
+    let key = (start.input_pk, start.chain, start.session.clone());
+    if touched.order.contains_key(&key)
+        || rows.windows(2).any(|pair| {
+            let a = &pair[0].statement;
+            let b = &pair[1].statement;
+            a.session != b.session || (a.place(), &a.id) >= (b.place(), &b.id)
+        })
+    {
+        return Ok(false);
+    }
+    let tail: Option<(i64, i64, Option<i64>)> = tx
+        .prepare_cached(TAIL)?
+        .query_row(params![key.0, key.1, key.2], |r| <(_, _, _)>::try_from(r))
+        .optional()?;
+    let mut running = None;
+    if let Some((pos, record, time)) = tail {
+        if (pos, record) >= start.place() {
+            return Ok(false);
+        }
+        running = time;
+    }
+    for row in rows {
+        running = running.max(row.statement.at);
+        row.statement.order_time = running;
+    }
+    Ok(true)
+}
 
 fn dirty_order(existing: &MessageStatement, touched: &mut ChangedNames) {
     let key = (
@@ -1649,14 +1702,12 @@ pub(in crate::writer) fn write(
             own,
             Some((&existing, &row.parent)),
         )?;
-        if own.is_none_or(|old| {
-            old.place() != existing.place()
+        if let Some(old) = own
+            && (old.place() != existing.place()
                 || old.session != existing.session
-                || old.at != existing.at
-        }) {
-            if let Some(old) = own {
-                dirty_order(old, touched);
-            }
+                || old.at != existing.at)
+        {
+            dirty_order(old, touched);
             dirty_order(&existing, touched);
         }
         let measured = row.projection.as_ref().zip(resolved);
@@ -2078,7 +2129,9 @@ pub(super) struct ShownRows {
 impl<'c> Reducer<'c> {
     /// What the statements of the shown ID `shown` give.
     pub(super) fn resolve(&mut self, shown: &str) -> Result<ResolvedMessage> {
-        let selected = self.select_statements(shown)?;
+        let selected = self
+            .select_statements(shown, None)?
+            .expect("unrestricted selection");
         self.resolve_selected(shown, &selected)
     }
 
@@ -2145,29 +2198,23 @@ impl<'c> Reducer<'c> {
     ) -> Result<Vec<ResolvedMessage>> {
         let conn = self.conn;
         let mut resolved = Vec::new();
-        // Selection reads every statement naming the same displayed
-        // message. Skip those later in this range, including aliases.
-        // Other ranges independently choose the same earliest owner.
-        let mut seen = vec![false; (last - first + 1) as usize];
-        let mut stated = conn.prepare_cached(STATED_IN_RANGE)?;
-        let mut rows = stated.query([first, last])?;
-        while let Some(row) = rows.next()? {
-            let pk: i64 = row.get(0)?;
-            if seen[(pk - first) as usize] {
+        let mut seen = std::collections::HashSet::new();
+        // Release the range cursor before resolving any bodies. The
+        // statements and bindings are fixed for the duration of this fill,
+        // but the writer commits other ranges while this worker resolves.
+        let keys = conn
+            .prepare_cached(STATED_IN_RANGE)?
+            .query_map([first, last], |r| <(i64, String, String)>::try_from(r))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (pk, id, session) in keys {
+            let shown = self.shown_message(&session, &id)?;
+            if seen.contains(&shown) {
                 continue;
             }
-            let id: String = row.get(1)?;
-            let session: String = row.get(2)?;
-            let shown = self.shown_message(&session, &id)?;
-            let selected = self.select_statements(&shown)?;
-            for existing in &selected.standing {
-                if existing.pk > pk && existing.pk <= last {
-                    seen[(existing.pk - first) as usize] = true;
-                }
-            }
-            if selected.standing.iter().map(|existing| existing.pk).min() == Some(pk) {
+            if let Some(selected) = self.select_statements(&shown, Some(pk))? {
                 resolved.push(self.resolve_selected(&shown, &selected)?);
             }
+            seen.insert(shown);
         }
         Ok(resolved)
     }
@@ -2198,12 +2245,21 @@ impl<'c> Reducer<'c> {
 
     /// The statements of shown ID `shown` at the commit position, which of
     /// them compete for its rows, and where the origin is placed.
-    pub(super) fn select_statements(&mut self, shown: &str) -> Result<Selected> {
+    /// During a fill only the earliest statement owns the decision.
+    /// Stop at the first witness of an earlier owner, after resolving
+    /// aliases so equal stated IDs in different sessions stay distinct.
+    fn select_statements(&mut self, shown: &str, owner: Option<i64>) -> Result<Option<Selected>> {
         let tx = self.conn;
         let mut standing = Vec::new();
         for stated_id in self.ids.stated_messages(shown)? {
-            for existing in statements_of(tx, &stated_id)? {
+            let mut query = tx.prepare_cached(&BY_ID)?;
+            let mut rows = query.query([stated_id])?;
+            while let Some(row) = rows.next()? {
+                let existing = statement(row)?;
                 if self.shown_message(&existing.session, &existing.id)? == shown {
+                    if owner.is_some_and(|pk| existing.pk < pk) {
+                        return Ok(None);
+                    }
                     standing.push(existing);
                 }
             }
@@ -2230,12 +2286,17 @@ impl<'c> Reducer<'c> {
             .iter()
             .map(|&i| standing[i].display_order())
             .min_by(|a, b| order_rank(a).cmp(&order_rank(b)));
-        Ok(Selected {
+        if let Some(pk) = owner
+            && !standing.iter().any(|s| s.pk == pk)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Selected {
             standing,
             candidates,
             retracted,
             place,
-        })
+        }))
     }
 
     /// The row each conversation that recorded `shown` shows of it: the
