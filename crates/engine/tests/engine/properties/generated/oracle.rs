@@ -144,6 +144,26 @@ fn a_first_line_written_in_three_pieces_is_stored() {
     assert_eq!(View::stored(&home), activity.expected());
 }
 
+/// The first store captures one row. The three committed afterwards must
+/// already be in the index before a rebuild gets a chance to read the source.
+#[test]
+fn delivery_includes_the_last_database_rows() {
+    let home = ClaudeHome::new();
+    let schedule = Schedule {
+        chunk: WHOLE_FILES,
+        steps: vec![
+            ScheduleStep::Database { rows: 1 },
+            ScheduleStep::Store,
+            ScheduleStep::Database { rows: 3 },
+        ],
+    };
+    drop(deliver(&home, &[], &schedule));
+    assert_eq!(
+        home.count("SELECT count AS n FROM parse_unused WHERE item='field:kept.id'"),
+        4
+    );
+}
+
 proptest! {
     // Seeds of past failures are kept beside this file; cargo runs
     // integration tests from the package directory.
