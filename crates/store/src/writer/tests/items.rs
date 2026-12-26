@@ -588,6 +588,38 @@ fn an_event_moves_with_the_message_it_names() {
 }
 
 #[test]
+fn inserting_before_a_long_transcript_keeps_every_following_entry_and_count() {
+    let w = test_archive();
+    let rows = (0..2100u64)
+        .map(|n| {
+            let mut m = message(&format!("m{n}"), Role::Assistant, &format!("answer {n}"));
+            m.at = Timestamp::from_unix_ms(1000 + n as i64);
+            row(n / 21, m)
+        })
+        .collect();
+    w.store_reading(
+        batch("i1", Route::Live, 0, rows, &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let before = stored(&w, "s");
+    assert_eq!(before.entries.len(), 4200);
+    let mut earlier = message("earlier", Role::User, "first question");
+    earlier.at = Timestamp::from_unix_ms(900);
+    w.store_reading(
+        batch("i2", Route::Live, 0, vec![row(10, earlier)], &["s"]),
+        Some(&SOURCE_RECORD),
+    )
+    .unwrap();
+    assert!(w.writer.flush().unwrap().errors.is_empty());
+    let after = stored(&w, "s");
+    assert!(after.rewrite_version > before.rewrite_version);
+    assert_eq!(after.entries[2..], before.entries);
+    assert_matches_rows(&w, "s");
+}
+
+#[test]
 fn long_session_append_visits_only_suffix() {
     let w = test_archive();
     // 300 timed messages, with hook lines between them, in one parse.

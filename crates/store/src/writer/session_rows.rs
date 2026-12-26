@@ -239,6 +239,23 @@ pub(super) fn compose(context: &Context<'_>, touched: ChangedNames) -> Result<u6
     Ok(work.written)
 }
 
+/// Either end can be a short branch of a very long session. Walk only
+/// the covering index until one end runs out. The origin comparison is
+/// symmetric, so only that end needs to fetch statements and probe IDs.
+fn smaller_first<'a>(tx: &Connection, child: &'a str, parent: &'a str) -> Result<[&'a str; 2]> {
+    const KEYS: &str = "SELECT 1 FROM message_parse WHERE session_id=?1";
+    let mut left = tx.prepare_cached(KEYS)?;
+    let mut right = tx.prepare_cached(KEYS)?;
+    let mut children = left.query([child])?;
+    let mut parents = right.query([parent])?;
+    while children.next()?.is_some() {
+        if parents.next()?.is_none() {
+            return Ok([parent, child]);
+        }
+    }
+    Ok([child, parent])
+}
+
 /// The row of a shown session, when it has one.
 fn session_pk(tx: &Connection, session: &str) -> Result<Option<i64>> {
     tx.scalar_optional("SELECT pk FROM session WHERE id=?1", [session])
@@ -631,17 +648,18 @@ impl<'c> CompositionWork<'_, 'c> {
                 Option<String>,
                 Option<String>,
             ) = serde_json::from_slice(statement)?;
-            let shared: Vec<String> = tx
-                .prepare_cached(
-                    "SELECT DISTINCT a.message_id FROM message_parse a
-                     JOIN message_parse b ON b.message_id=a.message_id AND b.session_id=?2
-                     WHERE a.session_id=?1 AND a.blocks_hash IS NOT b.blocks_hash",
-                )?
-                .query_map([&child, &parent], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            for stated in shared {
+            let ends = smaller_first(tx, &child, &parent)?;
+            // Probe the other end by message ID. Unary + keeps SQLite
+            // from scanning that session once per candidate.
+            let mut shared = tx.prepare_cached(
+                "SELECT a.message_id FROM message_parse a
+                 WHERE a.session_id=?1 AND EXISTS (
+                     SELECT 1 FROM message_parse b WHERE b.message_id=a.message_id
+                       AND +b.session_id=?2 AND a.blocks_hash IS NOT b.blocks_hash)",
+            )?;
+            for stated in shared.query_map(ends, |row| row.get::<_, String>(0))? {
                 message_ids
-                    .entry(self.reducer.ids.message(&stated)?)
+                    .entry(self.reducer.ids.message(&stated?)?)
                     .or_default();
             }
             for session in [parent, child] {

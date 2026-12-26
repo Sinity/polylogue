@@ -121,6 +121,11 @@ fn a_continued_read_keeps_the_earlier_cut() {
         version: "synthetic=1".into(),
     }];
     let reader = reads.reader().unwrap();
+    let input = batch("input", Route::Live, 0, vec![], &[]).input;
+    let plan = reader
+        .parse_checkpoint(&input, 1, 3, "synthetic=1")
+        .unwrap();
+    assert!(plan.current(&reader).unwrap());
     let cut = reader.read_position().unwrap().inputs as u64;
     let counts = reader.file_counts(&contracts).unwrap();
     assert_eq!(counts.counts.iter().map(|c| c.bytes).sum::<u64>(), 3);
@@ -139,6 +144,9 @@ fn a_continued_read_keeps_the_earlier_cut() {
     let reader = reads.reader().unwrap();
     let through = reader.read_position().unwrap().inputs as u64;
     assert!(through > cut);
+    // Same revision and observation, but the queued parser would read
+    // an obsolete end of the chain.
+    assert!(!plan.current(&reader).unwrap());
     let conn = rusqlite::Connection::open(w.archive.paths.inputs_db()).unwrap();
     let counts: (i64, i64) = conn
         .query_row(
