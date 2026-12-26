@@ -432,6 +432,10 @@ fn render(entry: &Entry, shown: Form, words: usize, zone: &jiff::tz::TimeZone) -
                 Form::Short => SHORT_PASSAGE,
                 Form::Whole => usize::MAX,
                 Form::Longer if entry.by_a_person() => PERSONS_PASSAGE,
+                // A short response can follow a long quotation. Finish
+                // compact submissions before growing any large quotation
+                // to the longer form, which may take the remaining budget.
+                _ if entry.by_a_person() && p.text.len() <= 2 * PASSAGE => p.text.len(),
                 _ => PASSAGE,
             };
             let (from, to) = around(&p.text, entry.focus, limit);

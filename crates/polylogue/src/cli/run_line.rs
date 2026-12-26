@@ -936,12 +936,23 @@ pub(crate) fn output(
                                 client,
                             )
                             .map(drop),
-                            StepAnswer::Brief(brief) => text_output(
-                                &crate::print::brief(brief, super::style(client.output)),
-                                to,
-                                client,
-                            )
-                            .map(drop),
+                            StepAnswer::Brief(brief) => {
+                                let result = text_output(
+                                    &crate::print::brief(brief, super::style(client.output)),
+                                    to,
+                                    client,
+                                );
+                                if result.is_ok()
+                                    && brief.prepared.search_summary.is_some()
+                                    && brief.prepared.next.is_some()
+                                {
+                                    eprint!(
+                                        "{}",
+                                        crate::print::paging(answer, client.output.stderr_color())
+                                    );
+                                }
+                                result.map(drop)
+                            }
                             StepAnswer::Resume(resume) => {
                                 if terminal()
                                     && !delivery.rows.dry_run

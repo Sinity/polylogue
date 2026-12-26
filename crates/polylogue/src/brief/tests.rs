@@ -153,7 +153,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
             "test:own",
             Role::User,
             None,
-            vec![text("quokka")],
+            vec![text("quokka woodland trail")],
         )],
     );
     archive.links = vec![link(LinkKind::Resume, "test:original", "test:recipient")];
@@ -164,7 +164,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
             "test:resumed",
             Role::Assistant,
             None,
-            vec![text("quokka")],
+            vec![text("quokka woodland trail")],
         )],
     );
     let mut injected = said(
@@ -172,7 +172,7 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
         "test:injected",
         Role::User,
         None,
-        vec![text("quokka")],
+        vec![text("quokka woodland trail")],
     );
     injected.prompt_kind = Some(PromptKind::InjectedContext);
     archive.write_session(
@@ -184,33 +184,35 @@ fn recall_leaves_out_the_callers_resumed_work_and_injected_context() {
                 "test:independent",
                 Role::User,
                 None,
-                vec![text("quokka observation")],
+                vec![text("quokka woodland trail observation")],
             ),
         ],
     );
     let pool = archive.reads().unwrap();
     let reader = pool.reader().unwrap();
-    let ask = BriefRequest::Words {
-        text: "quokka".into(),
-        cwd: None,
-        for_session: Some(SessionId::parse("test:recipient").unwrap()),
-        cursor: None,
-    };
-    let brief = brief_of(
-        &reader,
-        &ask,
-        "d1",
-        &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
-        Default::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        entries_of(&brief.text),
-        ["test:independent"],
-        "{}",
-        brief.text
-    );
-    assert!(!brief.refs.contains(&"message:test:injected".to_owned()));
+    for query in ["quokka", "quokka woodland trail shelter area"] {
+        let ask = BriefRequest::Words {
+            text: query.into(),
+            cwd: None,
+            for_session: Some(SessionId::parse("test:recipient").unwrap()),
+            cursor: None,
+        };
+        let brief = brief_of(
+            &reader,
+            &ask,
+            "d1",
+            &fixture_context(Timestamp::from_unix_ms(0).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            entries_of(&brief.text),
+            ["test:independent"],
+            "{}",
+            brief.text
+        );
+        assert!(!brief.refs.contains(&"message:test:injected".to_owned()));
+    }
 }
 
 #[test]
@@ -363,6 +365,94 @@ fn recall_ranks_toward_the_directory_from_its_hits_alone() {
         toward_steps < anywhere_steps * 3,
         "without a directory {anywhere_steps} steps, toward one {toward_steps}"
     );
+}
+
+/// A word hit must be usable without waiting for a vector. When words
+/// miss, the semantic page and its continuation keep the recipient out.
+#[test]
+fn recall_uses_similarity_only_after_a_word_miss() {
+    let mut f = WriterArchive::new();
+    let body = "The burrow is ready";
+    for (session, count) in [("test:reader", 1), ("test:other", 21)] {
+        f.write_session(
+            session_of(session, None, None, None),
+            (0..count)
+                .map(|i| {
+                    said(
+                        session,
+                        &format!("{session}-{i}"),
+                        Role::User,
+                        None,
+                        vec![text(body)],
+                    )
+                })
+                .collect(),
+        );
+    }
+    let pool = f.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let key = "local/test/2/document/unit";
+    reader
+        .vectors_writer()
+        .unwrap()
+        .put(
+            key,
+            &[polylogue_store::vectors::Vector {
+                text_hash: blake3::hash(body.as_bytes()).as_bytes().to_vec(),
+                chunk: 0,
+                values: vec![1.0, 0.0],
+            }],
+            &polylogue_model::WallClock::new(jiff::Timestamp::now),
+        )
+        .unwrap();
+    let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
+    let near = |q: &str| {
+        assert_eq!(q, "shelter");
+        Ok(std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap()))
+    };
+    let ask = |words: &str, cursor| {
+        prepare(
+            BriefContext {
+                reader: &reader,
+                pending_deliveries: &[],
+                coverage: None,
+                delivery_id: None,
+                context: &fixture_context(Timestamp::from_unix_ms(T0).unwrap()),
+                ranking_identity: Some(key),
+                near: Some(&near),
+                checks: None,
+            },
+            &[],
+            &BriefRequest::Words {
+                text: words.into(),
+                cwd: None,
+                for_session: Some(SessionId::parse("test:reader").unwrap()),
+                cursor,
+            },
+            Default::default(),
+        )
+        .unwrap()
+    };
+    let exact = ask("burrow", None);
+    assert!(exact.text.contains(body));
+    assert!(
+        !exact
+            .search_summary
+            .unwrap()
+            .indexes
+            .iter()
+            .any(|i| i == "semantic")
+    );
+    let first = ask("shelter", None);
+    assert_eq!(first.search_summary.unwrap().indexes, ["semantic"]);
+    let second = ask("shelter", Some(first.next.unwrap()));
+    assert!(second.next.is_none());
+    let mut hits = entries_of(&first.text);
+    hits.extend(entries_of(&second.text));
+    hits.sort();
+    hits.dedup();
+    assert_eq!(hits.len(), 21);
+    assert!(hits.iter().all(|id| id.starts_with("test:other-")));
 }
 
 #[test]
@@ -809,6 +899,11 @@ fn recall_pages_continue_by_cursor() {
             })
             .collect(),
     );
+    let small = recall_of(&f, "wombat", command_surface::TokenBudget::Tokens(768));
+    assert!(small.text.len() <= 768 * 4);
+    assert!(small.text.contains("the wombat burrow"));
+    assert!(small.next.is_some());
+    assert!(small.search_summary.unwrap().more);
     let pool = f.reads().unwrap();
     let reader = pool.reader().unwrap();
     let now = Timestamp::from_unix_ms(0).unwrap();
@@ -956,7 +1051,7 @@ fn recall_lists_a_persons_statement_before_the_agents_discussion_of_it() {
         .unwrap();
     assert!(
         people.contains(
-            "What people wrote (1):\n\nmessage:test:statement  2026-10-01 12:01 +00:00  written by a person  in session:test:s1 (test queue)\n  \
+            "What people submitted (1), including any quoted text:\n\nmessage:test:statement  2026-10-01 12:01 +00:00  written by a person  in session:test:s1 (test queue)\n  \
              holds 1 of the 2 words (checkout); found in the prompt before a hit\n  \
              the turn before it, written by a model, message:test:plan:\n  ┃ I will start seven runners, one per worktree.\n  \
              the message:\n  ┃ why seven? run just one per checkout, the others can wait\n  \
@@ -2498,4 +2593,78 @@ fn a_method_transfers_only_to_a_directory_with_its_prerequisite() {
             expected
         );
     }
+}
+
+#[test]
+fn recall_finds_a_submission_two_words_short_of_a_long_question() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:s1", None, None, Some(T0)),
+        vec![
+            said(
+                "test:s1",
+                "test:source",
+                Role::User,
+                Some(T0),
+                vec![text("Keep nightly volume snapshots.")],
+            ),
+            said(
+                "test:s1",
+                "test:fewer",
+                Role::User,
+                Some(T0 + 1000),
+                vec![text("nightly nightly volume")],
+            ),
+            said(
+                "test:s1",
+                "test:response",
+                Role::Assistant,
+                Some(T0 + 2000),
+                vec![text("nightly volume snapshots")],
+            ),
+        ],
+    );
+    let p = recall_of(
+        &f,
+        "nightly volume snapshots backup retention",
+        Default::default(),
+    );
+    assert_eq!(entries_of(&p.text), ["test:source"], "{}", p.text);
+}
+
+#[test]
+fn recall_keeps_the_reply_after_a_quoted_proposal() {
+    let mut f = WriterArchive::new();
+    for (id, body) in [
+        (
+            "test:a",
+            format!(
+                "archive migration proposal nightly. {}",
+                "Discussion. ".repeat(1100)
+            ),
+        ),
+        (
+            "test:b",
+            format!(
+                "> archive migration proposal. {}\nDeclined. Keep the current archive.",
+                "Background. ".repeat(180)
+            ),
+        ),
+    ] {
+        f.write_session(
+            session_of(id, None, None, Some(T0)),
+            vec![said(id, id, Role::User, Some(T0), vec![text(&body)])],
+        );
+    }
+    let p = recall_of(
+        &f,
+        "archive migration proposal nightly",
+        command_surface::TokenBudget::Tokens(1800),
+    );
+    assert_eq!(entries_of(&p.text), ["test:a", "test:b"]);
+    assert!(
+        p.text.contains("Declined. Keep the current archive."),
+        "{}",
+        p.text
+    );
 }
