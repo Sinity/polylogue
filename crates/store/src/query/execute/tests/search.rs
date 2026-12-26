@@ -2311,3 +2311,47 @@ fn logical_activity_survives_projection_compound_order_and_cuts() {
         [serde_json::json!({"id":"test:root", "last_active":"1970-01-01T00:00:09Z"})]
     );
 }
+
+#[test]
+fn long_word_queries_count_only_the_matching_messages() {
+    for stem in ["a".repeat(32768), "界".repeat(10923), "short".to_owned()] {
+        let x = format!("{stem}x");
+        let y = format!("{stem}y");
+        let messages = [
+            ("test:a", x.clone()),
+            ("test:b", y),
+            ("test:c", format!("{x}tra")),
+        ]
+        .into_iter()
+        .map(|(id, body)| {
+            let mut m = said("test:long", id, Role::User, Some(1000), &body);
+            m.blocks.push(result_block(id, ToolOutcome::Ok, &body));
+            m
+        })
+        .collect();
+        let fixture = archive_of(vec![("test:long", messages)]);
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let mut options = options_for_search();
+        options.page_size = Some(1);
+        for field in ["output:", ""] {
+            for (term, expected) in [
+                (x.clone(), vec!["test:a"]),
+                (format!("{x}*"), vec!["test:a", "test:c"]),
+                (format!("{stem}*"), vec!["test:a", "test:b", "test:c"]),
+                (format!("{stem}z"), vec![]),
+            ] {
+                let query = format!("messages where {field}\"{term}\"");
+                let program = crate::query::compile(&query, &options).unwrap();
+                let rows = pages(&reader, &program);
+                let mut actual = ids(&rows);
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "{field} {} bytes", term.len());
+                assert_eq!(
+                    reader.query_count(&program).unwrap(),
+                    Some((expected.len() as u64, 0))
+                );
+            }
+        }
+    }
+}
