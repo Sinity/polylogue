@@ -409,14 +409,14 @@ fn sorted_keys(kind: Keyed, wanted: &[&[u8]]) -> Vec<i64> {
     keys
 }
 
-fn rows_found(
+fn candidate_rows(
     conn: &Connection,
     kind: Keyed,
     wanted: &[&[u8]],
     writes: bool,
-) -> Result<HashMap<Vec<u8>, Vec<i64>>> {
+) -> Result<Vec<i64>> {
     if wanted.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Vec::new());
     }
     let keys = sorted_keys(kind, wanted);
     let mut candidates = match unmerged_rows(conn, kind, &keys, writes)? {
@@ -448,7 +448,29 @@ fn rows_found(
         }
     };
     merged_rows(conn, kind, &keys, &mut candidates)?;
-    holding(conn, kind, wanted, candidates)
+    Ok(candidates)
+}
+
+/// Possible statements of these events. A caller reading the statements
+/// themselves must check the full ID and ignore absent or repeated keys.
+/// This lets a range reader exclude the rows it already has before doing
+/// any table lookups.
+pub(crate) fn event_parse_candidates(conn: &Connection, wanted: &[&[u8]]) -> Result<Vec<i64>> {
+    candidate_rows(conn, Keyed::EventParse, wanted, false)
+}
+
+fn rows_found(
+    conn: &Connection,
+    kind: Keyed,
+    wanted: &[&[u8]],
+    writes: bool,
+) -> Result<HashMap<Vec<u8>, Vec<i64>>> {
+    holding(
+        conn,
+        kind,
+        wanted,
+        candidate_rows(conn, kind, wanted, writes)?,
+    )
 }
 
 /// The rows of `kind` holding each of these hashes or IDs, on the

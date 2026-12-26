@@ -90,8 +90,12 @@ impl<'a, 'c> FillStep<'a, 'c> {
         work.insert_page(&mut fresh)
     }
 
-    pub(in crate::writer) fn events(&mut self, resolved: Resolved<ResolvedEvent>) -> Result<()> {
-        self.0.write_events(resolved.rows)
+    pub(in crate::writer) fn events(
+        &mut self,
+        resolved: Resolved<ResolvedEvent>,
+        existing: bool,
+    ) -> Result<()> {
+        self.0.write_events(resolved.rows, existing)
     }
 
     /// Composes what the step's rows reach: messages they displaced, the

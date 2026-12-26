@@ -583,6 +583,11 @@ rules for what is pending and how sources are read.
   writer can checkpoint while they work. The earliest statement of each
   displayed message owns its selection. A later range stops as soon as
   it finds an earlier statement for that same message after applying aliases.
+  Event workers read the statements in each range directly, close the
+  cursor and look up additional statements outside it by stated and
+  displayed ID. The earliest statement owns the displayed event. If the
+  event table starts empty, the writer can insert these events without
+  probing it for each ID. On resumption it compares any existing rows.
   The writer writes the resulting rows in several transactions. It then
   builds the remaining indexes and marks every session, and each session's
   fold publishes its transcript once. The index records how far such a fill

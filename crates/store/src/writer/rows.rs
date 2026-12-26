@@ -119,6 +119,7 @@ pub(crate) fn write_append(
     parses::write(
         tx,
         &parses::Chain {
+            new_input: known.is_none(),
             source: parses::ChainSource {
                 input_pk,
                 input: &b.input.id,
@@ -263,6 +264,16 @@ impl Pending {
     }
 
     pub fn merge(&mut self, unit: Self) {
+        debug_assert_eq!(self.names.storing, unit.names.storing);
+        if self.names.storing {
+            // After per-unit validation only releases need to cross
+            // units. The final pass derives every projection from storage.
+            self.names.released_texts.extend(unit.names.released_texts);
+            self.names
+                .released_groups
+                .extend(unit.names.released_groups);
+            return;
+        }
         self.names.merge(unit.names);
         self.changes.merge(unit.changes);
         self.settling.settled.extend(unit.settling.settled);
@@ -284,7 +295,7 @@ impl Pending {
             counter,
             changes: &self.changes,
         };
-        if crate::summary::unread_fill::storing(tx)? {
+        if self.names.storing {
             // The end of the fill composes every session.
             parses::remove_released_texts(tx, &self.names.released_texts)?;
             parses::remove_released_groups(tx, &self.names.released_groups)?;
