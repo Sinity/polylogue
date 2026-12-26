@@ -168,6 +168,7 @@ fn config(home: &Path) -> Config {
         host: "h".into(),
         chunk: 1 << 20,
         live_every: std::time::Duration::from_secs(2),
+        capture_stall_after: crate::STALLED_AFTER,
         captures: true,
     }
 }

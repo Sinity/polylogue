@@ -228,20 +228,6 @@ pub fn complete(text: &str, position: usize, catalog: &Catalog) -> Vec<Completio
     query_language::complete::complete(text, position, catalog)
 }
 
-/// The unit a read target selects; every target has one.
-pub fn target_unit(target: &polylogue_model::read::ReadTarget) -> Unit {
-    use polylogue_model::read::ReadTarget;
-    match target {
-        ReadTarget::Session(_) => Unit::Sessions,
-        ReadTarget::Message(_) | ReadTarget::MessageRange { .. } => Unit::Messages,
-        ReadTarget::Block { .. } => Unit::Blocks,
-        ReadTarget::Document(_) => Unit::Documents,
-        ReadTarget::Event(_) => Unit::Events,
-        ReadTarget::Annotation { .. } => Unit::Annotations,
-        ReadTarget::Delivery(_) => Unit::Deliveries,
-    }
-}
-
 /// The unit a typed address names. This is pure product vocabulary;
 /// membership and source availability remain Store responsibilities.
 pub fn reference_unit(reference: &polylogue_model::Reference) -> Option<Unit> {
@@ -250,6 +236,7 @@ pub fn reference_unit(reference: &polylogue_model::Reference) -> Option<Unit> {
         Reference::Session(_) => Unit::Sessions,
         Reference::Message(_) | Reference::MessageRange { .. } => Unit::Messages,
         Reference::Block { .. } => Unit::Blocks,
+        Reference::ToolCall(..) => Unit::ToolCalls,
         Reference::Document(_) => Unit::Documents,
         Reference::Event(_) => Unit::Events,
         Reference::Annotation(_) => Unit::Annotations,

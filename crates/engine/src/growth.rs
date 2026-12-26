@@ -5,17 +5,15 @@
 use crate::{Config, SharedLoopStatus, collect};
 use polylogue_model::LockExt;
 use polylogue_store::{ReadPool, cancellation::Cancellation};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long bytes a watched file has gained may wait to be committed.
 pub const STALLED_AFTER: Duration = Duration::from_secs(10 * 60);
-
-/// How often the sizes are compared.
-const COMPARED_EVERY: Duration = Duration::from_secs(60);
 
 /// Capture that stands still, as `status` and the notice say it.
 #[derive(
@@ -35,12 +33,17 @@ struct Grown {
     at: Instant,
     since: polylogue_model::Timestamp,
     size: u64,
+    latest: u64,
+    stalled: bool,
 }
 
 /// The files seen to change and not yet seen committed at that size.
 #[derive(Default)]
 pub(crate) struct Growth {
     noted: Mutex<BTreeMap<PathBuf, Grown>>,
+    /// When a deadline is armed, a later arrival cannot bring it forward.
+    armed: AtomicBool,
+    wake: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     /// The serving index's readers, which keep its files: a new index's
     /// take their place when it is selected.
     reads: Mutex<Option<Arc<ReadPool>>>,
@@ -52,72 +55,145 @@ impl Growth {
         *self.reads.locked() = Some(reads);
     }
 
-    /// Notes the size of a changed file, unless an earlier one still waits.
-    pub(crate) fn changed(&self, path: &std::path::Path, now: polylogue_model::Timestamp) {
-        if self.noted.locked().contains_key(path) {
-            return;
+    fn wake(&self) {
+        if let Some(wake) = self.wake.get() {
+            wake.try_send(()).ok();
         }
-        let Some(size) = size(path) else { return };
-        self.noted.locked().entry(path.to_owned()).or_insert(Grown {
-            at: Instant::now(),
-            since: now,
-            size,
-        });
     }
 
-    /// Forgets the files committed at the size noted, those gone and those
-    /// capture does not store. A file that has grown on is noted afresh.
-    /// Tool databases are copied by rows, so their size says nothing.
-    fn compare(&self, config: &Config) -> Result<(), polylogue_store::StoreError> {
-        let noted = self.noted.locked().clone();
-        if noted.is_empty() {
+    /// Repeated appends must not move the first outstanding deadline.
+    pub(crate) fn changed(&self, path: &std::path::Path, now: polylogue_model::Timestamp) {
+        let size = size(path);
+        let mut noted = self.noted.locked();
+        let Some(size) = size.filter(|n| *n > 0) else {
+            if noted.remove(path).is_some_and(|g| g.stalled) {
+                self.wake();
+            }
+            return;
+        };
+        if let Some(grown) = noted.get_mut(path)
+            && size >= grown.size
+        {
+            grown.latest = size;
+            return;
+        }
+        let replacing_stall = noted.get(path).is_some_and(|g| g.stalled);
+        noted.insert(
+            path.to_owned(),
+            Grown {
+                at: Instant::now(),
+                since: now,
+                size,
+                latest: size,
+                stalled: false,
+            },
+        );
+        if replacing_stall || !self.armed.load(Ordering::Relaxed) {
+            self.wake();
+        }
+    }
+
+    /// The capture worker has received the archive's answer. Retain a
+    /// later append even if its watch event raced this answer.
+    pub(crate) fn committed(
+        &self,
+        path: &std::path::Path,
+        length: u64,
+        now: polylogue_model::Timestamp,
+    ) {
+        let mut noted = self.noted.locked();
+        if let Some(grown) = noted.get_mut(path)
+            && length >= grown.size
+        {
+            if length >= grown.latest {
+                if grown.stalled {
+                    self.wake();
+                }
+                noted.remove(path);
+            } else {
+                grown.size = grown.latest;
+                grown.at = Instant::now();
+                grown.since = now;
+                grown.stalled = false;
+                self.wake();
+            }
+        }
+    }
+
+    // Only read the archive for files whose deadline actually elapsed.
+    // The watcher and the capture loop can both advance during the read.
+    fn compare(&self, config: &Config, after: Duration) -> Result<(), polylogue_store::StoreError> {
+        let due: BTreeMap<_, _> = self
+            .noted
+            .locked()
+            .iter()
+            .filter(|(_, g)| !g.stalled && g.at.elapsed() >= after)
+            .map(|(path, g)| (path.clone(), g.at))
+            .collect();
+        if due.is_empty() {
             return Ok(());
         }
         let Some(reads) = self.reads.locked().clone() else {
             return Ok(());
         };
-        let (found, _) = collect::scan_paths(config, &noted.keys().cloned().collect());
-        let captured: BTreeSet<PathBuf> = found
+        let (found, _) = collect::scan_paths(config, &due.keys().cloned().collect());
+        let captured: BTreeMap<_, _> = found
             .into_iter()
             .filter(|file| !file.origin.is_row_dump(&file.path) && collect::recognize(file))
-            .map(|file| file.path)
+            .map(|file| (file.path.clone(), crate::compressed::is_compressed(&file)))
             .collect();
         let reader = reads.reader()?;
-        for (path, grown) in noted {
-            let size = size(&path).filter(|size| *size >= grown.size && captured.contains(&path));
-            let Some(size) = size else {
-                self.noted.locked().remove(&path);
-                continue;
+        for (path, at) in due {
+            let committed = if let Some(compressed) = captured.get(&path) {
+                reader
+                    .known_watched_input_at(&config.machine, path.as_os_str().as_bytes())?
+                    .map_or(0, |known| {
+                        if *compressed {
+                            // Only the container length describes bytes on disk.
+                            known.facts.map_or(0, |facts| facts.size)
+                        } else {
+                            known.stored
+                        }
+                    })
+            } else {
+                u64::MAX
             };
-            let known =
-                reader.known_watched_input_at(&config.machine, path.as_os_str().as_bytes())?;
-            let committed = known.map_or(0, |known| {
-                known.facts.map_or(0, |facts| facts.size).max(known.stored)
-            });
-            if committed >= grown.size {
-                self.noted.locked().remove(&path);
-                if size > committed {
-                    self.changed(&path, config.clock.now().into());
+            let mut noted = self.noted.locked();
+            if let Some(grown) = noted.get_mut(&path)
+                && grown.at == at
+            {
+                if committed < grown.size {
+                    grown.stalled = true;
+                } else if grown.latest > committed {
+                    grown.size = grown.latest;
+                    grown.at = Instant::now();
+                    grown.since = config.clock.now().into();
+                } else {
+                    noted.remove(&path);
                 }
             }
         }
         Ok(())
     }
 
-    /// The files that have waited longer than `after`, if any.
-    fn stall(&self, after: Duration) -> Option<CaptureStall> {
+    fn next(&self, after: Duration) -> (Option<CaptureStall>, Option<Instant>) {
         let noted = self.noted.locked();
-        let waiting = || {
-            noted
-                .iter()
-                .filter(|(_, grown)| grown.at.elapsed() >= after)
-        };
-        let (path, first) = waiting().min_by_key(|(_, grown)| grown.at)?;
-        Some(CaptureStall {
-            since: first.since,
-            files: waiting().count() as u64,
-            path: path.clone(),
-        })
+        let waiting = noted.iter().filter(|(_, g)| g.stalled);
+        let stall = waiting
+            .clone()
+            .min_by_key(|(_, g)| g.at)
+            .map(|(path, first)| CaptureStall {
+                since: first.since,
+                files: waiting.count() as u64,
+                path: path.clone(),
+            });
+        let deadline = noted
+            .values()
+            .filter(|g| !g.stalled)
+            .map(|g| g.at + after)
+            .min();
+        self.armed.store(deadline.is_some(), Ordering::Relaxed);
+        (stall, deadline)
     }
 }
 
@@ -143,40 +219,40 @@ impl Comparing {
         status: Arc<SharedLoopStatus>,
         stop: &Cancellation,
     ) -> std::io::Result<Self> {
-        Self::every(
-            COMPARED_EVERY,
-            STALLED_AFTER,
-            growth,
-            config,
-            reads,
-            status,
-            stop,
-        )
-    }
-
-    pub(crate) fn every(
-        every: Duration,
-        after: Duration,
-        growth: Arc<Growth>,
-        config: Config,
-        reads: Arc<ReadPool>,
-        status: Arc<SharedLoopStatus>,
-        stop: &Cancellation,
-    ) -> std::io::Result<Self> {
+        let after = config.capture_stall_after;
         growth.serve(reads);
         let stop = stop.child();
         let (wake, ended) = std::sync::mpsc::sync_channel(1);
+        growth
+            .wake
+            .set(wake.clone())
+            .expect("one monitor per watcher");
         let stopped = stop.clone();
         let thread = polylogue_model::spawn_named("polylogue-capture-check", move || {
             let mut failing = false;
-            while matches!(
-                ended.recv_timeout(every),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) && !stopped.is_cancelled()
-            {
-                let compared =
-                    polylogue_store::cancellation::under(&stopped, || growth.compare(&config));
-                // Without the archive's sizes nothing new is known.
+            while !stopped.is_cancelled() {
+                let (stall, deadline) = growth.next(after);
+                tell(&status, stall);
+                if failing {
+                    ended.recv_timeout(crate::retry::RETRY_AFTER).ok();
+                } else if let Some(deadline) = deadline {
+                    if deadline > Instant::now()
+                        && ended
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                } else {
+                    ended.recv().ok();
+                    continue;
+                }
+                if stopped.is_cancelled() {
+                    break;
+                }
+                let compared = polylogue_store::cancellation::under(&stopped, || {
+                    growth.compare(&config, after)
+                });
                 if let Err(error) = compared {
                     if !failing && !stopped.is_cancelled() {
                         polylogue_store::log!(
@@ -185,10 +261,9 @@ impl Comparing {
                         );
                     }
                     failing = true;
-                    continue;
+                } else {
+                    failing = false;
                 }
-                failing = false;
-                tell(&status, growth.stall(after));
             }
         })?;
         Ok(Self {
@@ -212,10 +287,9 @@ fn tell(status: &SharedLoopStatus, mut stall: Option<CaptureStall>) {
     match (&before, &stall) {
         (None, Some(stall)) => polylogue_store::log!(
             error,
-            "capture has stalled since {}: {} files have grown and are not stored, {} the longest",
+            "capture has stalled since {}: {} files have grown and are not stored",
             stall.since,
-            stall.files,
-            stall.path.display()
+            stall.files
         ),
         (Some(_), None) => polylogue_store::log!(info, "capture goes on again"),
         _ => {}

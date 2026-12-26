@@ -581,8 +581,10 @@ rules for what is pending and how sources are read.
   This is an index built beside the serving one, or prepared on a copy of
   the archive ([installing](installing.md#preparing-an-index-for-a-newer-release)).
   Its batches store statements only: they compose no session rows, publish
-  no transcript lines and keep none of the indexes only reads use. The end
-  of the fill composes everything once. Workers resolve ranges of messages
+  no transcript lines and defer most read indexes. The message and event
+  period indexes stay in place. Only times with an end enter them, saving
+  a scan of each table for those few rows. The end of the fill composes
+  everything once. Workers resolve ranges of messages
   and events from the stored statements with the code an update uses.
   They close the range cursor before resolving message bodies so the
   writer can checkpoint while they work. The earliest statement of each
