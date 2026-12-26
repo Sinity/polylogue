@@ -56,7 +56,9 @@ impl<'a> Compiler<'a> {
             // An origin can name a handful of transcripts or most of the
             // archive. Probe the covering index before choosing a direction.
             let by_activity = if parts.purpose.answer
-                && stages.is_empty()
+                // Sorting does not change the population. In particular,
+                // spelling out the default order must yield the same plan.
+                && stages.iter().all(|stage| matches!(stage.kind, TransformKind::Sort { .. }))
                 && parts.purpose.within.is_none()
                 && defaults.contains(&units::DefaultId::NotStub)
                 && self.parameter_count() > 0
