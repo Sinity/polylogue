@@ -125,10 +125,10 @@ fn a_stopped_export_resumes_after_its_last_committed_batch() {
     );
 }
 
-/// Stores `import` and reads until nothing is pending, or until the third
-/// hand-over of an export when `cut`; the engine is gone afterwards.
+/// Capture and catch up in a fresh engine. An interruption permits exactly
+/// the given number of export handovers before failing the rest of the pass.
 #[cfg(feature = "faults")]
-fn read(w: &ClaudeHome, import: Option<&std::path::Path>, cut: bool) {
+fn read(w: &ClaudeHome, import: Option<&std::path::Path>, stop_after: Option<u32>) {
     use polylogue_store::fault::{self, Action};
     let (mut e, _lock) = engine(w, 1);
     if let Some(path) = import {
@@ -142,12 +142,12 @@ fn read(w: &ClaudeHome, import: Option<&std::path::Path>, cut: bool) {
             .unwrap();
     }
     fault::clear();
-    if cut {
-        fault::arm("export.delivery", "", Action::Fail, 2, u32::MAX);
+    if let Some(deliveries) = stop_after {
+        fault::arm("export.delivery", "", Action::Fail, deliveries, u32::MAX);
     }
     let errors = e.run_until_idle().unwrap().errors;
     fault::clear();
-    assert_eq!(errors.is_empty(), !cut, "{errors:?}");
+    assert_eq!(errors.is_empty(), stop_after.is_none(), "{errors:?}");
     let report = e.writer.flush().unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
@@ -157,7 +157,7 @@ fn read(w: &ClaudeHome, import: Option<&std::path::Path>, cut: bool) {
 fn assert_rebuilds_the_same(w: &ClaudeHome, when: &str) {
     assert_eq!(w.count("SELECT count(*) AS n FROM parser_checkpoint"), 0);
     let first = polylogue_testkit::set_index_aside(w);
-    read(w, None, false);
+    read(w, None, None);
     let differences = polylogue_testkit::index_differences(&first, &w.index_db());
     assert!(differences.is_empty(), "{when}: {differences}");
     fs::remove_dir_all(first.parent().unwrap()).unwrap();
@@ -207,16 +207,19 @@ fn a_grown_export_starts_its_deliveries_again() {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session-one.jsonl");
         fs::write(&path, short).unwrap();
-        read(&w, None, cut_short);
+        read(&w, None, cut_short.then_some(2));
         let whole = ["question", "dropped answer", "dropped question"];
         let held = if cut_short { &whole[..2] } else { &whole[..] };
         assert_eq!(texts(&w, session), held, "{when}");
 
         fs::write(&path, &long).unwrap();
         if cut_long {
-            // The first of these can begin with the parse the growth ends.
-            read(&w, None, true);
-            read(&w, None, true);
+            // Capture can race the unfinished shorter parse. Let neither
+            // version deliver until the growth is stored, then interrupt
+            // the replacement after its first two handovers.
+            read(&w, None, Some(0));
+            assert_eq!(texts(&w, session), held, "{when}");
+            read(&w, None, Some(2));
             // A finished parse stands until its replacement is read whole.
             let held = if cut_short {
                 &expected[..2]
@@ -225,14 +228,14 @@ fn a_grown_export_starts_its_deliveries_again() {
             };
             assert_eq!(texts(&w, session), held, "{when}");
         }
-        read(&w, None, false);
+        read(&w, None, None);
         assert_eq!(texts(&w, session), expected, "{when}");
         assert_eq!(w.count("SELECT count(*) AS n FROM parse_state"), 1);
         assert_rebuilds_the_same(&w, &when);
 
         // The shorter one again takes nothing of the longer one away.
         fs::write(&path, short).unwrap();
-        read(&w, None, false);
+        read(&w, None, None);
         assert_eq!(texts(&w, session), expected, "{when}");
         assert_rebuilds_the_same(&w, &when);
     }
@@ -265,8 +268,8 @@ fn a_longer_and_a_shorter_export_agree_in_either_order() {
                 let path = w.dir.path().join(name).join("conversations.json");
                 fs::write(&path, serde_json::to_vec(conversations).unwrap()).unwrap();
                 // The restart's own pass goes on with what the import left.
-                read(&w, Some(&path), cut);
-                read(&w, None, false);
+                read(&w, Some(&path), cut.then_some(2));
+                read(&w, None, None);
             }
             for (session, expected) in [
                 ("chatgpt:oldest", &["oldest body"][..]),
@@ -290,14 +293,14 @@ fn a_stopped_export_writes_its_committed_items_once() {
     let w = ClaudeHome::new();
     let path = w.dir.path().join("conversations.json");
     fs::write(&path, equal_conversations()).unwrap();
-    read(&w, Some(&path), true);
+    read(&w, Some(&path), Some(2));
     let committed: Vec<_> = all_texts(&w).iter().map(Vec::len).collect();
     assert_eq!(committed, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(w.count("SELECT count(*) AS n FROM parser_checkpoint"), 1);
     let first_items = "SELECT max(commit_number) AS n FROM session
                        WHERE id IN ('chatgpt:c00', 'chatgpt:c01')";
     let written = w.count(first_items);
-    read(&w, None, false);
+    read(&w, None, None);
     let committed: Vec<_> = all_texts(&w).iter().map(Vec::len).collect();
     assert_eq!(committed, [1; CONVERSATIONS]);
     assert_eq!(w.count(first_items), written);
