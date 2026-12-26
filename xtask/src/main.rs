@@ -36,6 +36,7 @@ enum Cli {
     Lint,
     /// Run the full gate including schema history and extension checks.
     /// With `--changed` or `--base`, select affected Rust tests.
+    /// Host merge checks defer ordinary Rust cases to scheduled CI.
     Check {
         #[command(flatten)]
         base: Base,
@@ -107,6 +108,15 @@ fn clippy(run: &mut Run) -> devkit::Result {
 fn build_tests(run: &mut Run) -> devkit::Result {
     run.cargo("test build", BUILD_TESTS)
 }
+
+// Nextest filters cases after building and listing the affected targets.
+// Keep the safety suites and recovery cases spread across other modules.
+const MERGE_TESTS: &str = concat!(
+    "test(/(^|::)(faults|verify|storage_failures|segments|archive|blobs|authored_records|atomic_write)::/) | ",
+    "test(/schema|migrat|upgrade|activat|integrity|corrupt|durab|backup|restor|recover/) | ",
+    "test(/crash|restart|reopen|interrup|roll_?back|kill|uncommitted|checkpoint/) | ",
+    "test(/damag|torn_|truncat|failed_sync|sync_failure|failed_write|failed_final_spool/)",
+);
 
 fn nextest(args: Vec<String>) -> Nextest {
     Nextest {
@@ -332,9 +342,16 @@ fn main() -> ExitCode {
             }) {
                 clippy(run)?;
                 // The commit compared above, also if the branch has moved.
-                let mut options = nextest(test_arguments(&base_arguments(
-                    changes.as_ref().map(Changes::base),
-                )));
+                let mut args = base_arguments(changes.as_ref().map(Changes::base));
+                // Only the host supplies this base. Devkit intersects it with
+                // our filter and clears it for children and isolated retries.
+                if std::env::var("DEVKIT_TEST_BASE").is_ok_and(|base| !base.is_empty()) {
+                    eprintln!(
+                        "Pre-release merge check: building affected tests, running {MERGE_TESTS}. Ordinary Rust tests deferred to scheduled master CI."
+                    );
+                    args.extend(["-E".into(), MERGE_TESTS.into()]);
+                }
+                let mut options = nextest(test_arguments(&args));
                 options.allow_no_tests = changes.is_some();
                 run.nextest("test", &options)?;
                 Workspace::read(&run.root)?.check_input_readers(&run.tests)?;

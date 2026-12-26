@@ -1,6 +1,6 @@
 name: Full check
 
-# Before merge the host checks only what a change can affect. This run is
+# The host defers ordinary Rust test execution to this workflow. Run
 # the whole check of the default branch with the tools pinned in
 # flake.lock, four times a day; a failure becomes a Beads issue on the
 # host and is fixed forward.
