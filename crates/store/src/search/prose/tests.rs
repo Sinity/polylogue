@@ -565,3 +565,157 @@ fn a_hit_whose_block_is_gone_is_left_out_before_its_entry_is() {
     assert_eq!(found(&index, "\"walrus\"", "").len(), 1);
     assert_eq!(hits(&index), 0);
 }
+
+#[test]
+fn posting_owners_and_positions_survive_incremental_delivery_and_rebuild() {
+    use crate::fixture::writer::result_block;
+    use crate::search::files;
+    use polylogue_model::ToolOutcome;
+
+    let mut fixture = WriterArchive::new();
+    for (id, at, prose, output) in [
+        ("a", 1000, "amber sun", "coral sea"),
+        ("b", 2000, "cedar sky", "pearl bay"),
+    ] {
+        let mut message = said(SESSION, id, at, prose);
+        message
+            .blocks
+            .push(result_block(id, ToolOutcome::Ok, output));
+        fixture.write_session(session(SESSION), vec![message]);
+    }
+    let (writer, archive, _lock, _dir) = fixture.into_parts();
+    drop(writer);
+    let path = archive.index_db();
+    let conn = crate::archive::open_write(&path, 16).unwrap();
+    let hits = |prose: bool, phrase: &str| {
+        let source = if prose {
+            "prose(?1) h JOIN message m ON m.pk=h.message".to_owned()
+        } else {
+            format!(
+                "({}) h JOIN block b ON b.text_id=h.text_id AND b.role=2 JOIN message m ON m.pk=b.message_pk",
+                crate::search::matching_texts("?1")
+            )
+        };
+        conn.prepare(&format!("SELECT m.id FROM {source} ORDER BY m.id"))
+            .unwrap()
+            .query_map([format!("\"{phrase}\"")], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let expected = || {
+        for (prose, word, phrase, other) in [
+            (true, "amber", "amber sun", "cedar sky"),
+            (false, "coral", "coral sea", "pearl bay"),
+        ] {
+            assert_eq!(hits(prose, word), ["claude-code:a"]);
+            assert_eq!(hits(prose, phrase), ["claude-code:a"]);
+            assert_eq!(hits(prose, other), ["claude-code:b"]);
+        }
+    };
+    let rows = || {
+        ["search prose", "search output_fts"]
+            .map(|table| crate::index_rows::rows(&path, table).unwrap())
+    };
+    expected();
+    let clean = rows();
+    let mut detected = Vec::new();
+    for (swap, bodies) in [
+        (
+            true,
+            [("cedar sky", "pearl bay"), ("amber sun", "coral sea")],
+        ),
+        (
+            false,
+            [("sun amber", "sea coral"), ("cedar sky", "pearl bay")],
+        ),
+    ] {
+        // Change only the postings. Every entry still has two tokens and
+        // every term still occurs once, in exactly one entry.
+        let mut writer = Writer::new(files::prose(&conn).unwrap().unwrap()).unwrap();
+        for (id, (prose, output)) in ["claude-code:a", "claude-code:b"].into_iter().zip(bodies) {
+            let (block, text): (i64,i64) = conn.query_row(
+                "SELECT p.pk,o.text_id FROM message m JOIN block p ON p.message_pk=m.pk AND p.kind='text'
+                 JOIN block o ON o.message_pk=m.pk AND o.role=2 WHERE m.id=?1", [id],
+                |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            let mut entry = queue::block(&conn, block).unwrap().unwrap();
+            entry.folded = prose.into();
+            writer.replace(Owner::Block(block), &[entry]).unwrap();
+            crate::text_rows::write_entries(
+                &conn,
+                &files::schema(files::file_of(text)),
+                [(text, Some(output))],
+            )
+            .unwrap();
+        }
+        writer.commit(0, None).unwrap();
+        drop(writer);
+        for (prose, word, phrase) in [(true, "amber", "amber sun"), (false, "coral", "coral sea")] {
+            if swap {
+                assert_eq!(hits(prose, word), ["claude-code:b"]);
+            } else {
+                assert_eq!(hits(prose, word), ["claude-code:a"]);
+                assert!(hits(prose, phrase).is_empty());
+            }
+        }
+        let changed = rows();
+        detected.push([clean[0] != changed[0], clean[1] != changed[1]]);
+    }
+    files::replace(&conn).unwrap();
+    files::refill(&conn).unwrap();
+    crate::text_rows::index_pending(&conn).unwrap();
+    expected();
+    assert_eq!(rows(), clean);
+    assert_eq!(detected, [[true, true], [true, true]]);
+}
+
+#[test]
+fn long_prose_words_distinguish_exact_hits_prefixes_and_counts() {
+    for stem in ["a".repeat(32768), "界".repeat(10922), "normal".to_owned()] {
+        let mut fixture = WriterArchive::new();
+        let x = format!("{stem}界x");
+        let y = format!("{stem}界y");
+        fixture.write_session(
+            session(SESSION),
+            vec![
+                said(SESSION, "a", 1000, &format!("first {x} second {y}")),
+                said(SESSION, "b", 2000, &format!("first {y} second {x}tra")),
+                said(SESSION, "c", 3000, &stem),
+            ],
+        );
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        let conn = reader.conn().unwrap();
+        for (term, prefix, ids) in [
+            (stem.clone(), false, vec!["claude-code:c"]),
+            (
+                stem.clone(),
+                true,
+                vec!["claude-code:a", "claude-code:b", "claude-code:c"],
+            ),
+            (x.clone(), false, vec!["claude-code:a"]),
+            (x.clone(), true, vec!["claude-code:a", "claude-code:b"]),
+            (format!("first {y}"), true, vec!["claude-code:b"]),
+            (format!("{x} second"), false, vec!["claude-code:a"]),
+            (format!("{stem}界z"), true, vec![]),
+        ] {
+            let expression = format!("\"{term}\"{}", if prefix { "*" } else { "" });
+            let actual = conn
+                .prepare(
+                    "SELECT m.id FROM prose(?1) p JOIN message m ON p.message=m.pk ORDER BY m.id",
+                )
+                .unwrap()
+                .query_map([&expression], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(actual, ids, "{} bytes, prefix={prefix}", term.len());
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM prose(?1)", [&expression], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(count as usize, ids.len());
+        }
+    }
+}
