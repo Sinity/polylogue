@@ -709,6 +709,15 @@ pub fn deliver_beside(
         }
         // A failure that passed is tried again by this store.
         delivery.store();
+        // A changed tool database waits for two observations of the same
+        // file facts. Its last commit can be the last step of the schedule.
+        if schedule
+            .steps
+            .iter()
+            .any(|step| matches!(step, ScheduleStep::Database { .. }))
+        {
+            delivery.store();
+        }
         fault::clear();
         delivery.engine();
         delivery.engine.take().expect("an engine")
