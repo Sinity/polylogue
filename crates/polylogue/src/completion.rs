@@ -232,8 +232,10 @@ pub(crate) fn complete(
         candidate.help = polylogue_render::terminal::escape(&candidate.help);
     }
     candidates.retain(|candidate| {
-        !candidate.value.chars().any(char::is_control)
-            && polylogue_render::terminal::escape(&candidate.value) == candidate.value
+        !candidate
+            .value
+            .chars()
+            .any(polylogue_render::terminal::is_control)
     });
     Ok(candidates)
 }

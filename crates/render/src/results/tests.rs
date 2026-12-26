@@ -30,6 +30,18 @@ fn html(data: &Value, counted: bool) -> String {
     String::from_utf8(out).unwrap()
 }
 
+#[test]
+fn snippet_marks_use_original_character_positions_before_escaping_and_folding_spaces() {
+    let snippet = json!({
+        "text": "λ🙂<   e\u{301}",
+        "marks": [[6, 8], [1, 3], [0, 100], [2, 4], [4, 3], [8, 8]]
+    });
+    assert_eq!(
+        marked(&snippet, "[", "]", escape).as_deref(),
+        Some("λ[🙂&lt;] [e\u{301}][]")
+    );
+}
+
 /// Rows found by their text are a list of hits: the facts of each row on
 /// one line, then its passage with the match marked, linked to the message
 /// it is in.
