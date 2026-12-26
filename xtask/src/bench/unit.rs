@@ -105,11 +105,13 @@ pub struct Accounting {
 impl Accounting {
     /// What was spent between `earlier` and this reading of one unit.
     pub fn since(self, earlier: Accounting) -> Accounting {
-        let less = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_sub(b.unwrap_or(0)));
+        let less = |a: Option<u64>, b: Option<u64>| a?.checked_sub(b?);
         Accounting {
             cpu_seconds: self
                 .cpu_seconds
-                .map(|a| a - earlier.cpu_seconds.unwrap_or(0.0)),
+                .zip(earlier.cpu_seconds)
+                .filter(|(a, b)| a >= b)
+                .map(|(a, b)| a - b),
             memory_peak: self.memory_peak,
             read_bytes: less(self.read_bytes, earlier.read_bytes),
             written_bytes: less(self.written_bytes, earlier.written_bytes),

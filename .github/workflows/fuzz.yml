@@ -28,6 +28,10 @@ jobs:
       # The corpus and any crash are kept outside the checkout: the run
       # fails when the checkout changes underneath it.
       - name: Fuzz ${{ matrix.target }} from its seeds
+        # Keep source locations for sanitizer reports without linking full
+        # type information for the entire instrumented application.
+        env:
+          DEVKIT_FUZZ_RUSTFLAGS: "-Cdebuginfo=line-tables-only"
         run: >-
           nix develop --no-update-lock-file --command cargo xtask fuzz run ${{ matrix.target }}
           --seconds ${{ inputs.seconds || '1200' }} --memory-mb 4096

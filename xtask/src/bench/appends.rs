@@ -549,8 +549,12 @@ pub fn run(
         .transpose()
         .map_err(|panic| format!("read load panicked: {panic:?}"))?
         .unwrap_or_default();
-    // What the replay dirtied is written back too, so it is counted here.
+    // Sample both boundaries on the same replay. A second replay would
+    // change cache state and the timing of background writeback.
+    let unflushed = unit.accounting().since(before);
+    let flush_started = Instant::now();
     written_back();
+    let flush_seconds = flush_started.elapsed().as_secs_f64();
     let during = unit.accounting().since(before);
     stop.store(true, Ordering::Relaxed);
     let polling = poller.join();
@@ -564,6 +568,15 @@ pub fn run(
     let seen: Vec<f64> = delays.iter().flatten().copied().collect();
     let mut figures = Figures::default();
     let per_appended = |bytes: Option<u64>| bytes.map(|b| b as f64 / appended.max(1) as f64);
+    figures.work(
+        "written_bytes_before_flush",
+        unflushed.written_bytes.map(|b| b as f64),
+    );
+    figures.work(
+        "written_per_appended_byte_before_flush",
+        per_appended(unflushed.written_bytes),
+    );
+    figures.time("flush_seconds", Some(flush_seconds));
     figures.work("cpu_seconds", during.cpu_seconds);
     figures.work("read_bytes", during.read_bytes.map(|b| b as f64));
     figures.work("written_bytes", during.written_bytes.map(|b| b as f64));
