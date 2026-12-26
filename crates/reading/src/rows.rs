@@ -460,7 +460,9 @@ impl<'a, 'pool> Walk<'a, 'pool, '_, '_> {
         before: Option<(MessageId, MessageId)>,
         after: Option<(MessageId, MessageId)>,
     ) -> Result<bool, Error> {
-        if self.rendering.options.view == View::Context {
+        if self.rendering.options.view == View::Context
+            && matches!(self.selection, ReadSelection::Query { .. })
+        {
             return Err(Error::invalid_query(
                 "--view context reads one session or one message; select it by reference",
             ));
