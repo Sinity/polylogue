@@ -10,7 +10,7 @@ use super::{
 use crate::daemon::query::annotations;
 use crate::protocol::ProductCode as _;
 use polylogue_model::{DeliveryEvent, Reference, SessionId};
-use polylogue_store::{StoreError, search};
+use polylogue_store::StoreError;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -156,9 +156,12 @@ pub(super) fn recall_brief(
         near,
         ..
     } = *brief;
-    let mut words = search::words(text_in);
     let mut seen_words = std::collections::BTreeSet::new();
-    words.retain(|word| seen_words.insert(word.clone()));
+    let words: Vec<String> = polylogue_model::text::tokens(text_in)
+        .into_iter()
+        .map(|(start, end)| polylogue_model::text::key(&text_in[start..end]))
+        .filter(|word| seen_words.insert(word.clone()))
+        .collect();
     let text = text_in.trim();
     let directory = cwd.and_then(|c| scope_dirs(c).pop());
     let caller = context
@@ -188,10 +191,21 @@ pub(super) fn recall_brief(
     };
     // A field name is often the only part of a question present in
     // the original submission. Keep its words adjacent in this list.
-    let identifiers = text
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| s.contains('_') && search::words(s).len() >= 2)
-        .map(str::to_owned)
+    let folded = polylogue_model::text::key(text);
+    let mut seen_names = std::collections::BTreeSet::new();
+    let identifiers = folded
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+        .filter_map(|s| {
+            let parts = polylogue_model::text::tokens(s);
+            (parts.len() >= 2).then(|| {
+                parts
+                    .into_iter()
+                    .map(|(a, b)| &s[a..b])
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .filter(|name| seen_names.insert(name.clone()))
         .collect::<Vec<_>>();
     let named = if cursor.is_none() && words.len() >= 3 && !identifiers.is_empty() {
         reader.matching_prompts(&identifiers, 1, &excluded_sessions, SEARCH_PAGE as usize)?

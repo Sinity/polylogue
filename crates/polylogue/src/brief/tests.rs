@@ -2682,9 +2682,16 @@ fn recall_finds_a_field_name_without_the_questions_other_words() {
             vec![said(id, id, Role::User, Some(T0), vec![text(body)])],
         );
     }
-    let p = recall_of(&f, "rename field garden_path", Default::default());
-    assert_eq!(entries_of(&p.text), ["test:a"], "{}", p.text);
-    assert!(p.text.contains("Keep garden_path as it is."));
+    for name in [
+        "garden_path",
+        "garden.path",
+        "garden-path",
+        "gárden_path garde\u{301}n.path",
+    ] {
+        let p = recall_of(&f, &format!("rename field {name}"), Default::default());
+        assert_eq!(entries_of(&p.text), ["test:a"], "{}", p.text);
+        assert!(p.text.contains("Keep garden_path as it is."));
+    }
 }
 
 #[test]
@@ -2720,5 +2727,30 @@ fn recall_finishes_equal_scores_before_selecting_the_most_recent_submissions() {
         ],
         "{}",
         p.text
+    );
+}
+
+#[test]
+fn recall_counts_equivalent_spellings_once() {
+    let mut f = WriterArchive::new();
+    f.write_session(
+        session_of("test:room", None, None, Some(T0)),
+        vec![said(
+            "test:room",
+            "test:source",
+            Role::User,
+            Some(T0),
+            vec![text("cafe lime")],
+        )],
+    );
+    let p = recall_of(
+        &f,
+        "café cafe cafe\u{301} lime rust zinc",
+        Default::default(),
+    );
+    assert!(entries_of(&p.text).is_empty(), "{}", p.text);
+    assert_eq!(
+        p.search_summary.unwrap().words,
+        ["cafe", "lime", "rust", "zinc"]
     );
 }
