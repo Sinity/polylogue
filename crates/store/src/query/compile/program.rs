@@ -269,15 +269,15 @@ impl<'a> Compiler<'a> {
                         let (sql, kind) = self.sql_expression_with(
                             &key.expression,
                             stage.span.start,
-                            &mut |compiler, name, at| compiler.expr(name, &scope, at),
+                            &mut |compiler, name, at| {
+                                let field = compiler.row_field(&scope, name);
+                                compiler.expr(field, &scope, at)
+                            },
                         )?;
                         scalar(kind, &key.expression.column(), stage.span.start)?;
                         let by_time = keys.len() == 1
                             && !spec.order_by_identity
-                            && sql == scope.a.expand(spec.time);
-                        // A logical session's `last_active` is shown, and so
-                        // sorted, as the activity of the whole logical session.
-                        let sql = if by_time { self.row_time(&scope) } else { sql };
+                            && sql == self.row_time(&scope);
                         unit_order = by_time.then_some(key.descending);
                         let mut value = OrderTerm::value(format!("({sql})"), key.descending);
                         if scope.unit == Unit::Sessions
@@ -833,19 +833,15 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    // A logical root and its physical session have the same address. Keep
-    // the source field with the accepted column, independent of its label.
-    fn logical_activity(
-        &mut self,
-        scope: &RowContext,
-        columns: &mut [RowColumn],
-    ) -> Result<(), QueryError> {
-        let name = "last_active";
-        if let Some(row) = columns.iter_mut().find(|row| row.column.name == name) {
-            *row = self.output_field(scope, "logical_last_active")?;
-            row.column.name = name.into();
+    // A logical root and its physical session have the same address.
+    // Order and project the root by the same field, keeping its source
+    // path for later reads of accepted rows.
+    fn row_field<'f>(&self, scope: &RowContext, name: &'f str) -> &'f str {
+        if name.eq_ignore_ascii_case("last_active") && self.is_logical(scope) {
+            "logical_last_active"
+        } else {
+            name
         }
-        Ok(())
     }
 
     /// An answer that shows a cost shows how many responses it leaves out:
@@ -889,9 +885,13 @@ impl<'a> Compiler<'a> {
         let declared =
             |row: &RowColumn| RelationColumn::native(row.column.clone(), scope.unit, &row.field);
         let mut columns: Vec<_> = cols.iter().map(declared).collect();
-        if self.is_logical(scope) && !matches!(selection.field_selection, FieldSelection::Fields(_))
-        {
-            self.logical_activity(scope, &mut cols)?;
+        for row in &mut cols {
+            let field = self.row_field(scope, &row.field);
+            if field != row.field {
+                let source = self.output_field(scope, field)?;
+                row.sql = source.sql;
+                row.field = source.field;
+            }
         }
         // A field a top-level comparison tests is shown beside the row as a
         // convenience; it never takes a name an attached list has, since
@@ -1262,16 +1262,21 @@ pub(crate) fn native_projection(
         .is_some_and(|field| !field.starts_with('+'))
     {
         cols.clear();
-    } else if unit == Unit::Sessions
-        && cols
-            .iter()
-            .zip(paths)
-            .any(|(row, path)| row.column.name == "last_active" && path == "logical_last_active")
-    {
-        compiler.logical_activity(&scope, &mut cols)?;
     }
     for field in paths.iter().skip(cols.len()) {
         cols.push(compiler.output_field(&scope, field)?);
+    }
+    if unit == Unit::Sessions {
+        for ((row, path), column) in cols.iter_mut().zip(paths).zip(columns) {
+            if path == "logical_last_active" && column.name.eq_ignore_ascii_case("last_active") {
+                if row.field == "last_active" {
+                    *row = compiler.output_field(&scope, path)?;
+                }
+                if row.field == *path {
+                    row.column.name.clone_from(&column.name);
+                }
+            }
+        }
     }
     if cols.len() != paths.len()
         || columns.len() < cols.len()

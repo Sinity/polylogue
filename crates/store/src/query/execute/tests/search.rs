@@ -2138,3 +2138,176 @@ fn a_tool_text_condition_in_a_window_reads_the_window_not_the_history() {
         "window work grew with history: {steps:?}"
     );
 }
+
+#[test]
+fn session_conjunction_counts_require_one_output_before_and_after_summary() {
+    use crate::fixture::writer::bash;
+
+    let mut fixture = WriterArchive::new();
+    let mut apart = bash("apart", 1, 1000, "exit 1", false, "left alone");
+    apart.extend(bash("apart", 2, 2000, "exit 1", false, "right alone"));
+    // Hold back summaries while the output index catches up.
+    let pause = fixture.writer.sender().pause_summary_for_test();
+    fixture.write_underived("apart", apart);
+    pause.wait().unwrap();
+    fixture.write_underived(
+        "together",
+        bash("together", 1, 1000, "exit 1", false, "left and right"),
+    );
+    fixture.writer.finish_search().unwrap();
+    let check = || {
+        let pool = fixture.reads().unwrap();
+        let reader = pool.reader().unwrap();
+        for conditions in [
+            "outcome:error session.output:left session.output:right",
+            "(session.output:right outcome:error) session.output:left",
+        ] {
+            let query = format!("tool_calls where {conditions}");
+            let mut opts = options();
+            opts.fields = vec!["session.id".into()];
+            let program = crate::query::compile(&query, &opts).unwrap();
+            let rows = pages(&reader, &program);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0]["session_id"], "claude-code:together");
+            assert_eq!(
+                group_rows(&reader, &format!("{query} | count")),
+                [serde_json::json!({"count":1})]
+            );
+            assert_eq!(
+                group_rows(&reader, &format!("{query} | group by tool | count")),
+                [serde_json::json!({"tool":"Bash","count":1})]
+            );
+        }
+    };
+    assert_eq!(fixture.writer.summaries_pending().unwrap(), 2);
+    check();
+    pause.release();
+    fixture.writer.summarize().unwrap();
+    assert_eq!(fixture.writer.summaries_pending().unwrap(), 0);
+    check();
+}
+
+#[test]
+fn session_conjunction_counts_on_ranked_hits_respect_the_whole_window() {
+    use polylogue_model::{Precision, SourceTime, Timestamp};
+
+    let mut fixture = WriterArchive::new();
+    let mut session = session_of("test:span", SessionKind::Main);
+    session.offer_start(SourceTime::intrinsic(
+        Timestamp::from_unix_ms(1000).unwrap(),
+        Precision::Instant,
+    ));
+    fixture.write_session(
+        session,
+        vec![
+            said("test:span", "test:early", Role::User, Some(1000), "needle"),
+            said("test:span", "test:late", Role::User, Some(9000), "needle"),
+        ],
+    );
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let mut opts = options_for_search();
+    opts.page_size = Some(1);
+    for (since, until, expected) in [(6, 4, &[][..]), (4, 6, &["test:late", "test:early"][..])] {
+        let query = format!(
+            "messages where needle session.since:1970-01-01T00:00:0{since}Z session.until:1970-01-01T00:00:0{until}Z"
+        );
+        for (suffix, ids_expected) in [
+            ("", expected),
+            (" | offset 1", expected.get(1..).unwrap_or_default()),
+        ] {
+            let text = format!("{query}{suffix}");
+            let program = crate::query::compile(&text, &opts).unwrap();
+            assert_eq!(ids(&pages(&reader, &program)), ids_expected, "{text}");
+            assert_eq!(
+                reader.query_count(&program).unwrap(),
+                Some((ids_expected.len() as u64, 0)),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn logical_activity_survives_projection_compound_order_and_cuts() {
+    let mut fixture = WriterArchive::new();
+    fixture
+        .links
+        .push(link(LinkKind::Resume, "test:root", "test:later"));
+    for (id, at) in [
+        ("test:root", 1000),
+        ("test:other", 5000),
+        ("test:later", 9000),
+    ] {
+        fixture.write_session(
+            session_of(id, SessionKind::Main),
+            vec![prompt(id, &format!("{id}-msg"), at)],
+        );
+    }
+    let pool = fixture.reads().unwrap();
+    let reader = pool.reader().unwrap();
+    let root = ("test:root", 9000);
+    let other = ("test:other", 5000);
+    for (query, expected) in [
+        ("sessions", vec![root, other]),
+        ("sessions | sort by last_active desc | limit 1", vec![root]),
+        (
+            "sessions | sort by last_active desc, id | limit 1",
+            vec![root],
+        ),
+        (
+            "sessions | sort by last_active desc, id | offset 1",
+            vec![other],
+        ),
+        ("sessions | sort by last_active, id", vec![other, root]),
+        (
+            "sessions | sort by last_active desc, id | fields id, last_active",
+            vec![root, other],
+        ),
+        (
+            "sessions where physical:true | sort by last_active desc, id",
+            vec![("test:later", 9000), other, ("test:root", 1000)],
+        ),
+    ] {
+        for fields in [vec![], vec!["id".into(), "last_active".into()]] {
+            let mut opts = options();
+            opts.fields = fields;
+            let program = crate::query::compile(query, &opts).unwrap();
+            let rows = pages(&reader, &program);
+            let actual: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row[program.column_slot("id")].as_str().unwrap(),
+                        row[program.column_slot("last_active")].as_i64().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{query} {:?}", opts.fields);
+        }
+    }
+
+    // Re-reading accepted native cells starts with a physical reference.
+    // The logical activity must still come from the continuation.
+    let mut opts = options();
+    opts.fields = vec!["id".into(), "last_active".into()];
+    let program = crate::query::compile("sessions", &opts).unwrap();
+    let mut current = vec![];
+    reader
+        .visit_current_rows::<crate::StoreError>(
+            program.unit,
+            program.current_fields.as_deref().unwrap(),
+            &program.columns,
+            &opts,
+            &[polylogue_model::Reference::parse("session:test:root").unwrap()],
+            |_, row, _| {
+                current.push(row);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        current,
+        [serde_json::json!({"id":"test:root", "last_active":"1970-01-01T00:00:09Z"})]
+    );
+}

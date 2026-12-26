@@ -133,8 +133,12 @@ impl Compiler<'_> {
             conditions.push(units::default_sql(DefaultId::Visible, &shown.a));
         }
         let sql = if let Some(sessions) = &counting.failures {
-            for filter in sessions {
-                conditions.push(self.lower(filter, &shown, LoweringContext::plain(false))?);
+            if !sessions.is_empty() {
+                conditions.push(self.lower_conjuncts(
+                    sessions,
+                    &shown,
+                    LoweringContext::plain(false),
+                )?);
             }
             format!(
                 "WITH shown AS MATERIALIZED (
