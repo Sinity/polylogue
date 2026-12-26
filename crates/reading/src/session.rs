@@ -65,8 +65,11 @@ impl Scope {
 
 /// The session read a reference names, when it names one. `root:REF` names
 /// the logical session whose root is REF.
-pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, Error> {
-    if let Some(root) = target.strip_prefix("root:") {
+pub(super) fn scope(reader: &Reader<'_>, request: &ReadRequest) -> Result<Option<Scope>, Error> {
+    let target = request.target.as_str();
+    if request.references.is_none()
+        && let Some(root) = target.strip_prefix("root:")
+    {
         let reference =
             Reference::parse(&format!("session:{root}")).map_err(|error| Reason::BadReference {
                 text: target.to_owned(),
@@ -82,9 +85,16 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
             selected: Vec::new(),
         }));
     }
-    let Ok(reference) = Reference::parse(target) else {
+    let Ok(reference) = request.reference() else {
         return Ok(None);
     };
+    reference_scope(reader, reference)
+}
+
+pub(super) fn reference_scope(
+    reader: &Reader<'_>,
+    reference: Reference,
+) -> Result<Option<Scope>, Error> {
     let session_of = |message: &MessageId| -> Result<SessionId, Error> {
         reader
             .message_session(message)?
@@ -142,8 +152,8 @@ pub(super) fn scope(reader: &Reader<'_>, target: &str) -> Result<Option<Scope>, 
 
 /// The original written endpoint of a message selection. A range's ending
 /// record names the context when both endpoints resolve to one message.
-fn context_message(target: &str) -> Option<MessageId> {
-    match Reference::parse(target).ok()? {
+fn context_message(request: &ReadRequest) -> Option<MessageId> {
+    match request.reference().ok()? {
         Reference::Message(message) | Reference::MessageRange { last: message, .. } => {
             Some(message)
         }
@@ -482,13 +492,7 @@ impl SessionReading {
             options
         });
         let options = layout.as_ref().unwrap_or(options);
-        let mut runs = compose::runs(
-            reader,
-            &composed,
-            options,
-            &request.target,
-            scope.selected.first(),
-        )?;
+        let mut runs = compose::runs(reader, &composed, options, request, scope.selected.first())?;
         let omission = window::apply(reader, &composed, &mut runs, &mut accepted, &scope.session)?;
         still_wanted(reader)?;
         // The pager hashes each item's source, including opening lines. Cite the

@@ -82,19 +82,21 @@ impl Operation for Line {
         // A query selection is recorded before any reader is taken, so a
         // deadline that expires while waiting for one knows a query was to
         // run; a saved query's name then replaces it.
-        if let Some(text) = query_selection(&rows, None) {
+        let mut given = given(&rows)?;
+        let mut saved = None;
+        if let LineSubject::Query(text) = &mut given
+            && member_alias(text).is_none()
+        {
             call.runs_query(text);
-        }
-        // A standalone brief must decide whether a word names a saved
-        // query on the same read that selects and presents its rows.
-        let saved = match (&rows.selection, rows.references.is_empty()) {
-            (Some(text), true) if !standalone_brief(&rows) => {
-                saved_word(text, |word| Ok(call.reader()?.saved_query_named(word)?))?
+            // A standalone brief resolves a saved name on its own snapshot.
+            if !standalone_brief(&rows)
+                && let Some(query) =
+                    saved_word(text, |word| Ok(call.reader()?.saved_query_named(word)?))?
+            {
+                saved = Some(text.trim().to_owned());
+                *text = query;
+                call.runs_query(text);
             }
-            _ => None,
-        };
-        if let Some(text) = query_selection(&rows, saved.as_deref()) {
-            call.runs_query(text);
         }
         if let Some(failure) = refused_surface(&rows, call)? {
             let next = match failure.suggestion() {
@@ -108,7 +110,6 @@ impl Operation for Line {
             });
         }
         ReadLimit::set_stage("resolving the selection");
-        let given = given(&rows, saved.as_deref())?;
         if exact_send {
             match &given {
                 LineSubject::Reference(Reference::Session(_)) => {}
@@ -289,11 +290,7 @@ pub(crate) fn brief_subject(
         }
         other => expand_named(other.clone(), reader)?,
     };
-    let named = match &subject {
-        LineSubject::Reference(reference) => Some(named_rows(std::slice::from_ref(reference))),
-        LineSubject::References(references) => Some(named_rows(references)),
-        _ => None,
-    };
+    let named = subject.named_rows().map(named_rows);
     Ok((subject, named))
 }
 
@@ -415,21 +412,20 @@ fn saved_word(
     Ok(saved.then(|| format!("query:{word}")))
 }
 
-/// The selection, when it is a query rather than a reference: `saved` when
-/// its one word names a saved query.
-fn query_selection<'a>(rows: &'a Rows, saved: Option<&'a str>) -> Option<&'a str> {
-    match (&rows.selection, rows.references.is_empty()) {
-        (Some(_), true) if saved.is_some() => saved,
-        (Some(text), true) if named(text).is_none() && member_alias(text).is_none() => Some(text),
-        _ => None,
-    }
-}
-
 pub(super) fn parse_selection_reference(
     text: &str,
 ) -> Result<Reference, polylogue_model::ReferenceError> {
     Reference::parse_with_origins(text.trim(), |kind| {
         polylogue_sources::origin::by_name(kind).is_some()
+    })
+}
+
+/// Scope references filter listings and readings. A verb such as tag
+/// can still address the scope itself.
+fn named_selection(text: &str, steps: &[Step]) -> Option<Reference> {
+    named(text).filter(|reference| {
+        !matches!(reference, Reference::Repo(_) | Reference::Cwd(_))
+            || !matches!(steps, [] | [Step::Read(_)] | [Step::Brief(_)])
     })
 }
 
@@ -446,14 +442,14 @@ fn named(text: &str) -> Option<Reference> {
         if let Reference::Result { row, .. } = reference {
             // A whole result can also be a query source. An exact row address
             // already parsed above may contain query punctuation in its ID.
-            return row.is_some() || query_language::parse::sole_result_source(
-                text,
-                &polylogue_query::catalog::catalog(&[]),
-            )
-            .is_some_and(|source| !source.quoted && !source.explicit_part);
+            return row.is_some()
+                || query_language::parse::sole_result_source(
+                    text,
+                    &polylogue_query::catalog::catalog(&[]),
+                )
+                .is_some_and(|source| !source.quoted && !source.explicit_part);
         }
         polylogue_query::catalog::reference_unit(reference).is_some()
-            || matches!(reference, Reference::Span { container, .. } if matches!(container.as_ref(), Reference::ToolCall(..)))
             || matches!(
                 reference,
                 Reference::Cwd(_)
@@ -463,7 +459,6 @@ fn named(text: &str) -> Option<Reference> {
                     | Reference::Role(_)
                     | Reference::Study(_)
                     | Reference::Alternate { .. }
-                    | Reference::ToolCall(..)
                     | Reference::Attachment { .. }
             )
     })
@@ -508,8 +503,8 @@ fn whole_session(
     }
 }
 
-/// What the line names; `saved` is the saved query its one word names.
-fn given(rows: &Rows, saved: Option<&str>) -> Result<LineSubject, Failure> {
+/// What the line names before looking up saved words and aliases.
+fn given(rows: &Rows) -> Result<LineSubject, Failure> {
     for text in rows.selection.iter().chain(&rows.references) {
         let text = text.trim();
         if text.is_empty() {
@@ -536,13 +531,13 @@ fn given(rows: &Rows, saved: Option<&str>) -> Result<LineSubject, Failure> {
             .map(|text| parse_selection_reference(text).map_err(Failure::bad_value))
             .collect::<Result<_, _>>()
             .map(LineSubject::References),
-        (Some(text), []) => Ok(if let Some(query) = saved {
-            LineSubject::Query(query.to_owned())
-        } else if let Some(reference) = named(text) {
-            LineSubject::Reference(reference)
-        } else {
-            LineSubject::Query(text.clone())
-        }),
+        (Some(text), []) => Ok(
+            if let Some(reference) = named_selection(text, &rows.steps) {
+                LineSubject::Reference(reference)
+            } else {
+                LineSubject::Query(text.clone())
+            },
+        ),
     }
 }
 
@@ -825,7 +820,6 @@ fn prepare<'a>(
         return Ok((
             Selection {
                 given,
-                query: None,
                 resolved: None,
                 retained: None,
             },
@@ -871,10 +865,6 @@ fn prepare<'a>(
             return Err(Failure::internal("accepted line has another request kind"));
         };
         let selection = Selection {
-            query: match &given {
-                LineSubject::Query(text) => Some(text.clone()),
-                _ => None,
-            },
             given,
             resolved,
             retained,
@@ -1000,7 +990,6 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
             Failure::not_found(format!("no current authored saved query query:{name}"))
         })?;
         let mut selection = resolve(LineSubject::Reference(target), rows, call)?;
-        selection.query = Some(text.clone());
         selection.given = given;
         return Ok(selection);
     }
@@ -1011,10 +1000,6 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
     {
         crate::daemon::query::prefetch_ranking(call, text);
     }
-    let query = match &given {
-        LineSubject::Query(text) => Some(text.clone()),
-        _ => None,
-    };
     // Fixed placements name the kept result itself.
     let binds_result = matches!(
         &given,
@@ -1044,15 +1029,12 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
         });
     let fixed = match &given {
         LineSubject::Reference(Reference::Result { .. }) if capture => None,
-        LineSubject::Reference(reference) => Some(std::slice::from_ref(reference)),
-        LineSubject::References(references) => Some(references.as_slice()),
-        _ => None,
+        _ => given.named_rows(),
     };
     if matches!(given, LineSubject::None) || (!capture && (!needed || fixed.is_some())) {
         return Ok(Selection {
             resolved: fixed.map(<[_]>::to_vec),
             given,
-            query,
             retained: None,
         });
     }
@@ -1115,7 +1097,6 @@ fn resolve(given: LineSubject, rows: &Rows, call: &Call<'_>) -> Result<Selection
     }
     Ok(Selection {
         given,
-        query,
         resolved: accepted.references,
         retained: accepted.retained,
     })
@@ -1135,7 +1116,7 @@ fn visible_rows(selection: &Selection, steps: &[Step]) -> Option<ResolvedRows> {
 fn summary(selection: &Selection) -> Option<ResolvedRows> {
     let resolved = selection.resolved.as_ref()?;
     let mut result = named_rows(resolved);
-    result.query = selection.query.clone();
+    result.query = selection.given.query().map(str::to_owned);
     result.named = !matches!(selection.given, LineSubject::Query(_));
     Some(result)
 }
@@ -1196,7 +1177,6 @@ fn chosen(
         resolved: Some(named.clone()),
         retained: Some(retained),
         given,
-        query: None,
     })
 }
 
@@ -1646,10 +1626,6 @@ fn explain(
         _ => None,
     };
     let selection = Selection {
-        query: match &given {
-            LineSubject::Query(text) => Some(text.clone()),
-            _ => None,
-        },
         given,
         resolved: None,
         retained: None,
@@ -1664,7 +1640,7 @@ fn explain(
             let plain = || format!("would {} {}", step.verb(), selection.described());
             // A step that acts on rows one by one cannot look at a query's
             // rows here, which are not resolved.
-            let would = if selection.query.is_some() && verbs::rows(step) != RowRule::Any {
+            let would = if selection.given.query().is_some() && verbs::rows(step) != RowRule::Any {
                 plain()
             } else {
                 verbs::would(step, &selection, &step_call)
@@ -1679,7 +1655,7 @@ fn explain(
         .collect();
     Ok(Answer::ok(LineAnswer::Explained(LineExplanation {
         form,
-        saved_query: saved.map(|query| query["query:".len()..].to_owned()),
+        saved_query: saved,
         plan,
         steps,
     })))
@@ -1722,7 +1698,7 @@ fn latency(rows: &Rows) -> command_surface::LatencyClass {
     } else if rows
         .selection
         .as_deref()
-        .is_some_and(|text| named(text).is_none())
+        .is_some_and(|text| named_selection(text, &rows.steps).is_none())
     {
         LatencyClass::Search
     } else {

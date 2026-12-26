@@ -7,6 +7,7 @@ pub use error::Error;
 use operation::Context;
 use polylogue_model::Reason;
 use polylogue_model::bundle::{BundleSelection, ReadSnapshot};
+use polylogue_model::query_objects::FixedReadPopulation;
 use polylogue_model::{MessageId, Reference, missing::Missing, read::*};
 use polylogue_render::pager::{Frame, PageBuilder, PageError, PagerPush};
 use polylogue_store::{Reader, WriterSender, selection::NearFn};
@@ -59,7 +60,7 @@ pub struct ReadRequest {
     pub target: String,
     pub references: Option<Vec<polylogue_model::Reference>>,
     /// The accepted population used by compact ready calls for fixed rows.
-    pub fixed_run: Option<FixedRun>,
+    pub fixed_run: Option<polylogue_model::RunId>,
     /// The question behind an accepted empty population, when recorded.
     pub accepted_question: Option<polylogue_model::query_objects::RerunBinding>,
     pub options: ReadOptions,
@@ -72,14 +73,23 @@ pub struct ReadRequest {
     /// [`with_alternates`]; empty before.
     pub alternates: Vec<String>,
 }
-/// The accepted population's continuation address and presentation identity.
-#[derive(Debug, Clone)]
-pub struct FixedRun {
-    pub id: polylogue_model::RunId,
-    pub identity: query_language::identity::QueryId,
-}
-
 impl ReadRequest {
+    /// A named row already has its original coordinates. Parse only when
+    /// the request came from text. A list's label is never an address.
+    fn reference(&self) -> Result<Reference, Error> {
+        match self.references.as_deref() {
+            Some([reference]) => Ok(reference.clone()),
+            Some(_) => Err(Error::invalid_query("this view needs one reference")),
+            None => Reference::parse(&self.target).map_err(|error| {
+                Reason::BadReference {
+                    text: self.target.clone(),
+                    problem: error.to_string(),
+                }
+                .into()
+            }),
+        }
+    }
+
     /// A result address selects its stored rows. Only the name can move,
     /// and the plan already resolved it on the reader that visits those rows.
     fn pinned_result(&self, selection: &BundleSelection) -> Option<ReadRequest> {
@@ -103,7 +113,7 @@ impl ReadRequest {
 
     fn row_digest(&self) -> String {
         match &self.fixed_run {
-            Some(run) => options_digest(&(&self.options, self.format, &run.id)),
+            Some(run) => options_digest(&(&self.options, self.format, run)),
             None => options_digest(&(&self.options, self.format, &self.references)),
         }
     }
@@ -158,21 +168,8 @@ pub fn resolve_start(
             ));
         }
     }
-    // Fixed populations retain their grains and order. Their joined display
-    // question is not a single session or message selector.
-    if request
-        .references
-        .as_ref()
-        .is_some_and(|references| references.len() != 1)
-    {
-        return if from_seen {
-            Err(Reason::FromSeenNeedsOneSession {}.into())
-        } else {
-            Ok(())
-        };
-    }
     if (request.target.starts_with("session:") || request.target.starts_with("root:"))
-        && let Some(scope) = session::scope(reader, &request.target)?
+        && let Some(scope) = session::scope(reader, request)?
     {
         let logical = scope.logical && !request.options.physical;
         let after = if from_seen && !logical {
@@ -388,7 +385,21 @@ enum ReadSelection<'a> {
 impl ReadSelection<'_> {
     fn bundled(&self, references: Option<&[Reference]>) -> Result<BundleSelection, Error> {
         let fixed = match self {
-            Self::Fixed(selection) => selection.references(),
+            Self::Fixed(selection) => {
+                let FixedReadPopulation {
+                    identity,
+                    references,
+                } = selection.population();
+                let identity = polylogue_model::BlobHash(identity.0);
+                return Ok(if references.is_empty() {
+                    BundleSelection::Empty { query: identity }
+                } else {
+                    BundleSelection::Fixed {
+                        identity,
+                        references,
+                    }
+                });
+            }
             Self::Query { selection, .. } => {
                 let Some([Reference::Result { row, .. }]) = references else {
                     return Ok(BundleSelection::Query {
@@ -409,11 +420,6 @@ impl ReadSelection<'_> {
                 }]
             }
         };
-        if fixed.is_empty() {
-            return Ok(BundleSelection::Empty {
-                query: polylogue_model::BlobHash(self.query_id().0),
-            });
-        }
         BundleSelection::fixed(fixed).map_err(Error::internal)
     }
 
@@ -511,9 +517,8 @@ fn prepared<T>(
     run: impl FnOnce(&CompiledTarget<'_>, ReadSnapshot, ReadHeader) -> Result<T, Error>,
 ) -> Result<T, Error> {
     polylogue_store::read::limit::ReadLimit::set_stage("read preparation");
-    if let (Some(fixed), Some(references)) = (&request.fixed_run, &request.references) {
-        let selection =
-            reader.prepare_bound_population(references, fixed.identity, &operation.clock)?;
+    if let (Some(_), Some(references)) = (&request.fixed_run, &request.references) {
+        let selection = reader.prepare_bound_population(references, &operation.clock)?;
         return present(
             reader,
             services,
@@ -533,10 +538,11 @@ fn prepared<T>(
                     request.accepted_question.as_ref(),
                 )?)
             }
-            Some([reference @ Reference::Result { .. }]) => ReadInput::Query(Box::new(
-                reader.prepare_query_selection(&reference.selection_text(), &compile.options)?,
-            )),
-            _ => reader.prepare_read(&request.target, &compile.options)?,
+            _ => reader.prepare_read(
+                &request.target,
+                request.references.as_deref().and_then(|rows| rows.first()),
+                &compile.options,
+            )?,
         };
         let selection = match &mut input {
             ReadInput::Address(fixed) => ReadSelection::Fixed(fixed),
@@ -731,11 +737,8 @@ fn record_compiled(
             services,
             operation,
             history,
-            FixedRun {
-                id: operation::new_run_id(),
-                identity: fixed.query_id(),
-            },
-            fixed.references(),
+            operation::new_run_id(),
+            fixed.population(),
             None,
         );
     }
@@ -901,13 +904,18 @@ fn record_addressed_page(
         return Ok(());
     };
     let references = vec![reference];
-    let fixed = FixedRun {
-        id: operation::new_run_id(),
-        identity: polylogue_model::query_objects::FixedReadPopulation::identity(&references)
-            .map_err(Error::internal)?,
+    let population = FixedReadPopulation {
+        identity: FixedReadPopulation::identity(&references).map_err(Error::internal)?,
+        references,
     };
     record_fixed(
-        reader, services, operation, history, fixed, references, None,
+        reader,
+        services,
+        operation,
+        history,
+        operation::new_run_id(),
+        population,
+        None,
     )
 }
 
@@ -916,26 +924,19 @@ fn record_fixed(
     services: &impl ReadServices,
     operation: &Context,
     slot: HistorySlot,
-    fixed: FixedRun,
-    references: Vec<Reference>,
+    id: polylogue_model::RunId,
+    population: FixedReadPopulation,
     next: Option<ReadyCall>,
 ) -> Result<(), Error> {
-    use polylogue_model::query_objects::{
-        FixedReadPopulation, QueryRunOutcome, RunBinding, RunOutcome,
-    };
+    use polylogue_model::query_objects::{QueryRunOutcome, RunBinding, RunOutcome};
     let run = operation.invocation().begin_run(
-        fixed.id.clone(),
+        id.clone(),
         None,
         reader.read_position()?,
-        RunBinding::FixedRead {
-            population: FixedReadPopulation {
-                identity: fixed.identity,
-                references,
-            },
-        },
+        RunBinding::FixedRead { population },
     );
     let outcome = QueryRunOutcome {
-        run: fixed.id,
+        run: id,
         binding_hash: run.binding_hash().map_err(Error::internal)?,
         run_hash: run.record_hash().map_err(Error::internal)?,
         at: services.requests().now(),
@@ -1072,7 +1073,7 @@ fn validate_at(reader: &Reader<'_>, request: &ReadRequest) -> Result<(), Error> 
         return Err(Reason::HistoricalContextTakesNoAround {}.into());
     }
     check_position(reader, &request.options)?;
-    let Some(scope) = session::scope(reader, &request.target)? else {
+    let Some(scope) = session::scope(reader, request)? else {
         return Err(Reason::HistoricalReadTarget {}.into());
     };
     if request.options.view == View::Context && !scope.has_context_anchor() {
@@ -1186,19 +1187,11 @@ fn reading_route(reader: &Reader<'_>, request: &ReadRequest) -> Result<Route, Er
     if let Some(reference) = object::target(request) {
         return Ok(Route::Object(reference?));
     }
-    // A line's fixed population of several rows is read as those rows.
-    if request
-        .references
-        .as_ref()
-        .is_some_and(|references| references.len() != 1)
-    {
-        return Ok(Route::Rows);
-    }
     if request.delivery == ReadDelivery::Bundle && !composes_bundle(request) {
         return Ok(Route::Rows);
     }
     if (view.takes_message_range() || view == View::Tree)
-        && let Some(scope) = session::scope(reader, &request.target)?
+        && let Some(scope) = session::scope(reader, request)?
     {
         return Ok(if view == View::Tree {
             Route::Links(scope)
@@ -1303,7 +1296,7 @@ pub fn page(
                                 operation,
                                 slot,
                                 fixed_run.clone(),
-                                fixed.references(),
+                                fixed.population(),
                                 Some(next.clone()),
                             )?;
                         }
