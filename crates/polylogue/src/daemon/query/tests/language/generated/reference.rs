@@ -573,7 +573,7 @@ fn source(rows: &Rows, unit: Unit, cond: Option<&Cond>) -> Vec<Row> {
                     }
                 }
             }
-            out.sort_by_key(|(key, _)| *key);
+            out.sort_by(|(a, _), (b, _)| a.cmp(b));
             out.into_iter().map(|(_, row)| row).collect()
         }
         Unit::ToolCalls => {
