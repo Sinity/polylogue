@@ -32,7 +32,7 @@ impl LiveSession {
     /// not computed yet) or wait to be computed again say nothing about an
     /// end, whatever the transcript's growth alone suggests.
     pub fn stopped(&self) -> bool {
-        !self.summary_pending && !self.view.state.running() && self.facts_recorded
+        !self.summary_pending && !self.view.state.may_be_running() && self.facts_recorded
     }
 }
 
@@ -212,7 +212,7 @@ impl RunningCandidates {
         for candidate in &self.0 {
             let facts = candidate.facts.as_ref();
             let v = live::view(facts, candidate.grew_at, now);
-            if !v.state.running() {
+            if !v.running() {
                 continue;
             }
             out.push(RunningSession {

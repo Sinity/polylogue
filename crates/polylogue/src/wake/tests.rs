@@ -1,4 +1,5 @@
 use super::*;
+use polylogue_model::live::ProcessIdentity;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -59,13 +60,8 @@ impl Fixture {
         .unwrap();
     }
 
-    fn decide(
-        &self,
-        caller: &CallerEvidence,
-        via: command_surface::Via,
-        root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
-    ) -> Wake {
-        self.decide_from(self.descendant(), caller, via, root_of)
+    fn decide(&self, caller: &CallerEvidence, via: command_surface::Via) -> Wake {
+        self.decide_from(self.descendant(), caller, via)
     }
 
     /// As the calling process `calling_process` would be decided.
@@ -74,7 +70,6 @@ impl Fixture {
         calling_process: u32,
         caller: &CallerEvidence,
         via: command_surface::Via,
-        root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
     ) -> Wake {
         let identity = |pid: u32| crate::live_events::live_identity(pid);
         let host = crate::inbox::Host {
@@ -93,7 +88,7 @@ impl Fixture {
                 calling_process: Some(calling_process),
                 registry: &self.registry(),
                 host: &host,
-                root_of,
+                calls: &crate::hook::open_calls::OpenCalls::new(self.dir.path().into()),
             },
         )
     }
@@ -104,10 +99,6 @@ fn variables(pairs: &[(&str, &str)]) -> BTreeMap<String, OsString> {
         .iter()
         .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
         .collect()
-}
-
-fn no_roots(_: &SessionId) -> Option<ProcessIdentity> {
-    None
 }
 
 /// A tool call of a live agent session: the calling process descends from
@@ -124,7 +115,7 @@ fn a_real_agent_sessions_tool_call_may_wake() {
         Some("run-p1-i2.scope".into()),
     );
     assert_eq!(
-        f.decide(&caller, command_surface::Via::Cli, &no_roots),
+        f.decide(&caller, command_surface::Via::Cli),
         Wake::Agent("claude-code:s1".into())
     );
     // The same harness process claiming another of its sessions is refused:
@@ -139,7 +130,7 @@ fn a_real_agent_sessions_tool_call_may_wake() {
         None,
     );
     assert!(matches!(
-        f.decide(&other, command_surface::Via::Mcp, &no_roots),
+        f.decide(&other, command_surface::Via::Mcp),
         Wake::Refused(why) if why.contains("not recorded by its harness as running claude-code:s2")
     ));
 }
@@ -155,7 +146,7 @@ fn a_harness_variable_alone_may_not_wake() {
     let claimed = variables(&[("CLAUDE_CODE_SESSION_ID", "s1")]);
     let bare = command_surface::select(&claimed, &[], false, Some("gateway.service".into()));
     assert!(matches!(
-        f.decide(&bare, command_surface::Via::Cli, &no_roots),
+        f.decide(&bare, command_surface::Via::Cli),
         Wake::Refused(why) if why.contains("a harness variable alone is a claim")
     ));
     // The shell that set the variable reads as a harness ancestor, since
@@ -173,7 +164,7 @@ fn a_harness_variable_alone_may_not_wake() {
     assert_eq!(ancestors.len(), 1);
     let spoofed = command_surface::select(&claimed, &ancestors, false, None);
     assert!(matches!(
-        f.decide(&spoofed, command_surface::Via::Cli, &no_roots),
+        f.decide(&spoofed, command_surface::Via::Cli),
         Wake::Refused(why) if why.contains(&format!("harness process {shell}"))
     ));
 }
@@ -194,13 +185,12 @@ fn a_terminal_in_a_service_is_not_the_operator() {
         f.decide(
             &terminal(Some("kitty-8340-0.scope")),
             command_surface::Via::Cli,
-            &no_roots
         ),
         Wake::Operator
     );
     for unit in [Some("sinnix-agent-gateway.service"), None] {
         assert!(matches!(
-            f.decide(&terminal(unit), command_surface::Via::Cli, &no_roots),
+            f.decide(&terminal(unit), command_surface::Via::Cli),
             Wake::Refused(_)
         ));
     }
@@ -218,10 +208,7 @@ fn remote_and_unidentified_callers_may_not_wake() {
         ..CallerEvidence::default()
     };
     for via in [command_surface::Via::Web, command_surface::Via::Extension] {
-        assert!(matches!(
-            f.decide(&person, via, &no_roots),
-            Wake::Refused(_)
-        ));
+        assert!(matches!(f.decide(&person, via), Wake::Refused(_)));
     }
     let gateway = CallerEvidence {
         process_identified: true,
@@ -229,10 +216,7 @@ fn remote_and_unidentified_callers_may_not_wake() {
         ..CallerEvidence::default()
     };
     for via in [command_surface::Via::Mcp, command_surface::Via::Cli] {
-        assert!(matches!(
-            f.decide(&gateway, via, &no_roots),
-            Wake::Refused(_)
-        ));
+        assert!(matches!(f.decide(&gateway, via), Wake::Refused(_)));
     }
 }
 
@@ -247,14 +231,23 @@ fn a_codex_session_is_named_by_its_recorded_root() {
         false,
         None,
     );
-    let me = f.me.clone();
-    let rooted = move |session: &SessionId| (session.to_string() == "codex:t1").then(|| me.clone());
-    assert_eq!(
-        f.decide(&caller, command_surface::Via::Mcp, &rooted),
-        Wake::Agent("codex:t1".into())
-    );
+    let path = f
+        .dir
+        .path()
+        .join(format!("{}-{}-{}.ndjson", f.me.boot, f.me.pid, f.me.start));
+    let event = |id: &str| {
+        serde_json::json!({"harness_pid": f.me.pid, "harness_start": f.me.start,
+        "provider":"codex","event":"SessionStart","session_id":id,"payload":{"session_id":id}})
+    };
+    for via in [command_surface::Via::Mcp, command_surface::Via::Cli] {
+        std::fs::write(&path, format!("{}\n", event("t1"))).unwrap();
+        assert_eq!(f.decide(&caller, via), Wake::Agent("codex:t1".into()));
+        std::fs::write(&path, format!("{}\n{}\n", event("t1"), event("t2"))).unwrap();
+        assert!(matches!(f.decide(&caller, via), Wake::Refused(_)));
+    }
+    std::fs::remove_file(path).unwrap();
     assert!(matches!(
-        f.decide(&caller, command_surface::Via::Mcp, &no_roots),
+        f.decide(&caller, command_surface::Via::Mcp),
         Wake::Refused(_)
     ));
 }
@@ -281,11 +274,11 @@ fn a_harness_process_named_by_a_variable_must_be_an_ancestor() {
     // This test process's parent does not descend from this test process.
     let stranger = std::os::unix::process::parent_id();
     assert!(matches!(
-        f.decide_from(stranger, &claimed, command_surface::Via::Cli, &no_roots),
+        f.decide_from(stranger, &claimed, command_surface::Via::Cli),
         Wake::Refused(why) if why.contains(&format!("the harness process {} is not among the calling process's ancestors", f.me.pid))
     ));
     assert_eq!(
-        f.decide(&claimed, command_surface::Via::Cli, &no_roots),
+        f.decide(&claimed, command_surface::Via::Cli),
         Wake::Agent("claude-code:s1".into())
     );
 }
@@ -298,7 +291,6 @@ fn decide_hooked(
     variables: BTreeMap<String, OsString>,
     harness: &str,
     events: &[serde_json::Value],
-    root_of: &dyn Fn(&SessionId) -> Option<ProcessIdentity>,
 ) -> (String, Wake) {
     let spool = tempfile::tempdir().unwrap();
     let path = spool
@@ -323,12 +315,11 @@ fn decide_hooked(
         deadline: std::time::Duration::from_secs(1),
     };
     let call = crate::operation::Caller::from_peer(
-        &open_calls,
         &Checks {
             calling_process: Some(f.descendant()),
             registry: &f.registry(),
             host: &host,
-            root_of,
+            calls: &open_calls,
         },
         &caller,
         command_surface::Via::Mcp,
@@ -353,7 +344,6 @@ fn a_claude_code_subagent_of_an_identified_session_may_wake() {
         variables(&[("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "p1")]),
         "claude-code",
         &[event],
-        &no_roots,
     );
     assert_eq!(author, "agent:claude-code:agent-a1");
     assert_eq!(wake, Wake::Agent("claude-code:agent-a1".into()));
@@ -364,17 +354,14 @@ fn a_claude_code_subagent_of_an_identified_session_may_wake() {
 #[test]
 fn a_codex_subagent_of_an_identified_session_may_wake() {
     let f = Fixture::new();
-    let me = f.me.clone();
-    let rooted = move |session: &SessionId| (session.to_string() == "codex:p1").then(|| me.clone());
     let event = serde_json::json!({"harness_pid": f.me.pid, "harness_start": f.me.start,
         "provider": "codex", "event": "PreToolUse", "session_id": "p1",
-        "payload": {"tool_use_id": "toolu_1", "agent_id": "sub1"}});
+        "payload": {"session_id":"p1","tool_use_id": "toolu_1", "agent_id": "sub1"}});
     let (author, wake) = decide_hooked(
         &f,
         variables(&[("CODEX_THREAD_ID", "p1")]),
         "codex",
         &[event],
-        &rooted,
     );
     assert_eq!(author, "agent:codex:sub1");
     assert_eq!(wake, Wake::Agent("codex:sub1".into()));

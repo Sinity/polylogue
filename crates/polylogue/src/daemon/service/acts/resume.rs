@@ -229,6 +229,8 @@ pub(super) fn queued_run(
     let found = running(d, session, state, index_current(reader));
     match found.running {
         Running::Stopped => QueuedRun::Resume,
+        Running::Hook => QueuedRun::Hook,
+        Running::LiveRecord if found.hook => QueuedRun::Hook,
         Running::Unsettled | Running::Absent => QueuedRun::Wait,
         Running::LiveRecord
             if found

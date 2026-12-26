@@ -64,6 +64,29 @@ pub(super) fn path(directory: &Path, key: &ProcessKey) -> PathBuf {
     }
 }
 
+/// Only a process on this boot with its original start token can still
+/// take mail. A PID-only fallback file is never a recipient credential.
+pub(super) fn live_processes(directory: &Path) -> impl Iterator<Item = ProcessKey> {
+    let boot = crate::live_events::boot_id().map(|boot| format!("{boot}-"));
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .filter_map(move |entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let (pid, start) = name
+                .to_str()?
+                .strip_prefix(boot.as_ref()?.as_str())?
+                .strip_suffix(".ndjson")?
+                .split_once('-')?;
+            let pid = pid.parse().ok()?;
+            let identity = crate::live_events::live_identity(pid)?;
+            let key = ProcessKey::from_identity(pid, Some(&identity));
+            (start.parse::<u64>().ok()? == identity.start && path(directory, &key) == entry.path())
+                .then_some(key)
+        })
+}
+
 pub(super) fn append(directory: &Path, key: &ProcessKey, line: &[u8]) -> io::Result<()> {
     fs::create_dir_all(directory)?;
     let target = path(directory, key);

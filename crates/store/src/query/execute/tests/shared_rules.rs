@@ -32,9 +32,19 @@ fn an_idle_live_root_is_running_in_every_live_read() {
     let mut session = Session::new(SessionId::parse("test:idle").unwrap(), SessionKind::Main);
     session.offer_cwd("/a/b");
     f.write_session(session, vec![prompt("test:idle", "test:idle-prompt", at)]);
+    // A replayed session shell has neither growth time nor live evidence.
+    f.write_session(
+        Session::new(SessionId::parse("test:undated").unwrap(), SessionKind::Main),
+        vec![],
+    );
     let pool = f.reads().unwrap();
     let r = pool.reader().unwrap();
+    assert_eq!(
+        group_rows(&r, "sessions where running:false | count")[0]["count"],
+        1
+    );
     let candidates = r.running_candidates(now).unwrap();
+    assert_eq!(candidates.at(now).len(), 1);
     assert_eq!(candidates.at(now)[0].state, live::LiveState::Idle);
     assert_eq!(candidates.roots()[0].session, "test:idle");
     let peers = r.live_under(&["/a".into()], None, now).unwrap();

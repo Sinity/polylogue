@@ -44,7 +44,6 @@ impl Caller {
     /// and the open tool call of the peer's harness, if one matches; whether
     /// it may wake a session is checked against the harnesses' own records.
     pub fn from_peer(
-        open_calls: &crate::hook::open_calls::OpenCalls,
         checks: &crate::wake::Checks<'_>,
         evidence: &command_surface::CallerEvidence,
         via: command_surface::Via,
@@ -53,7 +52,7 @@ impl Caller {
         // `self` names the session the call is the author of: a subagent's
         // call that names its tool call (every MCP call) is the subagent's,
         // not the process's starting session.
-        let called = open_calls.author(evidence, via);
+        let called = checks.calls.author(evidence, via);
         let authorship: Authorship = called.authorship.into();
         let wake = crate::wake::decide(evidence, called.hook.as_ref(), &authorship, checks);
         let calling_session = called.session.as_ref().map(ToString::to_string);

@@ -86,7 +86,7 @@ impl HostedCodex {
     /// daemon restart: `thread/resume` subscribes this connection to it.
     pub(crate) fn reattach(socket: &Path, thread: &str) -> std::io::Result<(Self, Vec<String>)> {
         let mut connection = CodexConnection::open(socket)?;
-        let resumed = connection.call("thread/resume", json!({"threadId": thread}))?;
+        let resumed = connection.subscribe_loaded(thread)?;
         let turns = resumed
             .pointer("/thread/turns")
             .and_then(Value::as_array)
@@ -96,19 +96,13 @@ impl HostedCodex {
             .filter(|turn| turn["status"] == "inProgress")
             .and_then(|turn| turn["id"].as_str())
             .map(str::to_owned);
-        let accepted = resumed
-            .pointer("/thread/id")
-            .and_then(Value::as_str)
-            .filter(|id| *id == thread)
-            .map_or_else(Vec::new, |_| {
-                turns
-                    .iter()
-                    .filter_map(|turn| turn["items"].as_array())
-                    .flatten()
-                    .filter(|item| item["type"] == "userMessage")
-                    .filter_map(|item| item["clientId"].as_str().map(str::to_owned))
-                    .collect()
-            });
+        let accepted = turns
+            .iter()
+            .filter_map(|turn| turn["items"].as_array())
+            .flatten()
+            .filter(|item| item["type"] == "userMessage")
+            .filter_map(|item| item["clientId"].as_str().map(str::to_owned))
+            .collect();
         Ok((
             Self {
                 connection,
@@ -1153,26 +1147,22 @@ pub(crate) fn probe(
     let inbox = found.inbox.as_ref().filter(|_| reachable);
     let hooks = match inbox {
         Some(inbox) => crate::hook::ran_in(&acts.spool, &inbox.process),
+        None if found.hook => true,
+        None if found.running == Running::Unsettled
+            || session.origin().as_str() == crate::hook::Harness::Codex.origin() =>
+        {
+            false
+        }
         None => facts.root.is_some() || facts.hook_activity.is_some(),
     };
     // Hosting is read again here: a connection opened since still means that
     // nothing resumes the session.
-    let mut running = match found.running {
+    let running = match found.running {
         Running::LiveRecord => Running::LiveRecord,
         _ if hosted => Running::Hosted,
         running => running,
     };
-    let mut idle = inbox.and_then(|inbox| inbox.idle);
-    // A Codex thread's state is its app-server's word, asked only for a
-    // session that may be running: a stopped one is resumed, not queued to.
-    if reachable
-        && session.origin().as_str() == crate::hook::Harness::Codex.origin()
-        && matches!(running, Running::Archive | Running::Unsettled)
-        && let Some(says) = codex_thread(acts, session)
-    {
-        running = Running::LiveRecord;
-        idle = Some(says);
-    }
+    let idle = inbox.and_then(|inbox| inbox.idle).or(found.codex_idle);
     Probe {
         harness: session.origin().as_str().to_owned(),
         hosted,
@@ -1183,31 +1173,6 @@ pub(crate) fn probe(
         subagent,
         running,
         idle,
-    }
-}
-
-/// For a thread Codex's app-server has loaded, whether it says the thread
-/// is idle, asked now (`thread/read`); an app-server that does not answer
-/// has no inbox for it.
-fn codex_thread(acts: &LiveActs, session: &SessionId) -> Option<bool> {
-    let status = acts
-        .codex_for_act()
-        .and_then(|socket| CodexConnection::open(&socket))
-        .and_then(|mut connection| {
-            connection.call(
-                "thread/read",
-                json!({"threadId": session.native().as_str()}),
-            )
-        })
-        .ok()
-        .and_then(|read| {
-            read.pointer("/thread/status/type")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-    match status.as_deref() {
-        None | Some("notLoaded") => None,
-        Some(status) => Some(status == "idle"),
     }
 }
 

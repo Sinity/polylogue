@@ -19,7 +19,9 @@ fn fake_codex(dir: &Path, notifications: Vec<Value>) -> crate::live_events::fake
         notifications,
         move |request| match request["method"].as_str() {
             Some("thread/loaded/list") => json!({"data": read("threads"), "nextCursor": null}),
-            Some("thread/read") => json!({"thread": {"status": read("status")}}),
+            Some("thread/read") => {
+                json!({"thread": {"id":request["params"]["threadId"], "status": read("status")}})
+            }
             _ => json!({}),
         },
     )
@@ -84,6 +86,15 @@ fn the_codex_reader_writes_each_thread_status_change_once() {
         lines[0]["payload"]["registry"]["status"]["activeFlags"][0],
         "waitingOnApproval"
     );
+    set("[null]", r#"{"type":"idle"}"#);
+    assert!(
+        reader
+            .read(now(), &crossbeam_channel::never())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reader.retry_at.take().is_some());
+    // An invalid page must not have cleared the last complete observation.
     set("[]", r#"{"type":"idle"}"#);
     assert_eq!(
         words(&reader.read(now(), &crossbeam_channel::never()).unwrap()),
@@ -176,7 +187,9 @@ fn codex_reuses_a_healthy_connection_and_resumes_after_a_disconnect() {
             Some("thread/loaded/list") => {
                 json!({"data": ["0199a1b2-3c4d-7e8f-9012-345678901234"], "nextCursor": null})
             }
-            _ => json!({"thread": {"status": {"type": "idle"}}}),
+            _ => {
+                json!({"thread": {"id":request["params"]["threadId"], "status": {"type": "idle"}}})
+            }
         }
     });
     let mut reader = CodexStatus::new(server.socket.clone(), Default::default());

@@ -511,3 +511,15 @@ fn a_session_queued_behind_another_shows_the_queue_stall() {
     );
     assert_eq!(view(Some(&facts), None, 4 * MIN).waiting_on, None);
 }
+
+#[test]
+fn unknown_without_activity_is_neither_listed_nor_safe_to_resume() {
+    let undated = view(None, None, 100);
+    assert_eq!(undated.state, LiveState::Unknown);
+    assert!(!undated.running());
+    assert_eq!(
+        channel::Running::by_settled(undated.state),
+        channel::Running::Archive
+    );
+    assert!(view(None, Some(90), 100).running());
+}

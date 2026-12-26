@@ -373,14 +373,12 @@ fn an_undecided_subagent_call_is_the_harnesss_agent_and_not_its_parents() {
                 process_identified: true,
                 ..Default::default()
             };
-            let no_roots = |_: &polylogue_model::SessionId| None;
             let call = crate::operation::Caller::from_peer(
-                &registry,
                 &crate::wake::Checks {
                     calling_process: None,
                     registry: std::path::Path::new("/nonexistent"),
                     host: &crate::inbox::Host::this(),
-                    root_of: &no_roots,
+                    calls: &registry,
                 },
                 &caller,
                 via,
@@ -507,4 +505,67 @@ fn a_subagent_command_line_is_the_subagents_by_its_command() {
     assert_eq!(author("polylogue send b"), "agent:claude-code:main");
     append(&path, event("PostToolUse", "main", Some("three"), None));
     assert_eq!(author("polylogue send b"), "agent:claude-code:agent-second");
+}
+
+#[test]
+fn only_the_current_main_session_of_a_live_codex_process_can_take_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = OpenCalls::new(dir.path().into());
+    let key = ProcessKey::for_pid(std::process::id());
+    let path = spool::path(dir.path(), &key);
+    let target = polylogue_model::SessionId::parse("codex:main").unwrap();
+    let available = || calls.current_hook(&target) == HookPresence::Main;
+    let record = json!({"harness_pid":key.pid(),"harness_start":key.start(),"provider":"codex","event":"PreToolUse","session_id":"main","payload":{"session_id":"main"}});
+    append(
+        &spool::path(dir.path(), &ProcessKey::Fallback(key.pid())),
+        record.clone(),
+    );
+    assert!(!available());
+    let fallback = spool::path(dir.path(), &ProcessKey::Fallback(key.pid()));
+    std::fs::remove_file(&fallback).unwrap();
+    append(&path, record.clone());
+    assert!(available());
+    let mut context = record.clone();
+    context["event"] = json!(polylogue_sources::hook_spool::CONTEXT_EMITTED);
+    append(&path, context);
+    assert!(available());
+    for (field, value) in [
+        ("harness_pid", json!(1)),
+        ("harness_start", json!(0)),
+        ("event", json!("SessionEnd")),
+        ("agent_id", json!("child")),
+        ("payload", json!({"session_id":"other"})),
+    ] {
+        let mut bad = record.clone();
+        bad[field] = value;
+        append(&path, bad);
+        assert_eq!(
+            calls.current_hook(&target),
+            if field == "agent_id" {
+                HookPresence::Subagent
+            } else {
+                HookPresence::Absent
+            },
+            "{field}"
+        );
+        append(&path, record.clone());
+        assert!(available());
+    }
+    append(&fallback, record.clone());
+    assert!(!available());
+    std::fs::remove_file(fallback).unwrap();
+    let mut switched = record;
+    switched["session_id"] = json!("other");
+    switched["payload"]["session_id"] = json!("other");
+    append(&path, switched);
+    assert!(!available());
+    let other = polylogue_model::SessionId::parse("codex:other").unwrap();
+    assert_eq!(calls.current_hook(&other), HookPresence::Main);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"{")
+        .unwrap();
+    assert_eq!(calls.current_hook(&other), HookPresence::Absent);
 }

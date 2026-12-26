@@ -717,18 +717,11 @@ fn sessions_waiting(a: &Aliases, now: i64) -> String {
 }
 
 fn sessions_running(a: &Aliases, now: i64) -> String {
-    format!("({} IN {})", live_state(&a.s, now), running_states_sql())
+    running(&a.s, now)
 }
 
-/// The live states that count as running, as a SQL list; the model's
-/// `LiveState::running` is the one definition.
-pub(crate) fn running_states_sql() -> String {
-    let names: Vec<String> = polylogue_model::live::LiveState::ALL
-        .iter()
-        .filter(|state| state.running())
-        .map(|state| format!("'{}'", state.as_str()))
-        .collect();
-    format!("({})", names.join(", "))
+pub(crate) fn running(s: &str, now: i64) -> String {
+    live_part(s, "running", now)
 }
 
 fn sessions_waiting_on(a: &Aliases, now: i64) -> String {
