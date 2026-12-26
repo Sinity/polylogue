@@ -33,6 +33,7 @@ pub(crate) mod owners;
 pub(crate) mod parallel;
 pub(crate) mod session;
 pub(crate) mod span;
+mod suffix;
 mod title;
 mod tokens;
 mod tool_calls;

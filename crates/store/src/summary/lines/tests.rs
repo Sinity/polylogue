@@ -29,6 +29,7 @@ pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec
         &Key::start(),
         None,
         &mut Default::default(),
+        false,
     )?;
     let mut entries = Vec::new();
     let mut header = None;
@@ -52,4 +53,47 @@ pub(crate) fn computed_entries(conn: &Connection, session_pk: i64) -> Result<Vec
         entries.push(entry);
     }
     Ok(entries)
+}
+
+#[test]
+fn tied_places_across_pages_resume_in_id_order() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE e(session_pk INTEGER, session_order BLOB, id TEXT);
+                        CREATE INDEX by_place ON e(session_pk,session_order)",
+    )
+    .unwrap();
+    let mut expected = Vec::new();
+    for (place, size) in [(1, 250), (2, 19), (3, 701), (4, 1)] {
+        let order = polylogue_model::session_order::event_order(None, Some(place), 0, 0);
+        for n in (0..size).rev() {
+            let id = format!("event-{n:04}");
+            conn.execute("INSERT INTO e VALUES(1,?1,?2)", params![order, id])
+                .unwrap();
+        }
+        for n in 0..size {
+            expected.push(Key::event(&order, &format!("event-{n:04}")));
+        }
+    }
+    for (start, inclusive) in [(0, true), (252, false), (310, true), (969, false)] {
+        let mut suffix = Suffix::new(1, &expected[start], inclusive);
+        let mut actual = Vec::new();
+        while let Some((key, ())) = suffix
+            .next(
+                &conn,
+                "SELECT session_order,id FROM e WHERE session_pk=?1",
+                "e",
+                |row| {
+                    Ok((
+                        Key::event(&row.get::<_, Vec<u8>>(0)?, &row.get::<_, String>(1)?),
+                        (),
+                    ))
+                },
+            )
+            .unwrap()
+        {
+            actual.push(key);
+        }
+        assert_eq!(actual, expected[start + usize::from(!inclusive)..]);
+    }
 }
