@@ -89,8 +89,8 @@ impl Serialize for Statements {
 
 /// The statements a `similar:` ranking is read by from its best texts
 /// (docs/search.md: Semantic ranking). Both bind, after the query's
-/// parameters, a JSON array of text IDs; `by_texts` then binds the rank of
-/// the best text left out, which bounds every row it does not reach.
+/// parameters, a JSON array of text IDs; `by_texts` then binds the negated upper
+/// bound on the similarity of every text left out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SimilarSearch {
     /// The keys of selected rows holding one of the texts, in the keys'

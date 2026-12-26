@@ -226,8 +226,8 @@ impl DaemonCache {
         Ok((set, through))
     }
 
-    /// The set of the older snapshots at `revision`, in this process's
-    /// memory: the one other requests of that revision use, or this
+    /// The set of the older snapshots at `revision`, in a private
+    /// mapping: the one other requests of that revision use, or this
     /// reader's own once no request uses another.
     fn older_vectors(
         &self,

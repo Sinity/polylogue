@@ -1,7 +1,7 @@
 //! Measures semantic search over a synthetic archive of a given size: an
 //! index of that many messages written through the real writer, each with
 //! one prose text and one stored vector. It reports what walking the prose
-//! costs, what loading the compact search form from `vectors.db` costs,
+//! costs, what loading the search form from `vectors.db` costs,
 //! what its file beside the index costs to write and read, what the process
 //! then holds, how long scoring every text takes, and how long the first
 //! page of an unfiltered `similar:` query takes from compiling it to its
@@ -177,21 +177,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let similarity = loaded.similarity(&query)?;
         let mut best = f32::MIN;
         for hash in &hashes {
-            best = best.max(similarity.of(hash).unwrap_or(f32::MIN));
+            best = best.max(similarity.of(&store, hash)?.unwrap_or(f32::MIN));
         }
-        let scored = started.elapsed();
-        let started = Instant::now();
-        similarity.rescore(&store)?;
+
         println!(
-            "scan {round}: scored {} texts in {:.0} ms (best {best:.3}), re-scored the best from stored values in {:.0} ms",
+            "scan {round}: scored {} texts in {:.0} ms (best {best:.3})",
             similarity.vectors_scored(),
-            scored.as_secs_f64() * 1e3,
             started.elapsed().as_secs_f64() * 1e3,
         );
     }
 
     // The first page of a query, as a reader runs it: compiled, every
-    // selected row's text scored through SQL, the best re-scored, the rows
+    // selected row's text scored through SQL, the rows
     // ordered, and the page's rows read.
     let options = polylogue_store::query::Options {
         embeddings: true,

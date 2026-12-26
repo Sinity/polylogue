@@ -104,14 +104,8 @@ impl Reader<'_> {
                         .map(|_| plan),
                     None => None,
                 };
-                let driven = match best_texts {
-                    Some(plan) => self
-                        .prepare_best_texts(&similarity, &plan.selected_texts, &params)
-                        .map_err(E::from)?,
-                    None => false,
-                };
-                if !driven {
-                    self.rank_selection(&similarity, &program.statements.members(true), &params)
+                if let Some(plan) = best_texts {
+                    self.prepare_best_texts(&similarity, &plan.selected_texts, &params)
                         .map_err(E::from)?;
                 }
                 self.with_similarity(Some(similarity), run)

@@ -253,12 +253,15 @@ fn stores_scans_and_survives_reopening() {
     assert_eq!(loaded.vectors(), 3);
     assert_eq!(loaded.revision, v.revision(key).unwrap());
     let near = loaded.similarity(&unit(&[1.0, 0.05, 0.0])).unwrap();
-    let (one, two) = (near.of(&[1]).unwrap(), near.of(&[2]).unwrap());
+    let (one, two) = (
+        near.of(&v, &[1]).unwrap().unwrap(),
+        near.of(&v, &[2]).unwrap().unwrap(),
+    );
     assert!(one > two, "{one} {two}");
     // Text 2's nearer second chunk counts, not its first.
     // cos = (0.9*1 + 0.1*0.05) / (|[0.9,0.1,0]| * |[1,0.05,0]|) = 0.99816
     assert!((two - 0.9982).abs() < 0.01, "{two}");
-    assert!(near.of(&[3]).is_none());
+    assert!(near.of(&v, &[3]).unwrap().is_none());
     // A query of another dimension is refused, not scored.
     match loaded.similarity(&[1.0, 0.0]).err() {
         Some(StoreError::Internal(message)) => assert_eq!(
@@ -287,7 +290,8 @@ fn stores_scans_and_survives_reopening() {
         other
             .similarity(&[1.0, 0.0, 0.0])
             .unwrap()
-            .of(&[1])
+            .of(&v, &[1])
+            .unwrap()
             .is_none()
     );
 }
@@ -433,7 +437,9 @@ fn pl_similarity_answers_only_inside_its_query() {
     let loaded = std::sync::Arc::new(reader.vectors().unwrap().load(key).unwrap());
     let similarity = std::sync::Arc::new(loaded.similarity(&[1.0, 0.0]).unwrap());
     let sql = "SELECT hex(hash) AS h, pl_similarity(hash) AS s FROM text ORDER BY hash";
-    let rows = reader.with_similarity(Some(similarity), || reader.query(sql, &[]).unwrap());
+    let rows = reader
+        .with_similarity(Some(similarity), || reader.query(sql, &[]))
+        .unwrap();
     assert!(
         (rows[0]["s"].as_f64().unwrap() - 1.0).abs() < 0.01,
         "{rows:?}"
@@ -504,12 +510,26 @@ fn loaded_vectors_keep_their_database_snapshot_revision_after_a_concurrent_write
     let old_load = Arc::new(old.load(key).unwrap());
     assert_eq!(old_load.revision, revision);
     assert_eq!(old_load.vectors(), 1);
-    assert_eq!(old_load.similarity(&[1., 0.]).unwrap().of(&[2]), None);
+    assert_eq!(
+        old_load
+            .similarity(&[1., 0.])
+            .unwrap()
+            .of(&old, &[2])
+            .unwrap(),
+        None
+    );
     let new_reader = pool.reader().unwrap();
     let new_load = Arc::new(new_reader.vectors().unwrap().load(key).unwrap());
     assert!(new_load.revision > revision);
     assert_eq!(new_load.vectors(), 2);
-    assert_eq!(new_load.similarity(&[1., 0.]).unwrap().of(&[2]), Some(0.));
+    assert_eq!(
+        new_load
+            .similarity(&[1., 0.])
+            .unwrap()
+            .of(&new_reader.vectors().unwrap(), &[2])
+            .unwrap(),
+        Some(0.)
+    );
 }
 
 #[test]
@@ -704,6 +724,14 @@ fn many_sessions(sessions: usize) -> WriterArchive {
 /// An archive of `sessions` sessions whose answers each have one text,
 /// every text with a vector from `vector(session number)`.
 fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> WriterArchive {
+    ordered_archive(sessions, false, vector)
+}
+
+fn ordered_archive(
+    sessions: usize,
+    reverse: bool,
+    vector: impl Fn(usize) -> Vec<f32>,
+) -> WriterArchive {
     let f = many_sessions(sessions);
     let pool = crate::ReadPool::open(&f.archive).unwrap();
     let reader = pool.reader().unwrap();
@@ -714,7 +742,7 @@ fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> Writer
             &[],
         )
         .unwrap();
-    let vectors: Vec<Vector> = texts
+    let mut vectors: Vec<Vector> = texts
         .iter()
         .map(|row| {
             let hash = row["hash"].as_str().unwrap();
@@ -732,11 +760,14 @@ fn ranked_archive(sessions: usize, vector: impl Fn(usize) -> Vec<f32>) -> Writer
         })
         .collect();
     assert_eq!(vectors.len(), sessions);
+    if reverse {
+        vectors.reverse();
+    }
     reader
         .vectors_writer()
         .unwrap()
         .put(
-            "local/test/2/document/unit",
+            &format!("local/test/{}/document/unit", vectors[0].values.len()),
             &vectors,
             &polylogue_model::WallClock::fixed(jiff::Timestamp::UNIX_EPOCH),
         )
@@ -770,7 +801,7 @@ fn loaded_similarity(f: &WriterArchive, query: &[f32]) -> Arc<Similarity> {
         reader
             .vectors()
             .unwrap()
-            .load("local/test/2/document/unit")
+            .load(format!("local/test/{}/document/unit", query.len()).as_str())
             .unwrap(),
     );
     Arc::new(loaded.similarity(query).unwrap())
@@ -813,7 +844,7 @@ fn similar_scores_only_the_selected_rows_vectors() {
 }
 
 #[test]
-fn the_f32_rescore_orders_what_int8_misorders() {
+fn full_scores_order_what_int8_misorders() {
     // Along the query, 0.303 is nearer than 0.298, but as int8 copies
     // (each scaled by its larger value) both take 40 steps of their scale,
     // and 0.298's scale is the larger: int8 ranks it first.
@@ -823,29 +854,6 @@ fn the_f32_rescore_orders_what_int8_misorders() {
         7 => along(0.303),
         _ => vec![0.0, 1.0],
     });
-    let int8 = loaded_similarity(&f, &[1.0, 0.0]);
-    let pool = crate::ReadPool::open(&f.archive).unwrap();
-    let reader = pool.reader().unwrap();
-    let hash_of = |native: &str| -> Vec<u8> {
-        let hex = reader
-            .query(
-                "SELECT hex(t.hash) AS hash FROM text t JOIN block b ON b.text_id = t.id
-                 JOIN session s ON s.pk = b.session_pk WHERE s.native_id = ?1",
-                &[crate::SqlValue::Text(native.into())],
-            )
-            .unwrap()[0]["hash"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-            .collect()
-    };
-    let (four, seven) = (int8.of(&hash_of("many-4")), int8.of(&hash_of("many-7")));
-    assert!(four.unwrap() > seven.unwrap(), "{four:?} {seven:?}");
-    drop(reader);
-    drop(pool);
     let similarity = loaded_similarity(&f, &[1.0, 0.0]);
     let ids = ranked_ids(&f, "messages where similar:\"near\"", &similarity);
     assert_eq!(
@@ -853,6 +861,93 @@ fn the_f32_rescore_orders_what_int8_misorders() {
         ["claude-code:many-7-2", "claude-code:many-4-2"],
         "{ids:?}"
     );
+}
+
+/// At 201 texts the weakest used to win: its normalized prefix scored
+/// about 0.99 against 200 full scores of 0.8. A query along the tail
+/// reverses that order. Both plans must also resolve every tie by time.
+#[test]
+fn semantic_pages_match_exhaustive_scores_across_the_batch_boundary() {
+    for count in [199, 200, 201] {
+        let vector = |n: usize| {
+            let mut v = vec![0f32; 1024];
+            if n == 0 {
+                v[0] = 0.7;
+                v[1] = 0.1;
+                v[512] = 0.5f32.sqrt();
+            } else {
+                v[0] = 0.8;
+                v[512] = 0.6;
+            }
+            v
+        };
+        for reverse in [false, true] {
+            let f = ordered_archive(count, reverse, vector);
+            let pool = crate::ReadPool::open(&f.archive).unwrap();
+            let reader = pool.reader().unwrap();
+            let store = reader.vectors().unwrap();
+            let space = Space::from("local/test/1024/document/unit");
+            let file = SearchFile::of(&f.archive, &store.archive_id().unwrap(), &space);
+            let loaded = file.bring(&store, None).unwrap();
+            drop(store);
+            for axis in [0, 512] {
+                let mut query = vec![0f32; 1024];
+                query[axis] = 1.;
+                let mut expected: Vec<_> = (0..count)
+                    .map(|n| {
+                        let score: f32 = vector(n).iter().zip(&query).map(|(x, q)| x * q).sum();
+                        (score, n)
+                    })
+                    .collect();
+                expected.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+                let expected: Vec<_> = expected
+                    .into_iter()
+                    .map(|(_, n)| format!("claude-code:many-{n}-2"))
+                    .collect();
+                for threshold in [0, 1 << 40] {
+                    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(threshold));
+                    let mut options = ranked_options();
+                    options.page_size = Some(37);
+                    let mut program = crate::query::compile(
+                        r#"messages where similar:"near" | first 201"#,
+                        &options,
+                    )
+                    .unwrap();
+                    let mut after: Option<Vec<serde_json::Value>> = None;
+                    let mut rows = Vec::new();
+                    while rows.len() < count {
+                        let similarity = Arc::new(loaded.similarity(&query).unwrap());
+                        program.similarity = Some(Arc::clone(&similarity));
+                        let page = reader
+                            .with_query_context(&program, || {
+                                reader.query_page_at(
+                                    &program,
+                                    after.as_deref(),
+                                    Some(rows.len() as u64),
+                                )
+                            })
+                            .unwrap();
+                        assert_eq!(similarity.driven_from().is_some(), threshold == 0);
+                        rows.extend(page.rows.iter().map(row_name));
+                        let last = page.rows.last().unwrap();
+                        after = Some(
+                            program
+                                .order
+                                .iter()
+                                .map(|key| last[key.column.as_str()].clone())
+                                .collect(),
+                        );
+                    }
+                    crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+                    assert_eq!(
+                        &rows[..count],
+                        expected,
+                        "{count} texts, reverse {reverse}, axis {axis}, threshold {threshold}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -935,7 +1030,7 @@ fn a_stored_vector_of_another_length_is_named_by_its_values() {
 }
 
 #[test]
-fn int8_scores_stay_within_one_percent_of_the_f32_dot_product() {
+fn full_scores_equal_the_f32_dot_product_and_never_exceed_the_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (archive, _lock) = Archive::open_or_create(&dir.path().join("archive")).unwrap();
     let pool = crate::ReadPool::open(&archive).unwrap();
@@ -971,14 +1066,17 @@ fn int8_scores_stay_within_one_percent_of_the_f32_dot_product() {
     let similarity = Arc::new(vectors.load(key).unwrap())
         .similarity(&query)
         .unwrap();
+    let best = similarity.best_texts(stored.len(), &|| Ok(())).unwrap();
     for vector in &stored {
         let exact: f32 = vector.values.iter().zip(&query).map(|(a, b)| a * b).sum();
-        let scored = similarity.of(&vector.text_hash).unwrap();
-        assert!(
-            (scored - exact).abs() < 0.01,
-            "{scored} against {exact} for text {:?}",
-            vector.text_hash
-        );
+        let scored = similarity.of(&vectors, &vector.text_hash).unwrap().unwrap();
+        assert_eq!(scored.to_bits(), exact.to_bits());
+        let (_, bound) = best
+            .texts
+            .iter()
+            .find(|(hash, _)| hash.as_ref() == vector.text_hash.as_slice())
+            .unwrap();
+        assert!(exact <= *bound);
     }
 }
 
@@ -1108,10 +1206,92 @@ fn ranked_pages(
     (first, second, steps)
 }
 
+/// Compare two real pages on the same warm file. Varying the last
+/// coordinate matters even where the entire leading half is identical.
+#[test]
+fn bounded_and_exhaustive_pages_match_on_a_mapped_space() {
+    const TEXTS: usize = 2048;
+    let vector = |n: usize| {
+        let mut v = vec![0.015625; 1024];
+        v[0] = 0.;
+        let angle = ((n * 73) % TEXTS) as f32 * std::f32::consts::TAU / TEXTS as f32;
+        v[1022] = angle.cos();
+        v[1023] = angle.sin();
+        unit(&v)
+    };
+    let query = vector(1742);
+    let mut reference: Vec<_> = (0..TEXTS)
+        .map(|n| {
+            let score: f32 = vector(n).iter().zip(&query).map(|(x, q)| x * q).sum();
+            (score, n)
+        })
+        .collect();
+    reference.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+    let expected: Vec<_> = reference
+        .iter()
+        .take(100)
+        .map(|(_, n)| format!("claude-code:many-{n}-2"))
+        .collect();
+    let f = ordered_archive(TEXTS, true, vector);
+    let pool = crate::ReadPool::open(&f.archive).unwrap();
+    let reader = pool.reader().unwrap();
+    let store = reader.vectors().unwrap();
+    let space = Space::from("local/test/1024/document/unit");
+    let file = SearchFile::of(&f.archive, &store.archive_id().unwrap(), &space);
+    let start = std::time::Instant::now();
+    file.bring(&store, None).unwrap();
+    let built = start.elapsed();
+    let loaded = file.bring(&store, None).unwrap();
+    eprintln!(
+        "{TEXTS} x 1024, built in {built:?}, {} mapped bytes, {} heap bytes",
+        loaded.records.bytes().len(),
+        loaded.memory_bytes()
+    );
+    for threshold in [0, 1 << 40, 1 << 40, 0] {
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(threshold));
+        let start = std::time::Instant::now();
+        let similarity = Arc::new(loaded.similarity(&query).unwrap());
+        let (first, second, steps) =
+            ranked_pages(&f, r#"messages where similar:"near""#, &similarity);
+        let elapsed = start.elapsed();
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+        assert_eq!(similarity.driven_from().is_some(), threshold == 0);
+        assert_eq!(first, expected[..50]);
+        assert_eq!(second, expected[50..]);
+        eprintln!(
+            "two warm pages, candidate plan {}, {steps} SQLite steps, {elapsed:?}",
+            threshold == 0
+        );
+    }
+    // All texts are orthogonal. Until every bound has been visited,
+    // a tie on a later text can change either page.
+    let mut across = vec![0.; 1024];
+    across[0] = 1.;
+    let tied: Vec<_> = (0..TEXTS)
+        .rev()
+        .take(100)
+        .map(|n| format!("claude-code:many-{n}-2"))
+        .collect();
+    for threshold in [0, 1 << 40] {
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(Some(threshold));
+        let start = std::time::Instant::now();
+        let similarity = Arc::new(loaded.similarity(&across).unwrap());
+        let (first, second, steps) =
+            ranked_pages(&f, r#"messages where similar:"near""#, &similarity);
+        crate::query::execute::BEST_TEXTS_FROM_IN_TEST.set(None);
+        assert_eq!(first, tied[..50]);
+        assert_eq!(second, tied[50..]);
+        eprintln!(
+            "all {TEXTS} tied, candidate plan {}, {steps} SQLite steps, {:?}",
+            threshold == 0,
+            start.elapsed()
+        );
+    }
+}
+
 /// Without other conditions, a page ranked by similarity is read from the
-/// best texts: it is the order every text's score gives, the f32 re-score
-/// of the best ones included, and its work does not grow with the number
-/// of rows the query selects.
+/// best texts. It gives the full-score order and its SQL work does not
+/// grow with the number of rows the query selects.
 #[test]
 fn a_ranked_page_of_a_large_selection_reads_its_best_texts() {
     // Along the query, session 20's 0.303 is nearer than session 10's
@@ -1476,13 +1656,10 @@ fn both_plans_rank_sessions_by_the_best_text_of_their_family() {
 }
 
 /// A page read from the best texts answers only once its last row ranks
-/// above every text not taken: here the texts it took first, re-scored in
-/// f32, rank below texts it left out.
+/// above every text not taken. A tie across several batches must include
+/// the newest answers even if their vectors were stored last.
 #[test]
 fn a_page_read_from_the_best_texts_proves_its_boundary() {
-    // 900 answers have one vector, more than the first texts taken. Its
-    // compact copy scores 0.6115 against the query, above the 0.61 that
-    // the f32 re-score gives the best 200: the texts left out rank first.
     let f = equivalence_archive_with(1_000, |n, _| Some(if n < 900 { 0.61 } else { 0.2 }));
     let text = "messages where similar:\"near\" role:assistant";
     let (whole, scored) = pages(&f, text, 1 << 40, 3);
@@ -1502,14 +1679,14 @@ fn counting_a_ranked_selection_scores_nothing() {
     let program =
         crate::query::compile("messages where similar:\"near\"", &ranked_options()).unwrap();
     let similarity = loaded_similarity(&f, &[1.0, 0.0]);
-    let counted = crate::sql_functions::with_similarity(Arc::clone(&similarity), || {
-        reader
-            .query_counts(
+    let counted = reader
+        .with_similarity(Some(Arc::clone(&similarity)), || {
+            reader.query_counts(
                 &program.statements.count(program.counts_near),
                 &crate::selection::values(&program.params),
             )
-            .unwrap()
-    });
+        })
+        .unwrap();
     // 90 messages; the answers have vectors (one text shared by three).
     assert_eq!(counted, (90, 60));
     assert_eq!(similarity.vectors_scored(), 0);
@@ -1520,18 +1697,21 @@ fn counting_a_ranked_selection_scores_nothing() {
 #[test]
 fn records_scored_on_several_threads_are_each_scored_once() {
     let records = 300_000_i64;
-    use super::search::{LoadedVectors, Records, record_of};
+    use super::search::{LoadedVectors, Records};
     let mut bytes = Vec::new();
+
     // One vector points along the query; the others stand across it.
     let nearest = 212_345;
     for id in 1..=records {
-        let values = if id == nearest {
+        let values: [f32; 2] = if id == nearest {
             [1.0, 0.0]
         } else {
             [0.0, 1.0]
         };
-        bytes.extend(record_of(id, &id.to_be_bytes(), &values).unwrap());
+        let raw: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+        records::write(&mut bytes, id, &id.to_be_bytes(), &raw).unwrap();
     }
+
     let loaded = LoadedVectors::new(
         &Space::default(),
         1,
@@ -1551,12 +1731,12 @@ fn records_scored_on_several_threads_are_each_scored_once() {
     for _ in 0..2 {
         let best = similarity.best_texts(1, &|| Ok(())).unwrap();
         assert_eq!(*best.texts[0].0, nearest.to_be_bytes());
-        assert_eq!(similarity.vectors_scored() as i64, records);
+        assert_eq!(similarity.vectors_scored(), records as usize);
     }
 }
 
 /// Vectors stored between pages change no later page, on either plan: a
-/// later chunk of a text the first page re-scored, nearer the query, is not
+/// later chunk of a text the first page ranked, nearer the query, is not
 /// read by the pages after it.
 #[test]
 fn a_chunk_stored_between_pages_moves_no_row() {
